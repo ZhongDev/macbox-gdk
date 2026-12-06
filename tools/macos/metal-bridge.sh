@@ -3590,20 +3590,20 @@ static NTSTATUS submit(void *p)
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         // Compute encoder dispatch mode (`MACBOX_METAL_SERIAL_COMPUTE`):
-        // - default (`pipeline`): `MTLDispatchTypeConcurrent` with an automatic
-        //   memory barrier on every compute pipeline switch (both direct and
-        //   indirect).
-        // - `direct`: opt-in `MTLDispatchTypeConcurrent` with an automatic
+        // - default (`direct`): `MTLDispatchTypeConcurrent` with an automatic
         //   memory barrier only on direct compute (`K_DISPATCH`) pipeline
         //   switches, letting back-to-back indirect compute (`K_INDIRECT`)
-        //   passes overlap until an explicit `K_BARRIER`.
+        //   passes overlap until an explicit `K_BARRIER` (a GPU-bound
+        //   title: 19-21 -> 23 fps over `pipeline`; `0` renders white).
+        // - `pipeline`: an automatic memory barrier on every compute pipeline
+        //   switch (both direct and indirect).
         // - `1`: strict `MTLDispatchTypeSerial` (drains after every dispatch).
         // - `0`: full `MTLDispatchTypeConcurrent` (only explicit barriers sync).
         static int serial_compute = -1;
         if (serial_compute < 0) {
             const char *v = getenv("MACBOX_METAL_SERIAL_COMPUTE");
-            if (!v || !v[0] || strcmp(v, "pipeline") == 0) serial_compute = 2;
-            else if (strcmp(v, "direct") == 0) serial_compute = 3;
+            if (!v || !v[0] || strcmp(v, "direct") == 0) serial_compute = 3;
+            else if (strcmp(v, "pipeline") == 0) serial_compute = 2;
             else if (strcmp(v, "0") == 0) serial_compute = 0;
             else serial_compute = 1;
         }
