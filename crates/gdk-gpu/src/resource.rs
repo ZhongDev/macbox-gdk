@@ -267,6 +267,13 @@ fn host_lacks_target(format: u32) -> bool {
         return false;
     };
     *LACKS[i].get_or_init(|| {
+        // Native Metal has no typed store or render target for these
+        // (`crate::metal::format::shader_writable`), and `host` is absent
+        // on that backend, so the D3D12 query below never runs.
+        if crate::metal::on() {
+            tracing::info!(format, "packed 16-bit render targets are R8G8B8A8_UNORM on this GPU");
+            return true;
+        }
         let Some(host) = crate::host::host() else { return false };
         let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
             Format: DXGI_FORMAT(format as i32),

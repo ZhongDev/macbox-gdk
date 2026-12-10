@@ -1657,7 +1657,7 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
         return None;
     }
     let view_format = if described && format != 0 && !format::has_depth(t.format) {
-        format::pixel(crate::resource::pc_format(format))
+        format::view_of(t.format, format::pixel(crate::resource::pc_format(format)))
     } else {
         t.format
     };
@@ -3123,7 +3123,7 @@ impl Recording {
         };
         let mtl_fmt = if format != 0 {
             let pc = crate::resource::pc_format(format);
-            let f = crate::metal::format::pixel(pc);
+            let f = crate::metal::format::view_of(to.format, crate::metal::format::pixel(pc));
             if f == crate::metal::format::mtl::INVALID { 0 } else { f }
         } else {
             0

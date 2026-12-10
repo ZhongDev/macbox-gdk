@@ -250,6 +250,18 @@ pub(crate) fn has_stencil(mtl: u64) -> bool {
     matches!(mtl, mtl::STENCIL8 | mtl::DEPTH32_FLOAT_STENCIL8 | mtl::X32_STENCIL8)
 }
 
+/// A view of a texture stored as `stored` that asked for Metal format `asked`.
+/// Packed 16-bit colour kept as RGBA8 (Apple cannot render to or shader-write
+/// it) is viewed as that RGBA8 texture, so a float store keeps each channel
+/// instead of being dropped.
+pub(crate) fn view_of(stored: u64, asked: u64) -> u64 {
+    if stored == mtl::RGBA8_UNORM && matches!(asked, mtl::BGR5A1_UNORM | mtl::ABGR4_UNORM) {
+        stored
+    } else {
+        asked
+    }
+}
+
 /// Whether single-sample textures of format `f` support `MTLTextureUsageShaderWrite`
 /// on Apple GPUs (excludes compressed, depth/stencil, sRGB, packed 16-bit, A8, RGB9E5).
 pub(crate) fn shader_writable(f: u64) -> bool {
@@ -299,6 +311,14 @@ mod tests {
         assert!(has_depth(pixel(20)) && has_stencil(pixel(20)));
         assert!(has_depth(pixel(55)) && !has_stencil(pixel(55)));
         assert!(!has_depth(pixel(28)));
+    }
+
+    #[test]
+    fn packed_16_colour_stored_as_rgba8_is_viewed_as_rgba8() {
+        assert_eq!(view_of(mtl::RGBA8_UNORM, mtl::BGR5A1_UNORM), mtl::RGBA8_UNORM);
+        assert_eq!(view_of(mtl::RGBA8_UNORM, mtl::ABGR4_UNORM), mtl::RGBA8_UNORM);
+        assert_eq!(view_of(mtl::BGR5A1_UNORM, mtl::BGR5A1_UNORM), mtl::BGR5A1_UNORM);
+        assert_eq!(view_of(mtl::RGBA8_UNORM, mtl::RGBA16_FLOAT), mtl::RGBA16_FLOAT);
     }
 
     #[test]

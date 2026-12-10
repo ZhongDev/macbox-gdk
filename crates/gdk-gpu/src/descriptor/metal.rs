@@ -2282,7 +2282,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     } else if format::has_depth(t.format) || format::has_stencil(t.format) || requested == format::mtl::INVALID {
         t.format
     } else {
-        requested
+        format::view_of(t.format, requested)
     };
     let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2]) };
     let Some(view) = t.view((format, kind, level, levels, slice, slices, swizzle)) else {

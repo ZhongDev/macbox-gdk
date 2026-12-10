@@ -1133,6 +1133,15 @@ fn pixel(desc: &ResourceDesc) -> u64 {
             f => format::pixel(f),
         };
     }
+    // B5G5R5A1 and B4G4R4A4 cannot be render targets or shader writes here.
+    // A target of either is RGBA8, the same stand-in `target_format` gives
+    // the pipeline, so a compute store into it is not dropped.
+    if desc.flags & (RENDER_TARGET | UNORDERED) != 0 {
+        let stood = crate::resource::target_format(host);
+        if stood != host {
+            return format::pixel(stood);
+        }
+    }
     format::pixel(host)
 }
 
