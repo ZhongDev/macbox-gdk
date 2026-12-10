@@ -3442,6 +3442,47 @@ static float as_float(u64 bits)
     return f;
 }
 
+// Whether an integer pixel format's channels are signed, and how wide each
+// is; 0 for a format that isn't an integer colour format.
+static int integer_channels(MTLPixelFormat f, int *is_signed, int bits[4])
+{
+    int b;
+    switch (f) {
+    case MTLPixelFormatR8Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRGBA8Uint: b = 8; *is_signed = 0; break;
+    case MTLPixelFormatR8Sint: case MTLPixelFormatRG8Sint: case MTLPixelFormatRGBA8Sint: b = 8; *is_signed = 1; break;
+    case MTLPixelFormatR16Uint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRGBA16Uint: b = 16; *is_signed = 0; break;
+    case MTLPixelFormatR16Sint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA16Sint: b = 16; *is_signed = 1; break;
+    case MTLPixelFormatR32Uint: case MTLPixelFormatRG32Uint: case MTLPixelFormatRGBA32Uint: b = 32; *is_signed = 0; break;
+    case MTLPixelFormatR32Sint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA32Sint: b = 32; *is_signed = 1; break;
+    case MTLPixelFormatRGB10A2Uint:
+        *is_signed = 0; bits[0] = bits[1] = bits[2] = 10; bits[3] = 2;
+        return 1;
+    default:
+        return 0;
+    }
+    bits[0] = bits[1] = bits[2] = bits[3] = b;
+    return 1;
+}
+
+// A float clear value for an integer channel, as the double Metal is given:
+// the closest value in the channel's range, ties to even, NaN as 0 (D3D11.3
+// functional spec 5.2.3.1, 3.2.2 and 5.2.3.3; `int_clear.rs` on the Rust
+// side). Given the raw floats, the conversion seen here (x86_64 under
+// Rosetta) truncates fractions and wraps or saturates out-of-range values by
+// format: -1 cleared a UINT32 target to all ones, +inf a SINT32 target to its
+// minimum. The rounding uses floor, so it doesn't depend on the thread's
+// rounding mode.
+static double integer_clear_value(float v, int is_signed, int bits)
+{
+    double hi = is_signed ? ldexp(1.0, bits - 1) - 1.0 : ldexp(1.0, bits) - 1.0;
+    double lo = is_signed ? -ldexp(1.0, bits - 1) : 0.0;
+    if (isnan(v)) return 0.0;
+    if (isinf(v)) return v > 0 ? hi : lo;
+    double f = floor((double)v), d = (double)v - f; // exact for any float
+    double r = d > 0.5 ? f + 1.0 : d < 0.5 ? f : (fmod(f, 2.0) == 0.0 ? f : f + 1.0);
+    return r < lo ? lo : r > hi ? hi : r;
+}
+
 // The stages a fence or barrier waits for or covers in a render pass.
 static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
 
@@ -4196,7 +4237,16 @@ static NTSTATUS submit(void *p)
                     else d.slice = c[1] >> 16 & 0xffff;
                     d.loadAction = loads[(c[2] & 0xff) % 3];
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
-                    d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
+                    float cc[4] = {as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32)};
+                    int is_signed = 0, bits[4];
+                    if (integer_channels(ct.pixelFormat, &is_signed, bits)) {
+                        d.clearColor = MTLClearColorMake(integer_clear_value(cc[0], is_signed, bits[0]),
+                                                         integer_clear_value(cc[1], is_signed, bits[1]),
+                                                         integer_clear_value(cc[2], is_signed, bits[2]),
+                                                         integer_clear_value(cc[3], is_signed, bits[3]));
+                    } else {
+                        d.clearColor = MTLClearColorMake(cc[0], cc[1], cc[2], cc[3]);
+                    }
                 }
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {

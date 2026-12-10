@@ -2103,3 +2103,66 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
         m.release(handle);
     }
 }
+
+/// D3D11.3 functional spec 5.2.3.1: a render target of a UINT or SINT format
+/// cleared with floating point values takes "the closest value" (round to
+/// nearest even, as 3.2.2 says for integer targets, clamped to the format's
+/// range); NaN clears to 0, as 5.2.3.3 states for `ClearView`. This covers the
+/// full-target clear, which the bridge makes with the pass's load action.
+#[test]
+fn integer_render_targets_clear_to_the_closest_value() {
+    let Some(m) = bridge("integer_render_targets_clear_to_the_closest_value") else { return };
+    let cases: [(u64, [f32; 4], [u32; 4]); 6] = [
+        (format::mtl::RGBA32_UINT, [f32::INFINITY, f32::NAN, -1.0, 2.5], [u32::MAX, 0, 0, 2]),
+        (
+            format::mtl::RGBA32_SINT,
+            [f32::NEG_INFINITY, f32::INFINITY, -2.5, f32::NAN],
+            [i32::MIN as u32, i32::MAX as u32, -2i32 as u32, 0],
+        ),
+        (format::mtl::RGBA8_UINT, [300.0, 1.5, 0.5, 254.5], [255, 2, 0, 254]),
+        (format::mtl::RGBA8_SINT, [-1.0, 200.0, -200.0, 1.5], [-1i32 as u32, 127, -128i32 as u32, 2]),
+        (format::mtl::RGBA16_SINT, [-40000.0, 40000.0, -1.5, f32::NAN], [-32768i32 as u32, 32767, -2i32 as u32, 0]),
+        (format::mtl::RGB10A2_UINT, [2000.0, 0.5, 2.5, 7.0], [1023, 0, 2, 3]),
+    ];
+    let mut wrong = Vec::new();
+    for (fmt, colour, want) in cases {
+        let target = m
+            .texture(TextureArgs { kind: 2, format: fmt, width: 1, height: 1, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("integer target");
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, colour)], None, None, (1, 1), 1, 1);
+        s.end_pass();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // Each channel as a 32-bit word, signed channels sign-extended.
+        let got: [u32; 4] = match fmt {
+            format::mtl::RGBA8_UINT | format::mtl::RGBA8_SINT => {
+                let mut b = [0u8; 4];
+                m.texture_region(target.handle, false, (1, 1), b.as_mut_ptr(), 4);
+                if fmt == format::mtl::RGBA8_SINT { b.map(|x| i32::from(x as i8) as u32) } else { b.map(u32::from) }
+            }
+            format::mtl::RGBA16_SINT => {
+                let mut h = [0i16; 4];
+                m.texture_region(target.handle, false, (1, 1), h.as_mut_ptr().cast(), 8);
+                h.map(|x| i32::from(x) as u32)
+            }
+            format::mtl::RGB10A2_UINT => {
+                let mut w = [0u32; 1];
+                m.texture_region(target.handle, false, (1, 1), w.as_mut_ptr().cast(), 4);
+                [w[0] & 0x3ff, w[0] >> 10 & 0x3ff, w[0] >> 20 & 0x3ff, w[0] >> 30]
+            }
+            _ => {
+                let mut w = [0u32; 4];
+                m.texture_region(target.handle, false, (1, 1), w.as_mut_ptr().cast(), 16);
+                w
+            }
+        };
+        m.release(target.handle);
+        if got != want {
+            wrong.push(format!("format {fmt} cleared with {colour:?}: got {got:x?}, want {want:x?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}

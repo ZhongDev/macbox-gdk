@@ -62,6 +62,10 @@ pub mod dxgi;
 mod mask_count;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
 mod unwrapped_views;
+// mac: float clear values for integer render targets (D3D11.3 5.2.3.1);
+// plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod int_clear;
 // mac: `MACBOX_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
