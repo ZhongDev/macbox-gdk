@@ -60,6 +60,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_PRESENT_COMPOSITE=0\|1` | Force overlay plane compositing off or on (Series S defaults to `1`) |
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_ROOT_VIEW_MB=<power of two>` | How many MiB of title memory one root SRV/UAV view covers in each direction (default `16`, so 32 MiB in all). A shader that follows pointers reads the page table, which at the default names 4 MiB around the address, so a wider root view alone does not reach the rest of the structure. Above 16, the page table names the same span (twice the value, in all). The walks then run, and a frame costs more |
 | `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |

@@ -274,29 +274,84 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
     }
 }
 
-/// Translates `va` for a root SRV/UAV bound through a descriptor-heap pair:
-/// if adjacent mapped wraps continue past `va`'s wrap (e.g. 64 KiB XMem
-/// physical-page views of a larger vertex/compute buffer), spans the
-/// contiguous mapped run (up to the enclosing title buffer or a 16–32 MiB
-/// aligned window, stopping at any unmapped gap) and ensures the span has a
-/// heap pair slot (`Place::id`).
-pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
-    const CHUNK: u64 = 16 << 20;
-    const MAX_BUF: u64 = 32 << 20;
-    let buf = crate::shadow::buffer_holding(va, 1);
-    let (lo_limit, hi_limit) = match buf {
-        Some((start, len)) if len <= MAX_BUF => (start as usize, start.saturating_add(len) as usize),
+/// Bytes in one root-view chunk. A shader that follows pointers through a
+/// root SRV/UAV only sees `2 *` this many bytes of a larger buffer. The
+/// default is 16 MiB (a 32 MiB window). `MACBOX_ROOT_VIEW_MB`, a power of
+/// two, widens it: indirect light that walks a large structure then finds
+/// the nodes, and that walk is what the frame time pays for.
+fn root_view_chunk() -> u64 {
+    static CHUNK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let mb = match std::env::var("MACBOX_ROOT_VIEW_MB") {
+            Ok(v) => match v.trim().parse::<u64>().ok().filter(|m| *m >= 1 && m.is_power_of_two()) {
+                Some(mb) => mb,
+                None => {
+                    tracing::warn!(value = v, "MACBOX_ROOT_VIEW_MB is not a power of two; root views stay at 16 MiB");
+                    16
+                }
+            },
+            Err(_) => 16,
+        };
+        if mb != 16 {
+            tracing::info!(
+                mb,
+                "MACBOX_ROOT_VIEW_MB: root views and title-memory walks cover this many MiB, and twice that in all"
+            );
+        }
+        mb << 20
+    })
+}
+
+/// Inclusive-exclusive byte range a root view at `va` may span. `buf` is the
+/// title buffer holding `va`, when one is known. A buffer of at most two
+/// chunks is covered whole; a larger one, or an address in no buffer, is
+/// the aligned chunk around `va` plus the next chunk.
+fn root_view_limits(va: u64, buf: Option<(u64, u64)>, chunk: u64) -> (usize, usize) {
+    let max_buf = chunk.saturating_mul(2);
+    match buf {
+        Some((start, len)) if len <= max_buf => (start as usize, start.saturating_add(len) as usize),
         Some((start, len)) => {
             let end = start.saturating_add(len);
-            let lo = (va & !(CHUNK - 1)).max(start);
-            let hi = lo.saturating_add(2 * CHUNK).min(end);
+            let lo = (va & !(chunk - 1)).max(start);
+            let hi = lo.saturating_add(max_buf).min(end);
             (lo as usize, hi as usize)
         }
         None => {
-            let lo = va & !(CHUNK - 1);
-            (lo as usize, lo.saturating_add(2 * CHUNK) as usize)
+            let lo = va & !(chunk - 1);
+            (lo as usize, lo.saturating_add(max_buf) as usize)
         }
-    };
+    }
+}
+
+/// Pages a pointer walk from `va` should be given when [`root_view_chunk`] is
+/// wider than the default. None at 16 MiB: those walks keep the 4 MiB loose
+/// window. The span matches a root view of an address in no known buffer.
+/// A walk through title memory reads the page table, not the root view's
+/// buffer, so naming only the view leaves every page past that window as a miss.
+pub(crate) fn root_loose_window(va: u64) -> Option<(u64, u64)> {
+    loose_window_for(va, root_view_chunk())
+}
+
+fn loose_window_for(va: u64, chunk: u64) -> Option<(u64, u64)> {
+    if chunk <= 16 << 20 {
+        return None;
+    }
+    let (lo, hi) = root_view_limits(va, None, chunk);
+    let start = lo as u64;
+    let len = (hi as u64).saturating_sub(start);
+    (len > 0).then_some((start, len))
+}
+
+/// Translates `va` for a root SRV/UAV bound through a descriptor-heap pair:
+/// if adjacent mapped wraps continue past `va`'s wrap (e.g. 64 KiB XMem
+/// physical-page views of a larger vertex/compute buffer), spans the
+/// contiguous mapped run (up to the enclosing title buffer or the window
+/// from [`root_view_limits`], stopping at any unmapped gap) and ensures the
+/// span has a heap pair slot (`Place::id`).
+pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
+    let chunk = root_view_chunk();
+    let buf = crate::shadow::buffer_holding(va, 1);
+    let (lo_limit, hi_limit) = root_view_limits(va, buf, chunk);
     let va_u = va as usize;
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let (&first, w) = match map.range(..=va_u).next_back() {
@@ -2430,6 +2485,31 @@ mod tests {
         assert!(has_overlap(&m, 0x3_0000, 0x2_0000), "overlaps end");
         assert!(has_overlap(&m, 0x2_0000, 0x1_0000), "inside wrap");
         assert!(has_overlap(&m, 0x1_0000, 0x8_0000), "covers all wraps");
+    }
+
+    #[test]
+    fn a_root_view_of_a_large_buffer_covers_two_chunks() {
+        let chunk = 16u64 << 20;
+        let start = 0x1_0000_0000u64;
+        let len = 512u64 << 20;
+        let va = start + (100 << 20);
+        let (lo, hi) = root_view_limits(va, Some((start, len)), chunk);
+        assert_eq!(hi - lo, 32 << 20, "the default window");
+        assert!(lo <= va as usize && (va as usize) < hi);
+        assert_eq!(lo % (chunk as usize), 0);
+        let (lo, hi) = root_view_limits(start + 100, Some((start, 1 << 20)), chunk);
+        assert_eq!((lo as u64, hi as u64), (start, start + (1 << 20)), "a buffer of at most two chunks is whole");
+        let wide = 64u64 << 20;
+        let (lo, hi) = root_view_limits(va, Some((start, len)), wide);
+        assert_eq!(hi - lo, 128 << 20, "a 64 MiB chunk covers 128 MiB");
+        let (lo, hi) = root_view_limits(va, None, chunk);
+        assert_eq!(hi - lo, 32 << 20, "an address in no known buffer uses the same window");
+        let (lo, hi) = root_view_limits(start, Some((start, len)), chunk);
+        assert_eq!((lo as u64, hi as u64), (start, start + (32 << 20)), "the window does not start before the buffer");
+        assert_eq!(loose_window_for(va, chunk), None, "the default page window stays 4 MiB");
+        let (start, n) = loose_window_for(va, 256 << 20).expect("a wide setting names pages");
+        assert_eq!(n, 512 << 20, "256 MiB each way is 512 MiB of pages");
+        assert_eq!(start, va & !((256 << 20) - 1));
     }
 
     #[test]

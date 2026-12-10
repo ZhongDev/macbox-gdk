@@ -20,9 +20,12 @@
 //! covers it (one with a view in a heap, a root view, a root address read
 //! as user data), or a window made for such an address outside buffers
 //! ([`name_holding`]): the memory the D3D12 path makes copies of
-//! (`crate::shadow`, on first use). Other memory reads 0 and takes no
-//! writes, as there. Naming whole commits, then every buffer, would let
-//! shaders following stale or garbage pointers overwrite the title's own data.
+//! (`crate::shadow`, on first use). A pointer walk reads this table, so a
+//! page left unnamed reads as zero. The default window is 4 MiB;
+//! `MACBOX_ROOT_VIEW_MB` above 16 names the same span a root view would
+//! cover. Other memory reads 0 and takes no writes, as there. Naming whole
+//! commits, then every buffer, would let shaders following stale or garbage
+//! pointers overwrite the title's own data.
 //!
 //! shortcut: a page two wraps share is the one's that holds more of it, as
 //! with the D3D12 path's copies; the other's part reads as missing.
@@ -382,9 +385,27 @@ pub(crate) fn buffer_released(start: u64, len: u64) {
 
 /// Names the memory draws use at `address` (`len` bytes), as the D3D12 path
 /// copies it on first use: the title buffer holding it, else a window of
-/// [`WINDOW`] bytes around it, kept for the run.
+/// [`WINDOW`] bytes around it, kept for the run. With `MACBOX_ROOT_VIEW_MB`
+/// above 16, also the wider span a root view would cover: a walk through
+/// title memory reads these pages, and a page left unnamed reads as zero.
 pub(crate) fn name_holding(address: u64, len: u64) {
     if address < 0x10000 || address >= TOP {
+        return;
+    }
+    if let Some((start, window)) = crate::metal::memory::root_loose_window(address) {
+        if is_page_covered(address) && wide_named(start) {
+            return;
+        }
+        if !wide_named(start)
+            && let Some((bstart, blen)) = crate::shadow::buffer_holding(address, len.max(1))
+        {
+            name_buffer(bstart, blen);
+        }
+        let mut o = owners();
+        if o.windows.insert(start) {
+            o.cover(start, window.min(TOP.saturating_sub(start)), 1);
+        }
+        wide_mark(start);
         return;
     }
     if is_page_covered(address) {
@@ -399,6 +420,30 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     if o.windows.insert(start) {
         o.cover(start, WINDOW, 1);
     }
+}
+
+/// One bit per 1 MiB below 2^40: the wide loose window starting there is named.
+const WIDE_BITS: usize = 1 << 20;
+const WIDE_WORDS: usize = WIDE_BITS / 64;
+static WIDE_NAMED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+fn wide_bits() -> &'static [AtomicU64] {
+    WIDE_NAMED.get_or_init(|| (0..WIDE_WORDS).map(|_| AtomicU64::new(0)).collect())
+}
+
+fn wide_index(start: u64) -> Option<(usize, u64)> {
+    let i = (start >> 20) as usize;
+    (i < WIDE_BITS).then_some((i >> 6, 1u64 << (i & 63)))
+}
+
+fn wide_named(start: u64) -> bool {
+    let Some((word, mask)) = wide_index(start) else { return false };
+    (wide_bits()[word].load(Ordering::Acquire) & mask) != 0
+}
+
+fn wide_mark(start: u64) {
+    let Some((word, mask)) = wide_index(start) else { return };
+    wide_bits()[word].fetch_or(mask, Ordering::Release);
 }
 
 /// A wrap of `len` bytes of title memory at `va`, GPU address `gpu`: its
