@@ -1189,6 +1189,155 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     }
 }
 
+/// 64 KiB, the alignment Metal wraps share with title commits.
+const COVER_ALIGN: usize = 64 << 10;
+/// One on-demand wrap stays within this. A larger commit is covered a
+/// window at a time, around the view that asked.
+const COVER_MAX: usize = 64 << 20;
+
+/// Bytes of `protect` the GPU may read. Guard and no-access pages are not
+/// committed data, even when `VirtualQuery` reports them committed.
+fn cover_readable(protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    if protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return false;
+    }
+    matches!(
+        protect & 0xff,
+        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+/// Page-aligned committed bytes holding `[va, va + len)`, clamped so the
+/// range does not overlap a wrap already live. `None` when the address is
+/// not readable committed memory, or the clamp would leave `va` outside.
+fn committed_range(va: u64, len: u64) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if va < 0x10000 || crate::watch::metal_physical_reservation_end(va as usize).is_some() {
+        return None;
+    }
+    let va_usz = va as usize;
+    let need_end = va_usz.saturating_add((len.max(1)) as usize);
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of our own address space; it does not read `va`.
+    if unsafe { VirtualQuery(va_usz as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return None;
+    }
+    if info.State != MEM_COMMIT || !cover_readable(info.Protect) {
+        return None;
+    }
+    let base = info.BaseAddress as usize;
+    let region_end = base.saturating_add(info.RegionSize);
+    if va_usz < base || va_usz >= region_end {
+        return None;
+    }
+    let (mut at, mut end) = if info.RegionSize <= COVER_MAX
+        && base.is_multiple_of(COVER_ALIGN)
+        && info.RegionSize.is_multiple_of(COVER_ALIGN)
+    {
+        (base, region_end)
+    } else {
+        let at = va_usz & !(COVER_ALIGN - 1);
+        if at < base {
+            return None;
+        }
+        let mut end = need_end.saturating_add(COVER_ALIGN - 1) & !(COVER_ALIGN - 1);
+        end = end.min(at.saturating_add(COVER_MAX));
+        if end > region_end {
+            end = region_end & !(COVER_ALIGN - 1);
+        }
+        (at, end)
+    };
+    let (below, above) = wrap_neighbours(va_usz);
+    if let Some(below) = below {
+        let below_end = below.base.saturating_add(below.len);
+        if at < below_end {
+            at = below_end;
+        }
+    }
+    if let Some(above) = above && end > above.base {
+        end = above.base;
+    }
+    if at > va_usz || end <= va_usz || !at.is_multiple_of(COVER_ALIGN) || !end.is_multiple_of(COVER_ALIGN) || end <= at {
+        return None;
+    }
+    Some((at, end - at))
+}
+
+/// Inserts a wrap of `[at, at + len)` only when it overlaps nothing already
+/// wrapped. Never takes [`BUILDING`]'s write lock: descriptor mirroring holds
+/// the read lock while it asks, and replacing a wrap from there would wait
+/// on itself.
+fn wrap_fresh(at: usize, len: usize) -> bool {
+    let Some(m) = super::metal() else { return false };
+    if len == 0 || at == 0 {
+        return false;
+    }
+    let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    if map.get(&at).is_some_and(|w| w.len == len) {
+        return true;
+    }
+    if has_overlap(&map, at, len) {
+        return false;
+    }
+    let Some(w) = wrap_writable(m, at, len) else {
+        if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
+        }
+        return false;
+    };
+    let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
+        || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
+    let id = super::pages::added(at as u64, len as u64, w.gpu);
+    map.insert(
+        at,
+        Wrap {
+            len,
+            handle: w.handle,
+            base_offset: 0,
+            gpu: w.gpu,
+            id,
+            wrap_id: next_wrap_id(),
+            owned: true,
+            touched: AtomicBool::new(false),
+            last_used: AtomicU64::new(crate::frame::current()),
+        },
+    );
+    WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+    WRAP_EPOCH.fetch_add(1, Ordering::Release);
+    if adj_touched {
+        note_grown_wrap(at);
+    }
+    drop(map);
+    crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+    true
+}
+
+/// A buffer view of title memory no wrap holds. XMem commits are wrapped
+/// when they happen; a view can also name memory committed another way.
+/// When that memory is readable and committed, wrap it (without replacing a
+/// wrap already live) so the view reads the bytes instead of a zero stand-in.
+pub(crate) fn cover_committed(va: u64, len: u64) -> bool {
+    let Some((at, bytes)) = committed_range(va, len) else { return false };
+    if !wrap_fresh(at, bytes) {
+        return translate(va, len.max(1)).is_some();
+    }
+    static COVERED: AtomicU64 = AtomicU64::new(0);
+    if COVERED.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            bytes,
+            va = format_args!("{va:#x}"),
+            len,
+            "metal: wrapped committed title memory a buffer view reads"
+        );
+    }
+    translate(va, len.max(1)).is_some()
+}
+
 /// Wraps `len` bytes of committed memory at `at` (page-aligned), unless a
 /// wrap already starts there with that length. Ranges overlapping older
 /// wraps replace them (the memory was released and committed again).
@@ -2281,6 +2430,48 @@ mod tests {
         assert!(has_overlap(&m, 0x3_0000, 0x2_0000), "overlaps end");
         assert!(has_overlap(&m, 0x2_0000, 0x1_0000), "inside wrap");
         assert!(has_overlap(&m, 0x1_0000, 0x8_0000), "covers all wraps");
+    }
+
+    #[test]
+    fn a_reserved_address_is_not_a_committed_range() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // SAFETY: a reservation we release before returning.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(committed_range(base as u64, 64), None, "reserved, not committed");
+        // SAFETY: ours.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_committed_view_names_its_region_until_a_live_wrap() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: six reserved pages; the middle four are committed, so the
+        // committed region cannot coalesce with another allocation.
+        let reserve = unsafe { VirtualAlloc(std::ptr::null(), 6 << 16, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(reserve, 0);
+        let base = reserve + (1 << 16);
+        assert_eq!(
+            unsafe { VirtualAlloc(base as *const _, 4 << 16, MEM_COMMIT, PAGE_READWRITE) } as usize,
+            base
+        );
+        let (at, len) = committed_range(base as u64 + 8, 2048).expect("the commit");
+        assert_eq!((at, len), (base, 4 << 16));
+        if super::super::metal().is_some() {
+            wrap(base + (2 << 16), 2 << 16);
+            assert_eq!(committed_range(base as u64, 144), Some((base, 2 << 16)), "stops at the wrap already live");
+            assert!(cover_committed(base as u64 + 6, 2048));
+            let place = translate(base as u64 + 6, 2048).expect("the view is wrapped");
+            assert!(place.left >= 2048);
+            let tail = translate((base + (2 << 16)) as u64, 16).expect("the earlier wrap");
+            assert_ne!(tail.wrap_id, place.wrap_id);
+            unwrap(base, 4 << 16);
+            assert!(translate(base as u64, 16).is_none());
+        }
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(reserve as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

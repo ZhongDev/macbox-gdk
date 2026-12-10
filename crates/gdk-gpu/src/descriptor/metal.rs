@@ -1110,7 +1110,7 @@ impl MetalHeap {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         pages::name_holding(va, size);
-        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate(va, size) {
+        let (entry, wrap_id, null_view, missed_va) = match place_of(va, size) {
             Some(p) => (
                 Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) },
                 p.wrap_id,
@@ -2330,7 +2330,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
         let words = if unordered { 2 } else { 4 };
         d[1] == 1 && d[0] != 0 && d[8] & 1 == 0 && d[words + 3] == 0
     });
-    let place = crate::metal::memory::translate(at + offset, size);
+    let place = place_of(at + offset, size);
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
@@ -2663,11 +2663,26 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     views
 }
 
+/// Where `len` bytes at `va` sit in a wrap. A miss on readable committed
+/// memory wraps that commit first: the GPU would otherwise read a zero
+/// stand-in for bytes the CPU already has.
+fn place_of(va: u64, len: u64) -> Option<crate::metal::memory::Place> {
+    let found = crate::metal::memory::translate(va, len);
+    if found.is_some() || va < 0x10000 {
+        return found;
+    }
+    if crate::metal::memory::cover_committed(va, len) {
+        crate::metal::memory::translate(va, len)
+    } else {
+        None
+    }
+}
+
 /// A buffer entry for `size` bytes of title memory at `address`: its GPU
 /// address and size, or null where no wrap holds it.
 fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     let view = stand_in(0).unwrap_or(0);
-    match crate::metal::memory::translate(address, size) {
+    match place_of(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
             meta.null_view = view;

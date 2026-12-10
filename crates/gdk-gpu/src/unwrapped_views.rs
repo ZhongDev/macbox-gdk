@@ -1,9 +1,11 @@
 //! mac: typed buffer views whose address is in no GPU wrap.
 //!
-//! The view still fails as before. The first 12 are logged with their
-//! address (the line is easy to drown a log), and every Metal frame summary
-//! reports how many happened since the previous one. Plain std, so its tests
-//! run everywhere. Nothing else changes.
+//! A readable committed range is wrapped when the view is made
+//! (`metal::memory::cover_committed`). What is still uncommitted, or cannot
+//! be wrapped without replacing a wrap already in use, still fails. The
+//! first 12 are logged with their address (the line is easy to drown a log),
+//! and every Metal frame summary reports how many happened since the
+//! previous one. Plain std, so its tests run everywhere. Nothing else changes.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
