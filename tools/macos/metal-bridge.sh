@@ -927,6 +927,40 @@ static void watch_layer(void)
         [nc addObserverForName:name object:window queue:nil usingBlock:dirty];
 }
 
+// In full screen winemac covers what it takes to lie outside the Win32
+// window with an opaque shape layer, a sibling of the client view's layer.
+// On a display whose origin is not the desktop's, it reads the Win32 window
+// rect in desktop coordinates as the window's own: on a display right of the
+// main one, the cover hid all of the picture but its right edge. The picture
+// fills the client area, so the Metal view and the views holding it, up to
+// the window's content view, are drawn above their sibling layers
+// (`MACBOX_METAL_UNCOVER=0` keeps winemac's order). On the main thread.
+static void lift_picture(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("MACBOX_METAL_UNCOVER");
+        on = !(e && strcmp(e, "0") == 0);
+    }
+    NSView *view = (__bridge NSView *)metal_view;
+    if (!on || ![view isKindOfClass:[NSView class]]) return;
+    NSView *top = view.window.contentView;
+    static int said;
+    for (NSView *v = view; v && v != top; v = v.superview) {
+        CALayer *l = v.layer;
+        if (!l) continue;
+        if (l.zPosition < 1) l.zPosition = 1;
+        for (CALayer *sibling in l.superlayer.sublayers) {
+            if (![sibling isKindOfClass:[CAShapeLayer class]] || !((CAShapeLayer *)sibling).path || said >= 8) continue;
+            CGRect b = CGPathGetBoundingBox(((CAShapeLayer *)sibling).path);
+            if (CGRectIsEmpty(b)) continue;
+            said++;
+            fprintf(stderr, "macbox_metal: the picture is drawn above a shape layer of winemac's over %.0f,%.0f %.0fx%.0f\n",
+                b.origin.x, b.origin.y, b.size.width, b.size.height);
+        }
+    }
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the
 // main thread; set as its drawable size when it differs (the window was
 // resized or moved to a screen of another scale).
@@ -945,6 +979,7 @@ static CGSize fit_layer(void)
             layer.drawableSize = pixels;
         size = layer.drawableSize;
         say_layer_geometry(was, scale);
+        lift_picture();
     });
     return size;
 }
