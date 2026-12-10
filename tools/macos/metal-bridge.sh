@@ -871,6 +871,62 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
+// Set on the main thread when the Metal view's frame, or its window's size,
+// scale, screen or full-screen state, changes; the next present refits the
+// drawable. winemac moves the client view asynchronously on the main thread
+// after the Win32 window rect has already changed, so a refit that only
+// follows the rect (every `REFIT` frames, when it moved) can read the old
+// bounds, then see no further change and keep the stale drawable.
+static _Atomic int layer_dirty;
+
+// Where the layer sits, said when a refit changes the drawable or the view's
+// place in its window (at most 32 times a run): for misplaced pictures, such
+// as on entering or leaving full screen. On the main thread.
+static void say_layer_geometry(CGSize was, CGFloat scale)
+{
+    static int said;
+    static NSRect last_in_window;
+    NSView *view = (__bridge NSView *)metal_view;
+    if (![view isKindOfClass:[NSView class]] || said >= 32) return;
+    NSWindow *window = view.window;
+    NSRect in_window = [view convertRect:view.bounds toView:nil];
+    if (CGSizeEqualToSize(was, layer.drawableSize) && NSEqualRects(in_window, last_in_window)) return;
+    last_in_window = in_window;
+    said++;
+    NSRect content = window ? [window contentRectForFrameRect:window.frame] : NSZeroRect;
+    NSRect screen = window.screen ? window.screen.frame : NSZeroRect;
+    fprintf(stderr,
+        "macbox_metal: layer refit: drawable %.0fx%.0f (was %.0fx%.0f) scale %.1f; view %.0f,%.0f %.0fx%.0f in window, "
+        "superview %.0fx%.0f; window content %.0f,%.0f %.0fx%.0f; screen %.0f,%.0f %.0fx%.0f; full screen %d\n",
+        layer.drawableSize.width, layer.drawableSize.height, was.width, was.height, scale,
+        in_window.origin.x, in_window.origin.y, in_window.size.width, in_window.size.height,
+        view.superview.frame.size.width, view.superview.frame.size.height,
+        content.origin.x, content.origin.y, content.size.width, content.size.height,
+        screen.origin.x, screen.origin.y, screen.size.width, screen.size.height,
+        window ? (int)((window.styleMask & NSWindowStyleMaskFullScreen) != 0) : -1);
+}
+
+// Watches the Metal view and its window for changes that need a refit
+// (`layer_dirty`). On the main thread, once, after the layer is made.
+static void watch_layer(void)
+{
+    NSView *view = (__bridge NSView *)metal_view;
+    if (![view isKindOfClass:[NSView class]]) return;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    void (^dirty)(NSNotification *) = ^(NSNotification *note) {
+        (void)note;
+        atomic_store_explicit(&layer_dirty, 1, memory_order_release);
+    };
+    view.postsFrameChangedNotifications = YES;
+    [nc addObserverForName:NSViewFrameDidChangeNotification object:view queue:nil usingBlock:dirty];
+    NSWindow *window = view.window;
+    if (!window) return;
+    for (NSNotificationName name in @[ NSWindowDidResizeNotification, NSWindowDidChangeBackingPropertiesNotification,
+                                       NSWindowDidChangeScreenNotification, NSWindowDidEnterFullScreenNotification,
+                                       NSWindowDidExitFullScreenNotification ])
+        [nc addObserverForName:name object:window queue:nil usingBlock:dirty];
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the
 // main thread; set as its drawable size when it differs (the window was
 // resized or moved to a screen of another scale).
@@ -880,6 +936,7 @@ static CGSize fit_layer(void)
     macdrv->on_main_thread(^{
         if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
+        CGSize was = layer.drawableSize;
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
@@ -887,6 +944,7 @@ static CGSize fit_layer(void)
         if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
             layer.drawableSize = pixels;
         size = layer.drawableSize;
+        say_layer_geometry(was, scale);
     });
     return size;
 }
@@ -922,6 +980,7 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                watch_layer();
             });
             app_nap_suppress(0);
         }
@@ -1494,7 +1553,8 @@ static void present_fit_rect(
 // clear to a colour that moves with the frame number when it is 0. The
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
-// drawable. Every `refit` frames the drawable size follows the window.
+// drawable. The drawable size follows the window when `refit` is set (the
+// Win32 window rect moved) or the view or its window changed (`layer_dirty`).
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
@@ -1502,7 +1562,8 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
-        if (a->refit) fit_layer();
+        int dirty = atomic_exchange_explicit(&layer_dirty, 0, memory_order_acq_rel);
+        if (a->refit || dirty) fit_layer();
         u64 asked = now_ns();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
