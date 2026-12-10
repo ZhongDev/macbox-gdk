@@ -518,6 +518,13 @@ fn program(wide: bool) -> Vec<u32> {
 
 /// The program, lowered with the Mac line's settings `mac`.
 fn build_with(wide: bool, memory: bool, mac: lower::Mac) -> HostShader {
+    build_code(&program(wide), 3 << 1, memory, mac)
+}
+
+/// The shader of a 256-thread wave32 program `code` with `COMPUTE_PGM_RSRC2`
+/// `rsrc2`, the layout of [`program`]'s: its BVH in the root SRV, or with
+/// `memory` at a pointer in root constants.
+fn build_code(code: &[u32], rsrc2: u32, memory: bool, mac: lower::Mac) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -567,10 +574,10 @@ fn build_with(wide: bool, memory: bool, mac: lower::Mac) -> HostShader {
             },
         ],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 3 << 1,
+            rsrc2,
             threads: [256, 1, 1],
         }),
-        code: program(wide).iter().flat_map(|w| w.to_le_bytes()).collect(),
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
@@ -1231,4 +1238,256 @@ fn box32_across_a_page_boundary(mac: lower::Mac) {
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+// ---- a timed walk ----
+
+/// A walk: lane n of group g (`s3`, rsrc2 bit 7) reads its ray from title
+/// memory at byte 64 (256 g + n), as [`program`] does, then `steps` times
+/// intersects it with the node its pointer names and follows the nearest
+/// child (on a miss, back to its first node); the last result goes to the
+/// raw UAV at byte 16 (256 g + n).
+fn walk_program(steps: u32) -> Vec<u32> {
+    let global_load_x4 =
+        |vdst: u32, offset: u32| [0x37 << 26 | 0x0E << 18 | 2 << 14 | offset, 1 | vdst << 24];
+    // VOP2 `op vdst, src0, vsrc1`: src0 a 9-bit operand, vsrc1 a VGPR.
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| op << 25 | vdst << 17 | vsrc1 << 9 | src0;
+    let mut w = vec![
+        s_mov(16, 3), // s16: the group id
+        s_mov(3, 0x80),
+        // s_load_dwordx4 s[8:11], s[2:3], 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2 >> 1,
+        125 << 25,
+        vop2(0x1A, 1, 128 + 6, 0),    // v_lshlrev_b32 v1, 6, v0
+        sop2(0x1E, 17, 16, 128 + 14), // s_lshl_b32 s17, s16, 14
+        vop2(0x25, 1, 17, 1),         // v_add_nc_u32 v1, s17, v1
+    ];
+    for (k, v) in [2, 6, 10].into_iter().enumerate() {
+        w.extend(global_load_x4(v, 16 * k as u32));
+    }
+    w.extend([
+        sop2(0x21, 12, 0, 128 + 8),  // s_lshr_b64 s[12:13], s[0:1], 8
+        sop2(0x10, 13, 13, LITERAL), // s_or_b32 s13, s13, 0x80000000
+        0x8000_0000,
+        s_mov(14, 193), // -1
+        s_mov(15, LITERAL),
+        8 << 28 | 1 << 24 | 1 << 27 | 0x3FF,
+        0x7E00_0000 | 24 << 17 | 1 << 9 | (256 + 2), // v_mov_b32 v24, v2
+        s_mov(20, LITERAL),
+        steps,
+    ]);
+    let top = w.len() as i32;
+    w.extend([
+        // image_bvh_intersect_ray v[20:23], v[2:12], s[12:15]
+        0xF198_9F01,
+        20 << 8 | (12 >> 2) << 16 | 2,
+        0x7C00_0000 | 0xC5 << 17 | 20 << 9 | 193, // v_cmp_ne_u32 vcc, -1, v20
+        vop2(0x01, 2, 256 + 24, 20),              // v_cndmask_b32 v2, v24, v20, vcc
+        sop2(0x01, 20, 20, 129),                  // s_sub_u32 s20, s20, 1
+        0xBF00_0000 | 0x07 << 16 | 128 << 8 | 20, // s_cmp_lg_u32 s20, 0
+    ]);
+    let back = top - (w.len() as i32 + 1);
+    w.push(0xBF80_0000 | 0x05 << 16 | u32::from(back as u16)); // s_cbranch_scc1
+    w.extend([
+        vop2(0x1A, 1, 128 + 4, 0),    // v_lshlrev_b32 v1, 4, v0
+        sop2(0x1E, 18, 16, 128 + 12), // s_lshl_b32 s18, s16, 12
+        vop2(0x25, 1, 18, 1),         // v_add_nc_u32 v1, s18, v1
+        // buffer_store_dwordx4 v[20:23], v1, s[8:11], 0 offen
+        0x38 << 26 | 0x1E << 18 | 1 << 12,
+        0x80 << 24 | (8 >> 2) << 16 | 20 << 8 | 1,
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+/// [`page_table`] naming the one copy at [`TITLE`] for every 64 KiB page of
+/// its first `bytes`.
+fn page_table_over(view: u32, null: u32, bytes: usize) -> Vec<u32> {
+    let mut t = page_table(view, null);
+    let lo = TITLE as u32;
+    for p in 1..bytes.div_ceil(0x1_0000) as u32 {
+        let entry = 4096 + 2 * (4096 + ((lo + 0x1_0000 * p) >> 16 & 0xFFF) as usize);
+        t[entry..entry + 2].copy_from_slice(&[view, lo]);
+    }
+    t
+}
+
+/// Title memory for a walk: the rays of `lanes` lanes (one ray along
+/// (1, 1, 1) from the origin, each its own first node), then `nodes` box
+/// nodes in 128-byte slots, box16 with probability `box16` in 4. Each box
+/// node's four children have boxes that are cubes around points along the
+/// ray, so every child is hit; the nearest, in a random one of the four
+/// places, is the node's successor in one random cycle through them all,
+/// the others random nodes further on. A walk so visits nodes it has not
+/// seen for as long as there are nodes, spread over all of the memory (a
+/// walk to any nearest child would soon circle a few nodes the caches
+/// hold). Returns the memory and the first node of each lane.
+fn walk_memory(lanes: usize, nodes: usize, box16: u32, rng: &mut Rng) -> (Vec<u32>, Vec<u32>) {
+    let base = lanes * 64;
+    let mut data = vec![0u32; (base + 128 * nodes) / 4];
+    let ty: Vec<u32> = (0..nodes)
+        .map(|_| if rng.below(4) < box16 { 4 } else { 5 })
+        .collect();
+    let ptr = |n: usize| (base + 128 * n) as u32 >> 3 | ty[n];
+    // One cycle through every node, in random order (Fisher-Yates).
+    let mut order: Vec<usize> = (0..nodes).collect();
+    for i in (1..nodes).rev() {
+        order.swap(i, rng.below(i as u32 + 1) as usize);
+    }
+    let mut next = vec![0; nodes];
+    for i in 0..nodes {
+        next[order[i]] = order[(i + 1) % nodes];
+    }
+    for n in 0..nodes {
+        let w = &mut data[(base + 128 * n) / 4..(base + 128 * n) / 4 + 28];
+        let nearest = rng.below(4) as usize;
+        for i in 0..4 {
+            // A cube of side 1 around d (1, 1, 1): the successor's at d in
+            // [2, 3), the others' in [4, 60), in 1/16ths.
+            let d = if i == nearest {
+                w[i] = ptr(next[n]);
+                2.0 + rng.below(16) as f32 / 16.0
+            } else {
+                w[i] = ptr(rng.below(nodes as u32) as usize);
+                4.0 + rng.below(56 * 16) as f32 / 16.0
+            };
+            let b = [d - 0.5, d - 0.5, d - 0.5, d + 0.5, d + 0.5, d + 0.5];
+            if ty[n] == 4 {
+                let h = b.map(to_half);
+                w[4 + 3 * i] = h[0] | h[1] << 16;
+                w[5 + 3 * i] = h[2] | h[3] << 16;
+                w[6 + 3 * i] = h[4] | h[5] << 16;
+            } else {
+                for (j, x) in b.iter().enumerate() {
+                    w[4 + 6 * i + j] = x.to_bits();
+                }
+            }
+        }
+    }
+    let ray = Ray::new([0.0; 3], [1.0; 3], f32::INFINITY);
+    let mut first = Vec::with_capacity(lanes);
+    for lane in 0..lanes {
+        let start = ptr(rng.below(nodes as u32) as usize);
+        first.push(start);
+        let r = &mut data[16 * lane..16 * lane + 12];
+        r[0] = start;
+        r[1] = ray.extent.to_bits();
+        for k in 0..3 {
+            r[2 + k] = ray.origin[k].to_bits();
+            r[5 + k] = ray.dir[k].to_bits();
+            r[8 + k] = ray.inv[k].to_bits();
+        }
+    }
+    (data, first)
+}
+
+/// The walk of [`walk_program`] from `first` on the CPU: the last result.
+fn walk_reference(data: &[u32], first: u32, steps: u32) -> [u32; 4] {
+    let ray = Ray::new([0.0; 3], [1.0; 3], f32::INFINITY);
+    let (mut at, mut r) = (first, [INVALID; 4]);
+    for _ in 0..steps {
+        let node = ((at & !7) * 8 / 4) as usize;
+        r = intersect(&data[node..node + 28], at & 7, &ray);
+        at = if r[0] != INVALID { r[0] } else { first };
+    }
+    r
+}
+
+/// Times walks over 128 MiB of box nodes on the host GPU: 1024 groups of
+/// lanes walking 64 nodes and 1088 nodes, the same memory, the best of
+/// three each; the difference is 1024 node visits per lane. The long walk's
+/// first lanes and last group equal the CPU's. Not a check of anything but
+/// that equality: `--ignored --nocapture` prints the time per node visit.
+#[test]
+#[ignore = "a benchmark (--ignored --nocapture)"]
+fn walk_benchmark() {
+    const GROUPS: u32 = 1024;
+    const STEPS: [u32; 2] = [64, 64 + 1024];
+    let lanes = GROUPS as usize * LANES;
+    let shaders = STEPS.map(|steps| {
+        build_code(
+            &walk_program(steps),
+            3 << 1 | 1 << 7,
+            true,
+            Default::default(),
+        )
+    });
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let pipelines = shaders
+        .each_ref()
+        .map(|s| host.compute_pipeline(s).expect("compute_pipeline"));
+    let mut ud = vec![0u32; shaders[0].user_data_dwords().max(1) as usize];
+    for u in &shaders[0].user_data {
+        ud[u.index as usize] = match (u.root, u.slot) {
+            (RootType::Table, 1) => 0,
+            (RootType::Constants, 0) => (TITLE >> (32 * u.dword)) as u32,
+            _ => panic!("{u:?}"),
+        };
+    }
+    for (label, box16) in [("box32", 0), ("half box16", 2)] {
+        let mut rng = Rng(99 + u64::from(box16));
+        let (data, first) = walk_memory(lanes, 1 << 20, box16, &mut rng);
+        let table = page_table_over(1, 3, data.len() * 4);
+        let views = [
+            View::RawUav((lanes * 4) as u32),
+            View::Memory(&data),
+            View::Pair,
+            View::NullPair,
+            View::Pair,
+        ];
+        let run = |k: usize| {
+            let (root, pso) = &pipelines[k];
+            let started = std::time::Instant::now();
+            let out = host
+                .dispatch(
+                    root,
+                    pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            (
+                                1,
+                                Root::View {
+                                    srv: true,
+                                    data: table.clone(),
+                                },
+                            ),
+                            (2, Root::Uav(2 * 4096 / 32)),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [GROUPS, 1, 1],
+                    },
+                )
+                .expect("dispatch");
+            (started.elapsed().as_secs_f64() * 1e3, out)
+        };
+        let (_, out) = run(1);
+        for lane in (0..256).chain(lanes - 256..lanes) {
+            let want = walk_reference(&data, first[lane], STEPS[1]);
+            assert_eq!(
+                &out[0][4 * lane..4 * lane + 4],
+                want,
+                "{label}: lane {lane}"
+            );
+        }
+        let best = |k: usize| (0..3).map(|_| run(k).0).fold(f64::INFINITY, f64::min);
+        let (short, long) = (best(0), best(1));
+        let visits = lanes as f64 * f64::from(STEPS[1] - STEPS[0]);
+        eprintln!(
+            "walk {label}: {:.1} ms for {:.0} M node visits ({:.3} ns each; {} steps {short:.1} ms, {} steps {long:.1} ms)",
+            long - short,
+            visits / 1e6,
+            (long - short) * 1e6 / visits,
+            STEPS[0],
+            STEPS[1],
+        );
+    }
 }
