@@ -120,6 +120,10 @@ d MACBOX_NULL_PAGE 1
 d MACBOX_PLACED_TWIN 1
 d MACBOX_VIEW_INLINE all
 d MACBOX_INPUT_LATCH 1
+# Shader-written textures the CPU reads (one memory on the console). `1` is
+# the four sizes the water simulation writes; `0` disables. A custom list is
+# <width>x<height>f<DXGI format>, comma-separated.
+d MACBOX_TEXTURE_BACK 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
 for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
