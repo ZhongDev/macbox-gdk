@@ -78,9 +78,24 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
 | `MACBOX_TEXTURE_BACK=<kinds>\|1\|0` | Copy shader-written textures back into title memory after their list runs (`tools/macos/run.sh` defaults to `1`: `256x256f41,256x256f16,64x64f16,128x128f36`). `0` or empty disables. A custom list is `<width>x<height>f<DXGI format>`, comma-separated |
-| `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
+| `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`), counted from the title's first `GameInputCreate`; `Enter` is the stand-in pad's A button |
+| `MACBOX_HOST_PADS=0` | Hide host controllers from the title, so the keyboard's stand-in pad (and `MACBOX_KEYS`) drives it |
+| `MACBOX_FRAME_HZ=<hz>` | Our frame clock ticks at this rate instead of the title's interval (`1000` lifts the cap, for benchmarks) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
+
+## Unattended Test Runs
+
+`tools/macos/test-run.sh` starts a title, presses A a set time after the title first asks for input (`MACBOX_KEYS`, with host controllers hidden), waits for the load, averages the Metal frame summaries over a measuring window and closes the title through its window (WM_CLOSE), so it ends normally and saves its caches. Each run appends a row to `target/test-runs/results.tsv`, flagged when the title crashed or the press did not take (macbox's `wraps` count stays still on a start screen):
+
+```bash
+# Baseline and a variant, three runs each, then per-label means
+tools/macos/test-run.sh --label baseline --runs 3 /path/to/your/title.exe
+MACBOX_SOME_SWITCH=0 tools/macos/test-run.sh --label variant --runs 3 /path/to/your/title.exe
+tools/macos/test-run.sh --summary
+```
+
+`--press`, `--load` and `--measure` set the timing (20 s after input starts, 75 s, 60 s by default), `--uncapped` lifts the frame-rate cap, and `--keep-pads` leaves controllers visible. A run that reaches the title's frame-rate cap compares better by GPU time than by frame rate.
 
 ## Controllers
 
