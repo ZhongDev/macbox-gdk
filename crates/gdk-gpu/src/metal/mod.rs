@@ -644,6 +644,8 @@ impl Metal {
                 dropped = ?crate::list::metal::dropped(),
                 indirect_pass_breaks = crate::list::metal::take_indirect_pass_breaks(),
                 skipped = crate::pipeline::take_pending_skips(),
+                skipped_compute = crate::pipeline::take_compute_skips(),
+                lasting_waits = ?crate::pipeline::take_lasting_waits(),
                 gpu_errors = self.errors(),
                 drains_given_up,
                 long_drains_after_error,

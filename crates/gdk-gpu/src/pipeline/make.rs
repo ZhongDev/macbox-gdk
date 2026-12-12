@@ -10,9 +10,16 @@
 //! Full-screen passes can opt into separate workers and a longer wait (see
 //! [`screen`], from upstream 18e57db).
 //!
+//! A compute pipeline that misses the budget in the frame it is first
+//! waited for (and on its next request, if that wait ran out too) waits on
+//! from an allowance of its own (see [`lasting`]), since what a dispatch
+//! writes is often read in later frames and one the title runs once has no
+//! next try.
+//!
 //! shortcut: the budget (half a second of waiting per title frame) is a
-//! guess; a pass the title runs only once and whose pipeline takes longer
-//! is lost.
+//! guess; a graphics pass the title runs only once and whose pipeline takes
+//! longer is lost, and so is one-time compute work whose pipeline takes
+//! longer than the allowance.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
-use super::screen;
+use super::{lasting, screen};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -49,6 +56,15 @@ pub(crate) struct Pending {
     /// before any wait), so quiet-queue first-use waits do not repeat across
     /// frames for multi-second outlier shaders.
     first_wait_frame: AtomicU64,
+    /// A compute pipeline whose wait past the budget ran out in its first
+    /// waited frame: its next request waits past the budget once more.
+    dropped_once: AtomicBool,
+    /// Uses skipped while it was being made, and the frame of the first.
+    skips: AtomicU64,
+    first_skip_frame: AtomicU64,
+    /// How long making it takes in tests, in ms (0: as it does).
+    #[cfg(test)]
+    make_delay_ms: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -88,11 +104,31 @@ impl Pending {
             skipped_shader,
             used: AtomicBool::new(false),
             first_wait_frame: AtomicU64::new(u64::MAX),
+            dropped_once: AtomicBool::new(false),
+            skips: AtomicU64::new(0),
+            first_skip_frame: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            make_delay_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Whether a use's loss can last ([`lasting`]): a compute pipeline's
+    /// dispatch, whose output later passes and frames read. Thread-counted
+    /// forms included.
+    fn lasting(&self) -> bool {
+        self.graphics.is_none() && !self.shaders.is_empty() && self.skipped_shader.is_none()
     }
 
     fn make(&self) {
         self.made.get_or_init(|| {
+            #[cfg(test)]
+            {
+                let ms = self.make_delay_ms.load(Ordering::Relaxed);
+                if ms > 0 {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    return None;
+                }
+            }
             let (started, cpu) = (Instant::now(), super::thread_cpu());
             if crate::metal::on() {
                 let made = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -131,9 +167,34 @@ impl Pending {
             );
             made
         });
+        let skips = self.skips.load(Ordering::Relaxed);
+        if skips > 0 && self.lasting() {
+            tracing::info!(
+                shaders = ?self.shaders,
+                first_skipped_frame = self.first_skip_frame.load(Ordering::Relaxed),
+                skipped = skips,
+                frame = crate::frame::current(),
+                "compute pipeline made after dispatches with it were skipped"
+            );
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+
+    /// Counts a use skipped in `frame` because it is still being made.
+    fn skipped(&self, frame: u64) {
+        PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+        if self.graphics.is_none() {
+            COMPUTE_SKIPS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.skips.fetch_add(1, Ordering::Relaxed);
+        let _ = self.first_skip_frame.compare_exchange(
+            u64::MAX,
+            frame,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -288,6 +349,12 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Uses skipped because the pipeline was still compiling when the frame's wait
 /// budget ran out (not refused or explicitly skipped via `MACBOX_SKIP_PIPELINES`).
 static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Those of them with a compute pipeline.
+static COMPUTE_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits past the budget ([`wait_lasting`]) that ended with the pipeline
+/// made, that ran out (or had no time left), and the microseconds they took.
+static LASTING: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -299,9 +366,28 @@ pub(crate) fn take_pending_skips() -> u64 {
     PENDING_SKIPS.swap(0, Ordering::Relaxed)
 }
 
+/// Of [`take_pending_skips`], those with a compute pipeline, since the last
+/// call (for the frame summary).
+pub(crate) fn take_compute_skips() -> u64 {
+    COMPUTE_SKIPS.swap(0, Ordering::Relaxed)
+}
+
+/// Waits past the budget since the last call: made, ran out, and their ms
+/// (for the frame summary).
+pub(crate) fn take_lasting() -> [u64; 3] {
+    let [kept, lost, us] = LASTING.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    [kept, lost, us / 1000]
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_in(p, crate::frame::current(), lasting::frame_cap())
+}
+
+/// [`ready`] in title frame `frame`, with waits past the budget capped at
+/// `lasting_cap` per frame (`None`: none).
+fn ready_in(p: &Arc<Pending>, frame: u64, lasting_cap: Option<Duration>) -> Option<&HostPipeline> {
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
     if !p.used.swap(true, Ordering::Relaxed) {
@@ -311,9 +397,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, true);
-        wait(p, crate::frame::current());
+        let first_frame = wait(p, frame);
+        if p.made.get().is_none()
+            && let Some(cap) = lasting_cap
+            && p.lasting()
+            && (first_frame || p.dropped_once.swap(false, Ordering::Relaxed))
+            && !wait_lasting(p, frame, cap)
+            && first_frame
+        {
+            p.dropped_once.store(true, Ordering::Relaxed);
+        }
         if p.made.get().is_none() {
-            PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+            p.skipped(frame);
         }
     }
     p.made.get()?.as_ref()
@@ -373,10 +468,11 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
-/// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+/// Waits for `p` while frame `frame` has budget left; whether `frame` is the
+/// first one in which a draw or dispatch waited for `p`.
+fn wait(p: &Pending, frame: u64) -> bool {
     if p.screen && wait_long(p) {
-        return;
+        return false;
     }
     static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     static WAITED_US: AtomicU64 = AtomicU64::new(0);
@@ -397,8 +493,16 @@ fn wait(p: &Pending, frame: u64) {
     let budget = live_budget(graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms);
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
-        return;
+        return first_frame;
     }
+    let started = Instant::now();
+    until_made(p, left);
+    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    first_frame
+}
+
+/// Waits until `p` is made or `left` has passed.
+fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -412,7 +516,53 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// What the waits past the budget have taken ([`lasting::Allowance`]).
+static ALLOWANCE: Mutex<lasting::Allowance> = Mutex::new(lasting::Allowance::new());
+
+/// Waits on for compute pipeline `p` after frame `frame`'s budget ran out,
+/// with what the allowance has left ([`lasting`]), `p` moved to the front of
+/// the queue first; whether it was made. Apart from the budget's own count,
+/// so graphics waits keep theirs.
+fn wait_lasting(p: &Arc<Pending>, frame: u64, cap: Duration) -> bool {
+    let allowance = || ALLOWANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let left = allowance().take(frame, Instant::now(), cap);
+    if left.is_zero() {
+        LASTING[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    bump(p);
+    let started = Instant::now();
+    until_made(p, left);
+    let used = started.elapsed().min(left);
+    allowance().refund(frame, left, used, cap);
+    let made = p.made.get().is_some();
+    LASTING[usize::from(!made)].fetch_add(1, Ordering::Relaxed);
+    LASTING[2].fetch_add(used.as_micros() as u64, Ordering::Relaxed);
+    tracing::debug!(
+        shaders = ?p.shaders,
+        frame,
+        ms = used.as_millis() as u64,
+        made,
+        "waited for a compute pipeline past the frame's budget"
+    );
+    made
+}
+
+/// Puts `p`, if no worker has taken it yet, at the front of the queue of
+/// pipelines draws wait for: it would otherwise wait behind every one asked
+/// for before it. The entry further back is passed over once it is taken.
+fn bump(p: &Arc<Pending>) {
+    if p.screen {
+        return;
+    }
+    let (lock, work) = &QUEUES[0];
+    let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.taken.load(Ordering::Relaxed) {
+        queues[0].push_front(p.clone());
+        work.notify_one();
+    }
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the
@@ -703,6 +853,95 @@ mod tests {
         // Subsequent frames of a still-compiling slow outlier drop to the tight floor.
         assert_eq!(live_budget(true, 501, false, 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
         assert_eq!(live_budget(false, 501, false, 1, None), Duration::from_millis(COMPUTE_BURST_MS));
+    }
+
+    /// A compute pipeline with a shader of its own (never translated here:
+    /// making it only sleeps `delay_ms`).
+    fn slow(stage: &'static str, delay_ms: u64) -> Arc<Pending> {
+        let shader = Arc::new(Shader {
+            stage,
+            hash: "0011223344556677".into(),
+            #[cfg(windows)]
+            full_hash: [0; 32],
+            size: 0,
+            container: Mutex::new(Vec::new()),
+            translated: OnceLock::new(),
+            spilled: OnceLock::new(),
+            options: None,
+            counted: OnceLock::new(),
+        });
+        let p = Arc::new(Pending::new(vec![shader], None, &[]));
+        p.make_delay_ms.store(delay_ms, Ordering::Relaxed);
+        p
+    }
+
+    /// Waits until `p` is made, for tests that leave it being made.
+    fn made_at_last(p: &Pending) {
+        until_made(p, Duration::from_secs(20));
+        assert!(p.made.get().is_some());
+    }
+
+    /// Past frame 300 a compute pipeline that takes longer than the frame's
+    /// budget is waited for past it, from the allowance, and its dispatch is
+    /// kept; a graphics pipeline is not, nor is a compute one with the
+    /// waits switched off (as before). One slower than the allowance is
+    /// dropped, and waited for once more on its next request only.
+    #[test]
+    fn compute_pipelines_wait_past_the_budget_from_their_own_allowance() {
+        let cap = Some(Duration::from_millis(1500));
+        // Frames of their own, so other tests' waits do not count here.
+        let frame = 1 << 40;
+
+        let kept = slow("compute", 300);
+        assert!(kept.lasting());
+        let started = Instant::now();
+        ready_in(&kept, frame, cap);
+        assert!(
+            kept.made.get().is_some(),
+            "made within the wait past the budget"
+        );
+        assert_eq!(kept.skips.load(Ordering::Relaxed), 0);
+        assert!(started.elapsed() < Duration::from_millis(1500));
+
+        // The switch at 0: dropped, as before.
+        let off = slow("compute", 300);
+        ready_in(&off, frame + 10, None);
+        assert!(off.made.get().is_none());
+        assert_eq!(off.skips.load(Ordering::Relaxed), 1);
+        made_at_last(&off);
+
+        // Graphics pipelines keep the budget alone.
+        let graphics = Arc::new(Pending::new(Vec::new(), Some(Box::default()), &[]));
+        graphics.make_delay_ms.store(300, Ordering::Relaxed);
+        assert!(!graphics.lasting());
+        ready_in(&graphics, frame + 20, cap);
+        assert!(graphics.made.get().is_none());
+        assert_eq!(graphics.skips.load(Ordering::Relaxed), 1);
+        made_at_last(&graphics);
+
+        // Slower than the allowance: lost in its first frame, waited for once
+        // more in the next, then only within the budget.
+        let short = Some(Duration::from_millis(150));
+        let lost = slow("compute", 2000);
+        ready_in(&lost, frame + 30, short);
+        assert_eq!(lost.skips.load(Ordering::Relaxed), 1);
+        assert!(lost.dropped_once.load(Ordering::Relaxed));
+        let again = Instant::now();
+        ready_in(&lost, frame + 31, short);
+        assert!(
+            again.elapsed() >= Duration::from_millis(150),
+            "waited past the budget again"
+        );
+        assert!(!lost.dropped_once.load(Ordering::Relaxed));
+        let third = Instant::now();
+        ready_in(&lost, frame + 32, short);
+        assert!(
+            third.elapsed() < Duration::from_millis(150),
+            "no third wait past the budget"
+        );
+        assert_eq!(lost.skips.load(Ordering::Relaxed), 3);
+        assert!(lost.made.get().is_none());
+        made_at_last(&lost);
     }
 
     #[test]

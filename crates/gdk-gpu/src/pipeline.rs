@@ -825,6 +825,19 @@ pub(crate) fn take_pending_skips() -> u64 {
     make::take_pending_skips()
 }
 
+/// Of [`take_pending_skips`], those of compute dispatches, since the last call.
+#[cfg(windows)]
+pub(crate) fn take_compute_skips() -> u64 {
+    make::take_compute_skips()
+}
+
+/// Compute pipelines waited for past the frame's budget since the last call:
+/// made in the wait, not made, and the ms the waits took.
+#[cfg(windows)]
+pub(crate) fn take_lasting_waits() -> [u64; 3] {
+    make::take_lasting()
+}
+
 /// Pipeline backlog for callers outside the GPU layer: the frame line's
 /// "being made" count, one atomic load.
 #[cfg(windows)]
@@ -1231,6 +1244,10 @@ pub(crate) mod host;
 pub(crate) mod layout;
 #[cfg(windows)]
 pub(crate) mod metal;
+// Its allowance is plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod lasting;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
