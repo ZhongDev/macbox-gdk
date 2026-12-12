@@ -532,6 +532,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And a page-table walk per title-memory access, as before
+    // (`MACBOX_MEM_CACHE=0`); lookups reused (the default), nothing.
+    let key = if options.no_mem_cache {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no mem cache");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And branches on compares of scalars taken per lane, with the host's
     // first lane read, as before (`MACBOX_WAVE_BRANCHES=0`); with the wave
     // (the default), nothing.
@@ -775,6 +785,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
         no_page_split: crate::mac_switches::no_page_split(),
+        no_mem_cache: crate::mac_switches::no_mem_cache(),
         per_lane_branches: crate::mac_switches::per_lane_branches(),
         no_cube_arrays: crate::mac_switches::no_cube_arrays(),
         no_g16: crate::mac_switches::no_g16(),
@@ -1401,6 +1412,17 @@ mod tests {
         let whole = gdk_shader::emit::Options { no_page_split: true, ..split };
         assert_ne!(translation_build(split), translation_build(whole));
         assert_eq!(translation_build(split), translation_build(gdk_shader::emit::Options { no_page_split: false, ..split }));
+    }
+
+    /// A page-table walk per title-memory access, as before
+    /// (`Options::no_mem_cache`), changes the translation, so the cache keys
+    /// on it; lookups reused (the default), nothing changes.
+    #[test]
+    fn the_cache_keys_on_no_mem_cache() {
+        let reused = gdk_shader::emit::Options::default();
+        let walked = gdk_shader::emit::Options { no_mem_cache: true, ..reused };
+        assert_ne!(translation_build(reused), translation_build(walked));
+        assert_eq!(translation_build(reused), translation_build(gdk_shader::emit::Options { no_mem_cache: false, ..reused }));
     }
 
     /// Branches on compares of scalars taken per lane, as before

@@ -353,6 +353,7 @@ impl<'a> Lower<'a> {
     /// lane guard): returns where it started and the join block.
     pub(super) fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
         let g = guard?;
+        self.mem_cache.push();
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
@@ -365,6 +366,7 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        self.mem_cache.pop();
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;

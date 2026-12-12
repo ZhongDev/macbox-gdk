@@ -333,6 +333,8 @@ pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]
+mod mem_cache_tests;
+#[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
 mod sampler;
@@ -994,6 +996,14 @@ pub struct Options {
     /// and reach each dword there through that page's copy. The shader
     /// cache keys on it. Mac.
     pub no_page_split: bool,
+    /// Every title-memory access looks its address up in the page table
+    /// and marks a page no copy holds, as before. Without it (the default)
+    /// an access whose page key (`bitcode::PageKey`) proves it lies in
+    /// the page an access before it (one that dominates it) looked up
+    /// reuses that lookup, its handle and its miss mark (`lower::mem_cache`;
+    /// macOS port, after srt54558's fork). The shader cache keys on it.
+    /// Mac.
+    pub no_mem_cache: bool,
     /// Image operations of dimension cube (`dim:3`) declare a cube
     /// (`TextureCube`), as before: the face operand's slice (8 × the slice
     /// plus the face) is not read, so every slice past the first samples
@@ -1677,6 +1687,7 @@ fn emit_form_with(
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             no_page_split: options.no_page_split,
+            no_mem_cache: options.no_mem_cache,
             no_cube_arrays: options.no_cube_arrays,
             no_g16: options.no_g16,
             frame_seconds_at: options.frame_seconds_at,

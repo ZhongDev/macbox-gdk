@@ -50,6 +50,7 @@ mod lds_float;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
+mod mem_cache;
 mod mesh;
 mod operands;
 mod ops;
@@ -259,6 +260,9 @@ pub(crate) struct Parts<'a> {
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
+    /// A reused title-memory lookup is read where its definition does not
+    /// dominate (`mem_cache`): redo without reuse.
+    MemCache,
     Fail(ShaderError),
 }
 
@@ -303,6 +307,9 @@ pub(crate) fn lower_with(
     let mut prefixes: Vec<Prefix> = Vec::new();
     let mut phi_rpo: Option<Map<Value, usize>> = None;
     let mut capture = None;
+    // Set when reusing page-table lookups left a value that does not
+    // dominate its use: every later attempt lowers without reuse.
+    let mut no_mem_cache = false;
     loop {
         // Tests: a fresh one for each retry, as before it was kept (leaked,
         // as a prefix would borrow it past the retry).
@@ -320,7 +327,11 @@ pub(crate) fn lower_with(
                 RESUMES.set(RESUMES.get() + 1);
                 (prefix.lower.clone(), prefix.at)
             }
-            None => (Lower::new(parts, keep, kept, lockstep), 0),
+            None => {
+                let mut lower = Lower::new(parts, keep, kept, lockstep);
+                lower.mem_cache.on &= !no_mem_cache;
+                (lower, 0)
+            }
         };
         let lowered = (if from == 0 { lower.prepare() } else { Ok(()) })
             .and_then(|()| lower.blocks(from, &bad, capture.filter(|&at| at > from)))
@@ -330,6 +341,11 @@ pub(crate) fn lower_with(
             });
         match lowered {
             Ok(l) => return Ok(l),
+            // Prefixes were made with reuse on: start again from the top.
+            Err(Stop::MemCache) => {
+                no_mem_cache = true;
+                prefixes.clear();
+            }
             Err(Stop::Retry(v, why)) => {
                 #[cfg(test)]
                 RETRIES.set(RETRIES.get() + 1);
@@ -661,6 +677,8 @@ struct Lower<'a> {
     memory_null: Option<V>,
     /// Reads that cross a page (`pages`).
     pages: pages::Pages,
+    /// Title-memory lookups kept for reuse (`mem_cache`).
+    mem_cache: mem_cache::MemCache,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -1307,6 +1325,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             memory_null: None,
             pages: Default::default(),
+            mem_cache: mem_cache::MemCache::new(!x.mac.no_mem_cache),
             counters: HashMap::new(),
             abort: None,
             round16: round16(p),
@@ -1596,6 +1615,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.mem_cache.start(&p.blocks, &order, &self.rpo);
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -1654,6 +1674,7 @@ impl<'a> Lower<'a> {
             }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.mem_cache.enter_block();
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -1724,6 +1745,9 @@ impl<'a> Lower<'a> {
     /// module and what the host binds.
     fn finish(mut self) -> Result<Lowered, Stop> {
         self.fill_phis()?;
+        if !self.mem_cache_sound() {
+            return Err(Stop::MemCache);
+        }
         self.early_depth_flag();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;

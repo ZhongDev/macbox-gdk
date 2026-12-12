@@ -235,6 +235,10 @@ pub(crate) struct Mac {
     /// first page's copy, past its end (`lower::pages`,
     /// `emit::Options::no_page_split`; macOS port).
     pub no_page_split: bool,
+    /// Every title-memory access looks its address up in the page table,
+    /// as before: no lookup is kept for reuse (`lower::mem_cache`,
+    /// `emit::Options::no_mem_cache`; macOS port).
+    pub no_mem_cache: bool,
     /// Cube image operations declare a cube, not a cube array, and leave
     /// the face operand's slice unread (`emit::Options::no_cube_arrays`).
     pub no_cube_arrays: bool,

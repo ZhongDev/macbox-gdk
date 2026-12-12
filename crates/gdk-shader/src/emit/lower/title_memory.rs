@@ -6,7 +6,38 @@ use super::*;
 impl<'a> Lower<'a> {
     /// `(hi:lo) + x` with `x` zero-extended, or sign-extended when
     /// `negative` says its top bit means it.
+    //
+    // Mac (`mem_cache`): a constant `k` added to a `lo` with known low zeros
+    // is added in two parts, the bits above that alignment with the carry,
+    // then the bits below it by an `or` (they cannot carry), so offsets
+    // within one aligned record share the add and so their page key; 0 is
+    // no add.
     pub(super) fn add64(&mut self, lo: V, hi: V, x: V, negative: bool) -> (V, V) {
+        if self.mem_cache.on
+            && !negative
+            && let Some(k) = self.s.m.int_value(x).map(|k| k as u32)
+        {
+            if k == 0 {
+                return (lo, hi);
+            }
+            let tz = self.s.m.known_low_zeros(lo).min(16);
+            let below = k & ((1u32 << tz) - 1);
+            if below != 0 {
+                let (lo, hi) = match k - below {
+                    0 => (lo, hi),
+                    above => {
+                        let above = self.s.m.i32(above);
+                        self.add64_with_carry(lo, hi, above, false)
+                    }
+                };
+                let below = self.s.m.i32(below);
+                return (self.s.m.bin(self.cur, Bin::Or, lo, below), hi);
+            }
+        }
+        self.add64_with_carry(lo, hi, x, negative)
+    }
+
+    fn add64_with_carry(&mut self, lo: V, hi: V, x: V, negative: bool) -> (V, V) {
         let c = self.cur;
         let sum = self.s.m.bin(c, Bin::Add, lo, x);
         let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
@@ -188,28 +219,37 @@ impl<'a> Lower<'a> {
         coherent: bool,
         active: Option<V>,
     ) -> (V, V) {
-        let e = self.memory_entry(lo, hi, write, coherent);
-        let c = self.cur;
-        // Writes always mark (written or missed pages), reads only misses.
-        let marks = match (write, active) {
-            (true, Some(a)) => Some(a),
-            (true, None) => None,
-            (false, Some(a)) => Some(self.s.m.bin(c, Bin::And, e.miss, a)),
-            (false, None) => Some(e.miss),
-        };
-        // A miss marks its page's entry, or with no block its region's
-        // level-1 index (bits 0-4095, block 0's entries, which no copy has).
-        let missed = self.memory_mark_index(e.entry, e.block, e.l1);
-        let first = self.s.m.select(c, e.miss, missed, e.entry);
-        let bitmap = self.s.memory_dirty_handle();
-        if write {
-            self.mark_memory_bit_if_clear(bitmap, first, marks);
-        } else {
-            let at = self.begin_guarded(marks);
-            self.mark_memory_bit(bitmap, first);
-            self.end_guarded(at, &[]);
-        }
         let split = bytes > 4 && !self.pages.one_page && !self.x.mac.no_page_split;
+        let (e, marked) = if self.mem_cache.on {
+            // An access split by handle (`pages`) takes a handle of its own.
+            self.memory_lookup(lo, hi, write, coherent, active, split)
+        } else {
+            (self.memory_entry(lo, hi, write, coherent), false)
+        };
+        // Writes always mark (written or missed pages), reads only misses
+        // (once a lookup's lanes are marked, not again).
+        if write || !marked {
+            let c = self.cur;
+            let marks = match (write, active) {
+                (true, Some(a)) => Some(a),
+                (true, None) => None,
+                (false, Some(a)) => Some(self.s.m.bin(c, Bin::And, e.miss, a)),
+                (false, None) => Some(e.miss),
+            };
+            // A miss marks its page's entry, or with no block its region's
+            // level-1 index (bits 0-4095, block 0's entries, which no copy
+            // has).
+            let missed = self.memory_mark_index(e.entry, e.block, e.l1);
+            let first = self.s.m.select(c, e.miss, missed, e.entry);
+            let bitmap = self.s.memory_dirty_handle();
+            if write {
+                self.mark_memory_bit_if_clear(bitmap, first, marks);
+            } else {
+                let at = self.begin_guarded(marks);
+                self.mark_memory_bit(bitmap, first);
+                self.end_guarded(at, &[]);
+            }
+        }
         if write && bytes > 1 && !split {
             // A multi-byte write crossing a 64 KiB boundary can enter another
             // 256 MiB region or cross 4 GiB, so look up its last byte in the
@@ -228,6 +268,7 @@ impl<'a> Lower<'a> {
             if let Some(a) = active {
                 cross = self.s.m.bin(c, Bin::And, cross, a);
             }
+            let bitmap = self.s.memory_dirty_handle();
             let at = self.begin_guarded(Some(cross));
             let (entry2, block2, l1_2) = self.memory_page(end_lo, end_hi);
             let second = self.memory_mark_index(entry2, block2, l1_2);
@@ -321,16 +362,28 @@ impl<'a> Lower<'a> {
 
     /// [`Self::memory`]'s lookup in the page table.
     fn memory_entry(&mut self, lo: V, hi: V, write: bool, coherent: bool) -> MemoryEntry {
+        self.memory_walk(lo, hi, write, coherent).0
+    }
+
+    /// [`Self::memory_entry`], with the pair's first view and the title
+    /// address its copy starts at (what `mem_cache` keeps).
+    pub(super) fn memory_walk(
+        &mut self,
+        lo: V,
+        hi: V,
+        write: bool,
+        coherent: bool,
+    ) -> (MemoryEntry, V, V) {
         let (entry, block, l1) = self.memory_page(lo, hi);
-        let (view, start) = self.memory_pair(entry);
+        let (pair, start) = self.memory_pair(entry);
         let c = self.cur;
         let null = self.memory_null();
-        let miss = self.s.m.cmp(c, pred::EQ, view, null);
-        let (view, props) = self.memory_view(view, write, coherent);
+        let miss = self.s.m.cmp(c, pred::EQ, pair, null);
+        let (view, props) = self.memory_view(pair, write, coherent);
         let handle = self.s.heap_handle(c, view, false, true, props);
         // Pages written here are marked in the page table's bitmap.
         self.s.view_index.remove(&handle);
-        MemoryEntry {
+        let e = MemoryEntry {
             handle,
             offset: self.s.m.bin(c, Bin::Sub, lo, start),
             view,
@@ -339,7 +392,8 @@ impl<'a> Lower<'a> {
             block,
             l1,
             miss,
-        }
+        };
+        (e, pair, start)
     }
 
     /// The two dwords of page-table entry `entry`, in one load: the view of
@@ -362,16 +416,16 @@ impl<'a> Lower<'a> {
 
     /// The heap index and properties of the handle through which an access
     /// reaches the copy whose pair starts at `view`.
-    fn memory_view(&mut self, view: V, write: bool, coherent: bool) -> (V, (u32, u32)) {
+    pub(super) fn memory_view(&mut self, view: V, write: bool, coherent: bool) -> (V, (u32, u32)) {
         // Views come in pairs: the raw SRV, then the raw UAV of one copy.
-        // Globally coherent reads also use the UAV with `IsGloballyCoherent`
-        // (`0x4000`) so they bypass non-coherent per-core read caches.
         if write || coherent {
             let one = self.s.m.i32(1);
-            let coh = if coherent { 0x4000 } else { 0 };
-            (self.s.m.bin(self.cur, Bin::Add, view, one), (11 | 0x1000 | coh, 0))
+            (
+                self.s.m.bin(self.cur, Bin::Add, view, one),
+                memory_props(write, coherent),
+            )
         } else {
-            (view, (11, 0))
+            (view, memory_props(write, coherent))
         }
     }
 
@@ -391,5 +445,17 @@ impl<'a> Lower<'a> {
         let null = self.s.m.cast(b, Cast::Bitcast, x, self.s.t.i32);
         self.memory_null = Some(null);
         null
+    }
+}
+
+/// The properties of the handle through which a title-memory access
+/// reaches its copy: the raw SRV, or for a write or a globally coherent
+/// read the raw UAV, with `IsGloballyCoherent` (`0x4000`) for the latter so
+/// it bypasses non-coherent per-core read caches.
+pub(super) fn memory_props(write: bool, coherent: bool) -> (u32, u32) {
+    match (write, coherent) {
+        (_, true) => (11 | 0x1000 | 0x4000, 0),
+        (true, false) => (11 | 0x1000, 0),
+        (false, false) => (11, 0),
     }
 }

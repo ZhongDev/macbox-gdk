@@ -12,6 +12,10 @@ use crate::structure::Map;
 /// Mac: the clean-up passes over a finished module (from staged-copy), off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
+/// Mac: page keys and alignment of title addresses for the lookup cache
+/// (`lower::mem_cache`), and the check of what it reused.
+mod memory_keys;
+pub(crate) use memory_keys::PageKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

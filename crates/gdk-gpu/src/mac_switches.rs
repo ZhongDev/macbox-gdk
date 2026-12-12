@@ -736,6 +736,24 @@ pub(crate) fn no_page_split() -> bool {
     })
 }
 
+/// Whether each title-memory access walks the page table and marks its page
+/// on its own, as before (`gdk_shader::emit::Options::no_mem_cache`):
+/// `MACBOX_MEM_CACHE=0`, macOS port. By default an access to a page an
+/// earlier access in code that always runs before it (or in the same
+/// lanes' part of a branch) looked up, at an address it provably shares a
+/// page with, reuses that lookup, and a read of a page whose miss is
+/// already marked marks it no more.
+pub(crate) fn no_mem_cache() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = !setting(std::env::var("MACBOX_MEM_CACHE").ok().as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_MEM_CACHE=0: each title-memory access walks the page table on its own");
+        }
+        off
+    })
+}
+
 /// Whether a branch on a lane mask that is EXEC under a compare of scalars
 /// (or SCC) is taken by each lane's own bit, and a first-lane read where
 /// lanes outside EXEC run it reads the host's first lane, as before
