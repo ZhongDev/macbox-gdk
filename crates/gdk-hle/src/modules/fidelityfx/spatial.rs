@@ -55,8 +55,64 @@ struct Jitter { header: Header, index: i32, phases: i32, x: *mut f32, y: *mut f3
 const NAME: &CStr = c"MacBox MetalFX";
 const PROVIDER: u64 = u64::from_le_bytes(*b"MBoxScal");
 
+/// `MACBOX_FIDELITYFX_NATIVE=1`: every quality mode renders at the output
+/// size (ratio 1.0), so the upscaler only antialiases. A fidelity reference,
+/// at the GPU cost of rendering every pixel; off by default.
+fn native() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_FIDELITYFX_NATIVE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("MACBOX_FIDELITYFX_NATIVE=1: every FidelityFX quality mode renders at the output size");
+        }
+        on
+    })
+}
+
+/// `MACBOX_RENDER_SCALE=<0.35..1.0>`: what the title is told to render at,
+/// as a part of each quality mode's size (0.75: three quarters of the width
+/// and height of the mode), MetalFX making the output from fewer pixels.
+/// Costs fidelity (more reconstruction, ghosting or shimmer from 2x up), so
+/// it is 1.0, the modes' own sizes, unless set. It acts only where the title
+/// sizes its render from `ffxQuery`.
+fn render_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let scale = scale_for(std::env::var("MACBOX_RENDER_SCALE").ok().as_deref());
+        if scale != 1.0 {
+            tracing::info!(scale, "MACBOX_RENDER_SCALE: FidelityFX render sizes scaled for MetalFX");
+        }
+        scale
+    })
+}
+
+/// [`render_scale`]'s rule: a number, clamped to 0.35..1.0; else 1.0.
+fn scale_for(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(1.0, |v| v.clamp(0.35, 1.0))
+}
+
 fn ratio(quality: u32) -> Option<f32> {
-    [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()
+    ratio_for(quality, native(), render_scale())
+}
+
+/// The upscale ratio of quality mode `quality`: FidelityFX's own, 1.0 when
+/// `native`, else the mode's divided by `scale`, at most MetalFX temporal's
+/// 3.0. At scale 1.0 it is the mode's own, bit for bit.
+fn ratio_for(quality: u32, native: bool, scale: f32) -> Option<f32> {
+    let r = [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()?;
+    if native {
+        return Some(1.0);
+    }
+    Some((r / scale.clamp(0.35, 1.0)).clamp(1.0, 3.0))
+}
+
+/// The render size for a display of `width` x `height` at ratio `r`,
+/// truncated as FidelityFX does.
+fn render_size(width: u32, height: u32, r: f32) -> (u32, u32) {
+    ((width as f32 / r).max(1.0) as u32, (height as f32 / r).max(1.0) as u32)
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {
@@ -150,14 +206,23 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let q = &*desc.cast::<Ratio>();
                 let Some(r) = ratio(q.quality) else { return PARAMETER };
                 if q.out.is_null() { return PARAMETER; }
+                once!(info, quality = q.quality, ratio = r, "FidelityFX: the title asked for an upscale ratio");
                 *q.out = r;
             }
             0x1_0003 => {
                 let q = &*desc.cast::<Resolution>();
                 let Some(r) = ratio(q.quality) else { return PARAMETER };
                 if q.w.is_null() || q.h.is_null() || q.width == 0 || q.height == 0 { return PARAMETER; }
-                *q.w = (q.width as f32 / r).max(1.0) as u32;
-                *q.h = (q.height as f32 / r).max(1.0) as u32;
+                let (w, h) = render_size(q.width, q.height, r);
+                once!(
+                    info,
+                    quality = q.quality,
+                    display = ?(q.width, q.height),
+                    render = ?(w, h),
+                    "FidelityFX: the title asked for a render size"
+                );
+                *q.w = w;
+                *q.h = h;
             }
             0x1_0004 => {
                 let q = &*desc.cast::<Phase>();
@@ -187,7 +252,17 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let input = [d.rest[4], d.rest[5]];
         let mut output = [d.rest[6], d.rest[7]];
         if output == [0; 2] { output = ctx.max_output; }
-        if (0..2).any(|i| input[i] > ctx.max_render[i] || output[i] > ctx.max_output[i]) { return PARAMETER; }
+        if (0..2).any(|i| input[i] > ctx.max_render[i] || output[i] > ctx.max_output[i]) {
+            once!(
+                warn,
+                ?input,
+                ?output,
+                max_render = ?ctx.max_render,
+                max_output = ?ctx.max_output,
+                "FidelityFX: a dispatch larger than its context was refused"
+            );
+            return PARAMETER;
+        }
         let m = mode();
         if m == UpscaleMode::Bilinear {
             if !gdk_gpu::external::spatial_upscale(d.list.cast(), d.resources[0].resource.cast(), d.resources[6].resource.cast(), input, output) {
@@ -238,7 +313,54 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, selected_for};
+    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, ratio_for, render_size, scale_for, selected_for};
+
+    const TABLE: [f32; 5] = [1.0, 1.5, 1.7, 2.0, 3.0];
+
+    /// At scale 1.0 (the default) every mode keeps FidelityFX's ratio, and
+    /// mode 5 is none.
+    #[test]
+    fn the_default_scale_keeps_every_mode() {
+        for (q, r) in TABLE.into_iter().enumerate() {
+            assert_eq!(ratio_for(q as u32, false, 1.0), Some(r));
+        }
+        assert_eq!(ratio_for(5, false, 1.0), None);
+        assert_eq!(ratio_for(5, true, 0.75), None);
+        // 1920x1080 at mode 2 (1.7x) stays 1129x635, FidelityFX's truncation.
+        assert_eq!(render_size(1920, 1080, ratio_for(2, false, 1.0).unwrap()), (1129, 635));
+    }
+
+    #[test]
+    fn a_scale_divides_the_ratio_up_to_three() {
+        assert_eq!(ratio_for(1, false, 0.75), Some(2.0));
+        assert_eq!(render_size(1920, 1080, 2.0), (960, 540));
+        assert_eq!(ratio_for(4, false, 0.75), Some(3.0), "clamped to MetalFX's 3x");
+        assert_eq!(ratio_for(0, false, 0.5), Some(2.0));
+        // Below 0.35 is 0.35.
+        assert_eq!(ratio_for(0, false, 0.1), ratio_for(0, false, 0.35));
+    }
+
+    #[test]
+    fn native_renders_every_mode_at_output_size() {
+        assert_eq!(ratio_for(3, false, 1.0), Some(2.0));
+        for q in 0..5 {
+            assert_eq!(ratio_for(q, true, 1.0), Some(1.0));
+            assert_eq!(ratio_for(q, true, 0.5), Some(1.0));
+        }
+    }
+
+    #[test]
+    fn the_scale_switch_is_one_unless_a_number_in_range() {
+        assert_eq!(scale_for(None), 1.0);
+        assert_eq!(scale_for(Some("")), 1.0);
+        assert_eq!(scale_for(Some("x")), 1.0);
+        assert_eq!(scale_for(Some("0")), 1.0);
+        assert_eq!(scale_for(Some("-1")), 1.0);
+        assert_eq!(scale_for(Some("NaN")), 1.0);
+        assert_eq!(scale_for(Some(" 0.75 ")), 0.75);
+        assert_eq!(scale_for(Some("2")), 1.0, "never above the mode's own size");
+        assert_eq!(scale_for(Some("0.2")), 0.35);
+    }
 
     #[test]
     fn metal_spatial_upscaler_defaults_on_for_metal() {
