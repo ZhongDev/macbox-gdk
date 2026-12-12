@@ -605,6 +605,7 @@ impl Metal {
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
                 dropped = ?crate::list::metal::dropped(),
+                indirect_pass_breaks = crate::list::metal::take_indirect_pass_breaks(),
                 skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
                 drains_given_up,

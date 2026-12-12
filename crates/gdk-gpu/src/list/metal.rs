@@ -364,6 +364,9 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// A barrier that may order indirect arguments (one without
+    /// `K_BARRIER_NO_IND`) was recorded inside the open render pass.
+    pass_saw_ind_barrier: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; `grow_epoch` clears only `root_entries`).
@@ -552,6 +555,27 @@ impl Recording {
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
         self.pass_vb_valid = 0;
+        self.pass_saw_ind_barrier = false;
+    }
+
+    /// Records a barrier that may order indirect arguments, noting whether
+    /// it sits inside the open render pass.
+    fn emit_indirect_barrier(&mut self) {
+        self.pass_saw_ind_barrier = self.pass.is_some();
+        self.current.stream.barrier();
+    }
+
+    /// Ends the open render pass before a graphics indirect draw when a
+    /// barrier that may order indirect arguments was recorded inside it.
+    /// The bridge clamps a pass's indirect records when the pass opens, and
+    /// its scan stops at such a barrier, so a draw after it in the same pass
+    /// would have no clamped records and would not run. The draw reopens the
+    /// pass after the barrier, and that pass clamps its records.
+    fn prepare_render_indirect(&mut self) {
+        if self.pass_saw_ind_barrier && self.pass.is_some() {
+            INDIRECT_PASS_BREAKS.fetch_add(1, Ordering::Relaxed);
+            self.end_pass();
+        }
     }
 
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
@@ -2321,7 +2345,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             if !global_barrier && all_textures {
                 r.current.stream.barrier_no_indirect();
             } else {
-                r.current.stream.barrier();
+                r.emit_indirect_barrier();
             }
         }
         for (t, to_depth) in syncs {
@@ -2643,6 +2667,7 @@ impl Recording {
             self.arg_fixes = arg_fixes;
             return true;
         }
+        self.prepare_render_indirect();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)
@@ -2803,6 +2828,15 @@ static DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `(indirect, resolve, other)` commands dropped so far.
 pub(crate) fn dropped() -> [u64; 3] {
     DROPPED.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+/// Render passes ended before a graphics indirect draw because a barrier
+/// that may order indirect arguments was recorded inside them.
+static INDIRECT_PASS_BREAKS: AtomicU64 = AtomicU64::new(0);
+
+/// Render passes ended before graphics indirect draws since the last call.
+pub(crate) fn take_indirect_pass_breaks() -> u64 {
+    INDIRECT_PASS_BREAKS.swap(0, Ordering::Relaxed)
 }
 
 /// A copy location's Metal texture, with the level and slice of
@@ -3644,6 +3678,106 @@ mod tests {
             }
         }
         assert_eq!(integer_channel_bits(mtl::RGB10A2_UINT), [10, 10, 10, 2]);
+    }
+
+    /// A barrier that may order indirect arguments, recorded inside an open
+    /// render pass, makes the next graphics indirect draw end that pass (one
+    /// `K_END_PASS`, then the pass reopens); a texture-only barrier does not.
+    #[test]
+    fn an_indirect_barrier_in_a_pass_ends_it_before_an_indirect_draw() {
+        let key = PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) };
+        let mut r = Recording { pass: Some(key), ..Default::default() };
+        r.current.stream.barrier_no_indirect();
+        assert!(!r.pass_saw_ind_barrier);
+        r.prepare_render_indirect();
+        assert!(r.pass.is_some(), "a texture-only barrier keeps the pass");
+
+        r.emit_indirect_barrier();
+        assert!(r.pass_saw_ind_barrier);
+        let before = r.current.stream.words().len();
+        r.prepare_render_indirect();
+        assert!(r.pass.is_none(), "the pass ends before the indirect draw");
+        assert!(!r.pass_saw_ind_barrier);
+        assert_eq!(r.current.stream.words()[before..], [crate::metal::stream::Kind::EndPass as u64 | 1 << 16]);
+
+        // Outside a pass, a barrier leaves nothing to end.
+        r.emit_indirect_barrier();
+        assert!(!r.pass_saw_ind_barrier);
+    }
+
+    /// The same through the list's `ResourceBarrier` and `ExecuteIndirect`
+    /// paths: with a pass open, a texture's transition keeps the pass for an
+    /// indirect draw, and a buffer's UAV -> INDIRECT_ARGUMENT transition
+    /// makes the draw end it right after the barrier.
+    #[test]
+    fn a_buffer_transition_in_a_pass_ends_it_before_an_indirect_draw() {
+        use crate::metal::stream::Kind;
+        let name = "a_buffer_transition_in_a_pass_ends_it_before_an_indirect_draw";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::super::create_allocator(null, 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), crate::object::S_OK);
+        let mut list = null;
+        assert_eq!(super::super::create_list(null, 0, 0, allocator, null, &super::super::LIST_IIDS[1], &mut list), crate::object::S_OK);
+        let records = test_buffer(1 << 16);
+        let (memory, len) = buffer_bytes(records).expect("buffer memory");
+        crate::metal::memory::wrap(memory as usize, len as usize);
+        let texture = test_texture(16, 16, 28, 1);
+        let signature = crate::signature::test_signature(16, 0);
+        let transition = |resource: This, before: u32, after: u32| super::super::Barrier {
+            kind: 0,
+            flags: 0,
+            first: resource,
+            second: u64::from(before) << 32,
+            last: u64::from(after),
+        };
+        let words = |list: This| {
+            // SAFETY: the list made above.
+            let l = unsafe { &*list.cast::<List>() };
+            let r = l.metal.lock().unwrap();
+            r.as_ref().map(|r| r.current.stream.words().to_vec()).unwrap_or_default()
+        };
+        let open_pass = |list: This| {
+            with_state(list, |r| r.pass = Some(PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) }));
+        };
+        let draw = |list: This| with(list, |r| assert!(r.indirect(signature, 1, records, 0, null, 0)));
+        let pass_open = |list: This| {
+            // SAFETY: the list made above.
+            let l = unsafe { &*list.cast::<List>() };
+            l.metal.lock().unwrap().as_ref().is_some_and(|r| r.pass.is_some())
+        };
+        const END_PASS: u64 = Kind::EndPass as u64 | 1 << 16;
+        const BARRIER: u64 = Stream::BARRIER_WORD;
+
+        // RENDER_TARGET -> PIXEL_SHADER_RESOURCE on a texture the pass does not draw to.
+        open_pass(list);
+        let b = transition(texture, 0x4, 0x80);
+        barrier(list, 1, &b);
+        assert!(pass_open(list));
+        let before = words(list).len();
+        draw(list);
+        assert!(pass_open(list), "a texture-only barrier keeps the pass");
+        assert!(!words(list)[before..].contains(&END_PASS));
+        assert_eq!(words(list).last(), Some(&Stream::BARRIER_NO_INDIRECT_WORD));
+
+        // UNORDERED_ACCESS -> INDIRECT_ARGUMENT on the records' buffer.
+        let b = transition(records, 0x8, 0x200);
+        barrier(list, 1, &b);
+        assert!(pass_open(list), "the barrier alone keeps the pass");
+        assert_eq!(words(list).last(), Some(&BARRIER));
+        let at = words(list).len();
+        draw(list);
+        assert!(!pass_open(list), "the indirect draw ends the pass");
+        assert_eq!(words(list)[at - 1..at + 1], [BARRIER, END_PASS]);
+        assert!(take_indirect_pass_breaks() >= 1);
+
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        release(list);
+        release(allocator);
+        crate::metal::memory::unwrap(memory as usize, 0);
     }
 
     /// Texture copies as the recorder records them, run on the GPU (under

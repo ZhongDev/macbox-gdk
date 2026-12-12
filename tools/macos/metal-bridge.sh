@@ -387,7 +387,7 @@ struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
     u64 compute_enc, render_enc, blit_enc, render_pipelined;
     u64 dispatches, draws, mesh_draws;
-    u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls;
+    u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls, ind_r_unclamped;
     u64 barriers_c, barriers_c_imp, barriers_r, sync_depth, clear_uav, res_commits;
     u64 res_commit_ns;
     u64 enc_cpu_ns;
@@ -577,7 +577,7 @@ static void stats_maybe_report_locked(void)
     u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
-            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
+            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f unclamped=%.1f) "
             "bar(c=%.1f+%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG rh=%llu/%.2fG bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
@@ -586,7 +586,7 @@ static void stats_maybe_report_locked(void)
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
             gstats.ind_c_batches / f, gstats.ind_c_calls / f, gstats.ind_c_u1 / f,
-            gstats.ind_r_batches / f, gstats.ind_r_calls / f,
+            gstats.ind_r_batches / f, gstats.ind_r_calls / f, gstats.ind_r_unclamped / f,
             gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_r / f,
             gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f,
             gstats.res_commits / f, (gstats.res_commit_ns * 1e-6) / f,
@@ -3719,7 +3719,7 @@ static NTSTATUS submit(void *p)
         u64 st_enc_t0 = st_on ? now_ns() : 0;
         u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
-        u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
+        u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0, st_irun = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
         int depth_scratch_dirty = 0, cb_encoded = 0, sub_cb_committed = 0;
@@ -4112,7 +4112,17 @@ static NTSTATUS submit(void *p)
                 }
                 if (!render) { ok = 0; break; }
                 off = clamped_at ? clamped_at[k] : 0;
-                if (!off || off == ~0ull) { rect_expanded_next = 0; break; }
+                if (!off || off == ~0ull) {
+                    // No clamped records, so the draw cannot run: its pass's
+                    // clamp scan (K_PASS) stopped at a barrier without
+                    // K_BARRIER_NO_IND before it, or there was no scratch.
+                    static _Atomic u64 unclamped_logged;
+                    if (atomic_fetch_add(&unclamped_logged, 1) < 3)
+                        fprintf(stderr, "macbox_metal: an indirect draw at word %llu had no clamped records and did not run\n", at);
+                    st_irun++;
+                    rect_expanded_next = 0;
+                    break;
+                }
                 render_dirty = 1;
                 st_irc += records;
                 if (o[0] == 4 || o[0] == 5) {
@@ -5641,6 +5651,7 @@ static NTSTATUS submit(void *p)
             gstats.ind_c_u1 += st_icu1;
             gstats.ind_r_batches += st_irb;
             gstats.ind_r_calls += st_irc;
+            gstats.ind_r_unclamped += st_irun;
             gstats.barriers_c += st_bc;
             gstats.barriers_c_imp += st_bc_imp;
             gstats.barriers_r += st_br;
