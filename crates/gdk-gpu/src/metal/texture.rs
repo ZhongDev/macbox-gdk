@@ -189,6 +189,12 @@ fn texture_shard(memory: usize) -> &'static RwLock<Option<TextureShardMap>> {
 /// alive until overwritten or finished, and `Drop` defers Metal handle release
 /// via `memory::bury`.
 pub(crate) fn forget_at(memory: u64) {
+    if EVICTED_WRITTEN_LEN.load(Ordering::Relaxed) > 0 {
+        let mut ew = EVICTED_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gone) = ew.as_mut().and_then(|m| m.remove(&(memory as usize))) {
+            EVICTED_WRITTEN_LEN.fetch_sub(gone.len(), Ordering::Relaxed);
+        }
+    }
     let keys = {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.as_mut().and_then(|m| m.remove(&(memory as usize)))
@@ -218,128 +224,349 @@ pub(crate) fn forget_at(memory: u64) {
     drop(evicted);
 }
 
-/// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
-/// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
-pub(crate) fn evict_unused(frame: u64) {
-    // Size the texture cache budget from both the emulated console's memory
-    // footprint and the host GPU's recommended working set: large enough to
-    // keep initial-load and active-area textures warm (0 load-time evictions),
-    // yet bounded so long movement sessions never push wired Metal residency
-    // into kernel memory pressure on top of wrapped title memory buffers.
-    let ws = super::working_set();
-    let console_ram: u64 = match crate::console::current() {
-        crate::console::Console::SeriesX => 14 << 30,
-        crate::console::Console::SeriesS => 8 << 30,
-    };
-    let (unused_high, unused_low, total_high, hard_high) = if ws > 0 {
-        let uh = (console_ram / 4).min(ws / 8).clamp(1 << 30, 3 << 30);
-        let ul = uh / 2;
-        let th = (console_ram * 3 / 4).min(ws / 4).clamp(4 << 30, 10 << 30);
-        let hh = th.saturating_add(2 << 30).min(ws * 3 / 8).max(th);
-        (uh, ul, th, hh)
-    } else {
-        let uh = (console_ram / 4).clamp(1 << 30, 3 << 30);
-        let th = (console_ram * 3 / 4).clamp(4 << 30, 10 << 30);
-        (uh, uh / 2, th, th.saturating_add(2 << 30))
-    };
-    let (live_b, unused_b, mut cands) = {
-        let (mut lb, mut ub) = (0u64, 0u64);
-        for shard in &TEXTURES {
-            let map = shard.read().unwrap_or_else(|e| e.into_inner());
-            let Some(m) = map.as_ref() else { continue };
-            for t in m.values() {
-                if t.target {
-                    continue;
-                }
-                if t.live_slots.load(Ordering::Acquire) > 0 {
-                    lb += t.est_bytes;
-                } else {
-                    ub += t.est_bytes;
-                }
-            }
+/// Frames a GPU-written non-target texture must have gone unused before
+/// [`evict_unused`] may evict it, and then only while the cache is over its
+/// hard budget: what a copy, resolve or shader wrote exists only in the
+/// Metal texture, and one made again is uploaded from title memory the GPU
+/// never wrote.
+const GPU_WRITTEN_AGE: u64 = 600;
+
+/// `TEXTURES` keys by base memory address.
+type KeysAt = HashMap<usize, Vec<(MemoryKey, u64)>>;
+
+/// Most GPU-written texture keys remembered after eviction, to count those
+/// made again (`debug_stats`).
+const EVICTED_WRITTEN_MAX: usize = 4096;
+
+/// GPU-written textures [`evict_unused`] evicted, and how many of their keys
+/// were made again before their memory went.
+static WRITTEN_EVICTED: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_REMADE: AtomicU64 = AtomicU64::new(0);
+/// Keys of GPU-written textures [`evict_unused`] evicted, by base memory
+/// address (forgotten in [`forget_at`]), and how many there are.
+static EVICTED_WRITTEN: Mutex<Option<KeysAt>> = Mutex::new(None);
+static EVICTED_WRITTEN_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// `MACBOX_METAL_EVICT_GPU_WRITTEN=1`: evict GPU-written non-target textures
+/// at the plain age, as before they were kept (for A/B runs).
+fn evict_written_as_plain() -> bool {
+    #[cfg(test)]
+    if let Some(scope) = TEST_EVICT.with(|s| s.get()) {
+        return scope.written_as_plain;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_EVICT_GPU_WRITTEN").ok().as_deref() == Some("1"))
+}
+
+/// A device test's [`evict_unused`] pass: its budgets, the memory it looks
+/// at (other tests' textures are left alone), and whether GPU-written
+/// textures go at the plain age.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct TestEvict {
+    pub(crate) budget: Budget,
+    pub(crate) memory: (usize, usize),
+    pub(crate) written_as_plain: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_EVICT: std::cell::Cell<Option<TestEvict>> = const { std::cell::Cell::new(None) };
+}
+
+/// Texture-cache budgets of [`evict_unused`], in bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    pub(crate) unused_high: u64,
+    pub(crate) unused_low: u64,
+    pub(crate) total_high: u64,
+    pub(crate) hard_high: u64,
+}
+
+impl Budget {
+    /// Sized from both the emulated console's memory footprint and the host
+    /// GPU's recommended working set: large enough to keep initial-load and
+    /// active-area textures warm (0 load-time evictions), yet bounded so long
+    /// movement sessions never push wired Metal residency into kernel memory
+    /// pressure on top of wrapped title memory buffers.
+    fn now() -> Budget {
+        #[cfg(test)]
+        if let Some(scope) = TEST_EVICT.with(|s| s.get()) {
+            return scope.budget;
         }
-        let unused_floor = if lb + ub > hard_high { 0 } else { (unused_low / 2).min(256 << 20) };
-        if ub <= unused_floor || (ub <= unused_high && lb + ub <= total_high) {
-            return;
+        let ws = super::working_set();
+        let console_ram: u64 = match crate::console::current() {
+            crate::console::Console::SeriesX => 14 << 30,
+            crate::console::Console::SeriesS => 8 << 30,
+        };
+        if ws > 0 {
+            let uh = (console_ram / 4).min(ws / 8).clamp(1 << 30, 3 << 30);
+            let th = (console_ram * 3 / 4).min(ws / 4).clamp(4 << 30, 10 << 30);
+            let hh = th.saturating_add(2 << 30).min(ws * 3 / 8).max(th);
+            Budget { unused_high: uh, unused_low: uh / 2, total_high: th, hard_high: hh }
+        } else {
+            let uh = (console_ram / 4).clamp(1 << 30, 3 << 30);
+            let th = (console_ram * 3 / 4).clamp(4 << 30, 10 << 30);
+            Budget { unused_high: uh, unused_low: uh / 2, total_high: th, hard_high: th.saturating_add(2 << 30) }
         }
-        let min_age: u64 = if lb + ub > total_high { 60 } else { 300 };
-        let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        for shard in &TEXTURES {
-            let map = shard.read().unwrap_or_else(|e| e.into_inner());
-            let Some(m) = map.as_ref() else { continue };
-            for (&k, t) in m {
-                if t.target || t.live_slots.load(Ordering::Acquire) > 0 {
-                    continue;
-                }
-                let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= min_age {
-                    cands.push((lu, k, t.memory, t.est_bytes));
-                }
-            }
+    }
+}
+
+/// Non-target texture bytes in the cache: viewed by a live heap slot;
+/// unused and plain (uploaded from title memory, so one made again holds
+/// what it held); unused and GPU-written.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Tally {
+    pub(crate) live: u64,
+    pub(crate) plain: u64,
+    pub(crate) written: u64,
+}
+
+/// How an [`evict_unused`] pass evicts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pass {
+    /// Frames a plain texture must have gone unused.
+    pub(crate) min_age: u64,
+    /// Plain unused bytes kept whatever the budget says.
+    floor: u64,
+    max_evict: usize,
+}
+
+impl Budget {
+    fn plain_done(&self, live: u64, plain: u64, floor: u64) -> bool {
+        plain <= floor || (plain <= self.unused_low && live + plain <= self.total_high)
+    }
+
+    /// Whether the cache needs a pass, and how it evicts. Plain textures are
+    /// trimmed on plain bytes alone: GPU-written ones counted as kept would
+    /// send plain ones (and their uploads) sooner. All count toward the hard
+    /// budget, above which plain ones go first, all of them if need be, then
+    /// GPU-written ones [`GPU_WRITTEN_AGE`] frames unused.
+    pub(crate) fn pass(&self, t: &Tally) -> Option<Pass> {
+        let over_hard = t.live + t.plain + t.written > self.hard_high;
+        let floor = if t.live + t.plain > self.hard_high { 0 } else { (self.unused_low / 2).min(256 << 20) };
+        let trim = !(t.plain <= floor || (t.plain <= self.unused_high && t.live + t.plain <= self.total_high));
+        if !trim && !over_hard {
+            return None;
         }
-        (lb, ub, cands)
-    };
-    let over_hard = live_b + unused_b > hard_high;
-    let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
-    let min_age: u64 = if live_b + unused_b > total_high { 60 } else { 300 };
-    // Spread normal LRU trimming across calls so releasing thousands of cold
-    // Metal textures never stalls a gameplay frame; allow full drain above hard_high.
-    let max_evict = if over_hard { usize::MAX } else { 256 };
-    if !cands.is_empty() {
-        cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
-        let mut rem_unused = unused_b;
-        let mut evicted = Vec::new();
-        let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
-        let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
-        for (_, k, mem, sz) in cands {
-            if to_evict.len() >= max_evict
-                || rem_unused <= unused_floor
-                || (rem_unused <= unused_low && live_b + rem_unused <= total_high)
+        let min_age = if over_hard || t.live + t.plain > self.total_high { 60 } else { 300 };
+        // Spread normal LRU trimming across calls so releasing thousands of
+        // cold Metal textures never stalls a gameplay frame; allow full drain
+        // above hard_high.
+        let max_evict = if over_hard { usize::MAX } else { 256 };
+        Some(Pass { min_age, floor, max_evict })
+    }
+
+    /// The candidates `(last used, bytes, GPU-written)` a pass evicts, in
+    /// order: plain ones unused `min_age` frames or more, least recently used
+    /// first, while the plain unused bytes are over budget or the cache is
+    /// over its hard budget; then, only while still over the hard budget,
+    /// GPU-written ones unused [`GPU_WRITTEN_AGE`] frames or more.
+    pub(crate) fn pick<K: Copy>(&self, frame: u64, t: &Tally, pass: &Pass, cands: &[(u64, u64, bool, K)]) -> Vec<K> {
+        let mut plain: Vec<_> = cands.iter().filter(|c| !c.2 && frame.saturating_sub(c.0) >= pass.min_age).collect();
+        let mut written: Vec<_> = cands.iter().filter(|c| c.2 && frame.saturating_sub(c.0) >= GPU_WRITTEN_AGE).collect();
+        plain.sort_unstable_by_key(|c| c.0);
+        written.sort_unstable_by_key(|c| c.0);
+        let (mut rem_plain, mut rem_written) = (t.plain, t.written);
+        let mut out = Vec::new();
+        for c in plain {
+            if out.len() >= pass.max_evict
+                || (self.plain_done(t.live, rem_plain, pass.floor) && t.live + rem_plain + rem_written <= self.hard_high)
             {
                 break;
             }
-            rem_unused = rem_unused.saturating_sub(sz);
-            to_evict.push(((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem));
+            rem_plain = rem_plain.saturating_sub(c.1);
+            out.push(c.3);
         }
-        to_evict.sort_unstable_by_key(|&(s, _, _)| s);
-        let mut i = 0;
-        while i < to_evict.len() {
-            let s = to_evict[i].0;
-            let mut j = i + 1;
-            while j < to_evict.len() && to_evict[j].0 == s {
-                j += 1;
+        for c in written {
+            if out.len() >= pass.max_evict || t.live + rem_plain + rem_written <= self.hard_high {
+                break;
             }
-            let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = map.as_mut() {
-                for &(_, k, mem) in &to_evict[i..j] {
-                    let ok = m.get(&k).is_some_and(|t| {
-                        !t.target
-                            && t.live_slots.load(Ordering::Acquire) == 0
-                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
-                    });
-                    if ok && let Some(t) = m.remove(&k) {
-                        t.evicted.store(true, Ordering::Release);
-                        by_remove.push((mem, k));
-                        evicted.push(t);
+            rem_written = rem_written.saturating_sub(c.1);
+            out.push(c.3);
+        }
+        out
+    }
+}
+
+/// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
+/// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
+/// GPU-written ones stay until the cache is over its hard budget
+/// ([`Budget::pick`]), unless another texture at their memory was used since
+/// (the title placed something else there).
+pub(crate) fn evict_unused(frame: u64) {
+    let budget = Budget::now();
+    #[cfg(test)]
+    let scope = TEST_EVICT.with(|s| s.get()).map_or((0, usize::MAX), |s| s.memory);
+    #[cfg(test)]
+    let looked_at = |t: &MetalTexture| t.memory >= scope.0 && t.memory < scope.1;
+    #[cfg(not(test))]
+    let looked_at = |_: &MetalTexture| true;
+    let as_plain = evict_written_as_plain();
+    let kept_written = |t: &MetalTexture| !as_plain && t.gpu_written.load(Ordering::Relaxed);
+    // Unused GPU-written textures: key, memory, last used, bytes, and whether
+    // another texture at their memory was used since.
+    type IdleWritten = ((MemoryKey, u64), usize, u64, u64, bool);
+    let mut idle_written: Vec<IdleWritten> = Vec::new();
+    let mut tally = Tally::default();
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_ref() else { continue };
+        for (&k, t) in m {
+            if t.target || !looked_at(t) {
+                continue;
+            }
+            if t.live_slots.load(Ordering::Acquire) > 0 {
+                tally.live += t.est_bytes;
+            } else if kept_written(t) {
+                idle_written.push((k, t.memory, t.last_used.load(Ordering::Relaxed), t.est_bytes, false));
+            } else {
+                tally.plain += t.est_bytes;
+            }
+        }
+    }
+    if !idle_written.is_empty() {
+        // Newest use of each other key at those memories (targets included).
+        let mems: std::collections::HashSet<usize> = idle_written.iter().map(|w| w.1).collect();
+        let shards: BTreeSet<usize> = mems.iter().map(|&mem| (mem >> 16) & (TEXTURE_SHARDS - 1)).collect();
+        type Used = ((MemoryKey, u64), u64);
+        let mut at: HashMap<usize, Vec<Used>> = HashMap::new();
+        for s in shards {
+            let map = TEXTURES[s].read().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = map.as_ref() else { continue };
+            for (&k, t) in m {
+                if mems.contains(&t.memory) {
+                    at.entry(t.memory).or_default().push((k, t.last_used.load(Ordering::Relaxed)));
+                }
+            }
+        }
+        for w in &mut idle_written {
+            w.4 = at.get(&w.1).is_some_and(|v| v.iter().any(|&(k, lu)| k != w.0 && lu > w.2));
+            if w.4 {
+                tally.plain += w.3;
+            } else {
+                tally.written += w.3;
+            }
+        }
+    }
+    let Some(pass) = budget.pass(&tally) else {
+        return;
+    };
+    // Candidates: last used, bytes, kept as GPU-written, and (shard, key,
+    // memory, whether a dead alias).
+    type Cand = (u64, u64, bool, (usize, (MemoryKey, u64), usize, bool));
+    let mut cands: Vec<Cand> = Vec::new();
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_ref() else { continue };
+        for (&k, t) in m {
+            if t.target || kept_written(t) || !looked_at(t) || t.live_slots.load(Ordering::Acquire) > 0 {
+                continue;
+            }
+            let lu = t.last_used.load(Ordering::Relaxed);
+            if frame.saturating_sub(lu) >= pass.min_age {
+                cands.push((lu, t.est_bytes, false, ((t.memory >> 16) & (TEXTURE_SHARDS - 1), k, t.memory, false)));
+            }
+        }
+    }
+    for &(k, mem, lu, bytes, dead) in &idle_written {
+        cands.push((lu, bytes, !dead, ((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem, dead)));
+    }
+    let mut to_evict = budget.pick(frame, &tally, &pass, &cands);
+    if to_evict.is_empty() {
+        return;
+    }
+    drop(cands);
+    to_evict.sort_unstable_by_key(|&(s, _, _, _)| s);
+    let mut evicted = Vec::new();
+    let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
+    let mut written_keys: Vec<(usize, (MemoryKey, u64))> = Vec::new();
+    let mut i = 0;
+    while i < to_evict.len() {
+        let s = to_evict[i].0;
+        let mut j = i + 1;
+        while j < to_evict.len() && to_evict[j].0 == s {
+            j += 1;
+        }
+        let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = map.as_mut() {
+            for &(_, k, mem, dead) in &to_evict[i..j] {
+                // Again under the lock: a texture bound or GPU-written since
+                // it was picked is kept as such.
+                let ok = m.get(&k).is_some_and(|t| {
+                    let age = if kept_written(t) && !dead { GPU_WRITTEN_AGE } else { pass.min_age };
+                    !t.target
+                        && t.live_slots.load(Ordering::Acquire) == 0
+                        && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= age
+                });
+                if ok && let Some(t) = m.remove(&k) {
+                    t.evicted.store(true, Ordering::Release);
+                    if t.gpu_written.load(Ordering::Relaxed) {
+                        written_keys.push((mem, k));
+                    }
+                    by_remove.push((mem, k));
+                    evicted.push(t);
+                }
+            }
+        }
+        i = j;
+    }
+    if !by_remove.is_empty() {
+        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bm) = by.as_mut() {
+            for (mem, k) in by_remove {
+                if let Some(v) = bm.get_mut(&mem) {
+                    v.retain(|x| *x != k);
+                    if v.is_empty() {
+                        bm.remove(&mem);
                     }
                 }
             }
-            i = j;
         }
-        if !by_remove.is_empty() {
-            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bm) = by.as_mut() {
-                for (mem, k) in by_remove {
-                    if let Some(v) = bm.get_mut(&mem) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            bm.remove(&mem);
-                        }
-                    }
-                }
+    }
+    if !written_keys.is_empty() {
+        WRITTEN_EVICTED.fetch_add(written_keys.len() as u64, Ordering::Relaxed);
+        let mut ew = EVICTED_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let ew = ew.get_or_insert_with(HashMap::new);
+        for (mem, k) in written_keys {
+            if EVICTED_WRITTEN_LEN.load(Ordering::Relaxed) >= EVICTED_WRITTEN_MAX {
+                break;
             }
+            ew.entry(mem).or_default().push(k);
+            EVICTED_WRITTEN_LEN.fetch_add(1, Ordering::Relaxed);
         }
-        drop(evicted);
+    }
+    drop(evicted);
+}
+
+/// Counts a texture made at `key` again after [`evict_unused`] evicted it
+/// while GPU-written: what the GPU wrote into it is gone, and it is uploaded
+/// from title memory instead.
+fn note_made(memory: usize, key: &(MemoryKey, u64)) {
+    if EVICTED_WRITTEN_LEN.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let found = {
+        let mut ew = EVICTED_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = ew.as_mut() else { return };
+        let Some(v) = m.get_mut(&memory) else { return };
+        let Some(i) = v.iter().position(|x| x == key) else { return };
+        v.swap_remove(i);
+        if v.is_empty() {
+            m.remove(&memory);
+        }
+        EVICTED_WRITTEN_LEN.fetch_sub(1, Ordering::Relaxed);
+        true
+    };
+    if found {
+        let n = WRITTEN_REMADE.fetch_add(1, Ordering::Relaxed);
+        if n < 5 || n.is_power_of_two() {
+            tracing::warn!(
+                memory = format_args!("{memory:#x}"),
+                remade = n + 1,
+                "metal: a texture evicted while GPU-written was made again from title memory"
+            );
+        }
     }
 }
 
@@ -348,6 +575,7 @@ pub(crate) fn debug_stats() -> String {
     let (mut t_cnt, mut t_b) = (0u64, 0u64);
     let (mut l_cnt, mut l_b) = (0u64, 0u64);
     let (mut u_cnt, mut u_b) = (0u64, 0u64);
+    let (mut uw_cnt, mut uw_b) = (0u64, 0u64);
     let (mut z_cnt, mut z_b) = (0u64, 0u64);
     let (mut mm_cnt, mut mm_full, mut mm_need) = (0u64, 0u64, 0u64);
     let (mut un_cnt, mut un_b) = (0u64, 0u64);
@@ -370,6 +598,10 @@ pub(crate) fn debug_stats() -> String {
             } else {
                 u_cnt += 1;
                 u_b += t.est_bytes;
+                if t.gpu_written.load(Ordering::Relaxed) {
+                    uw_cnt += 1;
+                    uw_b += t.est_bytes;
+                }
             }
             let tried = t.tried.load(Ordering::Relaxed);
             if !tried {
@@ -430,8 +662,8 @@ pub(crate) fn debug_stats() -> String {
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
-        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M gpu_written={uw_cnt}({}M) evicted={} remade={}) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
+        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, uw_b >> 20, WRITTEN_EVICTED.load(Ordering::Relaxed), WRITTEN_REMADE.load(Ordering::Relaxed), un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -1239,6 +1471,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             REMADE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
         }
     } else if !t.target {
+        note_made(memory, &key);
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::new).entry(memory).or_default().push(key);
     }
@@ -2678,6 +2911,181 @@ mod tests {
         VIEWED.write().unwrap_or_else(|e| e.into_inner()).retain(|e| !Arc::ptr_eq(&e.tex, &tex));
         drop(tex.take_tracked());
         drop(tex);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    const BUDGET: Budget = Budget { unused_high: 100, unused_low: 50, total_high: 400, hard_high: 600 };
+
+    /// Candidates `(last used, bytes, GPU-written, name)` and their tally.
+    fn tally(live: u64, cands: &[(u64, u64, bool, &str)]) -> Tally {
+        let mut t = Tally { live, ..Tally::default() };
+        for c in cands {
+            if c.2 {
+                t.written += c.1;
+            } else {
+                t.plain += c.1;
+            }
+        }
+        t
+    }
+
+    fn picked(frame: u64, live: u64, cands: &[(u64, u64, bool, &'static str)]) -> Vec<&'static str> {
+        let t = tally(live, cands);
+        BUDGET.pass(&t).map_or_else(Vec::new, |p| BUDGET.pick(frame, &t, &p, cands))
+    }
+
+    #[test]
+    fn an_idle_gpu_written_texture_is_kept_below_the_hard_budget() {
+        let frame = 100_000;
+        // Within every budget: no pass.
+        assert_eq!(picked(frame, 300, &[(0, 200, true, "written")]), Vec::<&str>::new());
+        // Plain bytes over budget: only plain ones go, however old the GPU-written one is.
+        let cands = [(0, 200, true, "written"), (10, 80, false, "a"), (20, 80, false, "b")];
+        assert_eq!(picked(frame, 200, &cands), ["a", "b"]);
+    }
+
+    #[test]
+    fn above_the_hard_budget_gpu_written_textures_go_after_plain_ones_and_only_when_old() {
+        let frame = 100_000;
+        let cands = [
+            (5, 100, true, "written old"),
+            (frame - 100, 100, true, "written young"),
+            (10, 60, false, "plain"),
+            (1, 100, true, "written oldest"),
+        ];
+        // 500 live + 60 plain + 300 written is over 600: the plain one goes
+        // first, then GPU-written ones least recently used first until the
+        // cache is within it, never one unused fewer than 600 frames.
+        assert_eq!(picked(frame, 500, &cands), ["plain", "written oldest", "written old"]);
+        assert_eq!(picked(frame, 400, &cands), ["plain", "written oldest"]);
+        let young = [(frame - 599, 400, true, "written young")];
+        assert_eq!(picked(frame, 500, &young), Vec::<&str>::new());
+        assert_eq!(picked(frame + 1, 500, &young), ["written young"]);
+    }
+
+    #[test]
+    fn plain_trimming_stops_on_plain_bytes_alone() {
+        let frame = 100_000;
+        let mut cands = vec![(0, 300, true, "written")];
+        cands.extend([(10, 50, false, "a"), (20, 50, false, "b"), (30, 50, false, "c")]);
+        let t = tally(100, &cands);
+        let pass = BUDGET.pass(&t).expect("150 plain bytes are over 100");
+        // Counted with the GPU-written bytes, 550 would be over the total
+        // budget (400): plain ones would wait 60 frames, not 300, and all
+        // would go.
+        assert_eq!(pass.min_age, 300);
+        assert_eq!(BUDGET.pick(frame, &t, &pass, &cands), ["a", "b"], "down to unused_low (50)");
+        assert_eq!(BUDGET.pick(25, &t, &pass, &cands), Vec::<&str>::new(), "none unused 300 frames");
+    }
+
+    #[test]
+    fn a_gpu_written_texture_keeps_its_contents_through_eviction_unless_its_memory_was_reused() {
+        let name = "a_gpu_written_texture_keeps_its_contents_through_eviction_unless_its_memory_was_reused";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const RGBA8_UNORM: u32 = 28;
+        const LEN: usize = 64 * 64 * 4;
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(64, 64, RGBA8_UNORM, 1)).expect("desc");
+        let (_, small) = crate::resource::texture_memory(crate::resource::test_texture(32, 32, RGBA8_UNORM, 1)).expect("desc");
+        // SAFETY: a fresh allocation of ours: a GPU-written texture's memory,
+        // a plain texture's, and staging.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 3 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!mem.is_null());
+        let (written_at, plain_at, staging_at) = (mem as usize, mem as usize + (1 << 16), mem as usize + (2 << 16));
+        // SAFETY: inside `mem`.
+        unsafe {
+            std::slice::from_raw_parts_mut(written_at as *mut u8, LEN).fill(0x11);
+            std::slice::from_raw_parts_mut(plain_at as *mut u8, LEN).fill(0x22);
+            std::slice::from_raw_parts_mut(staging_at as *mut u8, LEN).fill(0x77);
+        }
+        let staging = m.wrap(staging_at as *mut u8, 1 << 16).expect("wrap");
+        let read_back = |t: &MetalTexture| -> Vec<u8> {
+            // SAFETY: a fresh allocation of ours.
+            let out = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!out.is_null());
+            let w = m.wrap(out, 1 << 16).expect("wrap");
+            let mut stream = Stream::default();
+            let uploads = refresh_untried(crate::frame::current(), &mut stream);
+            stream.download(t.handle, 0, 0, [0; 3], [64, 64, 1], w.handle, 0, 256, 256 * 64);
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            drop(uploads);
+            // SAFETY: the GPU is done with it.
+            let bytes = unsafe { std::slice::from_raw_parts(out, LEN) }.to_vec();
+            m.release(w.handle);
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE) };
+            bytes
+        };
+        // As a CopyTextureRegion from a buffer: the GPU writes the texture,
+        // never its title memory.
+        let gpu_write = |t: &MetalTexture| {
+            let mut stream = Stream::default();
+            stream.upload(staging.handle, 0, 256, 256 * 64, t.handle, 0, 0, [0; 3], [64, 64, 1]);
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            t.gpu_wrote();
+        };
+        let bind = |t: &Arc<MetalTexture>| {
+            add_slot(t);
+            remove_slot(t);
+        };
+        let evict = |frame: u64, budget: Budget, written_as_plain: bool| {
+            let scope = TestEvict { budget, memory: (written_at, staging_at), written_as_plain };
+            TEST_EVICT.with(|s| s.set(Some(scope)));
+            evict_unused(frame);
+            TEST_EVICT.with(|s| s.set(None));
+        };
+        // Trims every plain unused byte, never over the hard budget.
+        let trim = Budget { unused_high: 0, unused_low: 0, total_high: 0, hard_high: u64::MAX };
+        let frame = crate::frame::current() + 100_000;
+
+        let written = texture_of(written_at, &desc).expect("Metal texture");
+        let plain = texture_of(plain_at, &desc).expect("Metal texture");
+        gpu_write(&written);
+        bind(&written);
+        bind(&plain);
+        evict(frame, trim, false);
+        assert!(plain.evicted.load(Ordering::Acquire), "an idle plain texture goes");
+        assert!(!written.evicted.load(Ordering::Acquire), "an idle GPU-written one stays");
+        let again = texture_of(written_at, &desc).expect("Metal texture");
+        assert!(Arc::ptr_eq(&again, &written));
+        bind(&again);
+        assert_eq!(read_back(&again), vec![0x77; LEN], "it still holds what the GPU wrote");
+
+        // As before: evicted at the plain age, made again from title memory.
+        let remade_before = WRITTEN_REMADE.load(Ordering::Relaxed);
+        evict(frame, trim, true);
+        assert!(written.evicted.load(Ordering::Acquire));
+        let remade = texture_of(written_at, &desc).expect("Metal texture");
+        assert!(!Arc::ptr_eq(&remade, &written));
+        assert_eq!(WRITTEN_REMADE.load(Ordering::Relaxed), remade_before + 1, "the remake is counted");
+        bind(&remade);
+        assert_eq!(read_back(&remade), vec![0x11; LEN], "the old rule loses what the GPU wrote");
+
+        // Another texture at its memory used since: the title reused it, and
+        // the GPU-written one goes at the plain age.
+        gpu_write(&remade);
+        let reused = texture_of(written_at, &small).expect("Metal texture");
+        reused.last_used.store(frame - 1, Ordering::Relaxed);
+        evict(frame, trim, false);
+        assert!(remade.evicted.load(Ordering::Acquire), "a dead alias goes");
+
+        assert_eq!(m.errors(), 0);
+        m.release(staging.handle);
+        VIEWED
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| ![&written, &plain, &remade].iter().any(|t| Arc::ptr_eq(&e.tex, t)));
+        for t in [&written, &plain, &remade] {
+            drop(t.take_tracked());
+        }
+        forget_at(written_at as u64);
+        forget_at(plain_at as u64);
+        drop((written, plain, again, remade, reused));
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
     }
