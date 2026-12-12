@@ -167,3 +167,36 @@ fn a_level_query_on_a_cube_translates_with_cube_arrays() {
         "{refused:?}"
     );
 }
+
+/// `image_sample_d_g16` of every spatial dimension, `image_sample_d_cl_g16`
+/// on a cube with a16 and an a16 `image_sample_d` translate (GFX10.3's
+/// layouts, `image_tests` runs them); the `_g16` forms were refused, and
+/// still are with `Mac::no_g16`.
+#[test]
+fn g16_samples_translate_in_every_dimension() {
+    // (opcode, dim, a16, a `_g16` form)
+    let forms = [
+        (0xA2, 0, false, true),
+        (0xA2, 1, false, true),
+        (0xA2, 2, false, true),
+        (0xA3, 3, true, true),
+        (0x22, 1, true, false),
+    ];
+    let before = Mac {
+        no_g16: true,
+        ..Default::default()
+    };
+    for (op, dim, a16, g16) in forms {
+        let [w0, w1] = mimg(op, dim, 0x3, 8, 4, 8, 16);
+        let body = [w0, w1 | u32::from(a16) << 30];
+        let label = format!("{op:#x} dim {dim} a16 {a16}");
+        let on = pixel(&body, Mac::default()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        validate(&on.dxil);
+        let refused = pixel(&body, before).err().map(|e| e.to_string());
+        assert_eq!(
+            refused.as_deref().is_some_and(|e| e.contains("_g16")),
+            g16,
+            "{label}: {refused:?}"
+        );
+    }
+}

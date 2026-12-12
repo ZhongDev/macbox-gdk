@@ -223,6 +223,10 @@ pub(crate) struct Mac {
     /// Cube image operations declare a cube, not a cube array, and leave
     /// the face operand's slice unread (`emit::Options::no_cube_arrays`).
     pub no_cube_arrays: bool,
+    /// a16 packs explicit gradients with the coordinates and `_g16`
+    /// opcodes are refused, as before GFX10.3's layout
+    /// (`emit::Options::no_g16`).
+    pub no_g16: bool,
     /// The dword at this byte of a table's constant buffer, loaded at a
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
     /// `emit::Options::frame_seconds_at`).

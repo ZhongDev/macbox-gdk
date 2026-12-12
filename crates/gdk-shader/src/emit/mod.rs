@@ -970,6 +970,14 @@ pub struct Options {
     /// views are one-cube arrays to match (`gdk-gpu`'s descriptors,
     /// `MACBOX_CUBE_ARRAYS=0`). The shader cache keys on it.
     pub no_cube_arrays: bool,
+    /// An a16 image operation with explicit gradients (`image_sample_d`)
+    /// reads its gradients as 16-bit, packed with its coordinates, and the
+    /// `_g16` opcodes are refused, as before. Without it (the default) the
+    /// operands are laid out as on GFX10.3: a16 packs the coordinates, LOD
+    /// and clamp only, and `_g16` (with or without a16) packs each
+    /// direction's gradients two to a VGPR, which `image_sample_d(_cl)_g16`
+    /// then reads (`MACBOX_G16=0`). The shader cache keys on it.
+    pub no_g16: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1619,6 +1627,7 @@ fn emit_form_with(
             code_table_loads: options.code_table_loads,
             no_page_split: options.no_page_split,
             no_cube_arrays: options.no_cube_arrays,
+            no_g16: options.no_g16,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

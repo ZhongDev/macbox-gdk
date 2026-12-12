@@ -523,6 +523,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And 16-bit gradients as before (`MACBOX_G16=0`); GFX10.3's layout
+    // (the default), nothing.
+    let key = if options.no_g16 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no g16");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // A frame-time substitution depends on the selected constant-buffer offset.
     let key = if let Some(byte) = options.frame_seconds_at {
         let mut h = blake3::Hasher::new();
@@ -711,6 +721,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_page_split: crate::mac_switches::no_page_split(),
         per_lane_branches: crate::mac_switches::per_lane_branches(),
         no_cube_arrays: crate::mac_switches::no_cube_arrays(),
+        no_g16: crate::mac_switches::no_g16(),
         frame_seconds_at: None,
         // The pipeline selects its counted variant when a command counts threads.
         thread_counts: false,
@@ -1364,6 +1375,16 @@ mod tests {
         let cubes = gdk_shader::emit::Options { no_cube_arrays: true, ..arrays };
         assert_ne!(translation_build(arrays), translation_build(cubes));
         assert_eq!(translation_build(arrays), translation_build(gdk_shader::emit::Options { no_cube_arrays: false, ..arrays }));
+    }
+
+    /// 16-bit gradients as before (`Options::no_g16`) change the
+    /// translation, so the cache keys on them; the default, nothing.
+    #[test]
+    fn the_cache_keys_on_no_g16() {
+        let g16 = gdk_shader::emit::Options::default();
+        let before = gdk_shader::emit::Options { no_g16: true, ..g16 };
+        assert_ne!(translation_build(g16), translation_build(before));
+        assert_eq!(translation_build(g16), translation_build(gdk_shader::emit::Options { no_g16: false, ..g16 }));
     }
 
     /// The frame time in place of a constant dword

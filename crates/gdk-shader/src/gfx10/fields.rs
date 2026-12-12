@@ -783,7 +783,9 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip. As on GFX10.3, `a16` packs the
+/// coordinates and LOD/clamp/mip in pairs, and the `_g16` opcodes (not
+/// `a16`) each direction's derivatives.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -805,6 +807,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
+    let mut g16 = false;
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -814,15 +817,74 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
                 "o" | "b" | "c" => whole += 1,
                 "d" | "cd" => derivs = grads,
                 "l" | "cl" => packed += 1,
+                "g16" => g16 = true,
                 _ => {}
             }
         }
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
-    } else {
-        whole + 2 * derivs + packed
+    let derivs = if g16 { derivs.div_ceil(2) } else { derivs };
+    let packed = if a16 { packed.div_ceil(2) } else { packed };
+    whole + 2 * derivs + packed
+}
+
+#[cfg(test)]
+mod image_address_tests {
+    use super::*;
+
+    const DIM_1D: u8 = 0;
+    const DIM_2D: u8 = 1;
+    const DIM_3D: u8 = 2;
+    const DIM_CUBE: u8 = 3;
+
+    /// The `_g16` forms pack each direction's derivatives two to a dword;
+    /// `a16` packs the coordinates, LOD and clamp, not the derivatives.
+    #[test]
+    fn a16_and_g16_pack_their_own_addresses() {
+        let n = image_addr_dwords;
+        assert_eq!(n("image_sample_d", DIM_2D, false), 6);
+        assert_eq!(n("image_sample_d_g16", DIM_2D, false), 4);
+        assert_eq!(n("image_sample_d", DIM_3D, false), 9);
+        assert_eq!(n("image_sample_d_g16", DIM_3D, false), 7);
+        assert_eq!(n("image_sample_d_g16", DIM_1D, false), 3);
+        assert_eq!(n("image_sample_c_d_g16", DIM_2D, false), 5);
+        assert_eq!(n("image_sample_d", DIM_2D, true), 5);
+        assert_eq!(n("image_sample_d_g16", DIM_2D, true), 3);
+        assert_eq!(n("image_sample_d_cl", DIM_3D, true), 8);
+        assert_eq!(n("image_sample_d_cl_g16", DIM_CUBE, true), 4);
+        assert_eq!(n("image_sample_l", DIM_2D, true), 2);
+        assert_eq!(n("image_sample_b", DIM_2D, true), 2);
+    }
+
+    /// The addresses of an NSA image instruction, which `s_endpgm` follows.
+    fn nsa_addresses(words: [u32; 4]) -> Vec<Operand> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        let Fields::Image { addr, .. } = list[0].fields(false) else {
+            panic!("not an image instruction");
+        };
+        addr
+    }
+
+    /// `image_sample_d v10, [v1, v7, v5, v9, v11], s[0:7], s[8:11]
+    /// dmask:0x1 dim:2D a16` (from larp 62c699e08): five addresses, the
+    /// derivatives whole.
+    #[test]
+    fn an_a16_sample_with_gradients_takes_five_addresses() {
+        let addr = nsa_addresses([0xF088_010A, 0x4040_0A01, 0x0B09_0507, 0xBF81_0000]);
+        assert_eq!(addr, [1, 7, 5, 9, 11].map(|r| vector(r, 1)));
+    }
+
+    /// `image_sample_d_g16 v10, [v1, v7, v5, v9], s[0:7], s[0:3]
+    /// dmask:0xf dim:2D` (from larp 4828a6df1): the packed derivatives,
+    /// then s and t.
+    #[test]
+    fn a_g16_sample_takes_four_addresses() {
+        let w0 = 0x3C << 26 | (0xA2 & 0x7F) << 18 | 0xA2 >> 7 | 1 << 1 | 1 << 3 | 0xF << 8;
+        let addr = nsa_addresses([w0, 0x0000_0A01, 0x0009_0507, 0xBF81_0000]);
+        assert_eq!(addr, [1, 7, 5, 9].map(|r| vector(r, 1)));
     }
 }

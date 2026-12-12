@@ -9734,6 +9734,14 @@ impl<'a> Lower<'a> {
         if name.starts_with("image_bvh") {
             return self.bvh(inst, b, i);
         }
+        // `_g16`: the gradients are 16-bit; otherwise the operation is the
+        // one without the suffix. Refused with `Mac::no_g16`, as before.
+        let full_name = name;
+        let g16_name = name.ends_with("_g16");
+        if g16_name && self.x.mac.no_g16 {
+            return Err(full_name);
+        }
+        let name = name.strip_suffix("_g16").unwrap_or(name);
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
@@ -9759,6 +9767,30 @@ impl<'a> Lower<'a> {
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         let cube = matches!(kind, 5 | 9);
+        // Coordinates the size divides (not the array slice).
+        let spatial = coords - usize::from(kind == 6 || kind == 7);
+        // Explicit gradients, x then y, each the spatial coordinates' (a
+        // cube's two, on the face), come before the coordinates.
+        let per_direction = match name.strip_prefix("image_sample") {
+            Some(rest) if rest.split('_').any(|t| matches!(t, "d" | "cd")) => {
+                if cube {
+                    2
+                } else {
+                    spatial
+                }
+            }
+            _ => 0,
+        };
+        let grads = 2 * per_direction;
+        // As on GFX10.3, `_g16` packs each direction's gradients two to a
+        // VGPR (from a VGPR of its own) and a16 the rest; with
+        // `Mac::no_g16`, a16 packs the gradients too, as before.
+        let g16 = g16_name || *a16 && self.x.mac.no_g16;
+        let grad_regs = if g16 {
+            per_direction.div_ceil(2)
+        } else {
+            per_direction
+        };
         // Address VGPRs in order.
         let mut regs = Vec::new();
         for a in addr {
@@ -9768,7 +9800,7 @@ impl<'a> Lower<'a> {
         }
         // With a16, two 16-bit components per VGPR, low half first, after
         // the offset, bias and compare value, which keep a VGPR each (an f16
-        // bias in its low half).
+        // bias in its low half), and the gradients (`g16`).
         let extra = name
             .strip_prefix("image_sample")
             .or_else(|| name.strip_prefix("image_gather4"))
@@ -9777,18 +9809,37 @@ impl<'a> Lower<'a> {
                     .filter(|t| matches!(*t, "o" | "b" | "c"))
                     .count()
             });
+        // The VGPR of address component `k`, and its half if 16-bit.
+        let slot = |k: usize| -> (usize, Option<u32>) {
+            if k < extra {
+                return (k, None);
+            }
+            let j = k - extra;
+            if j < grads {
+                let (direction, c) = (j / per_direction, j % per_direction);
+                let at = extra + direction * grad_regs;
+                return if g16 {
+                    (at + c / 2, Some(c as u32 % 2))
+                } else {
+                    (at + c, None)
+                };
+            }
+            let (at, j) = (extra + 2 * grad_regs, j - grads);
+            if *a16 {
+                (at + j / 2, Some(j as u32 % 2))
+            } else {
+                (at + j, None)
+            }
+        };
         let addr_val = |l: &mut Self, k: usize| -> Result<V, Why> {
-            let packed = *a16 && k >= extra;
-            let r = *regs
-                .get(if packed { extra + (k - extra) / 2 } else { k })
-                .ok_or("an image address")?;
+            let (r, half) = slot(k);
+            let r = *regs.get(r).ok_or("an image address")?;
             let v = inst.read(Reg::V(r)).ok_or("an image address")?;
             let x = l.i32_of(v)?;
-            if !packed {
+            let Some(half) = half else {
                 return Ok(x);
-            }
+            };
             let c = l.cur;
-            let half = (k - extra) as u32 % 2;
             let (sh, mask) = (l.s.m.i32(16 * half), l.s.m.i32(0xFFFF));
             let x = l.s.m.bin(c, Bin::LShr, x, sh);
             Ok(l.s.m.bin(c, Bin::And, x, mask))
@@ -10053,7 +10104,7 @@ impl<'a> Lower<'a> {
             | "image_gather4_l_o" => (73, true),
             "image_load" | "image_load_mip" => (66, false),
             "image_get_resinfo" => (72, false),
-            _ => return Err(name),
+            _ => return Err(full_name),
         };
         if op == 72 {
             // Width, height, depth or layers, levels (per dmask) of the level
@@ -10140,19 +10191,18 @@ impl<'a> Lower<'a> {
             let offset_word = name.ends_with("_o");
             let first =
                 usize::from(offset_word) + usize::from(name == "image_sample_b") + usize::from(cmp);
-            // Coordinates the size divides (not the array slice); explicit
-            // gradients (x then y) come before the coordinates.
-            let spatial = coords - usize::from(kind == 6 || kind == 7);
-            // (A cube's are two per direction, on the face.)
-            let grads = match op {
-                63 if cube => 4,
-                63 => 2 * spatial,
-                _ => 0,
-            };
             let mut cs = vec![fu; 4];
-            // With a16, sampling coordinates and LOD are f16.
+            // With a16, sampling coordinates and LOD are f16; with g16,
+            // gradients.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
+                    l.f16_to_f32(l.cur, x)
+                } else {
+                    l.as_float(x)
+                }
+            };
+            let grad_float = |l: &mut Self, x: V| {
+                if g16 {
                     l.f16_to_f32(l.cur, x)
                 } else {
                     l.as_float(x)
@@ -10301,7 +10351,7 @@ impl<'a> Lower<'a> {
                     let mut g = [fu; 4];
                     for (k, x) in g.iter_mut().enumerate() {
                         let v = addr_val(self, first + k)?;
-                        *x = to_float(self, v);
+                        *x = grad_float(self, v);
                     }
                     let i32t = self.s.t.i32;
                     let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -10341,16 +10391,17 @@ impl<'a> Lower<'a> {
                     )
                 }
                 63 => {
-                    // With a16 each direction's gradients start a VGPR.
-                    if *a16 && spatial % 2 == 1 {
+                    // As before with `Mac::no_g16`: a16 packed the gradients
+                    // and coordinates in one run.
+                    if self.x.mac.no_g16 && *a16 && spatial % 2 == 1 {
                         return Err("16-bit gradients of a 1D or 3D image");
                     }
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
                         let x = addr_val(self, first + k)?;
-                        g[k] = to_float(self, x);
+                        g[k] = grad_float(self, x);
                         let y = addr_val(self, first + spatial + k)?;
-                        g[3 + k] = to_float(self, y);
+                        g[3 + k] = grad_float(self, y);
                     }
                     args.extend(&os);
                     args.extend(g);

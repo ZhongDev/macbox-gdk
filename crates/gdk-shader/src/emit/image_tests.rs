@@ -1,6 +1,6 @@
 //! End-to-end tests of synthetic GFX10 image sampling lowered to DXIL,
 //! validated by `dxil.dll` when present, and executed on the host GPU and
-//! WARP: cube arrays.
+//! WARP: cube arrays, 16-bit addresses and gradients.
 
 use super::host::{Dispatch, Host, Root, View};
 use super::valu_tests::{ONE_AT_A_TIME, lower_cs32_mac, user_data_cs32};
@@ -55,6 +55,11 @@ const fn mimg(
 }
 
 const IMAGE_GET_RESINFO: u32 = 0x0E;
+const IMAGE_SAMPLE_D_CL: u32 = 0x23;
+const IMAGE_SAMPLE_D_CL_G16: u32 = 0xA3;
+/// MIMG dword 1: 16-bit addresses.
+const A16: u32 = 1 << 30;
+const DIM_2D: u32 = 1;
 const IMAGE_SAMPLE_LZ: u32 = 0x27;
 const IMAGE_GATHER4_LZ: u32 = 0x47;
 const CUBE: u32 = 3;
@@ -96,9 +101,10 @@ fn point_sampler() -> D3D12_SAMPLER_DESC {
     }
 }
 
-/// Runs `shader` (a [`lower_cs32_mac`] program) on the hardware adapter and
-/// WARP and returns each one's first `n` UAV dwords.
-fn run(shader: &HostShader, views: &[View], n: usize) -> Vec<(&'static str, Vec<u32>)> {
+/// Runs `shader` (a [`lower_cs32_mac`] program) with the root constant `k`
+/// on the hardware adapter and WARP and returns each one's first `n` UAV
+/// dwords.
+fn run(shader: &HostShader, views: &[View], k: u32, n: usize) -> Vec<(&'static str, Vec<u32>)> {
     let samplers = [point_sampler()];
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
@@ -115,7 +121,7 @@ fn run(shader: &HostShader, views: &[View], n: usize) -> Vec<(&'static str, Vec<
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(user_data_cs32(shader, 0)))],
+                    roots: vec![(0, Root::Constants(user_data_cs32(shader, k)))],
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],
@@ -201,7 +207,7 @@ fn cube_arrays_sample_the_slice_of_the_face_operand() {
     .to_vec();
     want.extend([4, 4, 12, 1, 4, 4, 6, 1]);
     want.extend([30.0f32.to_bits(); 4]);
-    for (label, got) in run(&shader, &views, want.len()) {
+    for (label, got) in run(&shader, &views, 0, want.len()) {
         assert_eq!(got, want, "{label}");
     }
 }
@@ -228,8 +234,87 @@ fn without_cube_arrays_cubes_sample_as_before() {
     let mut want: Vec<u32> = samples.map(f32::to_bits).to_vec();
     want.extend([4, 4, 1, 1, 4, 4, 1, 1]);
     want.extend([100.0f32.to_bits(); 4]);
-    for (label, mut got) in run(&shader, &views, want.len()) {
+    for (label, mut got) in run(&shader, &views, 0, want.len()) {
         got[6..8].fill(0);
         assert_eq!(got, want, "{label}");
+    }
+}
+
+/// `image_sample_d_cl` over a 32x32 texture whose level `n` holds `n`,
+/// with a point sampler: gradients (1/16, 0) and (0, 1/16), two texels a
+/// step at level 0, pick level 1; coordinates (1/4, 1/4); the root
+/// constant is the clamp. `op` is `image_sample_d_cl` or its `_g16` form
+/// and `a16` sets a16: as on GFX10.3, a16 packs the coordinates and clamp
+/// (an f16 clamp in the root constant's low half) and `_g16` each
+/// direction's gradients. Each form gives the level of the 32-bit one at
+/// clamps 0, 2, 3 and -1. Before, a16 read its 32-bit gradients as halves
+/// and its coordinates from the y gradients, and `_g16` was refused.
+#[test]
+fn a16_and_g16_lay_out_their_own_operands() {
+    let (prefix, used) = prefix();
+    // f16 bits of 0 and of normal values f16 holds exactly.
+    let f16 = |x: f32| -> u32 {
+        let b = x.to_bits();
+        if x == 0.0 {
+            0
+        } else {
+            (b >> 16 & 0x8000) | ((b >> 23 & 0xFF) - 112) << 10 | (b >> 13 & 0x3FF)
+        }
+    };
+    let step = 0.0625f32;
+    let forms = [
+        // a16 alone: four f32 gradients, s and t as f16, the f16 clamp.
+        (
+            IMAGE_SAMPLE_D_CL,
+            true,
+            vec![step.to_bits(), 0, 0, step.to_bits(), 0x3400_3400],
+        ),
+        // g16 alone: each direction's gradients as f16, then f32 s, t, clamp.
+        (
+            IMAGE_SAMPLE_D_CL_G16,
+            false,
+            vec![
+                f16(step),
+                f16(step) << 16,
+                0.25f32.to_bits(),
+                0.25f32.to_bits(),
+            ],
+        ),
+        // Both.
+        (
+            IMAGE_SAMPLE_D_CL_G16,
+            true,
+            vec![f16(step), f16(step) << 16, 0x3400_3400],
+        ),
+    ];
+    let views = [View::Levels(32, 6), View::RawUav(4), View::Levels(32, 6)];
+    for (op, a16, addresses) in forms {
+        let mut words = prefix.clone();
+        for (k, &x) in addresses.iter().enumerate() {
+            words.extend(v_mov_literal(20 + k as u8, x));
+        }
+        // The clamp: v_mov_b32 v<next>, s0.
+        words.push(0x7E00_0200 | (20 + addresses.len() as u32) << 17);
+        let [w0, w1] = mimg(op, DIM_2D, 0xF, 20, 27, 8, 16);
+        words.extend([w0, w1 | if a16 { A16 } else { 0 }]);
+        words.extend(buffer_store_dword(27, 20, 0));
+        words.push(S_ENDPGM);
+        let shader = lower_cs32_mac(
+            &words,
+            &used,
+            true,
+            (false, false, false),
+            Default::default(),
+        );
+        for (clamp, want) in [(0.0f32, 1.0f32), (2.0, 2.0), (3.0, 3.0), (-1.0, 1.0)] {
+            let k = if a16 { f16(clamp) } else { clamp.to_bits() };
+            for (label, got) in run(&shader, &views, k, 1) {
+                assert_eq!(
+                    f32::from_bits(got[0]),
+                    want,
+                    "{label}: {op:#x}, a16 {a16}, clamp {clamp}"
+                );
+            }
+        }
     }
 }

@@ -747,6 +747,21 @@ pub(crate) fn no_cube_arrays() -> bool {
     })
 }
 
+/// Whether image operations take 16-bit gradients as before
+/// (`gdk_shader::emit::Options::no_g16`): `MACBOX_G16=0`. By default their
+/// operands are laid out as on GFX10.3: a16 packs the coordinates, LOD and
+/// clamp, and the `_g16` opcodes each direction's gradients.
+pub(crate) fn no_g16() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = !setting(std::env::var("MACBOX_G16").ok().as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_G16=0: a16 image samples read 16-bit gradients, and _g16 image samples are refused");
+        }
+        off
+    })
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdk_shader::emit::Options::wide_loads`): bit 64 of
 /// `MACBOX_SHADER_OPT`, as in 64bitMango 759c4d6b and
