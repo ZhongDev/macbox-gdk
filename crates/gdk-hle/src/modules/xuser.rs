@@ -1,7 +1,8 @@
 //! XUser: one offline local user, signed in, never a guest, with every
 //! privilege. Served as the user provider's objects from `QueryApiImpl`;
-//! adding a user completes through `xasync` like any other async call. No
-//! input device is associated with the user (there are none, `gameinput`).
+//! adding a user completes through `xasync` like any other async call. Every
+//! input device (`gameinput`'s pads and keyboard) belongs to the user, as a
+//! console's pads belong to the one signed-in user.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -44,7 +45,7 @@ pub const DEVICE_PROVIDER: Guid = Guid::new(
     [0x86, 0xb7, 0x27, 0x37, 0x76, 0x7c, 0x0b, 0xf1],
 );
 
-/// The device interface as Minecraft (2022) asks for it.
+/// The device interface titles ask for.
 pub const DEVICE_IID: Guid = Guid::new(
     0x0cc6_a956,
     0xe7e1,
@@ -248,9 +249,16 @@ extern "system" fn token_result(
     xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
 }
 
-/// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+/// Every input device belongs to the only user: a title that asks which
+/// user owns the pad that pressed a button gets the one `XUserAddAsync`
+/// gives. (Not finding one, a title can wait for an association change
+/// event, which never comes.) The first call is logged.
+extern "system" fn find_for_device(_: This, _device: *const c_void, out: *mut Handle) -> HRESULT {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("XUserFindForDevice: every device belongs to the offline local user");
+    }
+    found(true, out)
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
@@ -312,7 +320,7 @@ static DEVICE_VTABLE: Methods<6> = Methods([
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::xasync::E_NOT_SUFFICIENT_BUFFER;
+    use crate::modules::xasync::{E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER};
     use crate::modules::xgameruntime::method as slot;
 
     #[test]
@@ -332,6 +340,36 @@ mod tests {
                 assert_eq!(&name[..used], expected, "component {component}");
             }
         }
+    }
+
+    /// A device id as `gameinput` makes one, the user found for it, and
+    /// that user is the one `XUserAddAsync` gives.
+    #[test]
+    fn every_device_belongs_to_the_user() {
+        type Find = extern "system" fn(This, *const c_void, *mut Handle) -> HRESULT;
+        type Compare = extern "system" fn(This, Handle, Handle) -> i32;
+        type GetId = extern "system" fn(This, Handle, *mut u64) -> HRESULT;
+        let find = slot::<Find>(&DEVICE_OBJECT, 0x18);
+        let this: This = &DEVICE_OBJECT;
+        let mut id = [0u8; 32];
+        id[..6].copy_from_slice(b"macbox");
+        type Add = extern "system" fn(This, u32, *mut AsyncBlock) -> HRESULT;
+        type AddResult = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
+        let mut block = AsyncBlock { queue: std::ptr::null(), context: std::ptr::null_mut(), callback: None, internal: [0; 4] };
+        assert_eq!(slot::<Add>(&OBJECT, 0x38)(&OBJECT, 1, &mut block), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, true), S_OK);
+        let mut added = std::ptr::null();
+        assert_eq!(slot::<AddResult>(&OBJECT, 0x40)(&OBJECT, &mut block, &mut added), S_OK);
+        for index in 1..=6 {
+            id[31] = index;
+            let mut handle = std::ptr::null();
+            assert_eq!(find(this, id.as_ptr().cast(), &mut handle), S_OK, "device {index}");
+            assert_eq!(slot::<Compare>(&OBJECT, 0x28)(&OBJECT, handle, added), 0, "device {index}");
+            let mut xuid = 0;
+            assert_eq!(slot::<GetId>(&OBJECT, 0x58)(&OBJECT, handle, &mut xuid), S_OK);
+            assert_eq!(xuid, XUID);
+        }
+        assert_eq!(find(this, id.as_ptr().cast(), std::ptr::null_mut()), E_INVALIDARG);
     }
 
     #[test]
