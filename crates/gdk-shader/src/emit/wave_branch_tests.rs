@@ -27,7 +27,7 @@ const STORE: [u32; 3] = [0x3408_0082, 0xE070_1000, 0x8002_0304];
 
 /// Lowers wave32 `body` (between [`START`] and [`STORE`]) for one group of
 /// 32 threads, `s0` a root constant and `s4` the UAV's table.
-fn build(body: &[u32], per_lane_branches: bool) -> HostShader {
+pub(super) fn build(body: &[u32], per_lane_branches: bool) -> HostShader {
     let words: Vec<u32> = START
         .iter()
         .chain(body)
@@ -126,7 +126,7 @@ fn build(body: &[u32], per_lane_branches: bool) -> HostShader {
 
 /// The 32 lanes' stored dwords with `s0 = s0`; `None` without a hardware
 /// device of 32-lane waves.
-fn run(shader: &HostShader, s0: u32) -> Option<[u32; 32]> {
+pub(super) fn run(shader: &HostShader, s0: u32) -> Option<[u32; 32]> {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

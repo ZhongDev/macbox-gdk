@@ -930,7 +930,7 @@ impl<'a> Tracer<'a> {
         if let Some(pc) = self.getpc(base) {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
-            if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
+            if !self.high_half(hi, high, base) && !high.is_some_and(|h| self.carried(hi, h, base)) {
                 return Err("an address with an untracked high half");
             }
             return Ok(Address {
@@ -955,8 +955,8 @@ impl<'a> Tracer<'a> {
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
         let dynamic = s.dynamic.or(extra.dynamic);
-        if !self.high_half(hi, high)
-            && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
+        if !self.high_half(hi, high, base)
+            && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h, base)))
         {
             return Err(if high.is_none() {
                 "an address into a descriptor heap with an untracked high half"
@@ -981,14 +981,55 @@ impl<'a> Tracer<'a> {
         })
     }
 
-    /// `hi` is `high` (0 for a table), possibly plus a carry.
-    fn high_half(&self, hi: Term, high: Option<Value>) -> bool {
+    /// `hi` is `high` (0 for a table), possibly plus a carry: through
+    /// `s_addc_u32`, or SCC added as an operand where the low half's add
+    /// on `base` wrote it ([`Self::plus_scc`]).
+    fn high_half(&self, hi: Term, high: Option<Value>, base: Value) -> bool {
         let want = high.map_or(Term::Const(0), Term::Value);
         hi == want
             || matches!(hi, Term::Value(v) if self.sop2(v, &["s_addc_u32"]).is_some_and(
                 |(_, [a, b])| a == want && b == Term::Const(0) || b == want && a == Term::Const(0)
             ))
+            || matches!(hi, Term::Value(v) if self.plus_scc(v, base) == Some(want))
             || self.joined_on_taken_edges(hi) == Some(want)
+    }
+
+    /// `x` where `v` is `s_add_u32 v, x, src_scc` (either way round), or 0
+    /// where it is `s_mov_b32 v, src_scc`, and SCC is the carry of an
+    /// `s_add_u32` whose sum is on `base` (the low half's add, its carry
+    /// written out: the compiler builds 64-bit addresses so too). As for
+    /// `s_addc_u32`, the carry is taken to be the low half's; SCC from
+    /// anything else (a compare, a mask operation) is no carry of it.
+    fn plus_scc(&self, v: Value, base: Value) -> Option<Term> {
+        let inst = self.def(v)?;
+        let Fields::Sop { dst, src, .. } = &inst.fields else {
+            return None;
+        };
+        let Some(Operand::Scalar { code, .. }) = *dst else {
+            return None;
+        };
+        if inst.write(Reg::S(code)) != Some(v) {
+            return None;
+        }
+        let carry = self.def(inst.read(Reg::Scc)?)?;
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code: low, .. }),
+            ..
+        } = carry.fields
+        else {
+            return None;
+        };
+        let low = carry.write(Reg::S(low))?;
+        if carry.name() != "s_add_u32" || self.sum(Term::Value(low)).base != Some(base) {
+            return None;
+        }
+        let scc = |o: &Operand| matches!(o, Operand::Const(253));
+        match (inst.name(), &src[..]) {
+            ("s_mov_b32", [s]) if scc(s) => Some(Term::Const(0)),
+            ("s_add_u32", [a, b]) if scc(b) && !scc(a) => self.term(inst, a),
+            ("s_add_u32", [a, b]) if scc(a) && !scc(b) => self.term(inst, b),
+            _ => None,
+        }
     }
 
     /// What phi `t` holds in every lane that reads it: the one value its
@@ -1009,15 +1050,19 @@ impl<'a> Tracer<'a> {
         taken.all(|x| x == first).then_some(first)
     }
 
-    /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
-    /// `v_add_co_ci_u32` with `high` as an operand.
-    fn carried(&self, hi: Term, high: Value) -> bool {
+    /// `hi` adds something (with carry) to `high`: `s_addc_u32`,
+    /// `v_add_co_ci_u32` or SCC added ([`Self::plus_scc`], the low half's
+    /// add on `base`) with `high` as an operand.
+    fn carried(&self, hi: Term, high: Value, base: Value) -> bool {
         let Term::Value(v) = hi else { return false };
         if v == high {
             return true;
         }
         if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
-            return self.carried(a, high) || self.carried(b, high);
+            return self.carried(a, high, base) || self.carried(b, high, base);
+        }
+        if let Some(x) = self.plus_scc(v, base) {
+            return self.carried(x, high, base);
         }
         let Some(inst) = self.def(v) else {
             return false;
@@ -1026,9 +1071,10 @@ impl<'a> Tracer<'a> {
             return false;
         };
         inst.name() == "v_add_co_ci_u32"
-            && f.src[..2.min(f.src.len())]
-                .iter()
-                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
+            && f.src[..2.min(f.src.len())].iter().any(|o| {
+                self.vterm(inst, o)
+                    .is_some_and(|t| self.carried(t, high, base))
+            })
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
@@ -2234,6 +2280,124 @@ pub(crate) mod tests {
             offset,
             dynamic: None,
         }
+    }
+
+    /// SCC added into an address's high half (`src_scc` as an operand)
+    /// carries as `s_addc_u32` does, where the low half's add on the same
+    /// base wrote it.
+    #[test]
+    fn the_carry_through_scc_reaches_an_address_high_half() {
+        // Table addresses (high half 0): `s_add_u32` with `src_scc` in
+        // either operand order, and `s_mov_b32 hi, src_scc`.
+        for hi_inst in [
+            0x8007_FD80u32, // s_add_u32 s7, 0, src_scc
+            0x8007_80FD,    // s_add_u32 s7, src_scc, 0
+            0xBE87_03FD,    // s_mov_b32 s7, src_scc
+        ] {
+            let r = track_words(
+                &[
+                    0x8F01_8500, // s_lshl_b32 s1, s0, 5
+                    0x8006_0104, // s_add_u32 s6, s4, s1
+                    hi_inst,
+                    0xF408_0203,
+                    0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], null
+                    0xE070_1000,
+                    0x8002_0100, // buffer_store_dword v1, v0, s[8:11], 0 offen
+                    S_ENDPGM,
+                ],
+                &[param(Constants, 0, 1), param(Table, 4, 1)],
+                HwStage::Cs,
+            );
+            let (site, a) = r.scalar[0];
+            assert_eq!(site, (0, 3), "{hi_inst:#010x}");
+            assert_eq!((a.param, a.offset), (1, 0), "{hi_inst:#010x}");
+            assert!(a.dynamic.is_some(), "{hi_inst:#010x}");
+        }
+        // A root descriptor: `s_add_u32 hi, base_hi, src_scc` (before:
+        // title memory, the high half untracked).
+        let root = track_words(
+            &[
+                0x8F01_8500, // s_lshl_b32 s1, s0, 5
+                0x8006_0102, // s_add_u32 s6, s2, s1
+                0x8007_FD03, // s_add_u32 s7, s3, src_scc
+                0xF400_0203,
+                0xFA00_0000, // s_load_dword s8, s[6:7], null
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 1), param(Descriptor, 2, 2)],
+            HwStage::Cs,
+        );
+        let (site, a) = root.scalar[0];
+        assert_eq!(site, (0, 3));
+        assert_eq!((a.param, a.offset), (1, 0));
+        assert!(a.dynamic.is_some());
+        // A table in the code: `s_getpc_b64`, `s_add_u32`, `src_scc` (before:
+        // the code at offset 0, the low half dynamic).
+        let code = track_words(
+            &[
+                0xBE86_1F00, // s_getpc_b64 s[6:7]
+                0x8006_9006, // s_add_u32 s6, s6, 16
+                0x8007_FD07, // s_add_u32 s7, s7, src_scc
+                0xF400_0203,
+                0xFA00_0000, // s_load_dword s8, s[6:7], null
+                S_ENDPGM,
+            ],
+            &[],
+            HwStage::Cs,
+        );
+        assert_eq!(code.scalar, [((0, 3), at(CODE, 20))]);
+        // `s_mov_b32 hi, src_scc` on a root descriptor drops its high half:
+        // title memory, as the console reads it.
+        let dropped = track_words(
+            &[
+                0xBE89_0303, // s_mov_b32 s9, s3
+                0x8F01_8500, // s_lshl_b32 s1, s0, 5
+                0x8006_0102, // s_add_u32 s6, s2, s1
+                0xBE87_03FD, // s_mov_b32 s7, src_scc
+                0xF400_0203,
+                0xFA00_0000, // s_load_dword s8, s[6:7], null
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 1), param(Descriptor, 2, 2)],
+            HwStage::Cs,
+        );
+        assert_eq!(dropped.scalar, [((0, 4), at(MEMORY, 0))]);
+    }
+
+    /// No carry of the low half: another SGPR added, SCC of a compare, or
+    /// the carry of an add on another base. A table address so made is
+    /// refused, as before.
+    #[test]
+    fn a_high_half_plus_what_is_no_carry_of_the_low_half_is_refused() {
+        let refused = |middle: &[u32]| {
+            let words: Vec<u32> = [
+                0x8F05_8500, // s_lshl_b32 s5, s0, 5
+                0x8006_0504, // s_add_u32 s6, s4, s5
+            ]
+            .iter()
+            .chain(middle)
+            .chain(&[
+                0xF408_0203,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], null
+                0xE070_1000,
+                0x8002_0100, // buffer_store_dword v1, v0, s[8:11], 0 offen
+                S_ENDPGM,
+            ])
+            .copied()
+            .collect();
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            let layout = [param(Constants, 0, 2), param(Table, 4, 1)];
+            track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).is_err()
+        };
+        // s_add_u32 s7, 0, s1
+        assert!(refused(&[0x8007_0180]));
+        // s_cmp_eq_u32 s0, s0; s_add_u32 s7, 0, src_scc
+        assert!(refused(&[0xBF06_0000, 0x8007_FD80]));
+        // s_add_u32 s9, s0, s1; s_add_u32 s7, 0, src_scc
+        assert!(refused(&[0x8009_0100, 0x8007_FD80]));
+        // s_add_u32 s9, s0, s1; s_mov_b32 s7, src_scc
+        assert!(refused(&[0x8009_0100, 0xBE87_03FD]));
     }
 
     #[test]

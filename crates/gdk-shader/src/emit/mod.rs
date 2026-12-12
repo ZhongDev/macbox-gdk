@@ -333,6 +333,8 @@ mod mesh_probe_tests;
 mod mesh_size;
 mod sampler;
 #[cfg(all(test, windows))]
+mod scc_carry_tests;
+#[cfg(all(test, windows))]
 mod semantics_tests;
 mod shader;
 #[cfg(all(test, windows))]
