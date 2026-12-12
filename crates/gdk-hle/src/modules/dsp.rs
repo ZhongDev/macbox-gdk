@@ -56,6 +56,42 @@ fn gain() -> f32 {
     })
 }
 
+/// `MACBOX_DSP_STATS=1`: an INFO line about every 20 s of what the
+/// convolutions did since the last one: blocks convolved, blocks whose
+/// output was silence at no cost, and of the convolved blocks' response
+/// blocks, how many were summed (the others were silent).
+fn report_stats() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("MACBOX_DSP_STATS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    // The clock is read every 256 blocks.
+    static BLOCKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !BLOCKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|at| now.duration_since(at).as_secs() < 20) {
+        return;
+    }
+    let first = last.replace(now).is_none();
+    let stats = &convolve::STATS;
+    let take = |n: &std::sync::atomic::AtomicU64| n.swap(0, Ordering::Relaxed);
+    let (convolved, skipped) = (take(&stats.convolved), take(&stats.skipped));
+    let (parts_summed, parts) = (take(&stats.parts_summed), take(&stats.parts));
+    if !first {
+        tracing::info!(
+            convolved,
+            skipped,
+            parts_summed,
+            parts,
+            "audio DSP: convolutions in the last 20 s"
+        );
+    }
+}
+
 const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
@@ -416,6 +452,7 @@ pub extern "system" fn XDspSubmitCommand(
             )
         };
         convolver.process(input, output, command.gains[0] * gain());
+        report_stats();
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
