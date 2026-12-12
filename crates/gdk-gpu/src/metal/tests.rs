@@ -11,6 +11,8 @@ use super::*;
 
 #[cfg(macbox_dxc_metal)]
 mod gpu_produced_indirect;
+#[cfg(macbox_dxc_metal)]
+mod split_wave_lds;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();

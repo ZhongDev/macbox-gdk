@@ -732,6 +732,26 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Which pairs of LDS accesses get a group barrier between them when a
+/// compute group that is one console wave runs as several narrower host
+/// waves ([`Options::narrow_waves`], and the rounds of
+/// [`Options::lds_rounds`]), in the blocks where such barriers can go
+/// (`lower::barriers`). The console's lockstep orders every pair.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum LdsBarriers {
+    /// A read after a write or atomic, a write after a read or atomic (the
+    /// default, as before).
+    #[default]
+    Needed,
+    /// Also a write after a write, which the console orders (the later one
+    /// stays) and two host waves land in either order.
+    WriteAfterWrite,
+    /// Before every LDS access that follows another since the last barrier,
+    /// and where such code leads into code only some lanes run: none left
+    /// out, for telling a wrong analysis apart from other causes.
+    All,
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
@@ -768,6 +788,10 @@ pub struct Options {
     /// than 32 lanes gets group barriers where its lanes read LDS other
     /// lanes may have written, which the console's lockstep made safe.
     pub narrow_waves: bool,
+    /// Which of a one-wave group's LDS accesses those barriers (and those
+    /// of [`Options::lds_rounds`]) order ([`LdsBarriers`]). The shader
+    /// cache keys on it. Mac.
+    pub lds_barriers: LdsBarriers,
     /// With [`Options::host_wave32`]: a program that reads across the two
     /// 32-lane halves is translated with each half answering from its own
     /// lanes, as if it were the whole wave, instead of being refused
@@ -1543,6 +1567,7 @@ fn emit_form_with(
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
             lds_order: options.lds_order,
+            lds_barriers: options.lds_barriers,
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,
             walk: options.halves_walk,

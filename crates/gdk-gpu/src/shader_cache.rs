@@ -542,6 +542,23 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And which LDS accesses of a one-wave group split into host waves
+    // get barriers (`MACBOX_SPLIT_LDS_BARRIERS`); only a read after a write
+    // and a write after a read, as before, nothing.
+    let mode: Option<&[u8]> = match options.lds_barriers {
+        gdk_shader::emit::LdsBarriers::Needed => None,
+        gdk_shader::emit::LdsBarriers::WriteAfterWrite => Some(b"waw"),
+        gdk_shader::emit::LdsBarriers::All => Some(b"all"),
+    };
+    let key = if let Some(mode) = mode {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"split lds barriers ");
+        h.update(mode);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the clean-up passes over each module (`MACBOX_SHADER_CLEAN=1`,
     // which of them); off, nothing.
     let key = if options.shader_clean != 0 {
@@ -649,6 +666,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         bias_as_gradients: bias_as_gradients(),
         host_wave32: host_wave32(),
         narrow_waves: narrow_waves(),
+        lds_barriers: crate::mac_switches::lds_barriers(),
         halves_local: halves_local(),
         halves_shared_lds: halves_shared_lds(),
         early_depth: crate::mac_switches::early_depth(under_wine()),
@@ -1355,6 +1373,45 @@ mod tests {
         let strict = gdk_shader::emit::Options { halves_uniform_strict: true, ..off };
         assert_ne!(translation_build(strict), translation_build(gdk_shader::emit::Options { halves_order: true, ..strict }));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { halves_order: false, ..off }));
+    }
+
+    /// Which LDS accesses of a one-wave group get barriers
+    /// (`Options::lds_barriers`) changes translations, so the cache keys on
+    /// it, each mode its own; as before (`Needed`), the key is the one
+    /// without it.
+    #[test]
+    fn the_cache_keys_on_lds_barriers() {
+        use gdk_shader::emit::LdsBarriers;
+        let off = gdk_shader::emit::Options::default();
+        let waw = gdk_shader::emit::Options {
+            lds_barriers: LdsBarriers::WriteAfterWrite,
+            ..off
+        };
+        let all = gdk_shader::emit::Options {
+            lds_barriers: LdsBarriers::All,
+            ..off
+        };
+        assert_ne!(translation_build(off), translation_build(waw));
+        assert_ne!(translation_build(off), translation_build(all));
+        assert_ne!(translation_build(waw), translation_build(all));
+        let ordered = gdk_shader::emit::Options {
+            halves_order: true,
+            ..off
+        };
+        assert_ne!(
+            translation_build(ordered),
+            translation_build(gdk_shader::emit::Options {
+                lds_barriers: LdsBarriers::WriteAfterWrite,
+                ..ordered
+            })
+        );
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options {
+                lds_barriers: LdsBarriers::Needed,
+                ..off
+            })
+        );
     }
 
     /// The float shortcuts (`Options::fast_math`) change translations, so

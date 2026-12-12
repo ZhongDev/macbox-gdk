@@ -73,7 +73,7 @@ pub(crate) fn wanted(x: &Parts, group: u32, lds_dwords: u32) -> Option<Set<(usiz
     if !applies {
         return None;
     }
-    split_wave_barriers_in(x.p, &met(x)?, true)
+    split_wave_barriers_in(x.p, &met(x)?, true, x.mac.lds_barriers)
 }
 
 /// Per block, whether every thread of the group that has not ended runs it

@@ -22,6 +22,7 @@ const ORDER: Mac = Mac {
     lock_helpers: false,
     lock_keys: false,
     lds_order: true,
+    lds_barriers: crate::emit::LdsBarriers::Needed,
     exchange: false,
     uav_level0: false,
     walk: false,

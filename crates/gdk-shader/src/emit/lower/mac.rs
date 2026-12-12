@@ -137,6 +137,9 @@ pub(crate) struct Mac {
     /// [`super::lds_order`] where [`split_wave_barriers`] finds none
     /// (`emit::Options::lds_order`).
     pub lds_order: bool,
+    /// Which LDS accesses of a group of one console wave the barriers of
+    /// [`split_wave_barriers`] order (`emit::Options::lds_barriers`).
+    pub lds_barriers: LdsBarriers,
     /// LDS that a group of one console wave shares across the rounds of a
     /// loop, with lanes that leave the program on the way, gets group
     /// barriers where every thread that has not ended meets

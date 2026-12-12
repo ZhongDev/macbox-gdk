@@ -100,6 +100,57 @@ pub(crate) fn lds_order() -> bool {
     })
 }
 
+/// Which LDS accesses of a compute group of one console wave, run as
+/// several narrower host waves, get group barriers between them
+/// (`gdk_shader::emit::Options::lds_barriers`; the barriers of narrow waves
+/// and of `MACBOX_HALVES_LDS_ROUNDS`): by default also a write after a
+/// write (`waw`), which the console's lockstep orders and two 32-lane host
+/// waves land in either order. `MACBOX_SPLIT_LDS_BARRIERS=needed` (or `0`):
+/// only a read after a write and a write after a read, as before; `all`:
+/// before every LDS access that follows another, for bisecting.
+pub(crate) fn lds_barriers() -> gdk_shader::emit::LdsBarriers {
+    static MODE: OnceLock<gdk_shader::emit::LdsBarriers> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = lds_barriers_rule(std::env::var("MACBOX_SPLIT_LDS_BARRIERS").ok().as_deref());
+        tracing::info!(
+            ?mode,
+            "MACBOX_SPLIT_LDS_BARRIERS: which LDS accesses of one-wave groups split into 32-lane host waves get group barriers"
+        );
+        mode
+    })
+}
+
+/// [`lds_barriers`]' rule.
+fn lds_barriers_rule(value: Option<&str>) -> gdk_shader::emit::LdsBarriers {
+    use gdk_shader::emit::LdsBarriers;
+    match value.map(str::trim) {
+        Some("0" | "needed") => LdsBarriers::Needed,
+        Some("all") => LdsBarriers::All,
+        _ => LdsBarriers::WriteAfterWrite,
+    }
+}
+
+#[cfg(test)]
+mod lds_barriers_tests {
+    use super::lds_barriers_rule;
+    use gdk_shader::emit::LdsBarriers;
+
+    #[test]
+    fn a_write_after_a_write_is_ordered_unless_asked_not_to() {
+        for waw in [None, Some(""), Some("1"), Some("waw"), Some("yes")] {
+            assert_eq!(
+                lds_barriers_rule(waw),
+                LdsBarriers::WriteAfterWrite,
+                "{waw:?}"
+            );
+        }
+        for needed in [Some("0"), Some("needed"), Some(" needed ")] {
+            assert_eq!(lds_barriers_rule(needed), LdsBarriers::Needed, "{needed:?}");
+        }
+        assert_eq!(lds_barriers_rule(Some("all")), LdsBarriers::All);
+    }
+}
+
 /// Whether a lane read across the two 32-lane halves of a console wave64,
 /// in a block every lane runs once, is handed over through group-shared
 /// memory at a group barrier (`gdk_shader::emit::lower::exchange`,

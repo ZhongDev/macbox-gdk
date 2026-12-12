@@ -5,6 +5,7 @@ use super::{
     Lowered, Numeric, Parts, barycentric_signature, buffer_format, code_table_start, half_shift,
     lower, packed_half,
 };
+use crate::emit::LdsBarriers;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -1511,8 +1512,17 @@ fn wave64(words: &[u32]) -> ir::Program {
 
 /// [`super::split_wave_barriers`] of a program.
 fn barriers_at(p: &ir::Program) -> Option<Vec<(usize, usize)>> {
+    barriers_in(p, LdsBarriers::Needed, false)
+}
+
+/// [`super::split_wave_barriers_in`] of a program, with the blocks every
+/// lane runs together, in `mode`, `strict` or not.
+fn barriers_in(p: &ir::Program, mode: LdsBarriers, strict: bool) -> Option<Vec<(usize, usize)>> {
     let st = structure::structure(p).unwrap();
-    let mut at: Vec<_> = super::split_wave_barriers(p, &st)?.into_iter().collect();
+    let step = super::in_step(p, &st);
+    let mut at: Vec<_> = super::split_wave_barriers_in(p, &step, strict, mode)?
+        .into_iter()
+        .collect();
     at.sort_unstable();
     Some(at)
 }
@@ -1525,6 +1535,11 @@ fn split_barriers(words: &[u32], lanes: u32, narrow_waves: bool) -> usize {
 
 /// The same program, lowered.
 fn lowered(words: &[u32], lanes: u32, narrow_waves: bool) -> super::Lowered {
+    lowered_in(words, lanes, narrow_waves, LdsBarriers::Needed)
+}
+
+/// [`lowered`] with the LDS barriers of `mode`.
+fn lowered_in(words: &[u32], lanes: u32, narrow_waves: bool, mode: LdsBarriers) -> super::Lowered {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let native = NativeProgram {
         stage: HwStage::Cs,
@@ -1558,7 +1573,10 @@ fn lowered(words: &[u32], lanes: u32, narrow_waves: bool) -> super::Lowered {
         bias_as_gradients: false,
         narrow_waves,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac: super::Mac {
+            lds_barriers: mode,
+            ..Default::default()
+        },
         host_wave32: false,
         view_marks: false,
     })
@@ -1729,6 +1747,122 @@ fn a_write_after_another_lanes_read_syncs_before_it() {
     w.extend(DS_READ_V2_V1_4);
     w.push(S_ENDPGM);
     assert_eq!(barriers_at(&wave64(&w)).unwrap(), [(0, 2), (0, 3), (0, 4)]);
+}
+
+const DS_WRITE_V1_V0_4: [u32; 2] = [0xD834_0004, 0x0000_0001]; // ds_write_b32 v1, v0 offset:4
+
+#[test]
+fn a_write_after_another_lanes_write_syncs_before_it_as_the_mode_asks() {
+    // Lane l writes dwords l and l + 1, then reads l + 1: lane l + 1's first
+    // write and lane l's second hit one dword, and the console keeps the
+    // second.
+    let mut w = vec![V_LSHLREV_V1_2_V0];
+    w.extend(DS_WRITE_V1_V0);
+    w.extend(DS_WRITE_V1_V0_4);
+    w.extend(DS_READ_V2_V1_4);
+    w.push(S_ENDPGM);
+    let p = wave64(&w);
+    assert_eq!(
+        barriers_in(&p, LdsBarriers::Needed, false).unwrap(),
+        [(0, 3)]
+    );
+    assert_eq!(
+        barriers_in(&p, LdsBarriers::WriteAfterWrite, false).unwrap(),
+        [(0, 2), (0, 3)]
+    );
+    assert_eq!(
+        barriers_in(&p, LdsBarriers::All, false).unwrap(),
+        [(0, 2), (0, 3)]
+    );
+    // The mode reaches the lowering.
+    assert_eq!(
+        lowered_in(&w, 64, true, LdsBarriers::Needed).split_barriers,
+        1
+    );
+    assert_eq!(
+        lowered_in(&w, 64, true, LdsBarriers::WriteAfterWrite).split_barriers,
+        2
+    );
+    // Two reads need nothing between them; only `All` puts one there.
+    let mut w = vec![V_LSHLREV_V1_2_V0];
+    w.extend(DS_WRITE_V1_V0);
+    w.extend(DS_READ_V2_V1_4);
+    w.extend(DS_READ_V2_V1_4);
+    w.push(S_ENDPGM);
+    let p = wave64(&w);
+    assert_eq!(
+        barriers_in(&p, LdsBarriers::WriteAfterWrite, false).unwrap(),
+        [(0, 2)]
+    );
+    assert_eq!(
+        barriers_in(&p, LdsBarriers::All, false).unwrap(),
+        [(0, 2), (0, 3)]
+    );
+}
+
+#[test]
+fn a_write_after_a_divergent_write_syncs_at_the_join() {
+    // Lanes with v0 = 0 write, then all lanes write and read.
+    let mut w = vec![V_LSHLREV_V1_2_V0, SAVE_EXEC, CMPX_V0_EQ_0, skip(2)];
+    w.extend(DS_WRITE_V1_V0_4);
+    w.push(RESTORE_EXEC);
+    w.extend(DS_WRITE_V1_V0);
+    w.extend(DS_READ_V2_V1_4);
+    w.push(S_ENDPGM);
+    let p = wave64(&w);
+    let needed = barriers_in(&p, LdsBarriers::Needed, false).unwrap();
+    let waw = barriers_in(&p, LdsBarriers::WriteAfterWrite, false).unwrap();
+    let name = |&(b, i): &(usize, usize)| p.blocks[b].insts[i].name();
+    assert_eq!(needed.iter().map(name).collect::<Vec<_>>(), ["ds_read_b32"]);
+    assert_eq!(
+        waw.iter().map(name).collect::<Vec<_>>(),
+        ["ds_write_b32", "ds_read_b32"]
+    );
+    let (b, _) = waw[0];
+    assert_eq!(p.blocks[b].preds.len(), 2, "the join");
+}
+
+/// No mode refuses a program another orders, or orders one another
+/// refuses, strict or not: a write after a write in divergent code stays
+/// as it was.
+#[test]
+fn every_mode_refuses_what_the_needed_barriers_refuse() {
+    let under_branch = |body: &[u32]| {
+        let mut w = vec![
+            V_LSHLREV_V1_2_V0,
+            SAVE_EXEC,
+            CMPX_V0_EQ_0,
+            skip(body.len() as u32),
+        ];
+        w.extend(body);
+        w.push(RESTORE_EXEC);
+        w.push(S_ENDPGM);
+        w
+    };
+    let lane_loop = looped(
+        &[V_LSHLREV_V1_2_V0, READFIRSTLANE_S21_V0],
+        &[DS_WRITE_V1_V0, DS_READ_V2_V1_4].concat(),
+        S_CMP_LT_S20_S21,
+    );
+    let programs = [
+        under_branch(&[DS_WRITE_V1_V0, DS_READ_V2_V1_4].concat()),
+        under_branch(&[DS_READ_V2_V1_4, DS_WRITE_V1_V0].concat()),
+        under_branch(&[DS_WRITE_V1_V0, DS_WRITE_V1_V0_4].concat()),
+        lane_loop,
+    ];
+    for w in programs {
+        let p = wave64(&w);
+        for strict in [false, true] {
+            let needed = barriers_in(&p, LdsBarriers::Needed, strict).is_some();
+            for mode in [LdsBarriers::WriteAfterWrite, LdsBarriers::All] {
+                assert_eq!(
+                    barriers_in(&p, mode, strict).is_some(),
+                    needed,
+                    "{mode:?}, strict {strict}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

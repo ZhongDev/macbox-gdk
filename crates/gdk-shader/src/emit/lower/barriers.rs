@@ -15,28 +15,38 @@ use super::*;
 /// (or atomic) of LDS that a write or atomic may have changed since the last
 /// barrier gets one before it, and so does a write (or atomic) after a read
 /// or atomic since then, so that it cannot overwrite what another lane has
-/// yet to read. (A write after a write, which the console orders too, gets
-/// none.) Barriers need every lane of the group, so they go only in blocks
-/// every lane runs together, the same number of times ([`in_step`]): once,
-/// or in a loop on a count every host wave computes alike. Such a block that
-/// leads into code only some lanes run syncs at its end where that code
-/// could otherwise read a write, or overwrite a read, made before it.
+/// yet to read. A write after a write, which the console orders too (the
+/// later one is what stays), gets one as `mode` asks ([`LdsBarriers`]):
+/// none with [`LdsBarriers::Needed`], as before; otherwise the two halves
+/// could land their writes to one dword in either order. Barriers need
+/// every lane of the group, so they go only in blocks every lane runs
+/// together, the same number of times ([`in_step`]): once, or in a loop on
+/// a count every host wave computes alike. Such a block that leads into
+/// code only some lanes run syncs at its end where that code could
+/// otherwise read a write, or overwrite a read or a write, made before it.
 ///
 /// `None`: a read in divergent code may see a write made in divergent code
-/// since the last barrier. A write in divergent code after a read there gets
-/// no barrier, as before.
-pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
-    split_wave_barriers_in(p, &in_step(p, st), false)
+/// since the last barrier. A write in divergent code after a read or a
+/// write there gets no barrier, as before, in every mode.
+pub(crate) fn split_wave_barriers(
+    p: &Program,
+    st: &Structured,
+    mode: LdsBarriers,
+) -> Option<Set<(usize, usize)>> {
+    split_wave_barriers_in(p, &in_step(p, st), false, mode)
 }
 
 /// [`split_wave_barriers`] with the blocks barriers may go in given
 /// (`step`: every thread of the group that runs on runs them as often as
 /// every other, [`super::lds_rounds`]); `strict`: also `None` where a write
-/// in divergent code may overwrite what a read there has yet to see.
+/// in divergent code may overwrite what a read there has yet to see (never
+/// for a write after a write, so that no `mode` refuses a program another
+/// orders).
 pub(crate) fn split_wave_barriers_in(
     p: &Program,
     step: &[bool],
     strict: bool,
+    mode: LdsBarriers,
 ) -> Option<Set<(usize, usize)>> {
     /// LDS accesses since the last barrier.
     #[derive(Clone, Copy, Default, PartialEq)]
@@ -96,7 +106,15 @@ pub(crate) fn split_wave_barriers_in(
                 // what another lane may have yet to read.
                 let stale = reads && since.written;
                 let early = writes && since.read;
-                if stale || early {
+                // A write over what another lane may have written (the
+                // console keeps the later one); with `All`, any access after
+                // another. Where no barrier can go, as before.
+                let more = match mode {
+                    LdsBarriers::Needed => false,
+                    LdsBarriers::WriteAfterWrite => writes && since.written,
+                    LdsBarriers::All => since.read || since.written,
+                };
+                if stale || early || (more && step[b]) {
                     if step[b] {
                         at.insert((b, i));
                         since = Since::default();
@@ -109,10 +127,13 @@ pub(crate) fn split_wave_barriers_in(
                     written: writes,
                 });
             }
-            if step[b]
-                && succ(b).iter().any(|&s| !step[s])
-                && (since.written || since.read && divergent_writes)
-            {
+            // Open reads matter where divergent code may write over them;
+            // with `All`, whatever follows.
+            let open = match mode {
+                LdsBarriers::All => since.read,
+                _ => since.read && divergent_writes,
+            };
+            if step[b] && succ(b).iter().any(|&s| !step[s]) && (since.written || open) {
                 at.insert((b, p.blocks[b].insts.len()));
                 since = Since::default();
             }
