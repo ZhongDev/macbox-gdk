@@ -84,6 +84,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`), counted from the title's first `GameInputCreate`; `Enter` is the stand-in pad's A button |
 | `MACBOX_HOST_PADS=0` | Hide host controllers from the title, so the keyboard's stand-in pad (and `MACBOX_KEYS`) drives it |
 | `MACBOX_FRAME_HZ=<hz>` | Our frame clock ticks at this rate instead of the title's interval (`1000` lifts the cap, for benchmarks) |
+| `MACBOX_CRASH_MEMORY=0` | Leave the memory at the registers out of crash reports. By default an unhandled exception's record in `crashes.log` is followed by one with the faulting instruction's bytes and the 16 words around each register that points at readable data, which can hold title data such as strings: set this before sharing a log that must not |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 

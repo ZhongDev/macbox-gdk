@@ -10,6 +10,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 
 const TEST_LOG: &str = "MACBOX_TEST_CRASH_LOG";
+const TEST_FAULT_LOG: &str = "MACBOX_TEST_FAULT_LOG";
 
 #[test]
 fn first_chance_breakpoint_logging() {
@@ -61,5 +62,73 @@ fn first_chance_breakpoint_logging() {
         } else {
             assert!(!log.exists());
         }
+    }
+}
+
+/// An object whose first word (a table pointer) was zeroed, called through:
+/// the unhandled access violation's record is followed by one with the
+/// faulting instruction and the object's words, unless
+/// `MACBOX_CRASH_MEMORY=0`.
+#[test]
+fn unhandled_fault_lists_the_memory_at_the_registers() {
+    if let Some(log) = std::env::var_os(TEST_FAULT_LOG) {
+        gdk_loader::log_crashes_to(PathBuf::from(log));
+        gdk_loader::report_crashes();
+        let mut object: Box<[u64; 32]> = Box::new(std::array::from_fn(|i| 0x5eed_0000 + i as u64));
+        object[4] = 0;
+        // SAFETY: faults on purpose, reading the table at 0 + 8; the
+        // process ends in the unhandled-exception filter.
+        unsafe {
+            std::arch::asm!(
+                "mov rax, [rsi]",
+                "call qword ptr [rax + 8]",
+                in("rsi") object.as_ptr().add(4),
+                out("rax") _,
+                clobber_abi("C"),
+            );
+        }
+        unreachable!("the call faults");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for listed in [true, false] {
+        let log = dir.path().join(format!("fault-{listed}.log"));
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "unhandled_fault_lists_the_memory_at_the_registers",
+                "--nocapture",
+            ])
+            .env(TEST_FAULT_LOG, &log)
+            .env_remove("MACBOX_CRASH_MEMORY");
+        if !listed {
+            child.env("MACBOX_CRASH_MEMORY", "0");
+        }
+        let output = child.output().unwrap();
+        assert!(!output.status.success(), "the fault ends the process");
+        let report = std::fs::read_to_string(&log).unwrap_or_default();
+        let main = report
+            .find("unhandled exception 0xc0000005 at ")
+            .unwrap_or_else(|| panic!("no unhandled record: {report}"));
+        assert!(report.contains("(read 0x8: "), "{report}");
+        let memory = report.find("MacBox: memory at the registers of the unhandled exception");
+        if !listed {
+            assert_eq!(memory, None, "{report}");
+            assert!(!report.contains(" -> "), "{report}");
+            continue;
+        }
+        let memory = memory.unwrap_or_else(|| panic!("no memory record: {report}"));
+        assert!(main < memory, "the main record comes first: {report}");
+        let listing = &report[memory..];
+        // `call [rax + 8]`, the instruction that faulted.
+        assert!(listing.contains("\n  code ff 50 08 "), "{report}");
+        // rsi at the zeroed word, with its neighbours; rax (0) is no pointer.
+        assert!(
+            listing.contains(": 5eed0000 5eed0001 5eed0002 5eed0003 0 5eed0005 5eed0006 "),
+            "{report}"
+        );
+        assert!(listing.contains("\n  rsi -> "), "{report}");
+        assert!(!listing.contains("\n  rax -> "), "{report}");
     }
 }

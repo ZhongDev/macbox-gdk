@@ -11,6 +11,20 @@
 //! often states the reason. Diagnostics builds can also append first-chance
 //! breakpoints with `MACBOX_CRASH_BREAKPOINTS=1`. Panics of ours go to the
 //! crash log too.
+//!
+//! An unhandled exception other than a C++ throw (raised from the runtime,
+//! whose registers say nothing of the cause) is followed by a second record, "memory at the registers": the faulting
+//! instruction's bytes (`code`), and for each general register that points
+//! at readable data the 16 words around it, from 4 below (`rbx -> start:
+//! words`), with what the memory is (private, mapped or in an image, its
+//! protection and allocation) and, where the word pointed at is zero, how
+//! far the zeros run in its 64 KiB block. An object written over shows
+//! there beside its neighbours: zeros, data or another object. Code pages
+//! are not listed; an image's writable data is. Memory is read through
+//! `ReadProcessMemory` after `VirtualQuery` says it is committed and
+//! readable, so a read cannot fault inside the report. The words can hold
+//! title data (strings), and logs get shared: `MACBOX_CRASH_MEMORY=0`
+//! leaves the record out.
 
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +64,16 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 
 /// Read before installing the exception handler.
 static LOG_FIRST_CHANCE_BREAKPOINTS: AtomicBool = AtomicBool::new(false);
+
+/// Whether unhandled-exception reports list the memory at the registers;
+/// `MACBOX_CRASH_MEMORY=0` turns it off.
+static REGISTER_MEMORY: AtomicBool = AtomicBool::new(true);
+
+std::thread_local! {
+    /// Set while this thread lists the memory at the registers: a fault
+    /// in the listing reports without one.
+    static LISTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Diagnostics: title `int3` asserts to step over and resume, the way a
 /// debugger continues past one, to see how far init gets. Their RVAs in
@@ -363,6 +387,10 @@ pub fn report_crashes() {
     LOG_FIRST_CHANCE_BREAKPOINTS.store(
         cfg!(feature = "diagnostics")
             && std::env::var_os("MACBOX_CRASH_BREAKPOINTS").is_some_and(|value| value == "1"),
+        Ordering::Relaxed,
+    );
+    REGISTER_MEMORY.store(
+        std::env::var_os("MACBOX_CRASH_MEMORY").is_none_or(|value| value != "0"),
         Ordering::Relaxed,
     );
     #[cfg(feature = "diagnostics")]
@@ -862,7 +890,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         let to_file =
             code == EXCEPTION_BREAKPOINT && LOG_FIRST_CHANCE_BREAKPOINTS.load(Ordering::Relaxed);
         // SAFETY: as above.
-        unsafe { report("first-chance exception", info, to_file) };
+        unsafe { report("first-chance exception", info, to_file, false) };
     }
     EXCEPTION_CONTINUE_SEARCH
 }
@@ -874,7 +902,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
-    unsafe { report("unhandled exception", info, true) };
+    unsafe { report("unhandled exception", info, true, true) };
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -935,9 +963,13 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+/// Prints the report of an exception, and appends it to the crash log when
+/// `to_file`; with `memory` (unhandled ones), then the memory at its
+/// registers ([`register_memory`]) as a second record.
+///
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, memory: bool) {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
@@ -1003,16 +1035,212 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&end);
         append_to_log(&text);
     }
+    // After the record above is out: whatever happens while the memory is
+    // read, it is kept.
+    if memory
+        && code != CPP_EXCEPTION
+        && REGISTER_MEMORY.load(Ordering::Relaxed)
+        && !LISTING.replace(true)
+    {
+        let refused = code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION;
+        let lines = register_memory(context, at, !refused);
+        LISTING.set(false);
+        let mut text = format!(
+            "MacBox: memory at the registers of the {what} {:#010x} at {}\n",
+            code as u32,
+            locate(at)
+        );
+        for l in &lines {
+            text.push_str(l);
+            text.push('\n');
+        }
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
-        // SAFETY: the caller of `save_on_crash` named readable memory.
-        let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
-        let saved = std::fs::write(file, bytes);
+        let bytes = read_guarded(*address, *len);
+        let saved = std::fs::write(file, &bytes);
         eprintln!(
-            "  saved {address:#x}+{len:#x} to {} ({saved:?})",
+            "  saved {address:#x}+{:#x} of +{len:#x} to {} ({saved:?})",
+            bytes.len(),
             file.display()
         );
     }
+}
+
+/// Words listed below and in all around a register's value ([`words_near`]).
+const WORDS_BEFORE: usize = 4;
+const WORDS_NEAR: usize = 16;
+/// The block a zero run is looked for in: XMem's and write tracking's page.
+const ZERO_BLOCK: usize = 0x1_0000;
+
+/// The lines of the memory at the registers: the instruction's bytes at
+/// `at` (`with_code`, where readable), then the words around each general
+/// register that points at readable data ([`words_near`]). A register
+/// within [`WORDS_BEFORE`] words of one already listed is not listed again.
+fn register_memory(context: &CONTEXT, at: usize, with_code: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if with_code && let Some(code) = code_bytes(at) {
+        lines.push(format!("  code {code}"));
+    }
+    let c = context;
+    let registers = [
+        ("rax", c.Rax),
+        ("rbx", c.Rbx),
+        ("rcx", c.Rcx),
+        ("rdx", c.Rdx),
+        ("rsi", c.Rsi),
+        ("rdi", c.Rdi),
+        ("rbp", c.Rbp),
+        ("r8", c.R8),
+        ("r9", c.R9),
+        ("r10", c.R10),
+        ("r11", c.R11),
+        ("r12", c.R12),
+        ("r13", c.R13),
+        ("r14", c.R14),
+        ("r15", c.R15),
+    ];
+    let mut shown: Vec<usize> = Vec::new();
+    for (name, value) in registers {
+        let value = value as usize;
+        if shown.iter().any(|s| value.abs_diff(*s) < WORDS_BEFORE * 8) {
+            continue;
+        }
+        if let Some(words) = words_near(value) {
+            shown.push(value);
+            lines.push(format!("  {name} -> {words}"));
+        }
+    }
+    lines
+}
+
+/// The bytes of the instruction at `at` as hex, as many as the longest x86
+/// instruction (15), fewer where the memory after it is not readable;
+/// none where `at` is not.
+fn code_bytes(at: usize) -> Option<String> {
+    let n = if readable(at, 15) {
+        15
+    } else {
+        (0x1000 - (at & 0xfff)).min(15)
+    };
+    if !readable(at, n) {
+        return None;
+    }
+    let bytes = copy(at, n)?;
+    let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Some(hex.join(" "))
+}
+
+/// The [`WORDS_NEAR`] 8-byte words around `address`, from [`WORDS_BEFORE`]
+/// words below it (the address taken down to a word), as hex after the
+/// address of the first, then what the memory is (and how far zeros run
+/// past the words, where the word at `address` is zero): for a register of
+/// a crash report. None for a value that is no pointer to data: a small
+/// number, memory that is not there or not readable, or code (an image's
+/// executable pages; its writable data is listed).
+fn words_near(address: usize) -> Option<String> {
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE};
+    let start = (address & !7).checked_sub(WORDS_BEFORE * 8)?;
+    if start < 0x1_0000 || !readable(start, WORDS_NEAR * 8) {
+        return None;
+    }
+    let region = query(address)?;
+    if region.Type == MEM_IMAGE && executable(region.Protect) {
+        return None;
+    }
+    let bytes = copy(start, WORDS_NEAR * 8)?;
+    let words: Vec<String> = bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|w| format!("{:x}", u64::from_le_bytes(*w)))
+        .collect();
+    let kind = match region.Type {
+        MEM_IMAGE => format!("in {}", locate(address)),
+        MEM_MAPPED => "mapped".to_owned(),
+        MEM_PRIVATE => "private".to_owned(),
+        other => format!("type {other:#x}"),
+    };
+    let base = region.AllocationBase as usize;
+    let mut facts = format!(
+        "{kind}, {}, allocation {base:#x} +{:#x}",
+        protection(region.Protect),
+        address - base
+    );
+    // Zeros that go on past the words listed: how far.
+    if let Some((low, high)) = zero_run(address, &region)
+        && (low < start || high > start + WORDS_NEAR * 8)
+    {
+        facts.push_str(&format!(", zero {low:#x}..{high:#x}"));
+        if low % ZERO_BLOCK == 0 && high - low == ZERO_BLOCK {
+            facts.push_str(" (its whole 64 KiB block)");
+        }
+    }
+    Some(format!("{start:#x}: {} ({facts})", words.join(" ")))
+}
+
+/// Where the zeros around the word at `address` begin and end, within its
+/// [`ZERO_BLOCK`] and the readable memory of its allocation (`region`, its
+/// page's bookkeeping): None if that word is not zero.
+fn zero_run(
+    address: usize,
+    region: &windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION,
+) -> Option<(usize, usize)> {
+    let word = address & !7;
+    let block = word & !(ZERO_BLOCK - 1);
+    // The bookkeeping runs on from the page asked about; below it, the
+    // pages down to the block or the allocation's start that read.
+    let high = block
+        .saturating_add(ZERO_BLOCK)
+        .min((region.BaseAddress as usize).saturating_add(region.RegionSize));
+    let mut low = block.max(region.AllocationBase as usize);
+    while low < word & !0xfff && !readable(low, word - low) {
+        low = (low & !0xfff) + 0x1000;
+    }
+    if !(low..high).contains(&word) || !readable(low, high - low) {
+        return None;
+    }
+    let bytes = copy(low, high - low)?;
+    let words = bytes.as_chunks::<8>().0;
+    let at = (word - low) / 8;
+    if words.get(at)? != &[0; 8] {
+        return None;
+    }
+    let first = words[..at]
+        .iter()
+        .rposition(|w| w != &[0; 8])
+        .map_or(0, |i| i + 1);
+    let last = words[at..]
+        .iter()
+        .position(|w| w != &[0; 8])
+        .map_or(words.len(), |i| at + i);
+    Some((low + first * 8, low + last * 8))
+}
+
+/// `len` bytes at `address`, copied by the system (`ReadProcessMemory` on
+/// this process): memory that is gone by now fails the copy instead of
+/// faulting in the caller.
+fn copy(address: usize, len: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = vec![0u8; len];
+    let mut read = 0;
+    // SAFETY: the buffer is ours and `len` bytes long; the system checks the
+    // source and reports a fault there as a failure.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_mut_ptr().cast(),
+            len,
+            &mut read,
+        )
+    };
+    (ok != 0 && read == len).then_some(bytes)
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
@@ -1161,35 +1389,17 @@ fn module_of(address: usize) -> Option<String> {
 /// cause: a wild pointer, an allocation whose commit failed, a stack
 /// overrun, a write to code or constants.
 fn memory_at(address: usize) -> String {
-    use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
-        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
-    };
-    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: reads the address space's bookkeeping, not `address` itself.
-    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-    if n == 0 {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_IMAGE, MEM_RESERVE, PAGE_GUARD};
+    let Some(info) = query(address) else {
         // Above the process's address space: Windows reports a
         // non-canonical address as all ones.
         return "outside the address space".into();
-    }
+    };
     let protect = match info.State {
         MEM_FREE => return "nothing mapped there".into(),
         MEM_RESERVE => return "reserved, never committed".into(),
         _ if info.Protect & PAGE_GUARD != 0 => return "a guard page".into(),
-        _ => match info.Protect & 0xff {
-            PAGE_NOACCESS => "no access".into(),
-            PAGE_READONLY => "read-only".into(),
-            PAGE_READWRITE => "read-write".into(),
-            PAGE_WRITECOPY => "copy-on-write".into(),
-            PAGE_EXECUTE => "execute-only".into(),
-            PAGE_EXECUTE_READ => "read-execute".into(),
-            PAGE_EXECUTE_READWRITE => "read-write-execute".into(),
-            PAGE_EXECUTE_WRITECOPY => "copy-on-write, executable".into(),
-            _ => format!("protection {:#x}", info.Protect),
-        },
+        _ => protection(info.Protect),
     };
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
@@ -1197,21 +1407,82 @@ fn memory_at(address: usize) -> String {
     }
 }
 
-/// Whether the page at `address` is committed and readable (so a read of it
-/// will not fault inside this handler).
-#[cfg(feature = "diagnostics")]
-fn page_readable(address: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-    };
+/// The address space's bookkeeping for the region `address` is in: nothing
+/// at `address` is read. None above the address space.
+fn query(address: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: reads the address space's bookkeeping, not `address` itself.
     let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-    n != 0
-        && info.State == MEM_COMMIT
-        && info.Protect & PAGE_GUARD == 0
-        && info.Protect & 0xff != PAGE_NOACCESS
+    (n != 0).then_some(info)
+}
+
+/// A page protection (without the guard and caching flags), in words.
+fn protection(protect: u32) -> String {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    match protect & 0xff {
+        PAGE_NOACCESS => "no access".into(),
+        PAGE_READONLY => "read-only".into(),
+        PAGE_READWRITE => "read-write".into(),
+        PAGE_WRITECOPY => "copy-on-write".into(),
+        PAGE_EXECUTE => "execute-only".into(),
+        PAGE_EXECUTE_READ => "read-execute".into(),
+        PAGE_EXECUTE_READWRITE => "read-write-execute".into(),
+        PAGE_EXECUTE_WRITECOPY => "copy-on-write, executable".into(),
+        _ => format!("protection {protect:#x}"),
+    }
+}
+
+/// Whether a page protection lets code run.
+fn executable(protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    };
+    matches!(
+        protect & 0xff,
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+/// Whether the `len` bytes at `address` are committed memory that reads do
+/// not fault on (readable, no guard page), by the address space's
+/// bookkeeping: nothing at `address` is read.
+fn readable(address: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+        PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        let Some(info) = query(at) else {
+            return false;
+        };
+        let reads = matches!(
+            info.Protect & 0xff,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        if info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 || !reads {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
 }
 
 /// Reads up to `len` bytes from `address`, stopping at the first page that is
@@ -1221,12 +1492,11 @@ fn read_guarded(address: usize, len: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut at = address;
     while out.len() < len {
-        if !page_readable(at) {
-            break;
+        let take = ((at & !0xfff) + 0x1000).min(address.saturating_add(len)) - at;
+        match readable(at, take).then(|| copy(at, take)).flatten() {
+            Some(bytes) => out.extend_from_slice(&bytes),
+            None => break,
         }
-        let take = ((at & !0xfff) + 0x1000).min(address + len) - at;
-        // SAFETY: `take` bytes from `at` stay inside a committed, readable page.
-        out.extend_from_slice(unsafe { std::slice::from_raw_parts(at as *const u8, take) });
         at += take;
     }
     out
@@ -1454,6 +1724,253 @@ mod tests {
         let code = memory_at(memory_at_names_what_an_access_hit as *const () as usize);
         let named = code.starts_with("read-execute, in gdk_loader-");
         assert!(named, "{code}");
+    }
+
+    /// Pages of ours, reserved, then committed with the protections given
+    /// in order (`None` leaves a page reserved); released when dropped.
+    struct Pages(usize);
+
+    impl Pages {
+        fn new(protections: &[Option<u32>]) -> Self {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc,
+            };
+            // SAFETY: reserves and commits pages of ours.
+            unsafe {
+                let base = VirtualAlloc(
+                    std::ptr::null(),
+                    0x1000 * protections.len(),
+                    MEM_RESERVE,
+                    PAGE_NOACCESS,
+                );
+                assert!(!base.is_null());
+                for (i, protect) in protections.iter().enumerate() {
+                    if let Some(protect) = *protect {
+                        let at = base.cast::<u8>().add(i * 0x1000).cast();
+                        assert!(!VirtualAlloc(at, 0x1000, MEM_COMMIT, protect).is_null());
+                    }
+                }
+                Self(base as usize)
+            }
+        }
+
+        fn page(&self, i: usize) -> usize {
+            self.0 + i * 0x1000
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the reservation made in `new`.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn readable_follows_the_address_space_bookkeeping() {
+        use windows_sys::Win32::System::Memory::{
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        };
+        let pages = Pages::new(&[
+            Some(PAGE_READWRITE),
+            Some(PAGE_READONLY),
+            Some(PAGE_NOACCESS),
+            Some(PAGE_READWRITE | PAGE_GUARD),
+            None,
+        ]);
+        assert!(readable(pages.page(0), 8));
+        // Read-only, as write tracking leaves title memory: listed.
+        assert!(readable(pages.page(1), 8));
+        assert!(
+            readable(pages.page(0) + 0xff8, 16),
+            "across two readable pages"
+        );
+        assert!(
+            !readable(pages.page(1) + 0xff8, 16),
+            "into a no-access page"
+        );
+        assert!(!readable(pages.page(2), 8));
+        assert!(!readable(pages.page(3), 8));
+        assert!(!readable(pages.page(4), 8), "reserved only");
+        assert!(!readable(0, 1));
+        assert!(!readable(usize::MAX - 7, 16), "past the end");
+        // Asking touched nothing: the guard page is still one.
+        assert_eq!(memory_at(pages.page(3)), "a guard page");
+        assert!(copy(pages.page(0), 0x1000).is_some());
+        // The copy refuses what is not there instead of faulting.
+        assert_eq!(copy(pages.page(4), 8), None);
+        assert_eq!(copy(pages.page(1) + 0xff8, 16), None);
+    }
+
+    #[test]
+    fn words_near_lists_the_words_around_a_pointer_and_nothing_for_a_number() {
+        let words: Vec<u64> = (0..32).map(|i| 0xa000 + i).collect();
+        let at = words.as_ptr() as usize + 8 * 8;
+        // From four words below, sixteen words; an address inside a word
+        // is taken down to it.
+        let want: Vec<String> = words[4..20].iter().map(|w| format!("{w:x}")).collect();
+        let want = format!(
+            "{:#x}: {} (private, read-write, allocation ",
+            at - 32,
+            want.join(" ")
+        );
+        let listed = words_near(at).unwrap();
+        assert!(listed.starts_with(&want), "{listed}");
+        assert!(words_near(at + 3).unwrap().starts_with(&want));
+        // A pointer and a length written over: the zero and the all-ones
+        // stand beside their neighbours.
+        let spoiled = [
+            7u64,
+            0x40,
+            0,
+            u64::MAX,
+            9,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let listed = words_near(spoiled.as_ptr() as usize + 4 * 8).unwrap();
+        assert!(
+            listed.contains(": 7 40 0 ffffffffffffffff 9 0 "),
+            "{listed}"
+        );
+        // Not pointers to data: small numbers, the top of the address
+        // space, code.
+        for number in [0usize, 4, 0x5f, 0x17ed, usize::MAX - 3, usize::MAX] {
+            assert_eq!(words_near(number), None, "{number:#x}");
+        }
+        let code = words_near_lists_the_words_around_a_pointer_and_nothing_for_a_number as fn();
+        assert_eq!(words_near(code as usize), None);
+    }
+
+    #[test]
+    fn words_near_lists_read_only_memory_and_not_what_is_missing() {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+        let pages = Pages::new(&[
+            Some(PAGE_READWRITE),
+            Some(PAGE_READONLY),
+            Some(PAGE_NOACCESS),
+            None,
+        ]);
+        // SAFETY: the first page is ours and writable.
+        unsafe { ((pages.page(0) + 0xff8) as *mut u64).write(0x5eed) };
+        let listed = words_near(pages.page(1) + 0x40).unwrap();
+        assert!(listed.contains(", read-only, "), "{listed}");
+        // The window starts four words below: the last word of page 0.
+        assert!(
+            words_near(pages.page(1))
+                .unwrap()
+                .contains(": 0 0 0 5eed 0 ")
+        );
+        // Its last words in the no-access page, or in it, or reserved.
+        assert_eq!(words_near(pages.page(2) - 0x40), None);
+        assert_eq!(words_near(pages.page(2) + 0x40), None);
+        assert_eq!(words_near(pages.page(3) + 0x40), None);
+    }
+
+    /// Writable statics of the test binary's image: listed, named by the
+    /// module, as a title's globals would be.
+    static GLOBALS: [std::sync::atomic::AtomicU64; 32] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 32];
+
+    #[test]
+    fn an_images_data_is_listed_by_its_module() {
+        for (i, g) in GLOBALS.iter().enumerate() {
+            g.store(0x6100 + i as u64, Ordering::Relaxed);
+        }
+        let listed = words_near(std::ptr::from_ref(&GLOBALS[8]) as usize).unwrap();
+        assert!(listed.contains(": 6104 6105 6106 6107 6108 "), "{listed}");
+        assert!(listed.contains("(in gdk_loader-"), "{listed}");
+    }
+
+    #[test]
+    fn a_zero_word_says_how_far_the_zeros_run() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: two 64 KiB blocks of ours, fresh (zero), released below.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                0x2_0000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(base % ZERO_BLOCK, 0, "allocations are 64 KiB aligned");
+        let listed = words_near(base + 0x8000).unwrap();
+        let whole = format!(
+            ", zero {base:#x}..{:#x} (its whole 64 KiB block))",
+            base + 0x1_0000
+        );
+        assert!(listed.ends_with(&whole), "{listed}");
+        // SAFETY: inside the allocation.
+        unsafe {
+            ((base + 0x7000) as *mut u64).write(1);
+            ((base + 0x9000) as *mut u64).write(2);
+        }
+        let listed = words_near(base + 0x8000).unwrap();
+        let run = format!(", zero {:#x}..{:#x})", base + 0x7008, base + 0x9000);
+        assert!(listed.ends_with(&run), "{listed}");
+        // A word that is not zero has no run, nor one whose zeros end
+        // within the words listed.
+        assert!(!words_near(base + 0x7000).unwrap().contains("zero"));
+        assert!(words_near(base + 0x7008).unwrap().contains(", zero "));
+        // SAFETY: inside the allocation.
+        unsafe { ((base + 0x7010) as *mut u64).write(3) };
+        assert!(!words_near(base + 0x7008).unwrap().contains("zero"));
+        // SAFETY: the allocation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        // The run stops where the memory below stops reading.
+        let pages = Pages::new(&[
+            Some(windows_sys::Win32::System::Memory::PAGE_NOACCESS),
+            Some(PAGE_READWRITE),
+            Some(PAGE_READWRITE),
+        ]);
+        let listed = words_near(pages.page(1) + 0x800).unwrap();
+        let run = format!(", zero {:#x}..{:#x})", pages.page(1), pages.page(3));
+        assert!(listed.ends_with(&run), "{listed}");
+    }
+
+    #[test]
+    fn registers_near_each_other_are_listed_once() {
+        let words: Vec<u64> = (0..64).map(|i| 0xb000 + i).collect();
+        let at = words.as_ptr() as usize + 16 * 8;
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rbx = at as u64;
+        context.Rsi = at as u64 + 8;
+        context.R12 = at as u64 + 0x100;
+        context.Rax = 0x10;
+        context.Rip = 0x10;
+        let lines = register_memory(&context, 0x10, true);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("  rbx -> "), "{lines:?}");
+        assert!(lines[1].starts_with("  r12 -> "), "{lines:?}");
+        // Readable code: its bytes come first.
+        let f = registers_near_each_other_are_listed_once as fn() as usize;
+        let lines = register_memory(&context, f, true);
+        // SAFETY: the start of a function of ours.
+        let first = unsafe { *(f as *const u8) };
+        assert!(
+            lines[0].starts_with(&format!("  code {first:02x} ")),
+            "{lines:?}"
+        );
+        assert_eq!(register_memory(&context, f, false).len(), 2);
     }
 
     /// On an Intel CPU, the real instructions go through the vectored
