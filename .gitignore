@@ -80,3 +80,6 @@ Thumbs.db
 
 # Private notes, kept out of the repository
 HANDOFF.md
+
+# Claude Code worktrees (each a checkout of its own)
+/.claude/worktrees/
