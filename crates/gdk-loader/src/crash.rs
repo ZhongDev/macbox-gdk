@@ -925,42 +925,97 @@ unsafe fn instruction_bytes(at: usize) -> String {
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
 
+/// Most catchable types a throw is taken to list: a count past it is not
+/// a live throw's.
+const MAX_CATCHABLE_TYPES: usize = 64;
+/// Longest type name and message read, in bytes.
+const MAX_TYPE_NAME: usize = 1024;
+const MAX_MESSAGE: usize = 4096;
+
 /// What a C++ throw threw: the decorated name of its type, then its value
 /// where that names the cause (an integer, e.g. an HRESULT; a standard
-/// exception's message).
-///
-/// # Safety
-/// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char).to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
-                if message.is_null() {
-                    String::new()
-                } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
-                }
-            }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+/// exception's message). `p` are the throw's parameters (`p[0]` the
+/// magic). Every read is checked ([`read_u32`]): a throw whose metadata is
+/// missing or spoiled (`throw;` with no exception active raises all zeros)
+/// gives None, and an object or message that cannot be read is left out,
+/// instead of a fault inside the crash report, which would lose it.
+fn thrown(p: &[usize]) -> Option<String> {
+    // The throw's ThrowInfo at `p[2]`, its RVAs relative to `p[3]`:
+    // catchable type array at +12 (count, then type RVAs), each type's
+    // descriptor at +4, whose decorated name starts at +16; the object is
+    // at `p[1]`.
+    let [_, object, info, base, ..] = *p else {
+        return None;
+    };
+    if info == 0 || base == 0 {
+        return None;
     }
+    let rva = |at: usize| read_u32(at).filter(|&v| v != 0).map(|v| v as usize);
+    let types = base.checked_add(rva(info.checked_add(12)?)?)?;
+    let count = read_u32(types)? as usize;
+    if !(1..=MAX_CATCHABLE_TYPES).contains(&count) {
+        return None;
+    }
+    let name = |i: usize| {
+        let entry = types.checked_add(4 + 4 * i)?;
+        let catchable = base.checked_add(rva(entry)?)?;
+        let descriptor = base.checked_add(rva(catchable.checked_add(4)?)?)?;
+        read_cstr(descriptor.checked_add(16)?, MAX_TYPE_NAME)
+    };
+    let first = name(0)?;
+    let value = match first.as_str() {
+        // int, unsigned, long (HRESULT), unsigned long
+        ".H" | ".I" | ".J" | ".K" if object != 0 => read_u32(object)
+            .map(|v| format!(" = {v:#010x}"))
+            .unwrap_or_default(),
+        // std::exception keeps its message after the table pointer.
+        _ if object != 0
+            && (0..count).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) =>
+        {
+            object
+                .checked_add(8)
+                .and_then(read_usize)
+                .filter(|&message| message != 0)
+                .and_then(|message| read_cstr(message, MAX_MESSAGE))
+                .map(|text| format!(": {text}"))
+                .unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    Some(format!("{first}{value}"))
+}
+
+/// The `u32` at `at`, if it can be read.
+fn read_u32(at: usize) -> Option<u32> {
+    let bytes = (at != 0 && readable(at, 4)).then(|| copy(at, 4))??;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The pointer-sized word at `at`, if it can be read.
+fn read_usize(at: usize) -> Option<usize> {
+    let bytes = (at != 0 && readable(at, 8)).then(|| copy(at, 8))??;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?) as usize)
+}
+
+/// The NUL-terminated string at `at`, read a page at a time: None if
+/// memory stops reading before its NUL; cut at `max` bytes with `...`.
+fn read_cstr(at: usize, max: usize) -> Option<String> {
+    if at == 0 {
+        return None;
+    }
+    let mut text = Vec::new();
+    let mut cur = at;
+    while text.len() < max {
+        let take = (max - text.len()).min(0x1000 - (cur & 0xfff));
+        let bytes = readable(cur, take).then(|| copy(cur, take))??;
+        if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+            text.extend_from_slice(&bytes[..nul]);
+            return Some(String::from_utf8_lossy(&text).into_owned());
+        }
+        text.extend_from_slice(&bytes);
+        cur = cur.checked_add(take)?;
+    }
+    Some(format!("{}...", String::from_utf8_lossy(&text)))
 }
 
 /// Prints the report of an exception, and appends it to the crash log when
@@ -975,7 +1030,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
-    let detail = if code == EXCEPTION_ACCESS_VIOLATION {
+    let detail = if code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
         let kind = match p[0] {
             0 => "read",
             1 => "write",
@@ -983,10 +1038,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
         };
         format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
-    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
+        match thrown(&p) {
+            Some(thrown) => format!(" (C++ {thrown} thrown)"),
+            None => " (C++ exception metadata unavailable)".into(),
+        }
+    } else if (code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION)
+        && readable(at, 1)
+    {
+        // SAFETY: `at`'s page is readable, checked above.
         format!(" (code {})", unsafe { instruction_bytes(at) })
     } else {
         String::new()
@@ -1362,6 +1421,12 @@ fn in_wide_pool(address: usize) -> Option<String> {
     })
 }
 
+/// The first `len` units of `path`, no more than it holds: a crash report
+/// must not panic on a length the system should never give.
+fn path_name(path: &[u16], len: usize) -> &[u16] {
+    &path[..len.min(path.len())]
+}
+
 fn module_of(address: usize) -> Option<String> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
@@ -1378,7 +1443,7 @@ fn module_of(address: usize) -> Option<String> {
     let mut path = [0u16; 260];
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let path = String::from_utf16_lossy(path_name(&path, len as usize));
     let name = path.rsplit('\\').next().unwrap_or(&path);
     Some(format!("{name}+{:#x}", address - module as usize))
 }
@@ -1971,6 +2036,136 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(register_memory(&context, f, false).len(), 2);
+    }
+
+    /// A ThrowInfo, catchable type array, catchable type and type
+    /// descriptor in the first page of `pages`, with RVAs relative to it,
+    /// for a type named `name`.
+    fn throw_info(pages: &Pages, name: &[u8]) {
+        let put = |at: usize, bytes: &[u8]| {
+            // SAFETY: inside the first page, committed and writable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (pages.page(0) + at) as *mut u8,
+                    bytes.len(),
+                );
+            }
+        };
+        put(12, &32u32.to_le_bytes()); // ThrowInfo: catchable type array
+        put(32, &1u32.to_le_bytes()); // one type
+        put(36, &48u32.to_le_bytes()); // its catchable type
+        put(52, &64u32.to_le_bytes()); // its type descriptor
+        put(80, name); // the descriptor's name, at +16
+    }
+
+    #[test]
+    fn a_throw_is_read_only_through_checked_reads() {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+        let pages = Pages::new(&[Some(PAGE_READWRITE), None]);
+        let (base, missing) = (pages.page(0), pages.page(1));
+        let put = |at: usize, bytes: &[u8]| {
+            // SAFETY: inside the first page, committed and writable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + at) as *mut u8, bytes.len());
+            }
+        };
+        // `throw;` with no exception active: all zeros.
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 0, 0]), None);
+        assert_eq!(thrown(&[CPP_MAGIC, 0, base]), None, "too few parameters");
+        // A ThrowInfo that is not there.
+        assert_eq!(thrown(&[CPP_MAGIC, 0, missing, base]), None);
+        throw_info(&pages, b".?AVexception@std@@\0");
+        // No object, or one that is not there: the type alone.
+        assert_eq!(
+            thrown(&[CPP_MAGIC, 0, base, base]).as_deref(),
+            Some(".?AVexception@std@@")
+        );
+        assert_eq!(
+            thrown(&[CPP_MAGIC, missing, base, base]).as_deref(),
+            Some(".?AVexception@std@@")
+        );
+        // The object's message: read, not there, or running into memory
+        // that is not there before its NUL.
+        let object = base + 0x100;
+        put(0x108, &((base + 0x200) as u64).to_le_bytes());
+        put(0x200, b"boom\0");
+        let p = [CPP_MAGIC, object, base, base];
+        assert_eq!(thrown(&p).as_deref(), Some(".?AVexception@std@@: boom"));
+        put(0x108, &(missing as u64).to_le_bytes());
+        assert_eq!(thrown(&p).as_deref(), Some(".?AVexception@std@@"));
+        put(0x108, &((missing - 4) as u64).to_le_bytes());
+        put(0xffc, b"boom");
+        assert_eq!(thrown(&p).as_deref(), Some(".?AVexception@std@@"));
+        // A message at the very end of the page.
+        put(0xffb, b"boom\0");
+        put(0x108, &((missing - 5) as u64).to_le_bytes());
+        assert_eq!(thrown(&p).as_deref(), Some(".?AVexception@std@@: boom"));
+        // Counts no live throw has.
+        for count in [0u32, 65] {
+            put(32, &count.to_le_bytes());
+            assert_eq!(thrown(&p), None, "{count} types");
+        }
+        put(32, &1u32.to_le_bytes());
+        // An RVA of 0.
+        put(52, &0u32.to_le_bytes());
+        assert_eq!(thrown(&p), None);
+        put(52, &64u32.to_le_bytes());
+        // An integer: its value, or the type alone where it cannot be read.
+        put(80, b".H\0");
+        put(0x300, &0x8000_4005u32.to_le_bytes());
+        assert_eq!(
+            thrown(&[CPP_MAGIC, base + 0x300, base, base]).as_deref(),
+            Some(".H = 0x80004005")
+        );
+        assert_eq!(
+            thrown(&[CPP_MAGIC, missing, base, base]).as_deref(),
+            Some(".H")
+        );
+        // A name with no NUL before memory stops: None.
+        put(0xff0 - 16, &[0u8; 16]);
+        put(52, &((0xff0 - 16) as u32).to_le_bytes());
+        put(0xff0, &[b'x'; 16]);
+        assert_eq!(thrown(&p), None);
+    }
+
+    #[test]
+    fn strings_are_cut_at_their_cap() {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+        let pages = Pages::new(&[Some(PAGE_READWRITE), Some(PAGE_READWRITE), None]);
+        let put = |at: usize, text: &std::ffi::CStr| {
+            let bytes = text.to_bytes_with_nul();
+            // SAFETY: inside the committed pages.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        };
+        put(pages.page(0) + 0x200, c"abcdefghij");
+        put(pages.page(1) - 3, c"across");
+        assert_eq!(
+            read_cstr(pages.page(0) + 0x200, 4).as_deref(),
+            Some("abcd...")
+        );
+        assert_eq!(
+            read_cstr(pages.page(0) + 0x200, 64).as_deref(),
+            Some("abcdefghij")
+        );
+        assert_eq!(
+            read_cstr(pages.page(1) - 3, 64).as_deref(),
+            Some("across"),
+            "across a page"
+        );
+        assert_eq!(read_cstr(pages.page(2), 64), None);
+        assert_eq!(read_cstr(0, 64), None);
+        assert_eq!(read_u32(pages.page(2) - 2), None);
+        assert_eq!(read_usize(0), None);
+    }
+
+    #[test]
+    fn a_module_path_is_clamped_to_its_buffer() {
+        let path = [7u16; 260];
+        assert_eq!(path_name(&path, 0).len(), 0);
+        assert_eq!(path_name(&path, 10).len(), 10);
+        assert_eq!(path_name(&path, 260).len(), 260);
+        assert_eq!(path_name(&path, 300).len(), 260);
     }
 
     /// On an Intel CPU, the real instructions go through the vectored

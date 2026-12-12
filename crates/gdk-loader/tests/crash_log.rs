@@ -11,6 +11,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 
 const TEST_LOG: &str = "MACBOX_TEST_CRASH_LOG";
 const TEST_FAULT_LOG: &str = "MACBOX_TEST_FAULT_LOG";
+const TEST_THROW_LOG: &str = "MACBOX_TEST_THROW_LOG";
 
 #[test]
 fn first_chance_breakpoint_logging() {
@@ -131,4 +132,43 @@ fn unhandled_fault_lists_the_memory_at_the_registers() {
         assert!(listing.contains("\n  rsi -> "), "{report}");
         assert!(!listing.contains("\n  rax -> "), "{report}");
     }
+}
+
+/// `throw;` with no exception active raises a C++ exception whose
+/// metadata is all zeros. Unhandled, it is reported as such: reading the
+/// metadata unchecked faulted inside the report, which then lost it.
+#[test]
+fn an_unhandled_throw_without_metadata_is_reported() {
+    if let Some(log) = std::env::var_os(TEST_THROW_LOG) {
+        gdk_loader::log_crashes_to(PathBuf::from(log));
+        gdk_loader::report_crashes();
+        let parameters = [0x1993_0520usize, 0, 0, 0];
+        // SAFETY: raises an exception nobody handles; the process ends in
+        // the unhandled-exception filter.
+        unsafe { RaiseException(0xe06d_7363, 1, 4, parameters.as_ptr()) };
+        unreachable!("a noncontinuable exception");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("throw.log");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_unhandled_throw_without_metadata_is_reported",
+            "--nocapture",
+        ])
+        .env(TEST_THROW_LOG, &log)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "the throw ends the process");
+    let report = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        report.contains("unhandled exception 0xe06d7363 at "),
+        "{report}"
+    );
+    assert!(
+        report.contains(" (C++ exception metadata unavailable)"),
+        "{report}"
+    );
+    assert!(!report.contains("0xc0000005"), "{report}");
 }
