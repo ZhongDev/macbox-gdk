@@ -1,0 +1,71 @@
+ntdll: clear a wait-on-address entry only after the waker is done with it.
+
+RtlWakeAddressSingle and RtlWakeAddressAll set a waiter's entry->addr to
+NULL before they unlinked the entry from its futex queue, and
+RtlWakeAddressAll read the entry's tid after that. The entry lies on the
+waiter's stack. A waiter whose wait ended on its own, by a timeout or a
+stale alert, checks entry.addr without the queue lock. When it saw NULL it
+returned and reused that stack while the waker was still unlinking through
+it, so the waker could link whatever the reused stack held into the queue
+or alert a garbage thread id. A later wait or wake in the same bucket then
+faults, spins under the bucket's lock, or writes a queue pointer into
+unrelated memory. Wine's critical sections, SRW locks and condition
+variables, and Rust's Mutex, Condvar and thread parking, all wait this way.
+
+The wakers now unlink the entry and read its tid first, and clear addr last
+with a release store. The waiter's unlocked check is an acquire load, so
+once it sees NULL no waker touches the entry again.
+
+Upstream Wine fixed this race the same way in commit 81e52628b by Paul
+Gofman ("ntdll: Make sure entry is removed from queue if unlocked
+entry.addr precheck in RtlWaitOnAddress() suggests so."), after the Wine
+11.0 base of CrossOver 26.3.0. Drop this patch once CrossOver has it.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -909,8 +909,11 @@
+ 
+     ret = NtWaitForAlertByThreadId( NULL, timeout );
+ 
+-    /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
+-    if (entry.addr)
++    /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll().
++     * A waker clears entry.addr last, with a release store, after it has unlinked the entry and read
++     * its tid. Once this acquire load sees NULL no waker touches the entry again, and it is safe to
++     * return and let the stack it lies on be reused. */
++    if (ReadPointerAcquire( (void * const *)&entry.addr ))
+     {
+         spin_lock( &queue->lock );
+         if (entry.addr)
+@@ -947,7 +950,6 @@
+     {
+         if (entry->addr == addr)
+         {
+-            entry->addr = NULL;
+             list_remove( &entry->entry );
+             if (count == ARRAY_SIZE(tids))
+             {
+@@ -955,6 +957,8 @@
+                 count = 0;
+             }
+             tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
++            /* The waiter may return as soon as it sees NULL, so this is the last access to the entry. */
++            WritePointerRelease( (void **)&entry->addr, NULL );
+         }
+     }
+ 
+@@ -994,8 +998,9 @@
+             /* Remove this entry from the queue, so that a simultaneous call to
+              * RtlWakeAddressSingle() will not also wake it—two simultaneous
+              * calls must wake at least two waiters if they exist. */
+-            entry->addr = NULL;
+             list_remove( &entry->entry );
++            /* The waiter may return as soon as it sees NULL, so this is the last access to the entry. */
++            WritePointerRelease( (void **)&entry->addr, NULL );
+             break;
+         }
+     }

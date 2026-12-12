@@ -18,7 +18,8 @@ prepare() {
   local prefix="$fixture/target/wine-cx" obj="$fixture/target/crossover/build"
   local src="$fixture/target/crossover/sources/wine"
   mkdir -p "$src/dlls/win32u" "$obj/include" "$prefix/bin" \
-    "$prefix/lib/wine/x86_64-unix" "$prefix/lib/external/D3DMetal.framework" \
+    "$prefix/lib/wine/x86_64-unix" "$prefix/lib/wine/x86_64-windows" \
+    "$prefix/lib/external/D3DMetal.framework" \
     "$fixture/target/deps/lib"
   print '/* macbox-gdk fallback */' > "$src/dlls/win32u/vulkan.c"
   print 'old configuration' > "$obj/Makefile"
@@ -45,7 +46,8 @@ set -eu
 for target in "$@"; do
   case "$target" in
     -j*) ;;
-    server/wineserver|dlls/ntdll/ntdll.so|dlls/winebus.sys/winebus.so|dlls/winecoreaudio.drv/winecoreaudio.so)
+    server/wineserver|dlls/ntdll/ntdll.so|dlls/ntdll/x86_64-windows/ntdll.dll|\
+    dlls/winebus.sys/winebus.so|dlls/winecoreaudio.drv/winecoreaudio.so)
       mkdir -p "$(dirname "$target")"
       printf 'rebuilt %s\n' "$target" > "$target" ;;
     *) echo "unexpected full build/install: $target" >&2; exit 1 ;;
@@ -70,6 +72,7 @@ prefix="$tmp/upgrade/target/wine-cx"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winebus.so")" == 'rebuilt dlls/winebus.sys/winebus.so' ]] || fail "wrong controller bus installed"
 [[ -f $prefix/lib/wine/x86_64-unix/winecoreaudio.so ]] || fail "existing Wine did not gain the patched CoreAudio driver"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winecoreaudio.so")" == 'rebuilt dlls/winecoreaudio.drv/winecoreaudio.so' ]] || fail "wrong CoreAudio driver installed"
+[[ "$(< "$prefix/lib/wine/x86_64-windows/ntdll.dll" 2> /dev/null)" == 'rebuilt dlls/ntdll/x86_64-windows/ntdll.dll' ]] || fail "existing Wine did not gain the patched ntdll.dll"
 cmp "$prefix/lib/libSDL2-2.0.0.dylib" "$tmp/upgrade/target/deps/lib/libSDL2-2.0.0.dylib"
 [[ "$(< "$prefix/lib/external/D3DMetal.framework/sentinel")" == 'keep D3DMetal' ]] || fail "D3DMetal changed"
 args="$tmp/upgrade/target/crossover/build/configure.args"

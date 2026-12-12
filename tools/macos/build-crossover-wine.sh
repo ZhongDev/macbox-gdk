@@ -7,7 +7,8 @@
 # tools/macos/build-deps.sh builds it.
 #
 # The patches in tools/macos/patches are applied to the source. A Wine that
-# is already installed gets its server, ntdll, HID bus and CoreAudio rebuilt, and
+# is already installed gets its server, ntdll (Unix library and PE DLL), HID
+# bus and CoreAudio rebuilt, and
 #   tools/macos/build-crossover-wine.sh --stamp
 # prints the patch/SDL2 stamp that setup.sh compares with the install's.
 set -eu
@@ -80,14 +81,15 @@ if ! grep -q 'macbox-gdk fallback' "$VK"; then
 fi
 
 # An installed Wine has D3DMetal's DLLs copied over Wine's own, and make
-# install would put Wine's back. Rebuild the server and the ntdll, HID bus and
-# CoreAudio Unix libraries, which D3DMetal does not replace. The HID bus
-# rebuild adds SDL2 support.
+# install would put Wine's back. Rebuild the server, the ntdll, HID bus and
+# CoreAudio Unix libraries and the ntdll PE DLL, which D3DMetal does not
+# replace. The HID bus rebuild adds SDL2 support.
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
   outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' |
-    grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' || true))
+    grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/ntdll/sync\.c$' \
+      -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' || true))
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 
@@ -129,12 +131,14 @@ fi
 if (( installed )); then
   echo "rebuilding the server, ntdll, HID bus and CoreAudio of the installed CrossOver Wine"
   x86 make -j"$(sysctl -n hw.ncpu)" server/wineserver dlls/ntdll/ntdll.so \
+    dlls/ntdll/x86_64-windows/ntdll.dll \
     dlls/winebus.sys/winebus.so dlls/winecoreaudio.drv/winecoreaudio.so > make.log 2>&1 || {
       grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5
       exit 1
     }
   install -m 755 server/wineserver "$PREFIX/bin/wineserver"
   install -m 755 dlls/ntdll/ntdll.so "$PREFIX/lib/wine/x86_64-unix/ntdll.so"
+  install -m 644 dlls/ntdll/x86_64-windows/ntdll.dll "$PREFIX/lib/wine/x86_64-windows/ntdll.dll"
   install -m 755 dlls/winebus.sys/winebus.so "$PREFIX/lib/wine/x86_64-unix/winebus.so"
   install -m 755 dlls/winecoreaudio.drv/winecoreaudio.so "$PREFIX/lib/wine/x86_64-unix/winecoreaudio.so"
   # Replace the inode so Rosetta cannot retain an old cached code signature.
