@@ -99,32 +99,63 @@ static _Atomic u64 res_sbuf_cnt, res_sbuf_bytes;
 // Metal IR (converted MTLLibrary + reflection) and sharded MTLBinaryArchive cache.
 // `read_archives` is loaded once at init and never mutated, so all pipeline worker
 // threads look up cached binaries lock-free in parallel. Cache misses compile and
-// return immediately, then record asynchronously into a small <=32 MiB delta shard
-// on a background serial queue (never blocking lookups or stalling on huge saves).
+// return immediately, then record asynchronously into a new delta shard on a
+// background serial queue (never blocking lookups or stalling on huge saves).
 static NSString *ir_cache_dir;
 static NSString *archive_root;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
 static NSArray<id<MTLBinaryArchive>> *read_archives;
-// Separate binary archive write streams for vertex render (0), compute (1),
-// mesh+fragment (2), and object+mesh+fragment geometry emulation (3) so Apple's
-// gpuarchiver never mixes mismatched pipeline stage layouts in one shard.
+// Binary archive streams for vertex render (0), compute (1), mesh+fragment
+// (2), and object+mesh+fragment geometry emulation (3) so Apple's gpuarchiver
+// never mixes mismatched pipeline stage layouts in one shard.
+//
+// Shards are immutable: each save packs the pipelines registered since the
+// previous save into a new archive and writes it as the next free shard. An
+// archive serialized or loaded before is never added to and packed again:
+// gpuarchiver refuses some pipelines it packed before on such a second pass
+// ("expecting 'mesh' stage in pipeline no. N"), and that refusal used to
+// drop every pipeline registered since the shard's last save, and the next
+// session reopened the same shard and failed the same way.
 enum { ARCHIVE_KIND_RENDER = 0, ARCHIVE_KIND_COMPUTE = 1, ARCHIVE_KIND_MESH = 2, ARCHIVE_KIND_GEOM = 3, ARCHIVE_KINDS = 4 };
-static NSString *write_archive_path[ARCHIVE_KINDS];
-static id<MTLBinaryArchive> write_archive[ARCHIVE_KINDS];
-static int write_archive_loaded[ARCHIVE_KINDS];
+// The next free shard of each kind.
 static int write_shard_idx[ARCHIVE_KINDS];
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses;
-// Shards read at init, shards written to disk, and failures registering a
-// pipeline, serializing a shard or moving it into place (`archive_stats`).
+// Shards read at init, shards written to disk, failures registering a
+// pipeline, serializing a shard or moving it into place (`archive_stats`),
+// and pipelines left out of every shard.
 static _Atomic u64 archive_shards_loaded, archive_shards_written;
 static _Atomic u64 archive_add_failures, archive_save_failures, archive_rename_failures;
+static _Atomic u64 archive_dropped;
+// A pipeline's registration, replayed into the archive of the save it goes
+// in, with a short description for the log if it is dropped.
+typedef void (^archive_add_block)(id<MTLBinaryArchive>, NSString *);
+// Registrations not yet in a shard: arrays of [block, description].
+static NSMutableArray<NSArray *> *archive_unsaved[ARCHIVE_KINDS];
+// A kind none of whose new pipelines serializes, or whose shards are all
+// used, is no longer saved this session.
+static _Atomic int archive_kind_off[ARCHIVE_KINDS];
+static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
+// Test hook (a file `macbox-test-archive-refuse-once` in the cache folder
+// given, which a Windows child's environment cannot reach here): the first
+// batch of two or more pipelines is refused once, as gpuarchiver refuses
+// one, so a test sees it split.
+static int archive_refuse_once;
 static int gpu_family;
 
-static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
-static const int ARCHIVE_MAX_SHARDS = 31;
+// A save waits for this many new pipelines, or `ARCHIVE_SAVE_DELAY_S` after
+// the first one: each save is a shard file of its own, so deltas are batched.
+static const u64 ARCHIVE_SAVE_BATCH = 128;
+static const long long ARCHIVE_SAVE_DELAY_S = 30;
+// Shards of each kind (an index past it is not written). Each shard is
+// another archive every pipeline lookup searches; delete the cache folder
+// to start again with fewer.
+static const int ARCHIVE_MAX_SHARDS = 255;
+// Serializations one save may try while splitting refused batches; past
+// that the rest of the save's pipelines are dropped.
+static const int ARCHIVE_SPLIT_TRIES = 32;
 
 static NSString *archive_shard_path(int kind, int idx)
 {
@@ -216,13 +247,15 @@ static void init_cache(const char *raw)
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
     archive_save_queue = dispatch_queue_create("macbox.metal.archive_save", qa);
     NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
+    struct stat hook;
+    archive_refuse_once = stat([base stringByAppendingPathComponent:@"macbox-test-archive-refuse-once"].UTF8String, &hook) == 0;
     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
         int last_existing = -1;
-        u64 last_size = 0;
         for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
             NSString *p = archive_shard_path(kind, idx);
-            u64 sz = file_size_bytes(p);
-            if (!sz) continue;
+            if (!file_size_bytes(p)) continue;
+            // Never written over, loaded or not.
+            last_existing = idx;
             MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
             bd.url = [NSURL fileURLWithPath:p];
             err = nil;
@@ -230,88 +263,137 @@ static void init_cache(const char *raw)
             if (a) {
                 [loaded addObject:a];
                 atomic_fetch_add(&archive_shards_loaded, 1);
-                last_existing = idx;
-                last_size = sz;
             } else {
                 fprintf(stderr, "macbox_metal: binary archive %s reload failed (%s), skipping\n",
                         p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
             }
         }
-        if (last_existing < 0) {
-            write_shard_idx[kind] = 0;
-        } else if (last_size < ARCHIVE_SHARD_MAX_BYTES) {
-            write_shard_idx[kind] = last_existing;
-        } else if (last_existing < ARCHIVE_MAX_SHARDS) {
-            write_shard_idx[kind] = last_existing + 1;
-        } else {
-            write_shard_idx[kind] = ARCHIVE_MAX_SHARDS;
-        }
-        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
+        write_shard_idx[kind] = last_existing + 1;
     }
     read_archives = [loaded copy];
+    fprintf(stderr, "macbox_metal: pipeline archive: %lu shards loaded from %s\n",
+            (unsigned long)loaded.count, root.UTF8String ?: "?");
 }
 
-static void ensure_write_archive_on_queue(int kind)
+// Packs `adds` ([block, description] pairs) into a new archive and writes
+// it as the next free shard; how many it kept. gpuarchiver refuses a whole
+// archive for one pipeline it cannot pack, so a refused batch is split in
+// halves, each written as a shard of its own, until a refused pipeline
+// stands alone and is dropped (after one more try if `retry_alone`).
+// `tries`: serializations left for this save. After a transient compiler
+// service failure the unsaved rest goes to `requeue`.
+static NSUInteger archive_write_batch(int kind, NSArray<NSArray *> *adds, int retry_alone, int *tries,
+                                      NSMutableArray<NSArray *> *requeue, int *transient)
 {
-    if (write_archive_loaded[kind]) return;
-    write_archive_loaded[kind] = 1;
-    if (!write_archive_path[kind]) return;
-    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+    if (!adds.count) return 0;
+    if (*transient) {
+        [requeue addObjectsFromArray:adds];
+        return 0;
+    }
+    // Another process on this cache may have written the next index since.
+    struct stat taken;
+    while (write_shard_idx[kind] <= ARCHIVE_MAX_SHARDS
+           && stat(archive_shard_path(kind, write_shard_idx[kind]).UTF8String, &taken) == 0 && S_ISREG(taken.st_mode))
+        write_shard_idx[kind]++;
+    if (write_shard_idx[kind] > ARCHIVE_MAX_SHARDS) {
+        if (!atomic_exchange(&archive_kind_off[kind], 1))
+            fprintf(stderr, "macbox_metal: binary archive: all %d shards of %s are used; no more of this kind are saved (delete the cache folder to start again)\n",
+                    ARCHIVE_MAX_SHARDS + 1, archive_shard_path(kind, 0).lastPathComponent.UTF8String ?: "?");
+        atomic_fetch_add(&archive_dropped, adds.count);
+        return 0;
+    }
+    if (*tries <= 0) {
+        atomic_fetch_add(&archive_dropped, adds.count);
+        return 0;
+    }
+    NSString *path = archive_shard_path(kind, write_shard_idx[kind]);
+    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", path, (int)getpid()];
+    if (!external_cache_path(tmp) || !external_cache_path(path)) {
+        archive_warn(&archive_save_failures, "save", path, "path inside the source tree");
+        atomic_fetch_add(&archive_dropped, adds.count);
+        return 0;
+    }
     NSError *err = nil;
-    u64 sz = file_size_bytes(write_archive_path[kind]);
-    if (sz > 0 && sz < ARCHIVE_SHARD_MAX_BYTES) {
-        bd.url = [NSURL fileURLWithPath:write_archive_path[kind]];
-        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
-    }
-    if (!write_archive[kind]) {
-        bd.url = nil;
+    BOOL saved = NO;
+    @autoreleasepool {
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+        if (!archive) {
+            archive_warn(&archive_save_failures, "creation", path, err.localizedDescription.UTF8String);
+            [requeue addObjectsFromArray:adds];
+            *transient = 1;
+            return 0;
+        }
+        for (NSArray *add in adds) ((archive_add_block)add[0])(archive, path);
         err = nil;
-        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
+        (*tries)--;
+        if (archive_refuse_once && adds.count >= 2) {
+            archive_refuse_once = 0;
+            err = [NSError errorWithDomain:@"macbox" code:1 userInfo:@{NSLocalizedDescriptionKey: @"refused by the test hook"}];
+        } else {
+            saved = [archive serializeToURL:[NSURL fileURLWithPath:tmp] error:&err];
+        }
     }
+    if (saved) {
+        if (rename(tmp.UTF8String, path.UTF8String) != 0) {
+            archive_warn(&archive_rename_failures, "rename", path, strerror(errno));
+            unlink(tmp.UTF8String);
+            atomic_fetch_add(&archive_dropped, adds.count);
+            return 0;
+        }
+        atomic_fetch_add(&archive_shards_written, 1);
+        write_shard_idx[kind]++;
+        return adds.count;
+    }
+    archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
+    unlink(tmp.UTF8String);
+    if (is_transient_compiler_error(err)) {
+        *transient = 1;
+        [requeue addObjectsFromArray:adds];
+        return 0;
+    }
+    if (adds.count == 1) {
+        if (retry_alone) return archive_write_batch(kind, adds, 0, tries, requeue, transient);
+        static _Atomic u64 told;
+        if (atomic_fetch_add(&told, 1) < 8)
+            fprintf(stderr, "macbox_metal: binary archive: dropped a pipeline it cannot save: %s\n",
+                    [(NSString *)adds[0][1] UTF8String] ?: "?");
+        atomic_fetch_add(&archive_dropped, 1);
+        return 0;
+    }
+    NSUInteger half = adds.count / 2;
+    NSUInteger kept = archive_write_batch(kind, [adds subarrayWithRange:NSMakeRange(0, half)], 0, tries, requeue, transient);
+    kept += archive_write_batch(kind, [adds subarrayWithRange:NSMakeRange(half, adds.count - half)], 0, tries, requeue, transient);
+    return kept;
 }
 
 static void save_archive_kind_on_queue(int kind)
 {
-    if (!write_archive[kind] || !write_archive_path[kind]) return;
     u64 dirty = atomic_exchange(&archive_dirty_count[kind], 0);
-    if (!dirty) return;
-    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", write_archive_path[kind], (int)getpid()];
-    if (!external_cache_path(tmp) || !external_cache_path(write_archive_path[kind])) {
-        archive_warn(&archive_save_failures, "save", write_archive_path[kind], "path inside the source tree");
+    if (!dirty || !archive_unsaved[kind].count) return;
+    NSArray<NSArray *> *adds = [archive_unsaved[kind] copy];
+    [archive_unsaved[kind] removeAllObjects];
+    NSMutableArray<NSArray *> *requeue = [NSMutableArray new];
+    int transient = 0, tries = ARCHIVE_SPLIT_TRIES;
+    u64 shards_before = atomic_load(&archive_shards_written);
+    u64 failures_before = atomic_load(&archive_save_failures) + atomic_load(&archive_rename_failures);
+    NSUInteger kept = archive_write_batch(kind, adds, 1, &tries, requeue, &transient);
+    if (requeue.count) {
+        [archive_unsaved[kind] addObjectsFromArray:requeue];
+        atomic_fetch_add(&archive_dirty_count[kind], requeue.count);
+    }
+    u64 failures = atomic_load(&archive_save_failures) + atomic_load(&archive_rename_failures) - failures_before;
+    if (!failures) return;
+    NSUInteger dropped = adds.count - kept - requeue.count;
+    if (!kept && adds.count >= ARCHIVE_GIVE_UP_AT && !requeue.count) {
+        atomic_store(&archive_kind_off[kind], 1);
+        fprintf(stderr, "macbox_metal: binary archive %s: none of %lu new pipelines serializes; no more of this kind are saved this session\n",
+                archive_shard_path(kind, 0).lastPathComponent.UTF8String ?: "?", (unsigned long)adds.count);
         return;
     }
-    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
-    NSError *err = nil;
-    if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
-        archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
-        unlink(tmp.UTF8String);
-        if (is_transient_compiler_error(err)) {
-            atomic_fetch_add(&archive_dirty_count[kind], dirty);
-        } else {
-            // Reset a poisoned write archive so future pipelines still serialize cleanly.
-            write_archive[kind] = nil;
-            write_archive_loaded[kind] = 0;
-            if (write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-                write_shard_idx[kind]++;
-                write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
-            }
-        }
-        return;
-    }
-    if (rename(tmp.UTF8String, write_archive_path[kind].UTF8String) != 0) {
-        archive_warn(&archive_rename_failures, "rename", write_archive_path[kind], strerror(errno));
-        unlink(tmp.UTF8String);
-        return;
-    }
-    atomic_fetch_add(&archive_shards_written, 1);
-    if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-        write_shard_idx[kind]++;
-        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
-    }
+    fprintf(stderr, "macbox_metal: binary archive %s: kept %lu of %lu new pipelines in %llu shards, dropped %lu it could not save%s\n",
+            archive_shard_path(kind, 0).lastPathComponent.UTF8String ?: "?", (unsigned long)kept, (unsigned long)adds.count,
+            (unsigned long long)(atomic_load(&archive_shards_written) - shards_before), (unsigned long)dropped,
+            requeue.count ? ", the rest waits for the compiler service" : "");
 }
 
 static void save_archive_on_queue(void)
@@ -325,12 +407,12 @@ static void mark_archive_dirty_on_queue(int kind)
 {
     u64 n = atomic_fetch_add(&archive_dirty_count[kind], 1) + 1;
     if (!archive_save_queue) return;
-    if (n >= 128) {
+    if (n >= ARCHIVE_SAVE_BATCH) {
         save_archive_kind_on_queue(kind);
         return;
     }
     if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC), archive_save_queue, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARCHIVE_SAVE_DELAY_S * NSEC_PER_SEC), archive_save_queue, ^{
             @autoreleasepool {
                 save_archive_on_queue();
             }
@@ -346,20 +428,21 @@ static int archive_write_enabled(void)
     return on && archive_save_queue != nil;
 }
 
-static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, NSString *))
+// Keeps a pipeline's registration (`what` describes it) for the next save,
+// which replays it into that save's new archive.
+static void enqueue_archive_add(int kind, NSString *what, void (^add_fn)(id<MTLBinaryArchive>, NSString *))
 {
-    if (!archive_write_enabled()) return;
+    if (!archive_write_enabled() || !archive_root || atomic_load(&archive_kind_off[kind])) return;
     if (atomic_fetch_add(&archive_pending, 1) >= 4096) {
         atomic_fetch_sub(&archive_pending, 1);
         return;
     }
+    NSArray *add = @[[add_fn copy], what ?: @"?"];
     dispatch_async(archive_save_queue, ^{
         @autoreleasepool {
-            ensure_write_archive_on_queue(kind);
-            if (write_archive[kind]) {
-                add_fn(write_archive[kind], write_archive_path[kind]);
-                mark_archive_dirty_on_queue(kind);
-            }
+            if (!archive_unsaved[kind]) archive_unsaved[kind] = [NSMutableArray new];
+            [archive_unsaved[kind] addObject:add];
+            mark_archive_dirty_on_queue(kind);
         }
         atomic_fetch_sub(&archive_pending, 1);
     });
@@ -749,7 +832,7 @@ static void stats_maybe_report_locked(void)
             "bar(c=%.1f+%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG rh=%llu/%.2fG bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
-            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu)\n",
+            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu)\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -771,7 +854,8 @@ static void stats_maybe_report_locked(void)
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
-            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures));
+            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures),
+            atomic_load(&archive_dropped));
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
@@ -2838,7 +2922,7 @@ static NTSTATUS make_pipeline(void *p)
                 return [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:e];
             });
             if (pipeline) {
-                enqueue_archive_add(ARCHIVE_KIND_COMPUTE, ^(id<MTLBinaryArchive> wa, NSString *wp) {
+                enqueue_archive_add(ARCHIVE_KIND_COMPUTE, @"compute", ^(id<MTLBinaryArchive> wa, NSString *wp) {
                     NSError *e = nil;
                     if (![wa addComputePipelineFunctionsWithDescriptor:cd error:&e]) archive_warn(&archive_add_failures, "compute pipeline registration", wp, e.localizedDescription.UTF8String);
                 });
@@ -2995,6 +3079,17 @@ static NTSTATUS make_graphics(void *p)
                     c.writeMask = (MTLColorWriteMask)(b >> 27 & 15);
                 }
             };
+            // Whether it writes any colour (an archive registration needs it),
+            // and what it is, for the log if the archive drops it.
+            int archive_has_color = 0;
+            for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) archive_has_color = 1;
+            NSString *(^archive_what)(NSString *) = ^NSString *(NSString *kind_name) {
+                NSMutableString *w = [NSMutableString stringWithFormat:@"%@, depth %llu, stencil %llu, %llu samples", kind_name,
+                                      a->depth, a->stencil, a->samples ? a->samples : 1];
+                for (int ci = 0; ci < 8; ci++)
+                    if (a->colors[ci]) [w appendFormat:@", colour %d format %llu mask %llu", ci, a->colors[ci], (a->blend[ci] >> 27) & 15];
+                return w;
+            };
             if (a->kind == 1) {
                 MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
                 descriptor = d;
@@ -3048,10 +3143,12 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithDescriptor:d error:e];
                     });
-                    // Depth-only render pipelines (fragment == nil) trigger Apple gpuarchiver
-                    // serialization failures ("expecting 'fragment' stage") and compile fast.
-                    if (pipeline && fragment) {
-                        enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
+                    // Depth-only render pipelines (fragment == nil) and those that
+                    // write no colour (no target, or every write mask 0) trigger
+                    // gpuarchiver serialization failures ("expecting 'fragment'
+                    // stage"); they stay out of the archive.
+                    if (pipeline && fragment && archive_has_color) {
+                        enqueue_archive_add(ARCHIVE_KIND_RENDER, archive_what(@"render"), ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "render pipeline registration", wp, e.localizedDescription.UTF8String);
                         });
@@ -3085,8 +3182,8 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
-                    if (pipeline && fragment) {
-                        enqueue_archive_add(ARCHIVE_KIND_MESH, ^(id<MTLBinaryArchive> wa, NSString *wp) {
+                    if (pipeline && fragment && archive_has_color) {
+                        enqueue_archive_add(ARCHIVE_KIND_MESH, archive_what(@"mesh"), ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "mesh pipeline registration", wp, e.localizedDescription.UTF8String);
                         });
@@ -3121,8 +3218,8 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("geom", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
-                    if (pipeline && fragment) {
-                        enqueue_archive_add(ARCHIVE_KIND_GEOM, ^(id<MTLBinaryArchive> wa, NSString *wp) {
+                    if (pipeline && fragment && archive_has_color) {
+                        enqueue_archive_add(ARCHIVE_KIND_GEOM, archive_what(@"geometry"), ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "geom pipeline registration", wp, e.localizedDescription.UTF8String);
                         });

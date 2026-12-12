@@ -43,7 +43,6 @@ pub(crate) enum Call {
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
-    #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
     #[cfg(test)]
     IrFlags = 18,
@@ -318,10 +317,10 @@ pub(crate) struct SamplerArgs {
 }
 
 /// The pipeline archive's counters (`archive_stats`); `flush` first waits
-/// for queued registrations and writes the shard if it changed.
-#[cfg(all(test, macbox_dxc_metal))]
+/// for queued registrations and writes them as new shards.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ArchiveStatsArgs {
     pub(crate) flush: u64,
     /// Whether new pipelines are recorded into a shard at all.

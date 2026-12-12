@@ -276,8 +276,12 @@ fn a_failed_submit_raises_the_event_to_its_serial() {
 const BINDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding.dxil"));
 
 /// The pipeline archive across processes: an empty cache gets a shard; a
-/// fresh process on that cache finds the pipeline in it; a cache where the
-/// shard cannot be put in place reports that and still runs the pipeline.
+/// fresh process on that cache finds the pipeline in it; new pipelines of a
+/// later process go to new shards, which leave the earlier shard as it was,
+/// and the next process finds every pipeline; a save refused as a whole is
+/// split, and every pipeline of it is found by the next process; a cache
+/// where the shard cannot be put in place reports that and still runs the
+/// pipeline.
 /// Each phase is this test again in a child process, as the bridge reads its
 /// cache once per process.
 #[cfg(macbox_dxc_metal)]
@@ -306,13 +310,30 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     }
     let exe = std::env::current_exe().unwrap();
     let mut outcome = Ok(());
-    for (phase, cache) in [("write", &good), ("hit", &good), ("blocked", &blocked)] {
+    let split = format!(r"{root}\split");
+    std::fs::create_dir_all(&split).unwrap();
+    // The bridge's test hook: the split phase's first save of two or more
+    // pipelines is refused once.
+    let refuse = format!(r"{split}\macbox-test-archive-refuse-once");
+    std::fs::write(&refuse, b"").unwrap();
+    for (phase, cache) in [
+        ("write", &good),
+        ("hit", &good),
+        ("grow", &good),
+        ("hit-all", &good),
+        ("split", &split),
+        ("split-hit", &split),
+        ("blocked", &blocked),
+    ] {
         let out = std::process::Command::new(&exe)
             .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
             .env(ARCHIVE_PHASE, phase)
             .env("MACBOX_METAL_CACHE", cache)
             .output()
             .unwrap();
+        if phase == "split" {
+            std::fs::remove_file(&refuse).unwrap();
+        }
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         if !out.status.success() || !text.contains("1 passed") {
             outcome = Err(format!("phase {phase} failed:\n{text}"));
@@ -356,6 +377,61 @@ fn archive_phase(phase: &str) {
             draw();
             let after = m.archive_stats(false);
             assert!(after.hits > before.hits, "the pipeline was not found in the shard: {after:?}");
+            assert_eq!(after.misses, before.misses, "{after:?}");
+        }
+        "grow" => {
+            // Two saves in one process, the first of a pipeline of the loaded
+            // shard's kind: each writes a new shard, and the loaded one is
+            // left as it was (it used to be reopened and packed again).
+            assert_eq!(before.shards_loaded, 1, "{before:?}");
+            let first = std::fs::read(&shard).unwrap();
+            draw();
+            draw_triangle("archive phase", false, None, format::mtl::RGB10A2_UNORM);
+            let after = m.archive_stats(true);
+            assert!(after.hits > before.hits, "the loaded shard's pipeline was missed: {after:?}");
+            assert_eq!(after.shards_written, 1, "{after:?}");
+            draw_triangle("archive phase", true, None, format::mtl::RGBA8_UNORM);
+            let after = m.archive_stats(true);
+            assert_eq!(after.shards_written, 2, "{after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            // Nothing new: no shard.
+            assert_eq!(m.archive_stats(true).shards_written, 2);
+            assert!(std::fs::read(&shard).unwrap() == first, "the loaded shard was written again");
+            for name in ["pipelines-01.metallib", "pipelines-m-00.metallib"] {
+                let path = folder.join(name);
+                assert!(std::fs::metadata(&path).is_ok_and(|md| md.is_file() && md.len() > 0), "no shard at {path:?}");
+            }
+        }
+        "hit-all" => {
+            assert_eq!(before.shards_loaded, 3, "{before:?}");
+            draw();
+            draw_triangle("archive phase", false, None, format::mtl::RGB10A2_UNORM);
+            draw_triangle("archive phase", true, None, format::mtl::RGBA8_UNORM);
+            let after = m.archive_stats(false);
+            assert!(after.hits >= before.hits + 3, "a pipeline was not found in the shards: {after:?}");
+            assert_eq!(after.misses, before.misses, "{after:?}");
+        }
+        "split" => {
+            // Two pipelines in one save, refused together once (the test
+            // hook, as gpuarchiver refuses a batch for one pipeline): split,
+            // each is kept in a shard of its own.
+            assert_eq!(before.shards_loaded, 0, "{before:?}");
+            draw();
+            draw_triangle("archive phase", false, None, format::mtl::RGB10A2_UNORM);
+            let after = m.archive_stats(true);
+            assert_eq!(after.save_failures, 1, "{after:?}");
+            assert_eq!(after.shards_written, 2, "{after:?}");
+            for name in ["pipelines.metallib", "pipelines-01.metallib"] {
+                let path = folder.join(name);
+                assert!(std::fs::metadata(&path).is_ok_and(|md| md.is_file() && md.len() > 0), "no shard at {path:?}");
+            }
+        }
+        "split-hit" => {
+            assert_eq!(before.shards_loaded, 2, "{before:?}");
+            draw();
+            draw_triangle("archive phase", false, None, format::mtl::RGB10A2_UNORM);
+            let after = m.archive_stats(false);
+            assert!(after.hits >= before.hits + 2, "a pipeline of the split save was lost: {after:?}");
             assert_eq!(after.misses, before.misses, "{after:?}");
         }
         "blocked" => {

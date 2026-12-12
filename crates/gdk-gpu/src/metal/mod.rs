@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(all(test, macbox_dxc_metal))]
 use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
@@ -396,8 +395,7 @@ impl Metal {
     }
 
     /// The pipeline archive's counters; with `flush`, after queued
-    /// registrations are in and the shard is written.
-    #[cfg(all(test, macbox_dxc_metal))]
+    /// registrations are written as new shards (tests only: it waits).
     pub(crate) fn archive_stats(&self, flush: bool) -> ArchiveStatsArgs {
         let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
         // SAFETY: the entry's struct.
@@ -619,6 +617,7 @@ impl Metal {
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
+            let archive = self.archive_stats(false);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -642,6 +641,9 @@ impl Metal {
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
+                archive_hits = archive.hits,
+                archive_misses = archive.misses,
+                archive_shards = format_args!("{}+{}", archive.shards_loaded, archive.shards_written),
                 dropped = ?crate::list::metal::dropped(),
                 indirect_pass_breaks = crate::list::metal::take_indirect_pass_breaks(),
                 clear_passes_saved = crate::clear_merge::take_saved(),
