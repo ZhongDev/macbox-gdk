@@ -458,7 +458,7 @@ struct Xma {
     /// One entry per context, `Some` while enabled. Each has its own lock,
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread). A voice is
-    /// boxed: it holds a decoder of about 14 KB, which would otherwise be
+    /// boxed: it holds a decoder of about 11 KB, which would otherwise be
     /// resident for each of the 512 contexts a title asks for, enabled or not.
     voices: Vec<Mutex<Option<Box<Voice>>>>,
     /// Bit `index % 64` of word `index / 64` is set while `voices[index]` is

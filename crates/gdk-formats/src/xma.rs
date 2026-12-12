@@ -222,7 +222,23 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    /// The 32 bits at `pos`, MSB first; past the data there are zeros.
     fn peek32(&self) -> u32 {
+        let byte = self.pos / 8;
+        let shift = self.pos % 8;
+        match self
+            .data
+            .get(byte..)
+            .and_then(|data| data.first_chunk::<8>())
+        {
+            // One load; the bytes past the word are shifted out.
+            Some(bytes) => (u64::from_be_bytes(*bytes) << shift >> 32) as u32,
+            None => self.peek32_by_bytes(),
+        }
+    }
+
+    /// The same, a byte at a time: for the last seven bytes of the data.
+    fn peek32_by_bytes(&self) -> u32 {
         let mut v = 0u64;
         let byte = self.pos / 8;
         for i in 0..5 {
@@ -257,10 +273,41 @@ impl Bits<'_> {
     }
 }
 
+/// One entry of a [`Vlc`]'s lookup table.
+#[derive(Clone, Copy)]
+struct Entry {
+    /// A code's symbol (stored as `i32 as u32`), or the index of the first
+    /// entry of a sub-table.
+    value: u32,
+    /// A code's length, 0 where the primary table holds a sub-table. Every
+    /// table here is complete (the `tables` tests check it), so no other
+    /// entry is 0.
+    len: u8,
+    /// A sub-table's width in bits, 0 for a code.
+    bits: u8,
+}
+
+impl Entry {
+    const EMPTY: Entry = Entry {
+        value: 0,
+        len: 0,
+        bits: 0,
+    };
+}
+
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
-/// handed out in table order, each the next free one of its length.
+/// handed out in table order, each the next free one of its length. Decoding
+/// is a lookup: the top `bits` bits of the stream index the primary table,
+/// whose entry is the code when that is at most `bits` bits long, and
+/// otherwise the root of a sub-table that the next bits index.
 struct Vlc {
-    /// Left-aligned code, length, symbol; sorted by code.
+    /// The 2^`bits` entries of the primary table, then each sub-table.
+    table: Vec<Entry>,
+    /// The primary table's width in bits.
+    bits: u32,
+    /// Left-aligned code, length, symbol; sorted by code. What the table is
+    /// built from, kept for the tests.
+    #[cfg(test)]
     codes: Vec<(u32, u8, i32)>,
 }
 
@@ -272,16 +319,110 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let longest = u32::from(codes.iter().map(|c| c.1).max().unwrap_or(1));
+        // The width with the fewest entries, the primary table counted
+        // twice: every symbol reads it.
+        let bits = (1..=longest)
+            .min_by_key(|&bits| entry_count(&codes, bits) + (1usize << bits))
+            .unwrap_or(1);
+        Vlc {
+            table: lookup_table(&codes, bits),
+            bits,
+            #[cfg(test)]
+            codes,
+        }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
-        symbol
+        let mut e = self.table[(v >> (32 - self.bits)) as usize];
+        if e.len == 0 && e.bits > 0 {
+            let shift = 32 - self.bits - u32::from(e.bits);
+            let index = (v >> shift) & ((1 << e.bits) - 1);
+            e = self.table[e.value as usize + index as usize];
+        }
+        if e.len == 0 {
+            // No code (a table that is not complete): an overread, so the
+            // frame's loops cannot go on without moving.
+            bits.pos = bits.end.saturating_add(1);
+            return 0;
+        }
+        bits.pos += usize::from(e.len);
+        e.value as i32
     }
+}
+
+/// The primary table indexes (of 2^`bits`) whose codes are longer than
+/// `bits` bits, each with the longest code it holds: they get a sub-table.
+/// The codes of one primary index are consecutive, the codes being sorted.
+fn sub_tables(codes: &[(u32, u8, i32)], bits: u32) -> Vec<(usize, u8)> {
+    let mut roots: Vec<(usize, u8)> = Vec::new();
+    for &(code, len, _) in codes {
+        if u32::from(len) <= bits {
+            continue;
+        }
+        let index = (code >> (32 - bits)) as usize;
+        match roots.last_mut() {
+            Some(root) if root.0 == index => root.1 = root.1.max(len),
+            _ => roots.push((index, len)),
+        }
+    }
+    roots
+}
+
+/// The entries of the table [`lookup_table`] builds with a primary table of
+/// 2^`bits` entries.
+fn entry_count(codes: &[(u32, u8, i32)], bits: u32) -> usize {
+    (1usize << bits)
+        + sub_tables(codes, bits)
+            .iter()
+            .map(|&(_, longest)| 1usize << (u32::from(longest) - bits))
+            .sum::<usize>()
+}
+
+/// The lookup table for `codes` (sorted, left-aligned): the 2^`bits` entries
+/// of the primary table, indexed by the top `bits` bits of the stream, then
+/// each sub-table after it. Every entry holds the code that the 32 bits
+/// ahead starting with its range fall in: what a binary search over `codes`
+/// by the 32 bits ahead returns.
+fn lookup_table(codes: &[(u32, u8, i32)], bits: u32) -> Vec<Entry> {
+    // The index of the last code that is at most `v`.
+    let answer = |v: u64| codes.partition_point(|c| u64::from(c.0) <= v) - 1;
+    let entry = |i: usize| Entry {
+        value: codes[i].2 as u32,
+        len: codes[i].1,
+        bits: 0,
+    };
+    let mut table = vec![Entry::EMPTY; 1usize << bits];
+    let width = 32 - bits;
+    let mut roots = sub_tables(codes, bits).into_iter().peekable();
+    for index in 0..1usize << bits {
+        let start = (index as u64) << width;
+        // The range of the top `bits` bits: one code's, or a sub-table's.
+        let sub_width = match roots.peek().copied() {
+            Some((root, longest)) if root == index => {
+                roots.next();
+                u32::from(longest) - bits
+            }
+            _ => {
+                debug_assert_eq!(answer(start), answer(start + (1u64 << width) - 1));
+                table[index] = entry(answer(start));
+                continue;
+            }
+        };
+        let at = table.len();
+        let base = u32::try_from(at).expect("sub-table index overflows u32");
+        table[index] = Entry {
+            value: base,
+            len: 0,
+            bits: sub_width as u8,
+        };
+        table.resize(at + (1usize << sub_width), Entry::EMPTY);
+        for sub in 0..1usize << sub_width {
+            table[at + sub] = entry(answer(start + ((sub as u64) << (width - sub_width))));
+        }
+    }
+    table
 }
 
 struct Codes {
@@ -574,13 +715,101 @@ impl Channel {
     }
 }
 
+/// The scale factor band layout of a sample rate, which every decoder of
+/// that rate shares.
+struct ScaleFactorBands {
+    num_sfb: [usize; BLOCK_SIZES],
+    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
+    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+}
+
+impl ScaleFactorBands {
+    const fn new(rate: usize) -> ScaleFactorBands {
+        let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
+        let mut num_sfb = [0usize; BLOCK_SIZES];
+        let mut i = 0;
+        while i < BLOCK_SIZES {
+            let subframe_len = FRAME_SAMPLES >> i;
+            let offsets = &mut sfb_offsets[i];
+            let mut band = 1;
+            let mut f = 0;
+            while f < CRITICAL_FREQ.len() && f < MAX_BANDS - 1 {
+                let freq = CRITICAL_FREQ[f];
+                f += 1;
+                if offsets[band - 1] >= subframe_len {
+                    break;
+                }
+                let offset = ((subframe_len * 2 * freq as usize) / rate + 2) & !3;
+                if offset > offsets[band - 1] {
+                    offsets[band] = offset;
+                    band += 1;
+                }
+                if offset >= subframe_len {
+                    break;
+                }
+            }
+            offsets[band - 1] = subframe_len;
+            num_sfb[i] = band - 1;
+            i += 1;
+        }
+        let mut sf_offsets = [[[0usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
+        i = 0;
+        while i < BLOCK_SIZES {
+            let mut b = 0;
+            while b < num_sfb[i] {
+                let offset = ((sfb_offsets[i][b] + sfb_offsets[i][b + 1] - 1) << i) >> 1;
+                let mut x = 0;
+                while x < BLOCK_SIZES {
+                    let mut v = 0;
+                    while v + 1 < MAX_BANDS && (sfb_offsets[x][v + 1] << x) < offset {
+                        v += 1;
+                    }
+                    sf_offsets[i][x][b] = v;
+                    x += 1;
+                }
+                b += 1;
+            }
+            i += 1;
+        }
+        ScaleFactorBands {
+            num_sfb,
+            sfb_offsets,
+            sf_offsets,
+        }
+    }
+}
+
+/// The layouts of the four rates XMA has, worked out at compile time.
+static SCALE_FACTOR_BANDS: [ScaleFactorBands; 4] = [
+    ScaleFactorBands::new(24_000),
+    ScaleFactorBands::new(32_000),
+    ScaleFactorBands::new(44_100),
+    ScaleFactorBands::new(48_000),
+];
+
+/// The dequantisation gains `10^(exp / 20)` for the exponents a stream
+/// normally gives, `QUANT_MIN` on: the same `powf`, once.
+const QUANT_MIN: i32 = -64;
+const QUANT_LEN: usize = 320;
+
+fn quant_table() -> &'static [f32; QUANT_LEN] {
+    static QUANT: OnceLock<[f32; QUANT_LEN]> = OnceLock::new();
+    QUANT.get_or_init(|| std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0)))
+}
+
+/// `10^(exp / 20)`, from the table where it has the exponent.
+fn quant(table: &[f32; QUANT_LEN], exp: i32) -> f32 {
+    match usize::try_from(exp.wrapping_sub(QUANT_MIN)) {
+        Ok(i) if i < QUANT_LEN => table[i],
+        _ => 10f32.powf(exp as f32 / 20.0),
+    }
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
     channels: usize,
-    num_sfb: [usize; BLOCK_SIZES],
-    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
-    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+    bands: &'static ScaleFactorBands,
     ch: [Channel; 2],
     // Per subframe.
     subframe_len: usize,
@@ -601,51 +830,14 @@ impl Decoder {
     pub fn new(channels: usize, sample_rate: u32) -> Decoder {
         let channels = channels.clamp(1, 2);
         let rate = match sample_rate {
-            r if r > 44_100 => 48_000,
-            r if r > 32_000 => 44_100,
-            r if r > 24_000 => 32_000,
-            _ => 24_000,
+            r if r > 44_100 => 3,
+            r if r > 32_000 => 2,
+            r if r > 24_000 => 1,
+            _ => 0,
         };
-        let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
-        let mut num_sfb = [0usize; BLOCK_SIZES];
-        for i in 0..BLOCK_SIZES {
-            let subframe_len = FRAME_SAMPLES >> i;
-            let offsets = &mut sfb_offsets[i];
-            let mut band = 1;
-            for &freq in CRITICAL_FREQ.iter().take(MAX_BANDS - 1) {
-                if offsets[band - 1] >= subframe_len {
-                    break;
-                }
-                let offset = ((subframe_len * 2 * freq as usize) / rate + 2) & !3;
-                if offset > offsets[band - 1] {
-                    offsets[band] = offset;
-                    band += 1;
-                }
-                if offset >= subframe_len {
-                    break;
-                }
-            }
-            offsets[band - 1] = subframe_len;
-            num_sfb[i] = band - 1;
-        }
-        let mut sf_offsets = [[[0usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
-        for i in 0..BLOCK_SIZES {
-            for b in 0..num_sfb[i] {
-                let offset = ((sfb_offsets[i][b] + sfb_offsets[i][b + 1] - 1) << i) >> 1;
-                for x in 0..BLOCK_SIZES {
-                    let mut v = 0;
-                    while v + 1 < MAX_BANDS && (sfb_offsets[x][v + 1] << x) < offset {
-                        v += 1;
-                    }
-                    sf_offsets[i][x][b] = v;
-                }
-            }
-        }
         Decoder {
             channels,
-            num_sfb,
-            sfb_offsets,
-            sf_offsets,
+            bands: &SCALE_FACTOR_BANDS[rate],
             ch: [Channel::new(), Channel::new()],
             subframe_len: FRAME_SAMPLES,
             channels_for_cur_subframe: 0,
@@ -936,7 +1128,7 @@ impl Decoder {
         let codes = codes();
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            let sf_offsets = self.sf_offsets[self.table_idx][self.ch[c].table_idx];
+            let sf_offsets = &self.bands.sf_offsets[self.table_idx][self.ch[c].table_idx];
             let ch = &mut self.ch[c];
             let target = 1 - ch.scale_factor_idx;
             ch.scale_factors = target;
@@ -944,7 +1136,7 @@ impl Decoder {
                 let from = ch.saved_scale_factors[ch.scale_factor_idx];
                 for (sf, &offset) in ch.saved_scale_factors[target]
                     .iter_mut()
-                    .zip(&sf_offsets)
+                    .zip(sf_offsets)
                     .take(self.num_bands)
                 {
                     *sf = from[offset];
@@ -1024,7 +1216,7 @@ impl Decoder {
             self.parsed_all_subframes = true;
         }
         self.table_idx = (FRAME_SAMPLES / subframe_len).max(1).ilog2() as usize;
-        self.num_bands = self.num_sfb[self.table_idx];
+        self.num_bands = self.bands.num_sfb[self.table_idx];
         self.subframe_len = subframe_len;
         self.esc_len = (subframe_len - 1).max(1).ilog2() + 1;
 
@@ -1119,7 +1311,8 @@ impl Decoder {
             self.inverse_channel_transform();
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
-            let sfb = self.sfb_offsets[self.table_idx];
+            let sfb = &self.bands.sfb_offsets[self.table_idx];
+            let quants = quant_table();
             let mut tmp = [0f32; FRAME_SAMPLES];
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
@@ -1128,7 +1321,7 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = quant(quants, exp);
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -1181,7 +1374,7 @@ impl Decoder {
         if !self.transform || self.channels_for_cur_subframe != 2 {
             return;
         }
-        let sfb = self.sfb_offsets[self.table_idx];
+        let sfb = &self.bands.sfb_offsets[self.table_idx];
         let [a, b] = &mut self.ch;
         for band in 0..self.num_bands {
             let range = sfb[band]..sfb[band + 1].min(self.subframe_len);
@@ -1945,6 +2138,987 @@ mod tests {
                 best.1
             );
             assert!(errors == 0 && snr > 40.0);
+        }
+    }
+
+    // Synthetic streams: frames built as the decoder reads them, which the
+    // noise cannot be (a frame that decodes).
+
+    /// The Huffman tables as `Vlc::new` codes them: left-aligned code,
+    /// length, symbol, in table order.
+    struct Reference {
+        scale: Vec<(u32, u8, i32)>,
+        scale_rl: Vec<(u32, u8, i32)>,
+        coef: [Vec<(u32, u8, i32)>; 2],
+        vec4: Vec<(u32, u8, i32)>,
+        vec2: Vec<(u32, u8, i32)>,
+        vec1: Vec<(u32, u8, i32)>,
+    }
+
+    fn coded(entries: impl Iterator<Item = (i32, u8)>) -> Vec<(u32, u8, i32)> {
+        let mut code = 0u64;
+        entries
+            .map(|(symbol, len)| {
+                let entry = (code as u32, len, symbol);
+                code += 1 << (32 - len);
+                entry
+            })
+            .collect()
+    }
+
+    fn reference() -> Reference {
+        let pairs = |t: &'static [(u16, u8)], offset: i32| {
+            coded(t.iter().map(move |&(s, l)| (s as i32 + offset, l)))
+        };
+        Reference {
+            scale: pairs(&SCALE, -60),
+            scale_rl: pairs(&SCALE_RL, 0),
+            coef: [
+                coded(
+                    COEF0_SYMS
+                        .iter()
+                        .zip(COEF0_LENS)
+                        .map(|(&s, l)| (s as i32, l)),
+                ),
+                pairs(&COEF1, 0),
+            ],
+            vec4: coded(
+                VEC4_SYMS
+                    .iter()
+                    .zip(VEC4_LENS)
+                    .map(|(&s, l)| (s as i32 - 1, l)),
+            ),
+            vec2: pairs(&VEC2, -1),
+            vec1: pairs(&VEC1, 0),
+        }
+    }
+
+    /// A frame under construction: its bits, MSB first.
+    struct Writer {
+        bytes: Vec<u8>,
+        bits: usize,
+    }
+
+    impl Writer {
+        fn new() -> Writer {
+            Writer {
+                bytes: Vec::new(),
+                bits: 0,
+            }
+        }
+
+        /// Writes the low `n` bits of `value`.
+        fn put(&mut self, n: u32, value: u32) {
+            for i in (0..n).rev() {
+                if self.bits.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                self.bytes[self.bits / 8] |= (((value >> i) & 1) as u8) << (7 - self.bits % 8);
+                self.bits += 1;
+            }
+        }
+
+        /// Writes the code `codes` gives `symbol`.
+        fn code(&mut self, codes: &[(u32, u8, i32)], symbol: i32) {
+            let &(code, len, _) = codes.iter().find(|&&c| c.2 == symbol).unwrap();
+            self.put(u32::from(len), code >> (32 - u32::from(len)));
+        }
+
+        /// The symbol of `codes` a source the code fits would send: the one
+        /// a random 32-bit word starts with.
+        fn pick(noise: &mut Noise, codes: &[(u32, u8, i32)]) -> i32 {
+            let word = noise.next() as u32;
+            let index = codes.partition_point(|c| c.0 <= word) - 1;
+            codes[index].2
+        }
+
+        /// Writes a code of `codes` as a source the code fits would send it.
+        fn draw(&mut self, noise: &mut Noise, codes: &[(u32, u8, i32)]) -> i32 {
+            let symbol = Writer::pick(noise, codes);
+            self.code(codes, symbol);
+            symbol
+        }
+    }
+
+    /// Writes a `large_value` and gives it.
+    fn put_large(w: &mut Writer, noise: &mut Noise) -> u32 {
+        let n = [8, 16, 24, 31][if noise.below(4) == 0 {
+            noise.below(4)
+        } else {
+            0
+        }];
+        for _ in (8..n).step_by(8) {
+            w.put(1, 1);
+        }
+        if n < 31 {
+            w.put(1, 0);
+        }
+        let value = noise.next() as u32;
+        w.put(n, value);
+        value & ((1u32 << n) - 1)
+    }
+
+    /// One channel of a stream under construction: what `Channel` keeps of
+    /// a frame's subframes, and the scale factor set in use, which frames
+    /// share.
+    struct StreamChannel {
+        subframe_len: [usize; MAX_SUBFRAMES],
+        num_subframes: usize,
+        cur: usize,
+        decoded: usize,
+        reuse_sf: bool,
+        scale_factor_idx: usize,
+    }
+
+    /// Makes the frames of a stream for a decoder: every choice the format
+    /// offers is made at random and every Huffman code drawn as a source
+    /// the code fits would send it, so the decoder reads frames that decode
+    /// through all its paths.
+    struct Stream {
+        noise: Noise,
+        channels: [StreamChannel; 2],
+    }
+
+    impl Stream {
+        fn new(seed: u64) -> Stream {
+            Stream {
+                noise: Noise(seed),
+                channels: [Stream::channel(), Stream::channel()],
+            }
+        }
+
+        fn channel() -> StreamChannel {
+            StreamChannel {
+                subframe_len: [0; MAX_SUBFRAMES],
+                num_subframes: 0,
+                cur: 0,
+                decoded: 0,
+                reuse_sf: false,
+                scale_factor_idx: 0,
+            }
+        }
+
+        /// One frame of `decoder`'s stream: its bytes from the length field
+        /// on, and its bit count.
+        fn frame(&mut self, decoder: &Decoder, r: &Reference) -> (Vec<u8>, usize) {
+            loop {
+                let frame = self.any_frame(decoder, r);
+                if frame.1 < 0x7fff {
+                    return frame;
+                }
+            }
+        }
+
+        /// The same, whatever its length (the length field holds 15 bits).
+        fn any_frame(&mut self, decoder: &Decoder, r: &Reference) -> (Vec<u8>, usize) {
+            let channels = decoder.channels();
+            let mut w = Writer::new();
+            w.put(LENGTH_BITS, 0);
+            for ch in &mut self.channels {
+                (ch.num_subframes, ch.cur, ch.decoded, ch.reuse_sf) = (0, 0, 0, false);
+            }
+            // The tile header, as `tile_header` reads it: subframes of sizes
+            // that fit, encoded as `subframe_length` reads them.
+            let mut num_samples = [0; 2];
+            let mut min_channel_len = 0;
+            let mut channels_for_cur_subframe = channels;
+            let fixed = self.noise.below(2) == 1;
+            w.put(1, fixed as u32);
+            loop {
+                let mut contains = [false; 2];
+                for c in 0..channels {
+                    let at_min = num_samples[c] == min_channel_len;
+                    let forced = fixed
+                        || channels_for_cur_subframe == 1
+                        || min_channel_len == FRAME_SAMPLES - MIN_SUBFRAME;
+                    let bit = at_min && !forced && {
+                        let bit = self.noise.below(2) == 1;
+                        w.put(1, bit as u32);
+                        bit
+                    };
+                    contains[c] = at_min && (forced || bit);
+                }
+                let len = if min_channel_len == FRAME_SAMPLES - MIN_SUBFRAME {
+                    MIN_SUBFRAME
+                } else {
+                    let sizes: Vec<_> = [
+                        (FRAME_SAMPLES, 0, 1),
+                        (FRAME_SAMPLES / 2, 0b10, 2),
+                        (MIN_SUBFRAME, 0b11, 2),
+                    ]
+                    .into_iter()
+                    .filter(|&(len, _, _)| min_channel_len + len <= FRAME_SAMPLES)
+                    .collect();
+                    let &(len, bits, n) = &sizes[self.noise.below(sizes.len())];
+                    w.put(n, bits);
+                    len
+                };
+                min_channel_len += len;
+                for c in 0..channels {
+                    let ch = &mut self.channels[c];
+                    if contains[c] {
+                        ch.subframe_len[ch.num_subframes] = len;
+                        ch.num_subframes += 1;
+                        num_samples[c] += len;
+                    } else if num_samples[c] <= min_channel_len {
+                        if num_samples[c] < min_channel_len {
+                            channels_for_cur_subframe = 0;
+                            min_channel_len = num_samples[c];
+                        }
+                        channels_for_cur_subframe += 1;
+                    }
+                }
+                if min_channel_len >= FRAME_SAMPLES {
+                    break;
+                }
+            }
+            // Post-processing transform, dynamic range gain, trims.
+            if channels > 1 {
+                let present = self.noise.below(4) == 0;
+                w.put(1, present as u32);
+                if present {
+                    w.put(1, 1);
+                    w.put(16, self.noise.next() as u32);
+                }
+            }
+            w.put(8, self.noise.next() as u32);
+            let trimmed = self.noise.below(4) == 0;
+            w.put(1, trimmed as u32);
+            if trimmed {
+                for _ in 0..2 {
+                    if self.noise.below(2) == 0 {
+                        w.put(1, 1);
+                        w.put(10, self.noise.next() as u32);
+                    } else {
+                        w.put(1, 0);
+                    }
+                }
+            }
+            // The subframes, in the order `subframe` takes them.
+            loop {
+                let (mut offset, mut len) = (FRAME_SAMPLES, FRAME_SAMPLES);
+                for ch in &self.channels[..channels] {
+                    if offset > ch.decoded {
+                        offset = ch.decoded;
+                        len = ch.subframe_len[ch.cur];
+                    }
+                }
+                let members: Vec<usize> = (0..channels)
+                    .filter(|&c| {
+                        let ch = &self.channels[c];
+                        offset == ch.decoded
+                            && ch.cur < ch.num_subframes
+                            && len == ch.subframe_len[ch.cur]
+                    })
+                    .collect();
+                assert!(!members.is_empty());
+                self.subframe(&mut w, decoder, r, &members, len);
+                for &c in &members {
+                    let ch = &mut self.channels[c];
+                    (ch.decoded, ch.cur) = (ch.decoded + len, ch.cur + 1);
+                }
+                if self.channels[..channels]
+                    .iter()
+                    .all(|ch| ch.decoded == FRAME_SAMPLES)
+                {
+                    break;
+                }
+            }
+            let bits = w.bits;
+            set_bits(&mut w.bytes, 0, LENGTH_BITS, bits as u32);
+            (w.bytes, bits)
+        }
+
+        /// One subframe of `len` samples for `members`, the decoder's
+        /// channel indexes: as `subframe`, `scale_factors` and
+        /// `coefficients` read it.
+        fn subframe(
+            &mut self,
+            w: &mut Writer,
+            decoder: &Decoder,
+            r: &Reference,
+            members: &[usize],
+            len: usize,
+        ) {
+            let channels = decoder.channels();
+            let table_idx = (FRAME_SAMPLES / len).max(1).ilog2() as usize;
+            let num_bands = decoder.bands.num_sfb[table_idx];
+            // No fill bits, no reserved bit set.
+            w.put(1, 0);
+            w.put(1, 0);
+            // `channel_transform`.
+            if channels > 1 {
+                w.put(1, 0);
+                if members.len() == 2 && self.noise.below(4) == 0 {
+                    // A transform, of every band or band by band.
+                    w.put(1, 0);
+                    if self.noise.below(2) == 0 {
+                        w.put(1, 1);
+                    } else {
+                        w.put(1, 0);
+                        for _ in 0..num_bands {
+                            w.put(1, self.noise.below(2) as u32);
+                        }
+                    }
+                } else if members.len() == 2 {
+                    w.put(1, 1);
+                    w.put(1, 0);
+                }
+            }
+            // Coefficients sent, for most channels.
+            let transmit: Vec<bool> = members.iter().map(|_| self.noise.below(8) != 0).collect();
+            for &t in &transmit {
+                w.put(1, t as u32);
+            }
+            let mut num_vec_coeffs = vec![len; members.len()];
+            let mut counted = false;
+            if transmit.iter().any(|&t| t) {
+                // A count of vector-coded coefficients, at times.
+                counted = self.noise.below(4) == 0;
+                w.put(1, counted as u32);
+                if counted {
+                    let num_bits = len.div_ceil(4).max(1).ilog2() + 1;
+                    for n in &mut num_vec_coeffs {
+                        let quarters = self.noise.below(len / 4 + 1);
+                        w.put(num_bits, quarters as u32);
+                        *n = quarters << 2;
+                    }
+                }
+                // Quantisation step: a 6-bit signed value, at times an escape.
+                let step = self.noise.below(64) as i32 - 32;
+                w.put(6, step as u32);
+                if step == -32 || step == 31 {
+                    while self.noise.below(4) == 0 {
+                        w.put(5, 31);
+                    }
+                    w.put(5, self.noise.below(31) as u32);
+                }
+                if members.len() > 1 {
+                    // Per-channel modifiers.
+                    let modifier_len = self.noise.below(8) as u32;
+                    w.put(3, modifier_len);
+                    for _ in members {
+                        if self.noise.below(4) == 0 {
+                            w.put(1, 1);
+                            if modifier_len > 0 {
+                                w.put(modifier_len, self.noise.next() as u32);
+                            }
+                        } else {
+                            w.put(1, 0);
+                        }
+                    }
+                }
+                // `scale_factors`.
+                for &c in members {
+                    let sent = self.channels[c].cur == 0 || {
+                        let bit = self.noise.below(4) != 0;
+                        w.put(1, bit as u32);
+                        bit
+                    };
+                    if !sent {
+                        continue;
+                    }
+                    let target = 1 - self.channels[c].scale_factor_idx;
+                    if self.channels[c].reuse_sf {
+                        // Runs over the scale factors of the subframe before.
+                        let mut band = 0;
+                        while band < num_bands {
+                            if self.noise.below(4) == 0 {
+                                w.code(&r.scale_rl, 1);
+                                break;
+                            }
+                            let max_run = num_bands - 1 - band;
+                            band += if self.noise.below(4) == 0 {
+                                // The escape: a 14-bit run, level and sign.
+                                let run = self.noise.below(max_run.min(63) + 1) as u32;
+                                let level = (self.noise.next() >> 56) as u32;
+                                w.code(&r.scale_rl, 0);
+                                w.put(14, level << 6 | run << 1 | self.noise.below(2) as u32);
+                                run as usize
+                            } else {
+                                let runs: Vec<usize> = (2..SCALE_RL_RUN.len())
+                                    .filter(|&i| usize::from(SCALE_RL_RUN[i]) <= max_run)
+                                    .collect();
+                                let symbol = runs[self.noise.below(runs.len())];
+                                w.code(&r.scale_rl, symbol as i32);
+                                w.put(1, self.noise.below(2) as u32);
+                                usize::from(SCALE_RL_RUN[symbol])
+                            };
+                            band += 1;
+                        }
+                    } else {
+                        // A step, then a scale factor per band.
+                        w.put(2, self.noise.below(4) as u32);
+                        for _ in 0..num_bands {
+                            w.draw(&mut self.noise, &r.scale);
+                        }
+                    }
+                    let ch = &mut self.channels[c];
+                    ch.scale_factor_idx = target;
+                    ch.reuse_sf = true;
+                }
+            }
+            // `coefficients`.
+            for (i, _) in members.iter().enumerate() {
+                if transmit[i] {
+                    self.coefficients(w, r, len, num_vec_coeffs[i], counted);
+                }
+            }
+        }
+
+        /// `coefficients` for one channel: `num_vec_coeffs` vector-coded
+        /// coefficients (`counted`: that count was sent), then run-level
+        /// coded ones up to the end of the subframe.
+        fn coefficients(
+            &mut self,
+            w: &mut Writer,
+            r: &Reference,
+            len: usize,
+            num_vec_coeffs: usize,
+            counted: bool,
+        ) {
+            let table = self.noise.below(2);
+            let coef = &r.coef[table];
+            let runs: &[u16] = if table == 1 { &COEF1_RUN } else { &COEF0_RUN };
+            w.put(1, table as u32);
+            let mut rl_mode = false;
+            let mut cur = 0;
+            let mut num_zeros = 0;
+            while (counted || !rl_mode) && cur + 3 < num_vec_coeffs {
+                let mut vals = [0u32; 4];
+                let idx = w.draw(&mut self.noise, &r.vec4);
+                if idx < 0 {
+                    // Two pairs, each in a code or in two single values.
+                    for i in [0, 2] {
+                        let idx = w.draw(&mut self.noise, &r.vec2);
+                        if idx < 0 {
+                            for v in &mut vals[i..i + 2] {
+                                let x = w.draw(&mut self.noise, &r.vec1);
+                                *v = if x as usize == VEC1.len() - 1 {
+                                    x as u32 + put_large(w, &mut self.noise)
+                                } else {
+                                    x as u32
+                                };
+                            }
+                        } else {
+                            vals[i..i + 2]
+                                .copy_from_slice(&[(idx >> 4) as u32, (idx & 0xf) as u32]);
+                        }
+                    }
+                } else {
+                    vals = [
+                        (idx >> 12) as u32,
+                        ((idx >> 8) & 0xf) as u32,
+                        ((idx >> 4) & 0xf) as u32,
+                        (idx & 0xf) as u32,
+                    ];
+                }
+                for &v in &vals {
+                    if v != 0 {
+                        // The sign, read once the group's codes are.
+                        w.put(1, self.noise.below(2) as u32);
+                        num_zeros = 0;
+                    } else {
+                        num_zeros += 1;
+                        rl_mode |= num_zeros > len >> 8;
+                    }
+                    cur += 1;
+                }
+            }
+            let esc_len = (len - 1).max(1).ilog2() + 1;
+            let mut offset = cur;
+            while offset < len {
+                // The end of the coefficients, as late as in dense subframes.
+                let code = loop {
+                    let code = Writer::pick(&mut self.noise, coef);
+                    if code != 1 || self.noise.below(4) == 0 {
+                        break code;
+                    }
+                };
+                w.code(coef, code);
+                if code > 1 {
+                    // A run, then the level's sign.
+                    offset += usize::from(runs[code as usize]);
+                    w.put(1, self.noise.below(2) as u32);
+                } else if code == 1 {
+                    // The end of the channel's coefficients.
+                    break;
+                } else {
+                    // An escape: a value, an optional run, the sign.
+                    put_large(w, &mut self.noise);
+                    match self.noise.below(4) {
+                        0 => w.put(1, 0),
+                        1 | 2 => {
+                            // A short run.
+                            let extra = self.noise.below(4);
+                            w.put(1, 1);
+                            w.put(1, 0);
+                            w.put(2, extra as u32);
+                            offset += extra + 1;
+                        }
+                        _ => {
+                            // A long run, or a broken escape.
+                            w.put(1, 1);
+                            w.put(1, 1);
+                            if self.noise.below(8) == 0 {
+                                // A broken escape ends the coefficients.
+                                w.put(1, 1);
+                                break;
+                            }
+                            let extra = self.noise.below(len);
+                            w.put(1, 0);
+                            w.put(esc_len, extra as u32);
+                            offset += extra + 4;
+                        }
+                    }
+                    w.put(1, self.noise.below(2) as u32);
+                }
+                offset += 1;
+            }
+        }
+    }
+
+    /// FNV-1a of a decode's samples: decoders of different versions, or
+    /// on different runs, give the same.
+    fn checksum(samples: &[i16]) -> u64 {
+        samples
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            })
+    }
+
+    /// Synthetic streams, mono and stereo at every sample rate: every frame
+    /// decodes to a frame of samples, and the samples are what they were.
+    #[test]
+    fn synthetic_streams_decode() {
+        let r = reference();
+        let mut noise = Noise(0x3c6e_f372_fe94_f82b);
+        let mut sums = Vec::new();
+        for channels in [1, 2] {
+            for rate in [24_000, 32_000, 44_100, 48_000] {
+                let mut decoder = Decoder::new(channels, rate);
+                let mut stream = Stream::new(noise.next() | 1);
+                let mut pcm = Vec::new();
+                for _ in 0..64 {
+                    let (data, bits) = stream.frame(&decoder, &r);
+                    decoder
+                        .decode(&data, bits, &mut pcm)
+                        .unwrap_or_else(|e| panic!("{channels} channels, {rate} Hz: {e}"));
+                }
+                assert_eq!(pcm.len(), 64 * FRAME_SAMPLES * channels);
+                let sum = checksum(&pcm);
+                println!("{channels} channels, {rate} Hz: checksum {sum:x}");
+                sums.push(sum);
+                decoder.flush(&mut pcm);
+            }
+        }
+        // What the decoder gave before its lookup tables, gain table and
+        // shared band layouts, on the host (aarch64 macOS) and under Wine
+        // (x86-64 Windows) alike. A change that alters the output fails
+        // here; one that only alters libm's last bits might too, so check
+        // which before updating them.
+        assert_eq!(
+            sums,
+            [
+                0x5af9_b94f_8a2e_42bf,
+                0x63f4_4ba5_a0cc_e83e,
+                0x97ff_4da1_19f2_d66b,
+                0x1c66_0ded_54ab_c1a8,
+                0xd2bb_728d_248c_b538,
+                0x34e6_3be4_49b7_4f6d,
+                0x2e09_f4d2_f033_dfbb,
+                0x02bb_1ee0_4425_7608,
+            ]
+        );
+    }
+
+    /// Release benchmark of decoding synthetic streams, mono and stereo:
+    /// `cargo test --release -p gdk-formats decode_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn decode_throughput() {
+        let r = reference();
+        for channels in [1, 2] {
+            let mut decoder = Decoder::new(channels, 48_000);
+            let mut stream = Stream::new(0xa54f_f53a_5f1d_05f7);
+            let frames: Vec<(Vec<u8>, usize)> =
+                (0..512).map(|_| stream.frame(&decoder, &r)).collect();
+            let mut pcm = Vec::new();
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                decoder.reset();
+                pcm.clear();
+                let started = std::time::Instant::now();
+                for (data, bits) in &frames {
+                    decoder.decode(data, *bits, &mut pcm).unwrap();
+                }
+                best = best.min(started.elapsed().as_secs_f64() * 1e6 / frames.len() as f64);
+            }
+            println!(
+                "{channels} channels: {best:.1} µs per frame ({} bits on average), checksum {:016x}",
+                frames.iter().map(|f| f.1).sum::<usize>() / frames.len(),
+                checksum(&pcm)
+            );
+        }
+    }
+
+    // The Huffman lookup tables, against the binary search they replaced.
+
+    /// Left-aligned code, length, symbol, as `Vlc::new` hands them out.
+    type CodeList = Vec<(u32, u8, i32)>;
+
+    /// The seven tables: each `Vlc` with the codes the binary search ran on.
+    fn vlcs() -> Vec<(&'static str, &'static Vlc, CodeList)> {
+        let Reference {
+            scale,
+            scale_rl,
+            coef,
+            vec4,
+            vec2,
+            vec1,
+        } = reference();
+        let [coef0, coef1] = coef;
+        let c = codes();
+        vec![
+            ("scale", &c.scale, scale),
+            ("scale_rl", &c.scale_rl, scale_rl),
+            ("coef[0]", &c.coef[0], coef0),
+            ("coef[1]", &c.coef[1], coef1),
+            ("vec4", &c.vec4, vec4),
+            ("vec2", &c.vec2, vec2),
+            ("vec1", &c.vec1, vec1),
+        ]
+    }
+
+    /// What `Vlc::read` did before the lookup tables, on the 32 bits read a
+    /// byte at a time as they were: a binary search for the last code that
+    /// is at most them. Gives the symbol and the bit after the code.
+    fn read_by_search(codes: &[(u32, u8, i32)], bits: &mut Bits) -> (i32, usize) {
+        let v = bits.peek32_by_bytes();
+        let i = codes.partition_point(|c| c.0 <= v) - 1;
+        let (_, len, symbol) = codes[i];
+        bits.pos += len as usize;
+        (symbol, bits.pos)
+    }
+
+    /// Every prefix of every table. A code is at most 22 bits, so the first
+    /// bits of a word decide what it decodes to: each of the 2^longest is
+    /// tried, over noise, at every bit of a byte, and the lookup tables
+    /// give the binary search's symbol and length.
+    #[test]
+    fn vlc_tables_match_the_binary_search_on_every_prefix() {
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        for (name, vlc, codes) in vlcs() {
+            let longest = u32::from(codes.iter().map(|c| c.1).max().unwrap());
+            let mut data = [0u8; 8];
+            for prefix in 0..1u64 << longest {
+                let word = prefix << (32 - longest) | noise.next() & ((1 << (32 - longest)) - 1);
+                let at = (prefix & 7) as usize;
+                // The word from bit `at` on.
+                data.copy_from_slice(&(word << (32 - at as u64)).to_be_bytes());
+                let mut expected = Bits {
+                    data: &data,
+                    pos: at,
+                    end: 64,
+                };
+                let mut actual = Bits {
+                    data: &data,
+                    pos: at,
+                    end: 64,
+                };
+                let (symbol, pos) = read_by_search(&codes, &mut expected);
+                assert_eq!(
+                    vlc.read(&mut actual),
+                    symbol,
+                    "{name}, word {word:032b}, bit {at}"
+                );
+                assert_eq!(actual.pos, pos, "{name}, word {word:032b}, bit {at}");
+            }
+        }
+    }
+
+    /// Noise read at every bit up to past its end, where the zeros past the
+    /// data complete the word: the same symbols and lengths as the binary
+    /// search.
+    #[test]
+    fn vlc_tables_match_the_binary_search_on_noise() {
+        let mut noise = Noise(0xd1b5_4a32_d192_ed03);
+        for (name, vlc, codes) in vlcs() {
+            for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 64, 2048] {
+                let data = noise.bytes(len, 0);
+                for pos in 0..len * 8 + 40 {
+                    let mut expected = Bits {
+                        data: &data,
+                        pos,
+                        end: len * 8,
+                    };
+                    let mut actual = Bits {
+                        data: &data,
+                        pos,
+                        end: len * 8,
+                    };
+                    assert_eq!(
+                        (vlc.read(&mut actual), actual.pos),
+                        read_by_search(&codes, &mut expected),
+                        "{name}, {} bytes, bit {pos}",
+                        data.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The 8-byte load of `peek32` gives what the five single bytes do, at
+    /// every bit of data of many lengths and up to past the end.
+    #[test]
+    fn peek32_loads_eight_bytes_like_five() {
+        let mut noise = Noise(0x6a09_e667_f3bc_c908);
+        for len in 0..24 {
+            let data = noise.bytes(len, 0);
+            for pos in 0..len * 8 + 40 {
+                let bits = Bits {
+                    data: &data,
+                    pos,
+                    end: len * 8,
+                };
+                assert_eq!(
+                    bits.peek32(),
+                    bits.peek32_by_bytes(),
+                    "{} bytes, bit {pos}",
+                    data.len()
+                );
+            }
+        }
+        let data = noise.bytes(64, 0);
+        for pos in [data.len() * 8 + 100, usize::MAX / 2, usize::MAX - 64] {
+            let bits = Bits {
+                data: &data,
+                pos,
+                end: 0,
+            };
+            assert_eq!(bits.peek32(), 0);
+        }
+    }
+
+    /// The tables' shapes: the primary width is the one leaving the fewest
+    /// entries (the primary table counted twice: every symbol reads it):
+    /// 16,202 entries of 8 bytes in all, built once.
+    #[test]
+    fn vlc_tables_are_as_small_as_designed() {
+        let shapes: Vec<(&str, usize, usize)> = vlcs()
+            .iter()
+            .map(|&(name, vlc, ref codes)| {
+                let cost = |bits: u32| entry_count(codes, bits) + (1usize << bits);
+                let longest = u32::from(codes.iter().map(|c| c.1).max().unwrap());
+                assert!(
+                    (1..=longest).all(|bits| cost(vlc.bits) <= cost(bits)),
+                    "{name}: primary width {}",
+                    vlc.bits
+                );
+                assert_eq!(vlc.table.len(), entry_count(codes, vlc.bits), "{name}");
+                (name, 1 << vlc.bits, vlc.table.len())
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                ("scale", 512, 1536),
+                ("scale_rl", 1024, 3264),
+                ("coef[0]", 1024, 3742),
+                ("coef[1]", 2048, 6520),
+                ("vec4", 128, 478),
+                ("vec2", 128, 334),
+                ("vec1", 64, 328),
+            ]
+        );
+    }
+
+    /// Release benchmark of a lookup per code over streams the codes fit,
+    /// the binary search the tables replace against the tables:
+    /// `cargo test --release -p gdk-formats vlc_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn vlc_throughput() {
+        let mut noise = Noise(0xbb67_ae85_84ca_a73b);
+        let count = 4096;
+        for (name, vlc, codes) in vlcs() {
+            // A stream of `count` codes a source the code fits would send.
+            let mut w = Writer::new();
+            for _ in 0..count {
+                w.draw(&mut noise, &codes);
+            }
+            let (data, bits) = (w.bytes, w.bits);
+            let by_search = || {
+                let mut b = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: bits,
+                };
+                let mut sum = 0u64;
+                for _ in 0..count {
+                    sum = sum.wrapping_add(read_by_search(&codes, &mut b).0 as u64);
+                }
+                sum
+            };
+            let by_table = || {
+                let mut b = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: bits,
+                };
+                let mut sum = 0u64;
+                for _ in 0..count {
+                    sum = sum.wrapping_add(vlc.read(&mut b) as u64);
+                }
+                sum
+            };
+            assert_eq!(by_search(), by_table());
+            // The best of three rounds of reading the stream a hundred
+            // times, in nanoseconds per code.
+            fn time(read: &dyn Fn() -> u64, count: u32) -> f64 {
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    let mut sum = 0;
+                    for _ in 0..100 {
+                        sum ^= read();
+                    }
+                    std::hint::black_box(sum);
+                    best = best.min(started.elapsed().as_secs_f64() * 1e9 / f64::from(100 * count));
+                }
+                best
+            }
+            let (before, after) = (time(&by_search, count), time(&by_table, count));
+            println!(
+                "{name:8}: {before:5.1} ns a code by binary search, {after:4.1} ns by table, {:.1}x",
+                before / after
+            );
+        }
+    }
+
+    /// A table with a slot that holds no code (none here: every code is
+    /// complete) ends the frame as an overread rather than reading on
+    /// without moving.
+    #[test]
+    fn empty_entry_marks_overread_instead_of_spinning() {
+        // Primary EMPTY entry (len = 0, bits = 0).
+        let primary_empty = Vlc {
+            table: vec![Entry::EMPTY; 2],
+            bits: 1,
+            codes: Vec::new(),
+        };
+        let data = [0u8; 8];
+        let mut bits = Bits {
+            data: &data,
+            pos: 0,
+            end: 64,
+        };
+        assert_eq!(primary_empty.read(&mut bits), 0);
+        assert!(bits.overread());
+
+        // Sub-table EMPTY entry (primary points to a sub-table holding EMPTY).
+        let sub_empty = Vlc {
+            table: vec![
+                Entry {
+                    value: 2,
+                    len: 0,
+                    bits: 1,
+                },
+                Entry::EMPTY,
+                Entry::EMPTY,
+                Entry::EMPTY,
+            ],
+            bits: 1,
+            codes: Vec::new(),
+        };
+        let mut bits = Bits {
+            data: &data,
+            pos: 0,
+            end: 64,
+        };
+        assert_eq!(sub_empty.read(&mut bits), 0);
+        assert!(bits.overread());
+    }
+
+    /// `Decoder::new`'s band layout as it was worked out for each decoder,
+    /// before the shared tables.
+    fn bands_reference(sample_rate: u32) -> ScaleFactorBands {
+        let rate = match sample_rate {
+            r if r > 44_100 => 48_000,
+            r if r > 32_000 => 44_100,
+            r if r > 24_000 => 32_000,
+            _ => 24_000,
+        };
+        let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
+        let mut num_sfb = [0usize; BLOCK_SIZES];
+        for i in 0..BLOCK_SIZES {
+            let subframe_len = FRAME_SAMPLES >> i;
+            let offsets = &mut sfb_offsets[i];
+            let mut band = 1;
+            for &freq in CRITICAL_FREQ.iter().take(MAX_BANDS - 1) {
+                if offsets[band - 1] >= subframe_len {
+                    break;
+                }
+                let offset = ((subframe_len * 2 * freq as usize) / rate + 2) & !3;
+                if offset > offsets[band - 1] {
+                    offsets[band] = offset;
+                    band += 1;
+                }
+                if offset >= subframe_len {
+                    break;
+                }
+            }
+            offsets[band - 1] = subframe_len;
+            num_sfb[i] = band - 1;
+        }
+        let mut sf_offsets = [[[0usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
+        for i in 0..BLOCK_SIZES {
+            for b in 0..num_sfb[i] {
+                let offset = ((sfb_offsets[i][b] + sfb_offsets[i][b + 1] - 1) << i) >> 1;
+                for x in 0..BLOCK_SIZES {
+                    let mut v = 0;
+                    while v + 1 < MAX_BANDS && (sfb_offsets[x][v + 1] << x) < offset {
+                        v += 1;
+                    }
+                    sf_offsets[i][x][b] = v;
+                }
+            }
+        }
+        ScaleFactorBands {
+            num_sfb,
+            sfb_offsets,
+            sf_offsets,
+        }
+    }
+
+    /// A decoder of any rate, the four XMA has and those between, gets the
+    /// band layout it used to work out for itself.
+    #[test]
+    fn shared_band_layouts_match_the_ones_decoders_worked_out() {
+        let rates = [0, 8_000, 24_000, 24_001, 32_000, 32_001, 44_100, 44_101];
+        for rate in rates.into_iter().chain([48_000, 96_000, u32::MAX]) {
+            let decoder = Decoder::new(1, rate);
+            let old = bands_reference(rate);
+            assert_eq!(decoder.bands.num_sfb, old.num_sfb, "{rate} Hz");
+            assert_eq!(decoder.bands.sfb_offsets, old.sfb_offsets, "{rate} Hz");
+            assert_eq!(decoder.bands.sf_offsets, old.sf_offsets, "{rate} Hz");
+        }
+    }
+
+    /// The gain table holds what `powf` gives, bit for bit, and exponents
+    /// outside it are worked out as before.
+    #[test]
+    fn quant_gains_match_powf_bit_for_bit() {
+        let table = quant_table();
+        for exp in QUANT_MIN - 200..QUANT_MIN + QUANT_LEN as i32 + 200 {
+            let direct = 10f32.powf(exp as f32 / 20.0);
+            assert_eq!(quant(table, exp).to_bits(), direct.to_bits(), "{exp}");
+        }
+        for exp in [i32::MIN, i32::MIN + 1, i32::MAX] {
+            let direct = 10f32.powf(exp as f32 / 20.0);
+            assert_eq!(quant(table, exp).to_bits(), direct.to_bits(), "{exp}");
         }
     }
 }
