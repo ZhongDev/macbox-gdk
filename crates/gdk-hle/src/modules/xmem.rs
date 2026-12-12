@@ -88,6 +88,53 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// `VirtualFree`'s joining of placeholders side by side (not in
+/// windows-sys' memory module).
+const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+
+/// The placeholder reservations `XMemVirtualAlloc` made of 64 KiB-page
+/// reservations (`start -> (end, split by the title)`): the title sees each
+/// as one reservation, which mapping pieces of it splits into placeholders
+/// of their own, and [`join_placeholders`] may join those again. Never
+/// across two reservations (a later release at the second one's base would
+/// fail), nor in one the title split or joined itself (its pieces are its
+/// own then).
+static PLACEHOLDER_RESERVATIONS: Mutex<BTreeMap<usize, (usize, bool)>> =
+    Mutex::new(BTreeMap::new());
+
+fn placeholder_reservations() -> MutexGuard<'static, BTreeMap<usize, (usize, bool)>> {
+    PLACEHOLDER_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records the placeholder reservation `[at, at + len)`, in place of any
+/// record it overlaps (gone without our seeing its release).
+fn placeholder_reserved(at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    let mut map = placeholder_reservations();
+    let stale: Vec<usize> = map
+        .range(..end)
+        .filter(|&(&start, &(e, _))| start < end && e > at)
+        .map(|(&start, _)| start)
+        .collect();
+    for start in stale {
+        map.remove(&start);
+    }
+    map.insert(at, (end, false));
+}
+
+/// Whether `[base, base + len)` lies in one recorded placeholder
+/// reservation the title has not split or joined itself.
+fn joinable(base: usize, len: usize) -> bool {
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
+    let map = placeholder_reservations();
+    map.range(..=base)
+        .next_back()
+        .is_some_and(|(_, &(r_end, split))| !split && end <= r_end)
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -134,6 +181,8 @@ pub extern "system" fn XMemVirtualAlloc(
     // (a console title's 23 calls never do); replace that part of the
     // placeholder then.
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    // A placeholder the title did not ask for: ours to split and join.
+    let ours = placeholder && kind & MEM_RESERVE_PLACEHOLDER == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
@@ -196,10 +245,17 @@ pub extern "system" fn XMemVirtualAlloc(
     // If Wine refused a direct committed reservation (e.g. commit limit), fall
     // back seamlessly to a regular placeholder reservation.
     if at.is_null() && direct_metal {
+        let error = std::io::Error::last_os_error();
         direct_metal = false;
         kind = (kind & !MEM_COMMIT) | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
         protect = PAGE_NOACCESS;
         at = allocate(&mut parameter, kind, protect);
+        tracing::info!(
+            size,
+            %error,
+            placeholder = !at.is_null(),
+            "XMemVirtualAlloc: a direct Metal reservation was refused; placeholders instead"
+        );
     }
     // A 32-bit request that found no room below 4 GiB: the guards there
     // make way for it.
@@ -219,6 +275,9 @@ pub extern "system" fn XMemVirtualAlloc(
                 "XMemVirtualAlloc refused"
             );
         }
+    }
+    if !at.is_null() && ours && !direct_metal {
+        placeholder_reserved(at as usize, size);
     }
     if !at.is_null() && direct_metal {
         DIRECT_RESERVATIONS
@@ -1519,15 +1578,9 @@ fn map_with_batch(
         let Some(handle) = slice.section.handle() else {
             return false;
         };
-        // SAFETY: splits the placeholder around the range (failing harmlessly
-        // when the range is the whole placeholder), then maps the section
-        // there; both act only on placeholders.
-        let view = unsafe {
-            VirtualFree(
-                base as *mut c_void,
-                len,
-                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-            );
+        // SAFETY: maps the section in place of the placeholder that is
+        // exactly the range; changes nothing where there is none.
+        let replace = || unsafe {
             MapViewOfFile3(
                 handle,
                 GetCurrentProcess(),
@@ -1540,6 +1593,40 @@ fn map_with_batch(
                 0,
             )
         };
+        // SAFETY: splits the placeholder around the range (failing harmlessly
+        // when the range is the whole placeholder or lies over several);
+        // acts only on placeholders.
+        unsafe {
+            VirtualFree(
+                base as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        let mut view = replace();
+        // A run over several placeholders (views unmapped since leave one
+        // each, and the split above works only inside one): joined into
+        // one, which the view replaces; else page by page, each page inside
+        // the placeholder holding it.
+        if view.Value as usize != base && len > PAGE {
+            let error = std::io::Error::last_os_error();
+            let joined = join_placeholders(base, len);
+            if joined {
+                view = replace();
+            }
+            if view.Value as usize != base {
+                placeholder_fallback(Fallback::PageByPage, base, len, &error);
+                let mut batch = batched_aliased;
+                return (0..len / PAGE).all(|k| {
+                    let slice = Slice {
+                        index: slice.index + k,
+                        section: slice.section.clone(),
+                    };
+                    map_with_batch(physical, base + k * PAGE, PAGE, slice, batch.as_deref_mut())
+                });
+            }
+            placeholder_fallback(Fallback::Joined, base, len, &error);
+        }
         if view.Value as usize != base {
             tracing::warn!(
                 address = format_args!("{base:#x}"),
@@ -1633,6 +1720,67 @@ fn map_with_batch(
     }
     physical.views.insert(base, (len, slice));
     true
+}
+
+/// Joins the placeholders that lie side by side over exactly
+/// `[base, base + len)` into one, splitting its first and last page out of
+/// placeholders reaching past it first (a split fails harmlessly where the
+/// page is a whole placeholder or one's end already). Only inside one
+/// reservation of ours ([`joinable`]). Splits made before a join that fails
+/// stay: placeholders are only cut finer.
+fn join_placeholders(base: usize, len: usize) -> bool {
+    #[cfg(test)]
+    if tests::REFUSE_JOINS.with(std::cell::Cell::get) {
+        return false;
+    }
+    if len <= PAGE || !joinable(base, len) {
+        return false;
+    }
+    // SAFETY: these flags only split and join placeholders, and the range
+    // lies in a reservation of ours.
+    unsafe {
+        for edge in [base, base + len - PAGE] {
+            VirtualFree(
+                edge as *mut c_void,
+                PAGE,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            );
+        }
+        VirtualFree(
+            base as *mut c_void,
+            len,
+            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+        ) != 0
+    }
+}
+
+/// How a run of physical pages over several placeholders was mapped.
+#[derive(Clone, Copy)]
+enum Fallback {
+    /// Its placeholders joined into one.
+    Joined,
+    /// A view per page.
+    PageByPage,
+}
+
+/// Counts and logs [`Fallback`]s: the first of each kind, then every
+/// 1024th, with the error of the map that could not take the whole run.
+fn placeholder_fallback(kind: Fallback, base: usize, len: usize, error: &std::io::Error) {
+    static COUNTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    let n = COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1024) {
+        let how = match kind {
+            Fallback::Joined => "its placeholders joined",
+            Fallback::PageByPage => "page by page",
+        };
+        tracing::info!(
+            address = format_args!("{base:#x}"),
+            len,
+            %error,
+            times = n,
+            "a run of physical pages over several placeholders: mapped {how}"
+        );
+    }
 }
 
 /// mac: points the title view `[base, base + len)`, just mapped from page
@@ -2037,11 +2185,18 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// guards forget what they noted of it, before the OS frees or recycles the
 /// address range (`gdk_gpu::title_memory_freed`).
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
-    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     let mut freed = None;
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
         if in_direct_reservation(address as usize, size.max(1)) {
             return 1;
+        }
+        // The title cuts or joins placeholders of a reservation of ours: its
+        // pieces are its own from now on (`join_placeholders`).
+        let at = address as usize;
+        if let Some((_, (end, split))) = placeholder_reservations().range_mut(..=at).next_back()
+            && at < *end
+        {
+            *split = true;
         }
     } else if kind & MEM_DECOMMIT != 0 {
         let addr = address as usize;
@@ -2084,6 +2239,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         }
         if kind & MEM_RELEASE != 0 {
             freed = gdk_gpu::title_memory_freed(address as usize, size);
+            if size == 0 {
+                placeholder_reservations().remove(&(address as usize));
+            }
         }
     }
     // SAFETY: the title's own arguments.
@@ -2417,6 +2575,9 @@ mod tests {
         /// mac: how many of this thread's next remaps of a view onto its
         /// section's heap fail (`view_on_heap`).
         pub(super) static REFUSE_REMAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Whether this thread's joins of placeholders fail
+        /// (`join_placeholders`).
+        pub(super) static REFUSE_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// mac: whether this test process runs with `MACBOX_ALIAS_PHYSICAL=cpu`
@@ -2940,6 +3101,159 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(a, 5, std::ptr::null()), a);
         assert_eq!(mapped(a as usize, 5), 0);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// A reservation of 64 KiB pages that is host placeholders (not a
+    /// direct Metal one), `n` pages long.
+    fn placeholder_reservation(n: usize) -> Option<*mut c_void> {
+        if gdk_gpu::metal_physical_heaps() {
+            eprintln!("direct Metal reservations: no placeholders to check");
+            return None;
+        }
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            n * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null());
+        Some(at)
+    }
+
+    /// A run of pages over placeholders that views unmapped since left
+    /// apart is mapped as one view, the placeholders joined: neighbours
+    /// stay reserved and pages keep their bytes. The reservation can then be
+    /// joined and released whole.
+    #[test]
+    fn physical_runs_can_rejoin_fragmented_placeholders() {
+        let Some(base) = placeholder_reservation(5) else {
+            return;
+        };
+        let pages = allocate(5);
+        let at = |i: usize| base.wrapping_byte_add(i * PAGE);
+        // SAFETY: mapped read-write once mapped.
+        let read = |i: usize| unsafe { at(i).cast::<u8>().read() };
+        // The middle page alone: the reservation is three placeholders.
+        assert_eq!(XMemMapPhysicalPages(at(2), 1, &pages[2]), at(2));
+        // SAFETY: mapped read-write.
+        unsafe { at(2).cast::<u8>().write(0x62) };
+        // Both ends of this run fall inside other placeholders.
+        assert_eq!(XMemMapPhysicalPages(at(1), 3, pages[1..].as_ptr()), at(1));
+        assert_eq!(physical().views[&(at(1) as usize)].0, 3 * PAGE);
+        assert_eq!(query(at(0)).host.State, MEM_RESERVE);
+        assert_eq!(query(at(4)).host.State, MEM_RESERVE);
+        assert_eq!(read(2), 0x62);
+        // SAFETY: mapped read-write.
+        unsafe { at(1).cast::<u8>().write(0x51) };
+        // The run cut in three by a page-mapping copy into its middle, then
+        // mapped as one again over the three placeholders that leaves.
+        assert!(map_alias(at(2) as u64, at(1) as u64, PAGE as u64));
+        assert_eq!(read(2), 0x51);
+        assert_eq!(XMemMapPhysicalPages(at(1), 3, pages[1..].as_ptr()), at(1));
+        assert_eq!((read(1), read(2)), (0x51, 0x62));
+        assert_eq!(physical().views[&(at(1) as usize)].0, 3 * PAGE);
+        assert_eq!(XMemMapPhysicalPages(at(1), 3, std::ptr::null()), at(1));
+        assert!(join_placeholders(base as usize, 5 * PAGE));
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+        assert!(!placeholder_reservations().contains_key(&(base as usize)));
+        assert_eq!(XMemFreePhysicalPages(5, pages.as_ptr()), 1);
+    }
+
+    /// A run over the ends of two views: what is left of each stays mapped,
+    /// and the run between them is one view.
+    #[test]
+    fn a_run_over_two_views_ends_is_one_view() {
+        let Some(base) = placeholder_reservation(4) else {
+            return;
+        };
+        let pages = allocate(4);
+        let at = |i: usize| base.wrapping_byte_add(i * PAGE);
+        assert_eq!(XMemMapPhysicalPages(at(0), 2, pages.as_ptr()), at(0));
+        assert_eq!(XMemMapPhysicalPages(at(2), 2, pages[2..].as_ptr()), at(2));
+        for i in 0..4 {
+            // SAFETY: mapped read-write.
+            unsafe { at(i).cast::<u8>().write(0x70 + i as u8) };
+        }
+        let run = [pages[2], pages[3]];
+        assert_eq!(XMemMapPhysicalPages(at(1), 2, run.as_ptr()), at(1));
+        let views: Vec<(usize, usize)> = physical()
+            .views
+            .range(base as usize..at(4) as usize)
+            .map(|(&a, (len, _))| (a, *len))
+            .collect();
+        assert_eq!(
+            views,
+            [
+                (at(0) as usize, PAGE),
+                (at(1) as usize, 2 * PAGE),
+                (at(3) as usize, PAGE)
+            ]
+        );
+        // SAFETY: all four mapped read-write.
+        let bytes: Vec<u8> = (0..4)
+            .map(|i| unsafe { at(i).cast::<u8>().read() })
+            .collect();
+        assert_eq!(bytes, [0x70, 0x72, 0x73, 0x73]);
+        assert_eq!(XMemMapPhysicalPages(at(0), 4, std::ptr::null()), at(0));
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// A run whose placeholders cannot be joined is mapped a page at a time.
+    #[test]
+    fn a_run_that_cannot_be_joined_maps_page_by_page() {
+        let Some(base) = placeholder_reservation(3) else {
+            return;
+        };
+        let pages = allocate(3);
+        let at = |i: usize| base.wrapping_byte_add(i * PAGE);
+        assert_eq!(XMemMapPhysicalPages(at(1), 1, &pages[1]), at(1));
+        // SAFETY: mapped read-write.
+        unsafe { at(1).cast::<u8>().write(0x31) };
+        REFUSE_JOINS.with(|r| r.set(true));
+        let mapped = XMemMapPhysicalPages(at(0), 3, pages.as_ptr());
+        REFUSE_JOINS.with(|r| r.set(false));
+        assert_eq!(mapped, at(0));
+        let views: Vec<usize> = physical()
+            .views
+            .range(base as usize..at(3) as usize)
+            .map(|(_, (len, _))| *len)
+            .collect();
+        assert_eq!(views, [PAGE; 3]);
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { at(1).cast::<u8>().read() }, 0x31);
+        assert_eq!(XMemMapPhysicalPages(at(0), 3, std::ptr::null()), at(0));
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// Placeholders are joined only inside one reservation of ours that the
+    /// title has not cut or joined itself.
+    #[test]
+    fn joins_stay_inside_one_reservation_the_title_left_whole() {
+        // Addresses no reservation of this process uses.
+        let a = 0x7ff0_0000_0000usize;
+        let b = a + 2 * PAGE;
+        placeholder_reserved(a, 2 * PAGE);
+        placeholder_reserved(b, 2 * PAGE);
+        assert!(joinable(a, 2 * PAGE));
+        assert!(joinable(b + PAGE, PAGE));
+        assert!(!joinable(a + PAGE, 2 * PAGE), "across two reservations");
+        assert!(!joinable(a - PAGE, 2 * PAGE));
+        assert!(!join_placeholders(a + PAGE, 2 * PAGE));
+        // The title splits `b` itself (the host refuses: nothing is there).
+        title_virtual_free(
+            (b + PAGE) as *mut c_void,
+            PAGE,
+            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+        );
+        assert!(!joinable(b, 2 * PAGE));
+        assert!(joinable(a, 2 * PAGE));
+        // A record over them both replaces theirs.
+        placeholder_reserved(a, 4 * PAGE);
+        assert!(joinable(a + PAGE, 2 * PAGE));
+        assert!(!placeholder_reservations().contains_key(&b));
+        title_virtual_free(a as *mut c_void, 0, MEM_RELEASE);
+        assert!(!joinable(a, 2 * PAGE));
     }
 
     #[test]
