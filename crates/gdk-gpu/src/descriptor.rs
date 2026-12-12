@@ -1417,8 +1417,11 @@ fn record_entry(handle: u64, view: View, remake: bool) {
 /// `MACBOX_VIEW_INLINE`, or once the shapes of placed views are full,
 /// every new one is an entry for the run (a sibling project measured
 /// 15,000 a second, 16.7 GB after 70 minutes, and the frame time doubled).
-/// `MACBOX_OWNERLESS_VIEWS=<n>` keeps `n` (0: all, as before); 1,048,576 by
-/// default.
+/// `MACBOX_OWNERLESS_VIEWS=<n>` keeps `n`; 0, the default, keeps all. Off by
+/// default because a record in title memory can outlive its entry, and
+/// nothing tells which records still exist: past the cap, a view the title
+/// wrote once and keeps using can lose its entry and read as no view (in
+/// one title a large body of water was not drawn).
 fn ownerless_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
@@ -1428,9 +1431,9 @@ fn ownerless_cap() -> usize {
     })
 }
 
-/// [`ownerless_cap`]'s rule: a number, else 2^20.
+/// [`ownerless_cap`]'s rule: a number, else 0 (no cap).
 fn cap_rule(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(1 << 20)
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
 }
 
 impl Views {
@@ -2459,9 +2462,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_ownerless_cap_is_a_million_unless_set() {
-        assert_eq!(cap_rule(None), 1 << 20);
-        assert_eq!(cap_rule(Some("many")), 1 << 20);
+    fn the_ownerless_cap_is_off_unless_set() {
+        assert_eq!(cap_rule(None), 0);
+        assert_eq!(cap_rule(Some("many")), 0);
         assert_eq!(cap_rule(Some(" 0 ")), 0);
         assert_eq!(cap_rule(Some("4096")), 4096);
     }
