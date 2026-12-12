@@ -42,6 +42,45 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Whether samplers without a mip filter read the view's base level
+/// (`MACBOX_MIP_NONE_BASE=0`: clamped to their minimum LOD, as before):
+/// asked once.
+fn mip_none_base() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_MIP_NONE_BASE").is_none_or(|v| v != "0"))
+}
+
+/// The LOD range a sampler with mip filter `mip` (none 0, point 1, linear
+/// 2) clamps to, from the console's minimum and maximum LOD fields.
+/// Without a mip filter the hardware reads the view's base level whatever
+/// the minimum LOD says, as immediate samplers are decoded
+/// (`gdk_shader::emit::sampler`), so the range is 0 to 0; `base` false
+/// clamps to the minimum LOD instead. With a mip filter the range is the
+/// fields', never inverted (D3D12 needs that).
+fn lod_range(mip: u32, min: f32, max: f32, base: bool) -> (f32, f32) {
+    if mip == 0 && base {
+        return (0.0, 0.0);
+    }
+    let min_lod = finite_lod(min, 0.0);
+    let max_lod = if mip == 0 { min_lod } else { finite_lod(max, min_lod).max(min_lod) };
+    (min_lod, max_lod)
+}
+
+/// Counts descriptions without a mip filter whose minimum LOD is above 0,
+/// the only ones [`lod_range`]'s base level changes, and logs the first
+/// three and then one at each power of two, so a run shows whether a
+/// title makes them.
+fn note_mip_none_min_lod(min: f32) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if min.is_nan() || min <= 0.0 {
+        return;
+    }
+    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 3 || n.is_power_of_two() {
+        tracing::info!(n, min_lod = min, base = mip_none_base(), "sampler without a mip filter and a minimum LOD above 0");
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -78,13 +117,10 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     } else {
         linear(min) << 4 | linear(mag) << 2 | u32::from(mip == 2)
     };
-    let min_lod = finite_lod(f(9), 0.0);
-    // Without a mip filter the console clamps sampling to `min_lod`.
-    let max_lod = if mip == 0 {
-        min_lod
-    } else {
-        finite_lod(f(10), min_lod).max(min_lod)
-    };
+    if mip == 0 {
+        note_mip_none_min_lod(f(9));
+    }
+    let (min_lod, max_lod) = lod_range(mip, f(9), f(10), mip_none_base());
     D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
         AddressU: address_mode(words[6]),
@@ -207,23 +243,18 @@ mod tests {
     }
 
     #[test]
-    fn mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps() {
+    fn mip_none_reads_the_base_level_and_inverted_lod_range_clamps() {
         let mut w = [0u32; 27];
         w[3] = 0; // mip none
-        w[9] = 3.0f32.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w, true);
-        assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
-
-        w[9] = f32::NAN.to_bits();
-        w[10] = 8.0f32.to_bits();
-        let d = console(&w, true);
-        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
-
-        w[9] = f32::INFINITY.to_bits();
-        w[10] = 8.0f32.to_bits();
-        let d = console(&w, true);
-        assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
+        // The base level, whatever the minimum LOD; switched off, clamped
+        // to it.
+        for (min, clamped) in [(3.0, (3.0, 3.0)), (f32::NAN, (0.0, 0.0)), (f32::INFINITY, (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX))] {
+            w[9] = min.to_bits();
+            let d = console(&w, true);
+            assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0), "minimum LOD {min}");
+            assert_eq!(lod_range(0, min, 8.0, false), clamped, "minimum LOD {min}, switched off");
+        }
 
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();

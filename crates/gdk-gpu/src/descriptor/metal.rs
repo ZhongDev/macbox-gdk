@@ -2087,23 +2087,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::ConsoleSampler(words) if sampler => {
             meta.cache_sampler = true;
-            let d = crate::sampler::console(words, true);
-            let b = d.BorderColor;
-            sampler_entry([
-                d.Filter.0 as u32,
-                d.AddressU.0 as u32,
-                d.AddressV.0 as u32,
-                d.AddressW.0 as u32,
-                d.MipLODBias.to_bits(),
-                d.MaxAnisotropy,
-                d.ComparisonFunc.0 as u32,
-                b[0].to_bits(),
-                b[1].to_bits(),
-                b[2].to_bits(),
-                b[3].to_bits(),
-                d.MinLOD.to_bits(),
-                d.MaxLOD.to_bits(),
-            ])
+            sampler_entry(console_sampler_words(words))
         }
         _ => unwritten(sampler),
     }
@@ -2979,6 +2963,28 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
             Entry { gpu: 0, view, metadata: 0 }
         }
     }
+}
+
+/// A console sampler description (`CreateSamplerX`) as the D3D12
+/// description's 13 words [`sampler_entry`] takes.
+fn console_sampler_words(words: &[u32; 27]) -> [u32; 13] {
+    let d = crate::sampler::console(words, true);
+    let b = d.BorderColor;
+    [
+        d.Filter.0 as u32,
+        d.AddressU.0 as u32,
+        d.AddressV.0 as u32,
+        d.AddressW.0 as u32,
+        d.MipLODBias.to_bits(),
+        d.MaxAnisotropy,
+        d.ComparisonFunc.0 as u32,
+        b[0].to_bits(),
+        b[1].to_bits(),
+        b[2].to_bits(),
+        b[3].to_bits(),
+        d.MinLOD.to_bits(),
+        d.MaxLOD.to_bits(),
+    ]
 }
 
 /// Metal sampler states by D3D12 description, made once each.
@@ -3941,6 +3947,22 @@ mod tests {
         assert_eq!(reduction(0x114).reduction, 1, "point mips: Metal averages, but the reduction is passed on");
         let compare = reduction(0x95);
         assert_eq!((compare.compare, compare.reduction), (3, 0));
+        // A console sampler without a mip filter and a minimum LOD of 2
+        // reads the base level: LOD 0 to 0, nearest mips.
+        let base = sampler_args(&console_sampler_words(&console_sampler(0, 2.0)));
+        assert_eq!((f32::from_bits(base.lod_min as u32), f32::from_bits(base.lod_max as u32), base.mip), (0.0, 0.0, 1));
+        let point = sampler_args(&console_sampler_words(&console_sampler(1, 2.0)));
+        assert_eq!((f32::from_bits(point.lod_min as u32), f32::from_bits(point.lod_max as u32), point.mip), (2.0, 8.0, 1));
+    }
+
+    /// A console sampler description: point filters, clamped addresses,
+    /// mip filter `mip` (none 0, point 1, linear 2), LOD `min_lod` to 8.
+    fn console_sampler(mip: u32, min_lod: f32) -> [u32; 27] {
+        let mut w = [0u32; 27];
+        w[3] = mip;
+        w[6..9].copy_from_slice(&[3, 3, 3]);
+        (w[9], w[10]) = (min_lod.to_bits(), 8.0f32.to_bits());
+        w
     }
 
     #[cfg(macbox_dxc_metal)]
@@ -4057,6 +4079,22 @@ mod tests {
         println!("{name}: minimum with point mips, one level: {} ({})", reduced(v[3][0]), v[3][0]);
         let Some(v) = sample_through_heap(name, 2, &[level0, &[0.5]], &samplers[1..], [0.0; 4]) else { return };
         println!("{name}: minimum, two levels: linear mips {} ({}), point mips {} ({})", reduced(v[0][0]), v[0][0], reduced(v[2][0]), v[2][0]);
+    }
+
+    /// Console samplers without a mip filter read the view's base level
+    /// whatever their minimum LOD: over an 8x8 texture whose level n holds
+    /// n, one with a minimum LOD of 2 gives 0 at LOD 0 and at LOD 3, where
+    /// one with point mips and the same range gives 2 and 3.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn samplers_without_a_mip_filter_read_the_base_level() {
+        let name = "samplers_without_a_mip_filter_read_the_base_level";
+        let levels: Vec<Vec<f32>> = (0..4u32).map(|n| vec![n as f32; (64 >> (2 * n)) as usize]).collect();
+        let levels: Vec<&[f32]> = levels.iter().map(Vec::as_slice).collect();
+        let samplers = [console_sampler_words(&console_sampler(0, 2.0)), console_sampler_words(&console_sampler(1, 2.0))];
+        let Some(v) = sample_through_heap(name, 8, &levels, &samplers, [0.0, 3.0, 0.0, 0.0]) else { return };
+        assert_eq!([v[0][0], v[0][1]], [0.0, 0.0], "no mip filter, at LOD 0 and 3");
+        assert_eq!([v[1][0], v[1][1]], [2.0, 3.0], "point mips, at LOD 0 and 3");
     }
 
     #[test]
