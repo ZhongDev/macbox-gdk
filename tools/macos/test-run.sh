@@ -3,7 +3,7 @@
 # Starts a title with tools/macos/run.sh, presses the pad's A button once the
 # title has asked for input (`MACBOX_KEYS` Enter, which the keyboard's
 # stand-in pad maps to A), lets it load, averages the Metal frame summaries
-# over a measuring window, then closes the title the way its window's close
+# (and their frame-time tails) over a measuring window, then closes the title the way its window's close
 # button does (WM_CLOSE, so it ends normally and caches are saved) and appends
 # a row to a results table.
 #
@@ -75,13 +75,20 @@ if [ "$summary" = 1 ]; then
         if ($4 != "ok") { bad[$2]++; next }
         k[$2]++; fps[$2] += $5; fps2[$2] += $5 * $5; fms[$2] += $7; gms[$2] += $8; ums[$2] += $9
         if (!($2 in low) || $6 < low[$2]) low[$2] = $6
+        # Frame-time tails (columns 15-18), absent from rows of older builds.
+        if ($15 != "" && $15 != "-") {
+            t[$2]++; p95[$2] += $15; p99[$2] += $16; stalls[$2] += $18
+            if ($17 > mx[$2]) mx[$2] = $17
+        }
     }
     END {
-        printf "%-28s %4s %4s %8s %7s %9s %9s %9s %8s\n", "label", "ok", "bad", "fps", "+/-", "frame ms", "gpu ms", "upload ms", "min fps"
+        printf "%-28s %4s %4s %8s %7s %9s %9s %9s %8s %7s %7s %8s %7s\n", "label", "ok", "bad", "fps", "+/-", "frame ms", "gpu ms", "upload ms", "min fps", "p95 ms", "p99 ms", "max ms", "stalls"
         for (l in n) {
             if (!k[l]) { printf "%-28s %4d %4d\n", l, 0, bad[l]; continue }
             m = fps[l] / k[l]; v = fps2[l] / k[l] - m * m; sd = v > 0 ? sqrt(v) : 0
-            printf "%-28s %4d %4d %8.2f %7.2f %9.1f %9.1f %9.1f %8.2f\n", l, k[l], bad[l], m, sd, fms[l] / k[l], gms[l] / k[l], ums[l] / k[l], low[l]
+            printf "%-28s %4d %4d %8.2f %7.2f %9.1f %9.1f %9.1f %8.2f", l, k[l], bad[l], m, sd, fms[l] / k[l], gms[l] / k[l], ums[l] / k[l], low[l]
+            if (t[l]) printf " %7.1f %7.1f %8.1f %7.1f\n", p95[l] / t[l], p99[l] / t[l], mx[l], stalls[l] / t[l]
+            else printf " %7s %7s %8s %7s\n", "-", "-", "-", "-"
         }
     }' "$results"
     exit 0
@@ -111,7 +118,7 @@ switches=$(env | grep '^MACBOX_' | grep -vE '^MACBOX_(KEYS|HOST_PADS)=|_(DIR|PAT
 [ -n "$label" ] || label="${switches:-default}"
 commit=$(git rev-parse --short HEAD 2> /dev/null || echo unknown)
 [ -z "$(git status --porcelain --untracked-files=no 2> /dev/null)" ] || commit="$commit+dirty"
-[ -f "$results" ] || printf 'date\tlabel\tcommit\tstatus\tfps\tfps_min\tframe_ms\tgpu_ms\tupload_ms\tgpu_errors\tsamples\tpress\tswitches\tlog\n' > "$results"
+[ -f "$results" ] || printf 'date\tlabel\tcommit\tstatus\tfps\tfps_min\tframe_ms\tgpu_ms\tupload_ms\tgpu_errors\tsamples\tpress\tswitches\tlog\tp95_ms\tp99_ms\tmax_ms\tover_100ms\n' > "$results"
 
 [ -n "$keys" ] || keys="$press:Enter:0.4"
 export MACBOX_KEYS="${MACBOX_KEYS:-$keys}"
@@ -192,20 +199,25 @@ while [ "$run" -le "$runs" ]; do
     fi
 
     fps="" fps_min="" frame_ms="" gpu_ms="" upload_ms="" gpu_errors="" samples=0
+    p95_ms="" p99_ms="" max_ms="" over_100ms=""
     if [ -n "$from_line" ] && [ -n "$to_line" ]; then
         set -- $(summaries "$log" "$from_line" "$to_line" | awk '
             function v(k,   s) { s = $0; if (!sub(".* " k "=", "", s)) return ""; sub(/ .*/, "", s); return s }
             { n++; f = v("fps"); fs += f; if (n == 1 || f < lo) lo = f
-              fm += v("frame_ms"); gm += v("gpu_ms"); um += v("upload_ms"); e = v("gpu_errors"); if (e > ge) ge = e }
-            END { if (n) printf "%.2f %.2f %.1f %.1f %.1f %d %d\n", fs / n, lo, fm / n, gm / n, um / n, ge, n; else print "- - - - - - 0" }') "$@"
+              fm += v("frame_ms"); gm += v("gpu_ms"); um += v("upload_ms"); e = v("gpu_errors"); if (e > ge) ge = e
+              x = v("p95_ms"); if (x != "") { t++; p95 += x; p99 += v("p99_ms"); st += v("over_100ms"); x = v("max_ms"); if (x + 0 > mx) mx = x } }
+            END { if (n) printf "%.2f %.2f %.1f %.1f %.1f %d %d", fs / n, lo, fm / n, gm / n, um / n, ge, n; else printf "- - - - - - 0"
+                  if (t) printf " %.1f %.1f %.1f %d\n", p95 / t, p99 / t, mx, st; else print " - - - -" }') "$@"
         fps=$1 fps_min=$2 frame_ms=$3 gpu_ms=$4 upload_ms=$5 gpu_errors=$6 samples=$7
-        shift 7
+        p95_ms=$8 p99_ms=$9 max_ms=${10} over_100ms=${11}
+        shift 11
     fi
     if [ "$status" = ok ]; then
         if [ "$samples" = 0 ]; then status=no-data; elif [ "$pressed" = no ]; then status=no-press; fi
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$stamp" "$label" "$commit" "$status" \
-        "$fps" "$fps_min" "$frame_ms" "$gpu_ms" "$upload_ms" "$gpu_errors" "$samples" "$pressed" "$switches" "$log" >> "$results"
-    echo "  $status: fps $fps (min $fps_min), frame $frame_ms ms, gpu $gpu_ms ms, upload $upload_ms ms over $samples summaries; press landed: $pressed"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$stamp" "$label" "$commit" "$status" \
+        "$fps" "$fps_min" "$frame_ms" "$gpu_ms" "$upload_ms" "$gpu_errors" "$samples" "$pressed" "$switches" "$log" \
+        "$p95_ms" "$p99_ms" "$max_ms" "$over_100ms" >> "$results"
+    echo "  $status: fps $fps (min $fps_min), frame $frame_ms ms (p95 $p95_ms, p99 $p99_ms, max $max_ms, $over_100ms over 100 ms), gpu $gpu_ms ms, upload $upload_ms ms over $samples summaries; press landed: $pressed"
     run=$((run + 1))
 done

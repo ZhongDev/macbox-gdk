@@ -172,6 +172,10 @@ mod tdr;
 mod wait_probe;
 mod whole_changed;
 mod hot_pages;
+// Each frame's time, present to present, for the frame line; plain std, so
+// its tests run everywhere.
+#[cfg(any(windows, test))]
+mod frame_times;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod texback;
