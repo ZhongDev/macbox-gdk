@@ -255,8 +255,15 @@ pub(crate) struct Mac {
     /// The flush of a value that is no denormal is left out: a minimum,
     /// maximum or median, a value after the output modifier, a flushed
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
-    /// "Values known flushed"; `emit::Options::fast_flush`).
+    /// "Values known flushed"; `emit::Options::fast_flush`). Unless
+    /// [`Mac::no_fast_min_max`], also: the host reads denormals as zeros in
+    /// float compares and adds and flushes its float results' denormals
+    /// (Apple GPUs; [`Lower::daz`]), so this is exact on such a host only.
     pub fast_flush: bool,
+    /// Minimums, maximums, medians and the flush as before the forms for
+    /// hosts that read denormals as zeros ([`Lower::daz`]; `lower::ops`,
+    /// `emit::Options::no_fast_min_max`, `MACBOX_FAST_MIN_MAX=0`).
+    pub no_fast_min_max: bool,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
     /// (`emit::Options::no_read_marks`; the module notes, "Read marks").

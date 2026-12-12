@@ -79,6 +79,10 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 }
 
 fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
+    try_build_valu_cs_with(body, Default::default())
+}
+
+fn try_build_valu_cs_with(body: &[u32], mac: lower::Mac) -> Result<HostShader, crate::ShaderError> {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -132,10 +136,14 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         code,
     };
 
-    lower_valu_cs(&native)
+    lower_valu_cs_with(&native, mac)
 }
 
 fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderError> {
+    lower_valu_cs_with(native, Default::default())
+}
+
+fn lower_valu_cs_with(native: &NativeProgram, mac: lower::Mac) -> Result<HostShader, crate::ShaderError> {
     let (p, st) = range::build(&native.code, native.wave64, native.vgprs)?;
     let st = st?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -157,7 +165,7 @@ fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderErro
         host_wave32: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac,
         view_marks: false,
     })?;
 
@@ -733,6 +741,95 @@ fn max_and_min_order_negative_zero_below_positive_zero() {
         run_cases(&shader, &cases, |backend, _, inp, got| {
             assert_eq!(got, want, "{backend}: {name} {inp:x?}");
         });
+    }
+}
+
+/// With `Mac::fast_flush` (the GPU taken to read denormals as zeros in
+/// compares and adds, and to flush its float results' denormals: Apple
+/// GPUs) and `Mac::fast_math`, maximums, minimums and medians give the bits
+/// they give as before (`Mac::no_fast_min_max`, on the bits), over zeros,
+/// denormals, normals, infinities and NaNs, and of sums, differences,
+/// products and multiply-adds of normal numbers whose exact result is a
+/// denormal (operands at run time, so the host's compiler folds nothing).
+/// On a GPU that keeps denormals this fails, as it should: the forms are
+/// for Apple GPUs.
+#[test]
+fn max_min_and_med3_reading_denormals_as_zeros_match_the_flushing_lowering() {
+    let edges = [
+        0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF, 0x0080_0000, 0x8080_0000, 0x0080_0001,
+        0x00C0_0000, 0x3F00_0000, 0x0D80_0000, 0x3080_0000, 0x3F80_0000, 0xBF80_0000, 0x7F80_0000,
+        0xFF80_0000, 0x7FC0_0000,
+    ];
+    let mut cases = Vec::new();
+    for &a in &edges {
+        for &b in &edges {
+            cases.push([a, b, edges[(a ^ b) as usize % edges.len()], 0]);
+        }
+    }
+    let old = lower::Mac { no_fast_min_max: true, ..Default::default() };
+    let flush = lower::Mac { fast_flush: true, fast_math: true, ..Default::default() };
+    let v = vgpr;
+    // 128: the inline constant 0. v4..v6 are free for intermediate results.
+    let arith = |ops: &[(u16, u8, u16, u16)], last: [u32; 2]| {
+        let mut words: Vec<u32> = ops.iter().flat_map(|&(op, dst, a, b)| vop3(op, dst, a, b, 0)).collect();
+        words.extend(last);
+        words
+    };
+    let (add, sub, mul) = (0x103, 0x104, 0x108);
+    for (name, body) in [
+        ("v_max_f32", vop3(0x110, 0, v(1), v(2), v(3)).to_vec()),
+        ("v_min_f32", vop3(0x10F, 0, v(1), v(2), v(3)).to_vec()),
+        ("v_med3_f32", vop3(0x157, 0, v(1), v(2), v(3)).to_vec()),
+        ("v_max3_f32", vop3(0x154, 0, v(1), v(2), v(3)).to_vec()),
+        ("v_max_f32 0", vop3(0x110, 0, v(1), 128, v(3)).to_vec()),
+        ("v_max_f32 of a sum and v3", arith(&[(add, 4, v(1), v(2))], vop3(0x110, 0, v(4), v(3), 0))),
+        ("v_min_f32 of a product and v3", arith(&[(mul, 4, v(1), v(2))], vop3(0x10F, 0, v(4), v(3), 0))),
+        (
+            "v_max_f32 of two differences",
+            arith(&[(sub, 4, v(1), v(2)), (sub, 5, v(2), v(3))], vop3(0x110, 0, v(4), v(5), 0)),
+        ),
+        (
+            "v_min_f32 of two products",
+            arith(&[(mul, 4, v(1), v(2)), (mul, 5, v(2), v(3))], vop3(0x10F, 0, v(4), v(5), 0)),
+        ),
+        (
+            "v_max3_f32 of three sums",
+            arith(
+                &[(add, 4, v(1), v(2)), (sub, 5, v(2), v(3)), (add, 6, v(3), v(1))],
+                vop3(0x154, 0, v(4), v(5), v(6)),
+            ),
+        ),
+        (
+            "v_med3_f32 of three sums",
+            arith(
+                &[(add, 4, v(1), v(2)), (sub, 5, v(2), v(3)), (add, 6, v(3), v(1))],
+                vop3(0x157, 0, v(4), v(5), v(6)),
+            ),
+        ),
+        (
+            "v_max_f32 of a multiply-add and a product",
+            [vop3(0x14B, 4, v(1), v(2), v(3)), vop3(mul, 5, v(1), v(3), 0), vop3(0x110, 0, v(4), v(5), 0)].concat(),
+        ),
+        (
+            "v_min_f32 of a v_mad_f32 and a difference",
+            [vop3(0x141, 4, v(1), v(2), v(3)), vop3(sub, 5, v(1), v(3), 0), vop3(0x10F, 0, v(4), v(5), 0)].concat(),
+        ),
+    ] {
+        let mut want = Vec::new();
+        run_cases(&try_build_valu_cs_with(&body, old).expect("build"), &cases, |backend, _, _, got| {
+            if backend == "hardware" {
+                want.push(got);
+            }
+        });
+        for mac in [lower::Mac::default(), flush] {
+            run_cases(&try_build_valu_cs_with(&body, mac).expect("build"), &cases, |backend, i, inp, got| {
+                if backend == "hardware" {
+                    let w = want[i];
+                    let nan = |x: u32| x & 0x7FFF_FFFF > 0x7F80_0000;
+                    assert!(got == w || nan(got) && nan(w), "{name} {inp:x?} {mac:?}: {got:#010x}, want {w:#010x}");
+                }
+            });
+        }
     }
 }
 

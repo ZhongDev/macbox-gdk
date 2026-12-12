@@ -98,6 +98,12 @@ fn max_min_known(h: Host, max: bool, a: u32, b: u32, constant: Option<usize>) ->
         });
     }
     let k = if constant == Some(1) { b } else { a };
+    let other = if constant == Some(1) { a } else { b };
+    if k == if max { 0 } else { SIGN } {
+        let o = f32::from_bits(other);
+        let past = if max { o >= f32::MIN_POSITIVE } else { o <= -f32::MIN_POSITIVE };
+        return Some(if past { other } else { k });
+    }
     if k & EXP == 0 {
         return None;
     }
@@ -140,6 +146,70 @@ fn from_ints() -> Vec<u32> {
         .collect();
     v.extend([0i32, -1, -2, -255, i32::MIN].iter().map(|&n| (n as f32).to_bits()));
     v
+}
+
+/// `Lower::max_min_flushed`: of operands the host finds equal, their bits
+/// and-ed (max) or or-ed (min); else the host's result, an operand's own
+/// bits (Apple GPUs return them unflushed).
+fn max_min_flushed(h: Host, max: bool, a: u32, b: u32) -> u32 {
+    let (x, y) = (h.input(a), h.input(b));
+    match (is_nan(a), is_nan(b)) {
+        (true, _) => b,
+        (false, true) => a,
+        _ if x == y => {
+            if max { a & b } else { a | b }
+        }
+        _ => {
+            if (x > y) == max { a } else { b }
+        }
+    }
+}
+
+#[test]
+fn a_minimum_or_maximum_without_denormals_gives_the_same_bits() {
+    let operands: Vec<u32> = edges().into_iter().filter(|x| x & EXP != 0 || x & MAGNITUDE == 0).collect();
+    for h in HOSTS {
+        for max in [false, true] {
+            for &a in &operands {
+                for &b in &operands {
+                    let (got, want) = (max_min_flushed(h, max, a, b), max_min(h, max, a, b));
+                    assert!(got == want || is_nan(got) && is_nan(want), "{h:?} max={max} {a:#x} {b:#x}");
+                }
+            }
+        }
+    }
+}
+
+/// With `Mac::fast_flush` the operands are not flushed first: the host's
+/// own reading of denormals as zeros, then the flush of the result.
+#[test]
+fn a_minimum_or_maximum_on_a_host_reading_denormals_as_zeros_gives_the_same_bits() {
+    for h in HOSTS.into_iter().filter(|h| h.ftz) {
+        for max in [false, true] {
+            for &a in &edges() {
+                for &b in &edges() {
+                    let (got, want) = (ftz(max_min_flushed(h, max, a, b)), max_min(h, max, a, b));
+                    assert!(got == want || is_nan(got) && is_nan(want), "{h:?} max={max} {a:#x} {b:#x}");
+                }
+            }
+        }
+    }
+}
+
+/// The same on a host that keeps denormals would not hold: what the GPU
+/// test in `gdk-gpu` (`apple_gpus_read_denormals_as_zeros_and_flush_float_results`)
+/// is there to rule out on the Mac it runs on.
+#[test]
+fn reading_denormals_as_zeros_is_what_the_short_form_needs() {
+    let h = HOSTS[0];
+    assert!(!h.ftz);
+    let (denormal, minus_zero) = (0x0000_0001, SIGN);
+    assert_ne!(ftz_ieee(max_min_flushed(h, true, denormal, minus_zero)), max_min(h, true, denormal, minus_zero));
+}
+
+/// The flush as a compare with zero on a host that keeps denormals.
+fn ftz_ieee(x: u32) -> u32 {
+    if f32::from_bits(x) == 0.0 { x & SIGN } else { x }
 }
 
 #[test]
@@ -413,6 +483,7 @@ fn the_flush_test_programs_are_what_their_comments_say() {
         insts[..n].iter().map(|i| i.text(true)).collect::<Vec<_>>().join("\n")
     };
     assert_eq!(text(&V_MAX3_V1_V2_V3), "v_max3_f32 v0, v1, v2, v3");
+    assert_eq!(text(&[vop2(0x03, 4, vg(1), 2)]), "v_add_f32 v4, v1, v2");
     assert_eq!(
         text(&[vop2(V_MAX_F32, 0, ZERO, 1), vop2(V_MIN_F32, 0, ONE, 0)]),
         "v_max_f32 v0, 0, v1\nv_min_f32 v0, 1.0, v0"
@@ -434,7 +505,38 @@ fn values_known_flushed_are_not_flushed_again() {
         let all = lowered(&body, both);
         assert!(all.shape.instructions <= fast.shape.instructions.min(on.shape.instructions), "{what}");
     }
-    // Nothing known: the translation without the switch.
+    // Nothing known: the host's own reading of denormals (`Lower::daz`).
     let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
-    assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
+    assert!(lowered(&body, flush()).shape.instructions < lowered(&body, Mac::default()).shape.instructions);
+    // As before (`MACBOX_FAST_MIN_MAX=0`): nothing known is the translation
+    // without the switch.
+    let old = |mac: Mac| Mac { no_fast_min_max: true, ..mac };
+    assert_eq!(lowered(&body, old(flush())).dxil, lowered(&body, old(Mac::default())).dxil);
+}
+
+/// The forms for hosts that read denormals as zeros take fewer
+/// instructions than the ones before them (`MACBOX_FAST_MIN_MAX=0`), each
+/// switch on its own and all together, and the switch brings the old ones
+/// back.
+#[test]
+fn minimums_and_maximums_take_fewer_instructions_than_before() {
+    let old = |mac: Mac| Mac { no_fast_min_max: true, ..mac };
+    let all = Mac { fast_math: true, ..flush() };
+    // v4 = v1 + v2 (a sum the host flushes), then a maximum with it.
+    let v_add_v4 = vop2(0x03, 4, vg(1), 2);
+    for (what, body) in [
+        ("max", vec![vop2(V_MAX_F32, 0, vg(2), 1)]),
+        ("min", vec![vop2(V_MIN_F32, 0, vg(2), 1)]),
+        ("max with 0", vec![vop2(V_MAX_F32, 0, ZERO, 1)]),
+        ("max3", V_MAX3_V1_V2_V3.to_vec()),
+        ("max of two sums", vec![v_add_v4, vop2(0x03, 5, vg(3), 2), vop2(V_MAX_F32, 0, vg(4), 5)]),
+    ] {
+        for (switches, mac) in [("neither", Mac::default()), ("fast flush", flush()), ("both", all)] {
+            let (before, now) = (lowered(&body, old(mac)).shape.instructions, lowered(&body, mac).shape.instructions);
+            println!("{what}, {switches}: {before} -> {now} DXIL instructions");
+            assert!(now <= before, "{what}, {switches}: {before} -> {now}");
+        }
+        let (before, now) = (lowered(&body, old(all)).shape.instructions, lowered(&body, all).shape.instructions);
+        assert!(now < before, "{what}: {before} -> {now}");
+    }
 }

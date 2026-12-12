@@ -135,12 +135,17 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
+        // The modifiers keep a value no denormal.
+        let flushed = !self.x.mac.no_fast_min_max && self.known.flushed.contains(&f);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+        }
+        if flushed {
+            self.note_flushed(f);
         }
         Ok(f)
     }
@@ -288,6 +293,10 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
+        // The host flushes its float arithmetic's denormal results (Apple GPUs).
+        if self.daz(&[]) && self.s.m.arith_of_unknowns(f, self.s.t.f32) {
+            self.note_flushed(f);
+        }
         let mut f = f;
         match v.omod {
             0 => {}

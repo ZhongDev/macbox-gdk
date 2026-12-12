@@ -290,7 +290,11 @@ pub(crate) fn fast_first() -> bool {
 /// result of a minimum, maximum or median, after an output modifier, a
 /// flushed value clamped, a converted integer, a constant. On by default on
 /// native Metal (`MACBOX_GPU=metal`; override with `MACBOX_FAST_FLUSH=0`).
-/// The same results, bit for bit.
+/// With it the lowering also takes the host to read denormals as zeros in
+/// float compares and adds and to flush its float results' denormals, as
+/// Apple GPUs do, unless `MACBOX_FAST_MIN_MAX=0` ([`no_fast_min_max`]):
+/// the same results, bit for bit, on such a host. `MACBOX_FAST_FLUSH=0` is
+/// the form that holds on any host.
 pub(crate) fn fast_flush() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -304,6 +308,26 @@ pub(crate) fn fast_flush() -> bool {
             );
         }
         on
+    })
+}
+
+/// Whether float minimums, maximums, medians and the console's flush are
+/// lowered as before (`gdk_shader::emit::Options::no_fast_min_max`):
+/// `MACBOX_FAST_MIN_MAX=0`. By default, with `MACBOX_FAST_FLUSH`, the
+/// lowering takes the host to read denormals as zeros in float compares
+/// and adds and to flush the denormal results of its float arithmetic, as
+/// Apple GPUs do (the Metal test
+/// `apple_gpus_read_denormals_as_zeros_and_flush_float_results` checks it
+/// on this Mac); off, it decides on the bits, which holds on any host.
+pub(crate) fn no_fast_min_max() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let value = std::env::var("MACBOX_FAST_MIN_MAX").ok();
+        let off = !setting(value.as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_FAST_MIN_MAX=0: float minimums, maximums and flushes are lowered as before, on the bits");
+        }
+        off
     })
 }
 

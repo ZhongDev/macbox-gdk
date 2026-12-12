@@ -61,6 +61,37 @@
 //! So `v_max3_f32` flushes its first result no more, nor does a minimum of
 //! a maximum (`min(max(x, 0), 1)` written as two instructions) or a
 //! median of a clamp.
+//!
+//! # Hosts that read denormals as zeros
+//!
+//! Unless [`Mac::no_fast_min_max`] (`MACBOX_FAST_MIN_MAX=0`), the switch
+//! also takes the host to be an Apple GPU: one that reads 32-bit denormals
+//! as zeros in float compares and adds, flushes the denormal results of
+//! its float adds, subtracts, multiplies and multiply-adds, and returns an
+//! operand's own bits from FMax/FMin ([`Lower::daz`]; upstream#81). So:
+//!
+//! * the flush is a compare with zero and a select of the sign;
+//! * a minimum or maximum of operands not both known flushed is the host's
+//!   with the tie of equal operands, then the flush (of operands the host
+//!   finds equal, a zero and a denormal among them, the console's result is
+//!   their bits and-ed for a maximum, or-ed for a minimum);
+//! * a sum, difference, product or multiply-add of values that are no
+//!   constant to the host's compiler is known flushed (its compiler folds
+//!   constants as IEEE numbers, so constants and phis, which may become
+//!   constants, keep the bit tests: `bitcode::Module::maybe_constant`), as
+//!   is `abs` or `neg` of a value known flushed.
+//!
+//! The Metal test `apple_gpus_read_denormals_as_zeros_and_flush_float_results`
+//! (`gdk-gpu`) checks these on the Mac it runs on, and that the minimums,
+//! maximums and medians give the bits they give with
+//! `MACBOX_FAST_FLUSH=0`; on a host that keeps denormals they would not.
+//! `MACBOX_FAST_FLUSH=0` (or `MACBOX_FAST_MIN_MAX=0`) is the form that
+//! holds on any host.
+//!
+//! With [`Mac::fast_math`] and without [`Mac::no_fast_min_max`], a maximum
+//! with +0 (a minimum with -0) is the other operand where it is at least
+//! the smallest normal in size on the zero's far side, else the zero: one
+//! compare and a select, on any host.
 
 use super::*;
 
@@ -176,6 +207,19 @@ impl Lower<'_> {
         // The operands keep their order (a NaN's payload is the host's choice).
         for constant_second in [true, false] {
             let (constant, other) = if constant_second { (b, a) } else { (a, b) };
+            // A maximum with +0 (minimum with -0): the other where it is a
+            // number past the zero's denormals, else the zero.
+            if !self.x.mac.no_fast_min_max
+                && self.known_bits(constant) == Some(if max { 0 } else { 0x8000_0000 })
+            {
+                let c = self.cur;
+                let edge = self.s.m.f32(if max { 0x0080_0000 } else { 0x8080_0000 });
+                let past = self
+                    .s
+                    .m
+                    .cmp(c, if max { pred::OGE } else { pred::OLE }, other, edge);
+                return Some(self.s.m.select(c, past, other, constant));
+            }
             let Some(k) = self.known_bits(constant).filter(|k| k & EXP != 0) else {
                 continue;
             };

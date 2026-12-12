@@ -1042,9 +1042,23 @@ pub struct Options {
     /// minimum, maximum or median (so `v_max3_f32`'s second step, and a
     /// minimum of a maximum), a result after an output modifier, a flushed
     /// value clamped, a value converted from an integer; a constant's flush
-    /// is a constant. The same results, bit for bit. Mac (in the spirit of
-    /// staged-copy's `FAST_MATH`). The shader cache keys on it.
+    /// is a constant. The same results, bit for bit. Unless
+    /// [`Options::no_fast_min_max`], the lowering also takes the host to
+    /// read denormals as zeros and flush its float results' denormals, as
+    /// Apple GPUs do: bit for bit on such a host only. Mac (in the spirit
+    /// of staged-copy's `FAST_MATH`). The shader cache keys on it.
     pub fast_flush: bool,
+    /// Minimums, maximums and medians of floats, and the console's flush,
+    /// lowered as before (`MACBOX_FAST_MIN_MAX=0`). Without it (the
+    /// default) two operands the host compares equal decide the fix-up
+    /// for zeros of opposite signs (four instructions where it took six),
+    /// a maximum with +0 (minimum with -0) is a compare and a select under
+    /// [`Options::fast_math`], and under [`Options::fast_flush`] the
+    /// lowering takes the host to read denormals as zeros in compares and
+    /// adds and to flush the denormal results of its float arithmetic, as
+    /// Apple GPUs do (`lower::ops`, `Lower::daz`; upstream#81). The
+    /// shader cache keys on it. Mac.
+    pub no_fast_min_max: bool,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
     /// texture views a program takes from the heap reads, so views left
@@ -1637,6 +1651,7 @@ fn emit_form_with(
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             fast_flush: options.fast_flush,
+            no_fast_min_max: options.no_fast_min_max,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,

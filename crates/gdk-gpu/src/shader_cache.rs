@@ -630,6 +630,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And minimums and maximums as before the forms for hosts that read
+    // denormals as zeros (`MACBOX_FAST_MIN_MAX=0`); the new forms (the
+    // default), nothing.
+    let key = if options.no_fast_min_max {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no fast min max");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `MACBOX_READ_MARKS=0|host|verify`, `MACBOX_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -731,6 +742,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
         fast_flush: crate::mac_switches::fast_flush(),
+        no_fast_min_max: crate::mac_switches::no_fast_min_max(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -1525,6 +1537,18 @@ mod tests {
         let fast = gdk_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(gdk_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    /// Minimums and maximums as before (`Options::no_fast_min_max`) change
+    /// translations, so the cache keys on it; the new forms (the default)
+    /// keep the key without it.
+    #[test]
+    fn the_cache_keys_on_no_fast_min_max() {
+        let new = gdk_shader::emit::Options::default();
+        let old = gdk_shader::emit::Options { no_fast_min_max: true, ..new };
+        assert_ne!(translation_build(new), translation_build(old));
+        let flush = gdk_shader::emit::Options { fast_flush: true, ..new };
+        assert_ne!(translation_build(flush), translation_build(gdk_shader::emit::Options { no_fast_min_max: true, ..flush }));
     }
 
     /// Each kind of mark left out (mac, prep115: `MACBOX_READ_MARKS=0`,
