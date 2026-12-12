@@ -754,6 +754,23 @@ pub(crate) fn no_mem_cache() -> bool {
     })
 }
 
+/// Whether, with title-memory lookups reused, every write still marks its
+/// page (`gdk_shader::emit::Options::no_write_mark_elision`):
+/// `MACBOX_WRITE_MARK_ELISION=0`, macOS port. By default a write through a
+/// reused lookup whose write marked the page in the same lanes marks it no
+/// more; Metal drains the bitmap while work may still run, so a drain
+/// between the two writes leaves the second unnoticed.
+pub(crate) fn no_write_mark_elision() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = !setting(std::env::var("MACBOX_WRITE_MARK_ELISION").ok().as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_WRITE_MARK_ELISION=0: every title-memory write marks its page");
+        }
+        off
+    })
+}
+
 /// Whether a branch on a lane mask that is EXEC under a compare of scalars
 /// (or SCC) is taken by each lane's own bit, and a first-lane read where
 /// lanes outside EXEC run it reads the host's first lane, as before

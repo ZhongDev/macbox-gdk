@@ -249,6 +249,37 @@ impl Module {
         PageKey::Direct(lo, hi, masked)
     }
 
+    /// Whether an access of `bytes` bytes at low address dword `lo` may
+    /// reach the next 64 KiB page: false only where `lo`'s alignment keeps
+    /// all its bytes in one aligned block of at most 64 KiB.
+    pub(crate) fn can_cross_64k_page(&self, lo: V, bytes: u32) -> bool {
+        if bytes <= 1 {
+            return false;
+        }
+        let tz = self.known_low_zeros(lo).min(16);
+        if bytes <= 1 << tz {
+            return false;
+        }
+        let V::Inst(i) = lo else { return true };
+        if self.value_bits(lo) != Some(32) {
+            return true;
+        }
+        let Op::Bin(op @ (Bin::Or | Bin::Add), a, b) = self.insts[i as usize].op else {
+            return true;
+        };
+        let pair = self
+            .int_value(b)
+            .map(|k| (a, k as u32))
+            .or_else(|| self.int_value(a).map(|k| (b, k as u32)));
+        let Some((base, k)) = pair else { return true };
+        let align = 1u32 << self.known_low_zeros(base).min(16);
+        let rest = k & (align - 1);
+        // `base | k` with `k` inside the alignment is `base + k`; either
+        // way the access starts `rest` bytes into an aligned block.
+        let inside = op == Bin::Add || k == rest;
+        !(inside && rest.saturating_add(bytes) <= align)
+    }
+
     /// The first of `uses` (a value, and the block that reads it) whose
     /// value is an instruction defined where it does not dominate the
     /// reading block, among the blocks reached from `entry`; `None` if
@@ -533,7 +564,7 @@ mod tests {
             .map(|&(l, h)| m.memory_page_key(l, h))
             .collect();
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let mut shared = 0;
+        let (mut shared, mut kept) = (0, 0);
         for _ in 0..400 {
             let vals = [rng.value(), rng.value(), rng.value()];
             let page = |&(l, h): &(V, V)| (eval(&m, l, &xs, &vals) >> 16, eval(&m, h, &xs, &vals));
@@ -544,9 +575,19 @@ mod tests {
                         assert_eq!(page(a), page(c), "{ka:?}: {a:?} and {c:?} at {vals:x?}");
                     }
                 }
+                // An access said not to cross keeps its last byte on the page.
+                for bytes in [2, 4, 8, 16, 64] {
+                    if !m.can_cross_64k_page(a.0, bytes) {
+                        kept += 1;
+                        let lo = eval(&m, a.0, &xs, &vals);
+                        let last = (lo & 0xFFFF_FFFF) + u64::from(bytes) - 1;
+                        assert_eq!(lo >> 16, last >> 16, "{a:?} of {bytes} at {vals:x?}");
+                    }
+                }
             }
         }
         assert!(shared > 0, "no two addresses shared a key");
+        assert!(kept > 0, "no access was kept on its page");
     }
 
     /// Keys of addresses that may lie on different pages differ.

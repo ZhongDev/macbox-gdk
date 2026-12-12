@@ -219,16 +219,19 @@ impl<'a> Lower<'a> {
         coherent: bool,
         active: Option<V>,
     ) -> (V, V) {
-        let split = bytes > 4 && !self.pages.one_page && !self.x.mac.no_page_split;
+        // With lookups kept, an access whose address keeps it inside one
+        // page needs no split and no second page's mark.
+        let crosses = !self.mem_cache.on || self.s.m.can_cross_64k_page(lo, bytes);
+        let split = bytes > 4 && !self.pages.one_page && !self.x.mac.no_page_split && crosses;
         let (e, marked) = if self.mem_cache.on {
             // An access split by handle (`pages`) takes a handle of its own.
             self.memory_lookup(lo, hi, write, coherent, active, split)
         } else {
             (self.memory_entry(lo, hi, write, coherent), false)
         };
-        // Writes always mark (written or missed pages), reads only misses
-        // (once a lookup's lanes are marked, not again).
-        if write || !marked {
+        // Writes mark (written or missed pages), reads only misses; once a
+        // kept lookup's lanes are marked, not again.
+        if !marked {
             let c = self.cur;
             let marks = match (write, active) {
                 (true, Some(a)) => Some(a),
@@ -250,7 +253,7 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
             }
         }
-        if write && bytes > 1 && !split {
+        if write && bytes > 1 && !split && crosses {
             // A multi-byte write crossing a 64 KiB boundary can enter another
             // 256 MiB region or cross 4 GiB, so look up its last byte in the
             // page table rather than offsetting `e.entry`.

@@ -542,6 +542,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And every write marking its page (`MACBOX_WRITE_MARK_ELISION=0`);
+    // marks elided (the default), nothing.
+    let key = if options.no_write_mark_elision {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no write mark elision");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And branches on compares of scalars taken per lane, with the host's
     // first lane read, as before (`MACBOX_WAVE_BRANCHES=0`); with the wave
     // (the default), nothing.
@@ -786,6 +796,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         code_table_loads: crate::mac_switches::code_table_loads(),
         no_page_split: crate::mac_switches::no_page_split(),
         no_mem_cache: crate::mac_switches::no_mem_cache(),
+        no_write_mark_elision: crate::mac_switches::no_write_mark_elision(),
         per_lane_branches: crate::mac_switches::per_lane_branches(),
         no_cube_arrays: crate::mac_switches::no_cube_arrays(),
         no_g16: crate::mac_switches::no_g16(),
@@ -1423,6 +1434,18 @@ mod tests {
         let walked = gdk_shader::emit::Options { no_mem_cache: true, ..reused };
         assert_ne!(translation_build(reused), translation_build(walked));
         assert_eq!(translation_build(reused), translation_build(gdk_shader::emit::Options { no_mem_cache: false, ..reused }));
+    }
+
+    /// Every write marking its page (`Options::no_write_mark_elision`)
+    /// changes the translation, so the cache keys on it; marks elided (the
+    /// default), nothing changes.
+    #[test]
+    fn the_cache_keys_on_no_write_mark_elision() {
+        let elided = gdk_shader::emit::Options::default();
+        let every = gdk_shader::emit::Options { no_write_mark_elision: true, ..elided };
+        assert_ne!(translation_build(elided), translation_build(every));
+        let same = gdk_shader::emit::Options { no_write_mark_elision: false, ..elided };
+        assert_eq!(translation_build(elided), translation_build(same));
     }
 
     /// Branches on compares of scalars taken per lane, as before

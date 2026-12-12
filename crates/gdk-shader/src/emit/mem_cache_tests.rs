@@ -156,12 +156,17 @@ const fn stored(tag: u32, lane: u32) -> u32 {
     tag << 24 | lane
 }
 
-/// Writes per lane: dwords 0 and 1 of the record, dwords 14-17 (across
-/// the page in lane 16), dword 24 (the other half), in the guarded lanes
+/// Writes per lane, after reading dword 0 of the record into the UAV at
+/// `lane * 128` (a read's lookup the writes then reuse; its miss mark is
+/// not theirs): dwords 0 and 1 of the record, dwords 14-17 (across the
+/// page in lane 16), dword 24 (the other half), in the guarded lanes
 /// dwords 25 and 26, and a dword of the missing page (dropped). Each value
 /// is [`stored`] of a tag (`0xA0` on) and the lane.
 fn writes() -> Vec<u32> {
     let mut w = prologue();
+    w.extend(global(LOAD, 11, 1, 0, 0, 0));
+    w.push(S_WAITCNT_ALL);
+    w.extend(buffer_store_dword(11, 1, 8, 0));
     for (k, tag) in (0xA0..=0xA8).enumerate() {
         w.extend(v_add_nc_u32(2 + k as u8, stored(tag, 0), 0));
     }
@@ -174,6 +179,22 @@ fn writes() -> Vec<u32> {
     w.extend(global(STORE, 0, 1, 10, 0, 104));
     w.push(s_mov_b32(EXEC_LO, 12));
     w.extend(global(STORE, 0, 1, 2, 2, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// A write after a read of its page: each lane reads dword 0 of its
+/// record into the UAV at `lane * 128`, then stores [`stored`]`(0xB0,
+/// lane)` there. The write reuses the read's lookup and is the only one to
+/// mark the pages.
+#[cfg(windows)]
+fn read_then_write() -> Vec<u32> {
+    let mut w = prologue();
+    w.extend(global(LOAD, 2, 1, 0, 0, 0));
+    w.push(S_WAITCNT_ALL);
+    w.extend(buffer_store_dword(2, 1, 8, 0));
+    w.extend(v_add_nc_u32(3, stored(0xB0, 0), 0));
+    w.extend(global(STORE, 0, 1, 3, 0, 0));
     w.push(S_ENDPGM);
     w
 }
@@ -253,19 +274,27 @@ fn lowered(words: &[u32], mac: lower::Mac) -> Lowered {
     l
 }
 
-/// The settings tried: the reuse on and off, the split on and off.
+/// The settings tried: the reuse on and off, the split on and off, and
+/// the reuse with every write marked.
 #[cfg(windows)]
-fn macs() -> [(String, lower::Mac); 4] {
-    [(false, false), (true, false), (false, true), (true, true)].map(|(off, whole)| {
-        (
-            format!("reuse {}, split {}", !off, !whole),
-            lower::Mac {
+fn macs() -> Vec<(String, lower::Mac)> {
+    let mut macs: Vec<_> = [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .map(|(off, whole)| {
+            let mac = lower::Mac {
                 no_mem_cache: off,
                 no_page_split: whole,
                 ..Default::default()
-            },
-        )
-    })
+            };
+            (format!("reuse {}, split {}", !off, !whole), mac)
+        })
+        .collect();
+    let every = lower::Mac {
+        no_write_mark_elision: true,
+        ..Default::default()
+    };
+    macs.push(("reuse, every write marked".into(), every));
+    macs
 }
 
 /// What a lowered program holds of title-memory work: page-table loads
@@ -288,33 +317,40 @@ fn census(l: &Lowered) -> [usize; 6] {
 /// anew, so their keys differ: the reuse matches SSA values, it does not
 /// number them), once for the missing page: the neighbouring fields reuse
 /// the walk, the guarded ones too, and a read of the missing page whose
-/// miss is marked marks it no more. Off, as before, one walk per load.
-/// Likewise the writes. The census is printed: what the reuse saves in
-/// these programs.
+/// miss is marked marks it no more. The 16-byte load inside the record's
+/// first half is not split (its alignment keeps it on its page). Off, as
+/// before, one walk per load. Likewise the writes, whose dword stores
+/// also no longer look up the page of their last byte, and which mark a
+/// page once per kept lookup and lanes (unless `no_write_mark_elision`).
+/// The census is printed: what the reuse saves in these programs.
 #[test]
 fn reuse_leaves_one_walk_per_page_key() {
-    for (name, program, saved) in [
-        // Eleven loads, four keys.
-        ("reads", reads(), 11 - 4),
-        // Seven stores: fields 0-63 (three), 96, 100, 104 (one key each),
-        // the missing page.
-        ("writes", writes(), 7 - 5),
+    let mac = |no_mem_cache, no_write_mark_elision| lower::Mac {
+        no_mem_cache,
+        no_write_mark_elision,
+        ..Default::default()
+    };
+    for (name, program, table_loads, atomics) in [
+        ("reads", reads(), [29, 11, 11], [14, 5, 5]),
+        ("writes", writes(), [25, 13, 13], [15, 9, 7]),
     ] {
-        let mac = |off| lower::Mac {
-            no_mem_cache: off,
-            ..Default::default()
-        };
-        let (on, off) = (lowered(&program, mac(false)), lowered(&program, mac(true)));
-        let [c_on, c_off] = [&on, &off].map(census);
+        let [before, kept, on] = [mac(true, false), mac(false, true), mac(false, false)]
+            .map(|m| census(&lowered(&program, m)));
         eprintln!(
             "{name}: page-table loads, heap handles, atomics, branches, instructions, \
-             DXIL bytes: reuse {c_on:?}, as before {c_off:?}"
+             DXIL bytes: reuse {on:?}, reuse with every write marked {kept:?}, \
+             as before {before:?}"
         );
-        assert_eq!(c_off[0] - c_on[0], 2 * saved, "{name}: walks saved");
+        assert_eq!(
+            [before[0], kept[0], on[0]],
+            table_loads,
+            "{name}: table loads"
+        );
+        assert_eq!([before[2], kept[2], on[2]], atomics, "{name}: atomics");
         for k in 1..6 {
             assert!(
-                c_on[k] <= c_off[k],
-                "{name}: census {k}: {c_on:?} {c_off:?}"
+                on[k] <= kept[k] && kept[k] <= before[k],
+                "{name}: census {k}: {on:?} {kept:?} {before:?}"
             );
         }
     }
@@ -506,6 +542,51 @@ mod gpu {
         Some(out)
     }
 
+    /// A write after a read of its page (whose lookup it reuses, and whose
+    /// miss mark is no write mark) still marks the page, here the only
+    /// mark each page gets; the read sees the value before the write.
+    #[test]
+    fn a_write_after_a_read_of_its_page_marks_it() {
+        let _one = super::super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (first, second) = copies();
+        let words = read_then_write();
+        let mut ran = 0;
+        for (name, mac) in macs() {
+            let (mut want_first, mut want_second) = (first.clone(), second.clone());
+            for lane in 0..LANES {
+                let addr = RECORDS + RECORD * u64::from(lane);
+                match addr.checked_sub(TITLE + PAGE) {
+                    None => want_first[((addr - TITLE) / 4) as usize] = stored(0xB0, lane),
+                    Some(at) => want_second[(at / 4) as usize] = stored(0xB0, lane),
+                }
+            }
+            for warp in [false, true] {
+                let label = format!("{name}, warp {warp}");
+                let Some(out) = run(&words, mac, warp) else {
+                    eprintln!("no SM 6.6 device ({label}); skipped");
+                    continue;
+                };
+                for lane in 0..LANES {
+                    let addr = RECORDS + RECORD * u64::from(lane);
+                    let read = out[0][32 * lane as usize];
+                    assert_eq!(
+                        read,
+                        held(&first, &second, addr),
+                        "{label}: lane {lane}'s read"
+                    );
+                }
+                assert_eq!(out[1], want_first, "{label}: the first copy");
+                assert_eq!(out[2], want_second, "{label}: the second copy");
+                let pages = [4096 + page(), 4096 + page() + 1];
+                assert_eq!(marked(&out[3]), pages, "{label}: pages marked");
+                ran += 1;
+            }
+        }
+        assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+    }
+
     /// The bits set in a written-pages bitmap.
     fn marked(bits: &[u32]) -> Vec<usize> {
         (0..bits.len() * 32)
@@ -517,7 +598,7 @@ mod gpu {
     /// 16's second half and its four dwords across the page from both),
     /// zeros from the missing page, the guarded fields in the guarded
     /// lanes; only the missing page is marked. The same with the reuse on
-    /// and off, the split on and off (without it, lane 16's dwords past the
+    /// and off (and every write marked), the split on and off (without it, lane 16's dwords past the
     /// first page lie past the first copy's end: 0).
     #[test]
     fn reads_reach_each_lanes_page_with_and_without_reuse() {
@@ -554,12 +635,14 @@ mod gpu {
         assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
     }
 
-    /// Each lane's stores land in the copy holding them (lane 16's four
-    /// dwords across the page in both), the guarded ones in the guarded
-    /// lanes only, the missing page's nowhere; both pages are marked
-    /// written and the missing one missed. The same with the reuse on and
-    /// off, and with the split (without it, lane 16's dwords past the first
-    /// page are dropped past the first copy's end).
+    /// Each lane reads what its record held before it writes; its stores
+    /// land in the copy holding them (lane 16's four dwords across the
+    /// page in both), the guarded ones in the guarded lanes only, the
+    /// missing page's nowhere; both pages are marked written (the first
+    /// after a read whose lookup the writes reuse) and the missing one
+    /// missed. The same with the reuse on and off, with every write marked,
+    /// and with the split on and off (without it, lane 16's dwords past the
+    /// first page are dropped past the first copy's end).
     #[test]
     fn writes_land_and_mark_their_pages_with_and_without_reuse() {
         let _one = super::super::valu_tests::ONE_AT_A_TIME
@@ -579,6 +662,15 @@ mod gpu {
                     eprintln!("no SM 6.6 device ({label}); skipped");
                     continue;
                 };
+                for lane in 0..LANES {
+                    let addr = RECORDS + RECORD * u64::from(lane);
+                    let read = out[0][32 * lane as usize];
+                    assert_eq!(
+                        read,
+                        held(&first, &second, addr),
+                        "{label}: lane {lane}'s read"
+                    );
+                }
                 assert_eq!(out[1], want_first, "{label}: the first copy");
                 assert_eq!(out[2], want_second, "{label}: the second copy");
                 assert_eq!(

@@ -239,6 +239,10 @@ pub(crate) struct Mac {
     /// as before: no lookup is kept for reuse (`lower::mem_cache`,
     /// `emit::Options::no_mem_cache`; macOS port).
     pub no_mem_cache: bool,
+    /// With lookups kept, a write still marks its page when a write
+    /// through the same kept lookup marked it in the same lanes, as before
+    /// (`emit::Options::no_write_mark_elision`; macOS port).
+    pub no_write_mark_elision: bool,
     /// Cube image operations declare a cube, not a cube array, and leave
     /// the face operand's slice unread (`emit::Options::no_cube_arrays`).
     pub no_cube_arrays: bool,

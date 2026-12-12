@@ -53,6 +53,19 @@ struct Cached {
     /// The lanes whose miss was marked: none yet, all (`Some(None)`), or
     /// those of a lane condition.
     miss_marked: Option<Option<V>>,
+    /// The same for a write's mark (the page's entry, or its miss), which
+    /// covers a read's miss mark too.
+    write_marked: Option<Option<V>>,
+}
+
+/// Whether marks made in lanes `made` (as [`Cached::miss_marked`]) cover
+/// an access in lanes `active`: all of them, or the same lane condition.
+fn covers(made: Option<Option<V>>, active: Option<V>) -> bool {
+    match made {
+        Some(None) => true,
+        Some(Some(g)) => active == Some(g),
+        None => false,
+    }
 }
 
 /// What [`Lower`] keeps of the lookups ([`Lower::mem_cache`]).
@@ -60,6 +73,9 @@ struct Cached {
 pub(super) struct MemCache {
     /// Lookups are kept and reused.
     pub(super) on: bool,
+    /// And a write to a page a kept lookup's write marked in the same
+    /// lanes marks it no more (`Mac::no_write_mark_elision` off).
+    write_marks: bool,
     /// Each reachable IR block's immediate dominator.
     idom: Vec<usize>,
     /// Lookups made outside guarded code, by page key.
@@ -73,10 +89,12 @@ pub(super) struct MemCache {
 }
 
 impl MemCache {
-    /// Kept and reused with `on`.
-    pub(super) fn new(on: bool) -> Self {
+    /// Kept and reused with `on`; write marks elided with `write_marks`
+    /// too.
+    pub(super) fn new(on: bool, write_marks: bool) -> Self {
         MemCache {
             on,
+            write_marks: on && write_marks,
             ..Default::default()
         }
     }
@@ -132,8 +150,9 @@ fn slot(write: bool, coherent: bool) -> usize {
 
 impl Lower<'_> {
     /// [`Lower::memory`]'s lookup of `(hi:lo)` through the kept lookups:
-    /// the entry, and whether a kept one marked its miss in the lanes
-    /// `active` names already. `fresh`: the access needs a handle of its
+    /// the entry, and whether a kept one made this access's mark in the
+    /// lanes `active` names already (a read's miss, or with
+    /// `MemCache::write_marks` a write's). `fresh`: the access needs a handle of its
     /// own (its loads or stores are split by handle, `pages`).
     pub(super) fn memory_lookup(
         &mut self,
@@ -181,6 +200,7 @@ impl Lower<'_> {
                 miss: me.miss,
                 handles,
                 miss_marked: Some(active),
+                write_marked: write.then_some(active),
             };
             match self.mem_cache.frames.last_mut() {
                 Some(f) => f.push((key, kept)),
@@ -192,14 +212,19 @@ impl Lower<'_> {
         for v in [e.view, e.start, e.entry, e.block, e.l1, e.miss] {
             self.mem_cache.uses.push((v, c));
         }
-        let marked = match e.miss_marked {
-            Some(None) => true,
-            Some(Some(g)) => active == Some(g),
-            None => false,
+        let marked = if write {
+            self.mem_cache.write_marks && covers(e.write_marked, active)
+        } else {
+            covers(e.miss_marked, active) || covers(e.write_marked, active)
         };
+        // Not marked: this access marks, in `active`'s lanes.
         let mut changed = false;
         if !marked && (e.miss_marked.is_none() || active.is_none()) {
             e.miss_marked = Some(active);
+            changed = true;
+        }
+        if write && !marked && (e.write_marked.is_none() || active.is_none()) {
+            e.write_marked = Some(active);
             changed = true;
         }
         // A handle made where it dominates this block, or a new one.
