@@ -7558,11 +7558,12 @@ impl<'a> Lower<'a> {
             }
             "v_pack_b32_f16" => {
                 // Two f16 sources (op_sel: their high halves; abs and neg on
-                // the sign bit) into the low and high half.
+                // the sign bit; inline float constants f16 values) into the
+                // low and high half.
                 let mut halves = Vec::new();
                 for k in 0..2 {
                     let op = v.src.get(k).ok_or("a missing operand")?;
-                    let mut x = self.operand(inst, op)?;
+                    let mut x = self.f16_operand(inst, op)?;
                     if v.opsel >> k & 1 != 0 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
@@ -7961,10 +7962,21 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
-    /// Source `k` of a 16-bit operation in the low 16 bits (the rest 0):
-    /// op_sel (or an SDWA word select) picks the high half; inline float
-    /// constants are f16 values here.
+    /// Source `k` of a 16-bit float operation in the low 16 bits (the
+    /// rest 0): op_sel (or an SDWA word select) picks the high half; inline
+    /// float constants are f16 values here.
     fn half_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, false)
+    }
+
+    /// [`Self::half_src`] for a 16-bit integer operation: an inline float
+    /// constant is its f32 bit pattern, the half op_sel picks of it, as
+    /// for packed integer operations ([`Self::packed_src`]).
+    fn half_int_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, true)
+    }
+
+    fn half_of(&mut self, inst: &Inst, k: usize, int: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -7982,6 +7994,7 @@ impl<'a> Lower<'a> {
             Some(x) if k == 0 => x,
             _ => match self.low16_src(inst, k).filter(|_| !high) {
                 Some(x) => x,
+                None if int => self.operand(inst, &op)?,
                 None => self.f16_operand(inst, &op)?,
             },
         };
@@ -8210,7 +8223,7 @@ impl<'a> Lower<'a> {
         if float1.contains(&name) {
             let r = match name {
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
-                    let mut x = self.half_src(inst, 0)?;
+                    let mut x = self.half_int_src(inst, 0)?;
                     let op = if name == "v_cvt_f16_i16" {
                         let k16 = self.s.m.i32(16);
                         let t = self.s.m.bin(c, Bin::Shl, x, k16);
@@ -8282,7 +8295,7 @@ impl<'a> Lower<'a> {
                 self.s.m.select(c, nan, z, r)
             }
             _ => {
-                let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
                     let t = l.s.m.bin(c, Bin::Shl, x, k16);
@@ -9141,7 +9154,7 @@ impl<'a> Lower<'a> {
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {
-                    let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                    let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
                     if ty == "i16" {
                         let k16 = self.s.m.i32(16);
                         for x in [&mut a, &mut b] {

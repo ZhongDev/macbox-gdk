@@ -259,6 +259,44 @@ fn vop3_accumulator_modifiers_affect_the_lowering() {
 }
 
 #[test]
+fn inline_floats_on_16_bit_integer_operands_are_their_f32_bits() {
+    let dxil = |body: &[u32]| lower_valu(body).unwrap().dxil;
+    // 248 is 1/(2pi): f32 0x3E22_F983, f16 0x3118. 16-bit integer sources
+    // read the f32 bits (op_sel: their high half), as packed ones do.
+    let inv_2pi = 0x3E22_F983;
+    for op in [
+        0x303u32, 0x304, 0x305, 0x307, 0x308, 0x309, 0x30A, 0x30B, 0x30C, 0x314,
+    ] {
+        for opsel in [0, 0x800] {
+            let word0 = 0xD400_0000 | op << 16 | opsel;
+            // op v0, 248, v1 against op v0, literal, v1.
+            assert_eq!(
+                dxil(&[word0, 0x0002_02F8]),
+                dxil(&[word0, 0x0002_02FF, inv_2pi]),
+                "op {op:#x} op_sel {opsel:#x}"
+            );
+        }
+    }
+    // v_cvt_f16_u16 and v_cvt_f16_i16 v0, 248.
+    for word in [0x7E00_A0F8u32, 0x7E00_A2F8] {
+        assert_eq!(dxil(&[word]), dxil(&[word | 0x07, inv_2pi]), "{word:#x}");
+    }
+    // v_cmp_eq_u16 vcc, 248, v1, then v_cndmask_b32 v0, 0, 1, vcc.
+    let select = [0xD501_0000, 0x01A9_0280];
+    assert_eq!(
+        dxil(&[0x7D54_02F8, select[0], select[1]]),
+        dxil(&[0x7D54_02FF, inv_2pi, select[0], select[1]]),
+    );
+    // f16 sources keep the f16 value: v_add_f16 v0, 248, v1, and
+    // v_pack_b32_f16 v0, v1, 1.0.
+    assert_eq!(dxil(&[0x6400_02F8]), dxil(&[0x6400_02FF, 0x3118]));
+    assert_eq!(
+        dxil(&[0xD711_0000, 0x0001_E501]),
+        dxil(&[0xD711_0000, 0x0001_FF01, 0x3C00]),
+    );
+}
+
+#[test]
 fn the_24_bit_multiplies_lower_both_halves() {
     // VOP2 `op v0, v1, v2`: v_mul_i32_i24 and v_mul_u32_u24 (the low
     // dword) and v_mul_hi_i32_i24 and v_mul_hi_u32_u24 (the high one).

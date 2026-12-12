@@ -628,6 +628,37 @@ fn packed_add_selects_halves_of_inline_constants() {
 }
 
 #[test]
+fn sixteen_bit_integer_ops_read_inline_floats_as_their_f32_bits() {
+    // The inline constant 1/(2*pi) (248) on a 16-bit integer source is the
+    // low half of its f32 bits, 0xf983, or with op_sel the high half,
+    // 0x3e22, as for packed integer instructions; not the f16 0x3118.
+    // v0 = 0 first, so the half a 16-bit result keeps is known.
+    let zero_v0 = vop1(0x001, 0, 0x80);
+    let cases: [(&[u32], [u32; 4], u32); 5] = [
+        // v_add_nc_u16 v0, 0xf983, v1
+        (&[zero_v0, 0xd703_0000, 0x0002_02f8], [0; 4], 0x0000_f983),
+        // v_add_nc_u16 v0, 0x3e22, v1 op_sel:[1,0,0,0]
+        (&[zero_v0, 0xd703_0800, 0x0002_02f8], [0; 4], 0x0000_3e22),
+        // v_cvt_f16_u16 v0, 0xf983 (63875 rounds to 63872)
+        (&[zero_v0, 0x7e00_a0f8], [0; 4], 0x0000_7bcc),
+        // v_cvt_f16_i16 v0, 0xf983 (-1661)
+        (&[zero_v0, 0x7e00_a2f8], [0; 4], 0x0000_e67d),
+        // v_cmp_eq_u16 vcc, 0xf983, v2; v_cndmask_b32 v0, 0, 1, vcc
+        (
+            &[0x7d54_04f8, 0xd501_0000, 0x01a9_0280],
+            [0, 0xf983, 0, 0],
+            1,
+        ),
+    ];
+    for (words, input, expected) in cases {
+        let shader = build_valu_cs(words);
+        run_cases(&shader, &[input], |backend, _, _, got| {
+            assert_eq!(got, expected, "{backend}: {words:08x?}");
+        });
+    }
+}
+
+#[test]
 fn v_med3_f32_matches_rdna2_with_nan() {
     // v_med3_f32 v0, v1, v2, v3 (VOP3 opcode 0x157)
     let shader = build_valu_cs(&vop3(0x157, 0, vgpr(1), vgpr(2), vgpr(3)));
