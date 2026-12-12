@@ -69,25 +69,43 @@ impl Mode {
     }
 }
 
+/// What a task calls: a queue callback, or an async call's completion
+/// routine (copied when the call began, not read from the block again).
+#[derive(Clone, Copy)]
+enum TaskCallback {
+    Queue(Callback),
+    Completion(CompletionRoutine),
+}
+
 /// A title callback and its context (addresses, so tasks can cross threads).
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskCallback,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskCallback::Queue(callback),
+        }
+    }
+
+    /// The completion routine of the call on `block`.
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task {
+            context: block as usize,
+            callback: TaskCallback::Completion(routine),
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
+            // A completion routine runs canceled or not: the call is over.
+            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -502,6 +520,16 @@ struct Call {
     /// The status is published.
     done: Mutex<bool>,
     finished: Condvar,
+    /// The block's queue, referenced from begin until the call completes:
+    /// the title may close its handle while the call is in flight, or as
+    /// soon as it sees the status, and the work and completion routine
+    /// still need the queue. `None` once completed, or if the block named
+    /// the process queue and the title had cleared it.
+    queue: Mutex<Option<Arc<Queue>>>,
+    /// The block's completion routine, copied at begin as the public
+    /// runtime does: once the status is out the block may be freed or
+    /// reused, and what it names then is not this call's.
+    routine: Option<CompletionRoutine>,
 }
 
 impl Call {
@@ -591,6 +619,10 @@ pub fn XAsyncBegin(
         }
         release(block);
     }
+    // Before the provider begins: it may schedule or complete right away.
+    // SAFETY: the title's block, valid for the call.
+    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let queue = queue(handle);
     let (status, size) = words(block);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
     size.store(0, Ordering::Release);
@@ -601,6 +633,8 @@ pub fn XAsyncBegin(
         claimed: AtomicBool::new(false),
         done: Mutex::new(false),
         finished: Condvar::new(),
+        queue: Mutex::new(queue),
+        routine,
     });
     lock(&CALLS).insert(block as usize, call.clone());
     // A failed begin fails the call, so the completion routine still runs.
@@ -638,9 +672,13 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     let Some(call) = call(block) else {
         return E_INVALIDARG;
     };
-    // SAFETY: a block in flight is valid.
-    let handle = unsafe { (*block).queue };
-    let Some(queue) = queue(handle) else {
+    // The call's own reference: the title may have closed its handle. A
+    // call that has completed has none, so the block's is looked up.
+    let queue = lock(&call.queue).clone().or_else(|| {
+        // SAFETY: a block in flight is valid.
+        queue(unsafe { (*block).queue })
+    });
+    let Some(queue) = queue else {
         return E_INVALIDARG;
     };
     let context = Box::into_raw(Box::new(Work { call, block }));
@@ -666,23 +704,20 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
 /// provider already completed it, the title may have begun another call on
 /// the block, which a second complete by block would end.
 fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if result == E_PENDING {
         return;
     }
     if call.claimed.swap(true, Ordering::AcqRel) {
         return;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
-    // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    // Taken before the cleanup and the status: from then on the title may
+    // free or reuse the block and close its queue handle, so nothing more
+    // is read from either. (No queue: the block named the process queue,
+    // which the title had cleared at begin; it may have set another.)
+    let routine = call.routine;
+    let queue = lock(&call.queue)
+        .take()
+        .or_else(|| routine.and_then(|_| process_queue()));
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
         release(block);
@@ -695,12 +730,27 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     // lock is already waiting.
     drop(lock(&PUBLISHED.0));
     PUBLISHED.1.notify_all();
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match queue {
+            Some(queue) => {
+                note_closed_in_flight(&queue);
+                if queue.submit(COMPLETION, 0, task) != S_OK {
+                    task.run(true);
+                }
+            }
+            None => task.run(true),
         }
+    }
+}
+
+/// Says once when a completion holds the last reference to its queue: the
+/// title closed every handle while the call was in flight, so looking the
+/// queue up from the block at this point would have found it freed.
+fn note_closed_in_flight(queue: &Arc<Queue>) {
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if Arc::strong_count(queue) == 1 && !NOTED.swap(true, Ordering::Relaxed) {
+        tracing::info!("XAsync: a call completed after the title closed its queue");
     }
 }
 
@@ -1791,5 +1841,163 @@ mod tests {
         assert_eq!(SEEN.load(Ordering::SeqCst), 1, "cleanup ran under the lock");
         assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
         *CLEANED.lock().unwrap() = None;
+    }
+
+    /// Counts its runs in the `AtomicU32` the block's context points at.
+    extern "system" fn count_completion(block: *mut AsyncBlock) {
+        // SAFETY: the tests point the context at a counter that outlives
+        // the call.
+        let hits = unsafe { &*(*block).context.cast::<AtomicU32>() };
+        hits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Never ends its call by itself.
+    extern "system" fn idle(_: u32, _: *const ProviderData) -> HRESULT {
+        S_OK
+    }
+
+    /// A queue handle as `XTaskQueueCreate` makes one, and a way to see
+    /// whether the queue behind it is still alive.
+    fn watched_queue(work: Mode, completion: Mode) -> (*const Queue, std::sync::Weak<Queue>) {
+        let queue = Queue::new([Port::new(work), Port::new(completion)]);
+        let weak = Arc::downgrade(&queue);
+        (Arc::into_raw(queue), weak)
+    }
+
+    /// Waits up to five seconds for `done`.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while !done() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// The routine that runs is the one the block named when the call
+    /// began: the title may change or reuse the block after it saw the
+    /// status, before its completion port runs the routine.
+    #[test]
+    fn the_completion_routine_is_the_one_named_at_begin() {
+        let hits = AtomicU32::new(0);
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut b = AsyncBlock {
+            queue: q,
+            context: std::ptr::from_ref(&hits).cast_mut().cast(),
+            callback: Some(count_completion),
+            internal: [0; 4],
+        };
+        let block: *mut AsyncBlock = &mut b;
+        assert_eq!(begin(block, std::ptr::null_mut(), idle), S_OK);
+        // SAFETY: the test's block.
+        unsafe { (*block).callback = None };
+        XAsyncComplete(block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(block, true), S_OK);
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A provider whose cleanup closes the title's only queue handle, as a
+    /// title may right after it sees the status. It notes how many
+    /// references the queue had then, and closes the handle only if the
+    /// call holds one too (so a failure never touches a freed queue).
+    #[test]
+    fn a_completing_call_keeps_its_queue_when_the_title_closes_it() {
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        static WATCHED: Mutex<Option<std::sync::Weak<Queue>>> = Mutex::new(None);
+        extern "system" fn closes(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                let refs = lock(&WATCHED)
+                    .as_ref()
+                    .map_or(0, std::sync::Weak::strong_count);
+                SEEN.store(refs, Ordering::SeqCst);
+                if refs == 2 {
+                    // SAFETY: the block is the test's, alive during cleanup.
+                    XTaskQueueCloseHandle(unsafe { (*(*data).block).queue });
+                }
+            }
+            S_OK
+        }
+        let (q, weak) = watched_queue(Mode::Immediate, Mode::Immediate);
+        *lock(&WATCHED) = Some(weak.clone());
+        let hits = AtomicU32::new(0);
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::from_ref(&hits).cast_mut().cast(),
+            callback: Some(count_completion),
+            internal: [0; 4],
+        };
+        assert_eq!(begin(&mut block, std::ptr::null_mut(), closes), S_OK);
+        assert_eq!(weak.strong_count(), 2, "the title's handle and the call's");
+        XAsyncComplete(&mut block, S_OK, 0);
+        assert_eq!(SEEN.load(Ordering::SeqCst), 2, "the call let go too early");
+        assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(weak.upgrade().is_none(), "the queue outlived the call");
+        *lock(&WATCHED) = None;
+    }
+
+    /// A title that closes its queue handle while a call is in flight, and
+    /// never waits for it: the routine still runs on the queue's pool, and
+    /// the queue goes once the call is over.
+    #[test]
+    fn a_call_in_flight_keeps_its_queue_after_the_title_closes_it() {
+        let (q, weak) = watched_queue(Mode::ThreadPool, Mode::ThreadPool);
+        let hits = Box::leak(Box::new(AtomicU32::new(0)));
+        let block = Box::leak(Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::from_ref(&*hits).cast_mut().cast(),
+            callback: Some(count_completion),
+            internal: [0; 4],
+        }));
+        assert_eq!(begin(block, std::ptr::null_mut(), idle), S_OK);
+        XTaskQueueCloseHandle(q);
+        assert!(weak.upgrade().is_some(), "the call holds the queue");
+        let address = std::ptr::from_mut(block) as usize;
+        std::thread::spawn(move || XAsyncComplete(address as *mut AsyncBlock, S_OK, 0))
+            .join()
+            .unwrap();
+        assert!(eventually(|| hits.load(Ordering::SeqCst) == 1));
+        assert!(eventually(|| weak.upgrade().is_none()), "queue leaked");
+    }
+
+    /// A provider that schedules its work again from `DoWork`, after the
+    /// title closed its queue handle, still gets the work it asked for.
+    #[test]
+    fn work_scheduled_after_the_title_closes_its_queue_still_runs() {
+        static WORKED: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn twice(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data.
+            let block = unsafe { (*data).block };
+            if op == OP_DO_WORK {
+                if WORKED.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Still pending once the work is scheduled again.
+                    return match XAsyncSchedule(block, 0) {
+                        S_OK => E_PENDING,
+                        hr => hr,
+                    };
+                }
+                XAsyncComplete(block, S_OK, 0);
+            }
+            S_OK
+        }
+        let (q, weak) = watched_queue(Mode::ThreadPool, Mode::ThreadPool);
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(begin(&mut block, std::ptr::null_mut(), twice), S_OK);
+        XTaskQueueCloseHandle(q);
+        // The provider schedules after the title's handle is gone.
+        assert_eq!(XAsyncSchedule(&mut block, 0), S_OK);
+        assert_eq!(XAsyncGetStatus(&mut block, true), S_OK);
+        assert_eq!(WORKED.load(Ordering::SeqCst), 2);
+        assert!(eventually(|| weak.upgrade().is_none()), "queue leaked");
     }
 }
