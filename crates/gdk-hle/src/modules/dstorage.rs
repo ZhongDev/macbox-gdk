@@ -430,7 +430,7 @@ struct Lane {
     overtaken: bool,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
-    reads: BTreeMap<u64, Request>,
+    reads: BTreeMap<u64, Read>,
     statuses: BTreeMap<u64, Status>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
@@ -440,16 +440,17 @@ struct Lane {
     auto_submit: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: requests point into title memory, which stays valid until the
+// title has seen them complete, and into our own objects: file objects and
+// status arrays, on which each read and status entry holds a reference
+// (counted atomically).
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: Read,
     staging: u64,
 }
 
@@ -537,7 +538,7 @@ impl Scheduler {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes.idle += 1;
             lanes = scheduler
                 .work
@@ -554,6 +555,16 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let started = std::time::Instant::now();
         let result = execute(&job.request);
+        if super::read_stats::on() {
+            super::read_stats::add(
+                source_name(&job.request),
+                u64::from(job.request.source_size),
+            );
+        }
+        // The last reference on the file, if the title has let go of it,
+        // goes here: outside the lock, and before the status entry says the
+        // read is done.
+        drop(job.request.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -569,9 +580,6 @@ fn work(scheduler: &'static Scheduler) {
 impl Lanes {
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
-        if super::read_stats::on() {
-            super::read_stats::add(source_name(&job.request), u64::from(job.request.source_size));
-        }
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
@@ -620,8 +628,8 @@ impl Lanes {
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
-        let (&seq, &request) = self.lanes.get(&id)?.reads.first_key_value()?;
-        let staging = staging_bytes(&request);
+        let (&seq, read) = self.lanes.get(&id)?.reads.first_key_value()?;
+        let staging = staging_bytes(read);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.refused += 1;
             let (id, seq) = self.unstaged()?;
@@ -689,9 +697,9 @@ impl Lanes {
     /// itself, which leaves reads into physical pages for the title's
     /// Submit: their page lists point into the title's page table, which
     /// a console title fills for the batch in its own submit path, right
-    /// before Submit (`sub_1400e88f0`), so until then they name no page or a
-    /// page that now holds something else. A status entry behind a held
-    /// read waits with it. Returns the reads moved.
+    /// before Submit, so until then they name no page or a page that now
+    /// holds something else. A status entry behind a held read waits with
+    /// it. Returns the reads moved.
     fn submit_as(&mut self, id: u64, explicit: bool) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return 0;
@@ -856,15 +864,21 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.held.clear();
-    lane.reads.clear();
+    // Dropped once the lock is let go: a read's file reference may be the
+    // last, and closing the file need not hold up every queue.
+    let dropped = (
+        std::mem::take(&mut lane.unsubmitted),
+        std::mem::take(&mut lane.held),
+        std::mem::take(&mut lane.reads),
+    );
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler.wait_finished(lanes);
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    drop(dropped);
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -897,14 +911,72 @@ const ZLIB: u64 = 1;
 const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// a console title's packages need neither, so requests with them fail.
+/// A source in physical pages; a console title's packages do not use it, so
+/// requests with it fail, as do those with bits 5-20 (a further transform).
+const PAGE_SOURCE: u64 = 1 << 23;
 
 const PAGE: usize = 64 * 1024;
 
 enum Command {
-    Read(Request),
+    Read(Read),
     Status(Status),
+}
+
+/// A request to run, holding a reference on its file.
+struct Read {
+    request: Request,
+    /// `None` for a source in memory (or a null source).
+    file: Option<FileHold>,
+}
+
+impl Read {
+    fn new(request: Request) -> Read {
+        Read {
+            file: FileHold::of(&request),
+            request,
+        }
+    }
+}
+
+impl std::ops::Deref for Read {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
+    }
+}
+
+/// A reference on the file object a request reads, from its enqueue until
+/// it has run or been dropped, so a title that releases the file meanwhile
+/// does not free it (and close its handle) under the read: the console's
+/// file stays open for the reads queued on it.
+struct FileHold(*mut Instance<File>);
+
+impl FileHold {
+    fn of(request: &Request) -> Option<FileHold> {
+        if request.options & (MEMORY_SOURCE | PAGE_SOURCE) != 0 || request.source.is_null() {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>().cast_mut();
+        add_ref_instance(file);
+        Some(FileHold(file))
+    }
+}
+
+impl Drop for FileHold {
+    fn drop(&mut self) {
+        if release(self.0) == 0 {
+            // The title released the file with reads still queued on it.
+            static CLOSED: AtomicU64 = AtomicU64::new(0);
+            let n = CLOSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    "dstorage: a file the title released closed after its reads"
+                );
+            }
+        }
+    }
 }
 
 /// A status entry to write, holding a reference on its array.
@@ -931,7 +1003,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    queue(this, Command::Read(request));
+    queue(this, Command::Read(Read::new(request)));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -959,7 +1031,9 @@ fn queue(this: QueueRef, command: Command) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            // closed: dropped (a status releases its array, a read its
+            // file) after the lock, as arguments drop after locals
+            return;
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -1254,7 +1328,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; the request's `FileHold` keeps it.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .file;
@@ -1360,7 +1434,8 @@ fn source_name(request: &Request) -> &str {
     if request.options & MEMORY_SOURCE != 0 {
         return "memory";
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; the request's `FileHold` keeps it
+    // until after the last call here.
     &unsafe { &*request.source.cast::<Instance<File>>() }.state.path
 }
 
@@ -1679,7 +1754,10 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
-        lane.unsubmitted.push(Command::Read(r));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            file: None,
+        }));
     }
 
     #[test]
@@ -2181,6 +2259,193 @@ mod tests {
         };
         assert_eq!(second, plain);
         assert!(first.iter().all(|&b| b == 0), "the old page was written");
+    }
+
+    /// The file object's reference count.
+    fn refs(file: *mut c_void) -> u32 {
+        // SAFETY: a file object we created, still held by the caller.
+        unsafe { &*file.cast::<Instance<File>>() }
+            .refs
+            .load(Ordering::Acquire)
+    }
+
+    /// The title's `Release`.
+    fn release_object(object: *mut c_void) -> u32 {
+        let f: extern "system" fn(*mut c_void) -> u32 = call(object, 0x10);
+        f(object)
+    }
+
+    /// A queue that submits itself once `capacity / 2` commands wait.
+    fn small_queue(capacity: u16) -> *mut c_void {
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity,
+            priority: 0,
+            name: c"small".as_ptr(),
+            options: 1,
+        };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+        queue
+    }
+
+    #[test]
+    fn a_file_released_with_reads_in_flight_is_read() {
+        const CHUNK: usize = 64 * 1024;
+        let contents = pattern(8 * CHUNK);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = vec![vec![0u8; CHUNK]; 8];
+        for (i, buffer) in out.iter_mut().enumerate() {
+            let r = request(
+                0,
+                buffer.as_mut_ptr().cast(),
+                CHUNK,
+                file,
+                (i * CHUNK) as u64,
+                CHUNK,
+            );
+            enqueue(queue, &r);
+        }
+        enqueue_status(queue, array, 0);
+        assert_eq!(refs(file), 9);
+        // The title lets go of the file before its reads are submitted.
+        assert_eq!(release_object(file), 8);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out.concat(), contents);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn a_released_file_is_closed_before_its_status_is_written() {
+        let contents = pattern(64);
+        let (dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 32];
+        enqueue(
+            queue,
+            &request(0, out.as_mut_ptr().cast(), 32, file, 16, 32),
+        );
+        assert_eq!(refs(file), 2);
+        assert_eq!(release_object(file), 1);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, contents[16..48]);
+        // Opened without FILE_SHARE_DELETE: the file can go only once its
+        // handle is closed.
+        std::fs::remove_file(dir.path().join("data.bin")).unwrap();
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn a_file_released_while_its_page_read_is_held_is_read_at_the_submit() {
+        use crate::modules::xmem;
+        let plain = pattern(3000);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let (mut pages, mut given) = ([0usize; 1], 1);
+        assert_eq!(
+            xmem::XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()),
+            1
+        );
+        let (queue, array) = (small_queue(4), status_array(1));
+        let r = request(
+            ZLIB | PAGE_DESTINATION,
+            pages.as_mut_ptr().cast(),
+            plain.len(),
+            file,
+            0,
+            packed.len(),
+        );
+        enqueue(queue, &r);
+        // the second of four: the queue submits itself, holding the read
+        // into pages (and the status behind it) for the title's Submit
+        enqueue_status(queue, array, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(result(array, 0), E_PENDING);
+        assert_eq!(refs(file), 2);
+        assert_eq!(release_object(file), 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        let mapped = xmem::XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            0x2000 | 0x2040_0000, // reserve, 64 KiB pages
+            0,
+            0x04,
+        );
+        assert!(!mapped.is_null());
+        assert_eq!(
+            xmem::XMemMapPhysicalPages(mapped, 1, pages.as_ptr()),
+            mapped
+        );
+        // SAFETY: the page is mapped read-write.
+        let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), plain.len()) };
+        assert_eq!(seen, plain);
+        assert_eq!(
+            xmem::XMemMapPhysicalPages(mapped, 1, std::ptr::null()),
+            mapped
+        );
+        assert_eq!(xmem::XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn closing_a_queue_lets_go_of_its_reads_files() {
+        let (_dir, file) = file_with(&pattern(64));
+        let mut list = [0usize; 1];
+        let mut out = [0u8; 16];
+        let (queue, array) = (small_queue(4), status_array(1));
+        // held for the Submit (with the status behind it), then a read not
+        // yet submitted
+        enqueue(
+            queue,
+            &request(PAGE_DESTINATION, list.as_mut_ptr().cast(), 16, file, 0, 16),
+        );
+        enqueue_status(queue, array, 0);
+        enqueue(
+            queue,
+            &request(0, out.as_mut_ptr().cast(), 16, file, 16, 16),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(result(array, 0), E_PENDING);
+        assert_eq!(refs(file), 3);
+        void(queue, 0x40);
+        assert_eq!(refs(file), 1);
+        // a read enqueued on the closed queue is dropped at once
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 0, 16));
+        assert_eq!(refs(file), 1);
+        assert_eq!(release_object(file), 0);
+    }
+
+    #[test]
+    fn only_reads_from_a_file_hold_it() {
+        let (_dir, file) = file_with(&pattern(64));
+        let memory = [0u8; 16];
+        let from = |options, source: *const c_void| {
+            FileHold::of(&request(options, std::ptr::null_mut(), 16, source, 0, 16))
+        };
+        assert!(from(MEMORY_SOURCE, memory.as_ptr().cast()).is_none());
+        assert!(
+            from(
+                ZLIB | MEMORY_SOURCE | PAGE_DESTINATION,
+                memory.as_ptr().cast()
+            )
+            .is_none()
+        );
+        assert!(from(PAGE_SOURCE, memory.as_ptr().cast()).is_none());
+        assert!(from(0, std::ptr::null()).is_none());
+        assert_eq!(refs(file), 1);
+        let holds =
+            [0, PAGE_DESTINATION, ZLIB | BCPACK, ZLIB | PAGE_DESTINATION].map(|o| from(o, file));
+        assert!(holds.iter().all(Option::is_some));
+        assert_eq!(refs(file), 5);
+        assert_eq!(release_object(file), 4);
+        drop(holds);
     }
 
     #[test]
