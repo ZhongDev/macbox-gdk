@@ -2897,7 +2897,7 @@ mod tests {
             flags: RootLayout::flags_for(true),
         };
         let container = with_root_signature(TYPED, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
+        let pipeline = match m.compute_pipeline(&container, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");
@@ -2993,33 +2993,35 @@ mod tests {
     #[cfg(macbox_dxc_metal)]
     const BOUNDS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-bounds.dxil"));
 
-    /// D3D12 reads 0 past a view's end and drops writes there, and titles
-    /// count on it; through Metal, where the entry's length is all that
-    /// bounds a raw view, such accesses must not fault the GPU either:
-    /// bounds-test.hlsl, reading and writing 16 MiB past 256-byte views.
+    /// bounds-test.hlsl's compute pipeline, with or without the converter's
+    /// bounds checks kept (`MACBOX_METAL_BOUNDS_SHADERS`); `None` if the
+    /// converter is missing.
     #[cfg(macbox_dxc_metal)]
-    #[test]
-    fn accesses_past_a_views_end_read_zero_and_do_not_fault() {
+    fn bounds_pipeline(m: &crate::metal::Metal, name: &str, bounds: bool) -> Option<crate::metal::ComputePipeline> {
         use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
-        let name = "accesses_past_a_views_end_read_zero_and_do_not_fault";
-        let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED {name}: no Metal bridge");
-            return;
-        };
         let layout = RootLayout {
             params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
             samplers: Vec::new(),
             flags: RootLayout::flags_for(true),
         };
         let container = with_root_signature(BOUNDS, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
-            Ok(p) => p,
+        match m.compute_pipeline(&container, bounds) {
+            Ok(p) => Some(p),
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");
-                return;
+                None
             }
             Err(e) => panic!("pipeline: {e}"),
-        };
+        }
+    }
+
+    /// Runs bounds-test.hlsl through `pipeline` on 256-byte views of 64 KiB
+    /// wrapped buffers, accessing `past` bytes past their start: the data
+    /// buffer holds 0x12345678 throughout, the output buffer `SENTINEL`.
+    /// Returns the GPU's error count and the output buffer's first 128 words
+    /// (32 inside its view, read back; words 64-79 the stores past its end).
+    #[cfg(macbox_dxc_metal)]
+    fn run_bounds(m: &crate::metal::Metal, pipeline: &crate::metal::ComputePipeline, past: u32) -> (u64, Vec<u32>) {
         // SAFETY: fresh allocations of ours.
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
         let (data, out, heap) = (alloc(), alloc(), alloc());
@@ -3028,8 +3030,10 @@ mod tests {
             // As title buffers (see the typed test).
             pages::name_buffer(at, 1 << 16);
         }
-        // SAFETY: inside `data`.
+        // SAFETY: inside `data` and `out`.
         unsafe { std::slice::from_raw_parts_mut(data as *mut u32, 1 << 14) }.fill(0x1234_5678);
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(out as *mut u32, 1 << 14) }.fill(SENTINEL);
         // An R32_UINT typed SRV of 64 elements.
         let mut typed = [0u32; 10];
         (typed[0], typed[1], typed[6]) = (42, 1, 64);
@@ -3043,7 +3047,6 @@ mod tests {
         // SAFETY: the heap's first four entries.
         unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), heap as *mut Entry, 4) };
         let heap_wrap = m.wrap(heap as *const u8, 1 << 16).expect("wrap the heap");
-        let past = 16u32 << 20;
         let arguments: Vec<u8> = [1u32, 2, 3, past].iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut s = crate::metal::Stream::default();
         s.dispatch(pipeline.handle, pipeline.threads, (heap_wrap.handle, 0), &arguments, [1, 1, 1]);
@@ -3051,19 +3054,73 @@ mod tests {
         assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
         let errors = m.errors();
         // SAFETY: the output's first words; the GPU is done.
-        let got = unsafe { std::slice::from_raw_parts(out as *const u32, 32) }.to_vec();
+        let got = unsafe { std::slice::from_raw_parts(out as *const u32, 128) }.to_vec();
         for at in [data, out] {
             pages::buffer_released(at, 1 << 16);
             crate::metal::memory::unwrap(at as usize, 0);
         }
         m.release(heap_wrap.handle);
-        m.release(pipeline.handle);
         for at in [data, out, heap] {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
+        (errors, got)
+    }
+
+    /// What [`run_bounds`] fills the output buffer with.
+    #[cfg(macbox_dxc_metal)]
+    const SENTINEL: u32 = 0xa5a5_a5a5;
+
+    /// D3D12 reads 0 past a view's end and drops writes there, and titles
+    /// count on it; through Metal, where the entry's length is all that
+    /// bounds a raw view, such accesses must not fault the GPU either:
+    /// bounds-test.hlsl, reading and writing 16 MiB past 256-byte views.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn accesses_past_a_views_end_read_zero_and_do_not_fault() {
+        let name = "accesses_past_a_views_end_read_zero_and_do_not_fault";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let Some(pipeline) = bounds_pipeline(m, name, false) else { return };
+        let (errors, got) = run_bounds(m, &pipeline, 16 << 20);
+        m.release(pipeline.handle);
         assert_eq!(errors, 0, "an access past a view's end faulted the GPU");
-        assert!(got.iter().all(|&w| w == 0), "reads past the end give 0: {got:x?}");
+        assert!(got[..32].iter().all(|&w| w == 0), "reads past the end give 0: {got:x?}");
+    }
+
+    /// Accesses just past a raw view's end, still inside the memory the
+    /// view is in: with the converter's bounds checks (kept for listed
+    /// shaders by `MACBOX_METAL_BOUNDS_SHADERS`) they read 0 and write
+    /// nothing, as on D3D12. Without them, as at `MACBOX_METAL_FAST_IR=1`,
+    /// they read and overwrite the memory after the view; that half runs
+    /// only when this process's flag mask drops the checks.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn bounds_checked_compute_keeps_accesses_inside_a_raw_view() {
+        let name = "bounds_checked_compute_keeps_accesses_inside_a_raw_view";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let Some(checked) = bounds_pipeline(m, name, true) else { return };
+        let (errors, got) = run_bounds(m, &checked, 256);
+        m.release(checked.handle);
+        assert_eq!(errors, 0, "a checked access faulted the GPU");
+        assert!(got[..32].iter().all(|&w| w == 0), "checked reads past the end give 0: {got:x?}");
+        assert!(got[64..80].iter().all(|&w| w == SENTINEL), "checked writes past the end are dropped: {got:x?}");
+        if m.ir_flags(0, 0, None).live & 1 != 0 {
+            println!("{name}: this process's flags keep bounds checks everywhere; the unchecked half is moot");
+            return;
+        }
+        // The same program without the checks: a pipeline (and cache entry) of its own.
+        let Some(unchecked) = bounds_pipeline(m, name, false) else { return };
+        let (errors, got) = run_bounds(m, &unchecked, 256);
+        m.release(unchecked.handle);
+        assert_eq!(errors, 0, "an unchecked access faulted the GPU");
+        assert!(got[..32].chunks(2).all(|p| p[0] == 0x1234_5678), "unchecked raw reads reach past the view: {got:x?}");
+        assert!(got[64..80].iter().all(|&w| w == 0xdead_beef), "unchecked writes land past the view: {got:x?}");
     }
 
     #[test]
@@ -3114,7 +3171,7 @@ mod tests {
             flags: RootLayout::flags_for(true),
         };
         let container = with_root_signature(OOB_WRITE, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
+        let pipeline = match m.compute_pipeline(&container, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");
@@ -3188,7 +3245,7 @@ mod tests {
             flags: RootLayout::flags_for(true),
         };
         let container = with_root_signature(KIND, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
+        let pipeline = match m.compute_pipeline(&container, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");

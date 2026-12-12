@@ -239,10 +239,11 @@ impl Metal {
     }
 
     /// A compute pipeline from a DXIL container that carries its root
-    /// signature.
-    pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+    /// signature; with `bounds`, the converter keeps its bounds checks in it
+    /// whatever the flag mask drops (`MACBOX_METAL_BOUNDS_SHADERS`).
+    pub(crate) fn compute_pipeline(&self, dxil: &[u8], bounds: bool) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: u64::from(bounds) << 32,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 19;
+pub(crate) const ABI: u64 = 20;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -157,7 +157,7 @@ pub(crate) struct ReleaseArgs {
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: compute; `1 << 32`: compute keeping the converter's bounds checks.
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,

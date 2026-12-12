@@ -25,7 +25,7 @@ fn gpu_written_arguments_drive_indirect_dispatch_in_one_submission() {
     .serialize();
     let pipeline = |code| {
         let container = with_root_signature(code, &layout).expect("shader container");
-        m.compute_pipeline(&container)
+        m.compute_pipeline(&container, false)
             .unwrap_or_else(|e| panic!("compute pipeline: {e}"))
     };
     let (producer, consumer) = (pipeline(PRODUCER), pipeline(COUNT));
@@ -104,7 +104,7 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
     .serialize();
     let pipeline = |code| {
         let container = with_root_signature(code, &layout).expect("shader container");
-        m.compute_pipeline(&container)
+        m.compute_pipeline(&container, false)
             .unwrap_or_else(|e| panic!("compute pipeline: {e}"))
     };
     let (producer, consumer) = (pipeline(PRODUCER), pipeline(COUNT));

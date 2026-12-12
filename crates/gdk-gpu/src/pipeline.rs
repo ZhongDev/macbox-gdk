@@ -890,6 +890,13 @@ fn skip_line(value: &str, hashes: usize) -> Option<String> {
     })
 }
 
+/// Whether `MACBOX_METAL_BOUNDS_SHADERS` (`list`: shader hashes as logged,
+/// comma-separated, or `*` for every one) names the compute shader `hash`.
+#[cfg(any(windows, test))]
+pub(crate) fn bounds_listed(list: &str, hash: &str) -> bool {
+    list.split(',').map(str::trim).any(|h| h == "*" || (!h.is_empty() && h.eq_ignore_ascii_case(hash)))
+}
+
 /// Reads `MACBOX_SKIP_PIPELINES` now (the host device is ready), so that its
 /// line is logged at start and not with the title's first pipeline.
 #[cfg(windows)]
@@ -1360,6 +1367,18 @@ pub fn wanted_early(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bounds_shaders_name_hashes_or_every_shader() {
+        let hash = "0123456789abcdef";
+        assert!(!super::bounds_listed("", hash));
+        assert!(!super::bounds_listed(" , ", hash));
+        assert!(!super::bounds_listed("0011223344556677", hash));
+        assert!(!super::bounds_listed("0123456789abcde", hash), "a prefix is not the hash");
+        assert!(super::bounds_listed("0011223344556677, 0123456789ABCDEF", hash));
+        assert!(super::bounds_listed("*", hash));
+        assert!(super::bounds_listed(" * ", ""));
+    }
+
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());

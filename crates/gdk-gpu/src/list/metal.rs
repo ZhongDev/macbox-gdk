@@ -3738,7 +3738,7 @@ mod tests {
             flags: RootLayout::flags_for(true),
         };
         let container = with_root_signature(ROOT_VIEW, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
+        let pipeline = match m.compute_pipeline(&container, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");

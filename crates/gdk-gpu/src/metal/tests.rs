@@ -180,7 +180,7 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
         return;
     }
     let Some(m) = bridge(NAME) else { return };
-    match m.compute_pipeline(BINDING) {
+    match m.compute_pipeline(BINDING, false) {
         Ok(p) => m.release(p.handle),
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {NAME}: {e}");
@@ -325,7 +325,7 @@ const BARE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding-bare
 /// with every binding filled, and checks every output.
 #[cfg(macbox_dxc_metal)]
 fn run_binding(m: &Metal, container: &[u8], name: &str) {
-    let pipeline = match m.compute_pipeline(container) {
+    let pipeline = match m.compute_pipeline(container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -736,7 +736,7 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(PAGES, &layout.serialize()).expect("container");
-    let pipeline = match m.compute_pipeline(&container) {
+    let pipeline = match m.compute_pipeline(&container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -819,7 +819,7 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
         flags: RootLayout::flags_for(false),
     };
     let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
-    let pipeline = match m.compute_pipeline(&container) {
+    let pipeline = match m.compute_pipeline(&container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -1497,7 +1497,7 @@ fn f16_host_packed_fma_matches_software_within_ulp_bound() {
         let sh = emit::emit_with(&container_in, &fp16_native, &f_ir, &f_st, &f_io, &f_res, opts).expect("emit fp16");
         let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
         let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
-        let pipe = match m.compute_pipeline(&cont) {
+        let pipe = match m.compute_pipeline(&cont, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");

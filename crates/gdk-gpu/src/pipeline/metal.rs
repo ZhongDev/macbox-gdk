@@ -341,7 +341,7 @@ impl MetalPipeline {
                 }
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
-            return match m.compute_pipeline(&c) {
+            return match m.compute_pipeline(&c, bounds_checked(&stages[0].0.hash)) {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -430,6 +430,23 @@ impl MetalPipeline {
             static_samplers,
         }))
     }
+}
+
+/// `MACBOX_METAL_BOUNDS_SHADERS=<hash>,...` or `*`: compute shaders that keep
+/// the converter's bounds checks whatever the flag mask drops (level 1 of
+/// `MACBOX_METAL_FAST_IR` drops them), so that an access past a raw or
+/// structured view's end reads 0 and writes nothing, as on D3D12, rather
+/// than reaching the memory after the view. Read once.
+fn bounds_checked(hash: &str) -> bool {
+    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list = std::env::var("MACBOX_METAL_BOUNDS_SHADERS").unwrap_or_default();
+        if !list.trim().is_empty() {
+            tracing::info!(list = %list, "MACBOX_METAL_BOUNDS_SHADERS: these compute shaders keep the converter's bounds checks");
+        }
+        list
+    });
+    !list.is_empty() && super::bounds_listed(list, hash)
 }
 
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).

@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 19
+#define ABI 20
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2256,13 +2256,15 @@ static uint64_t ir_compat_flags(void)
 
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
-// highest GPU family supported by the device (up to Apple 10).
-static void configure(IRCompiler *compiler)
+// highest GPU family supported by the device (up to Apple 10); `extra`:
+// flags this program keeps whatever the mask drops (bounds checks, 1, for
+// a compute pipeline that asks for them).
+static void configure(IRCompiler *compiler, uint64_t extra)
 {
     int family = gpu_family;
     int fast = fast_ir_mode();
     int yield = (fast == 0) && (family == 1009 || family == 1010);
-    uint64_t flags = ir_compat_flags();
+    uint64_t flags = ir_compat_flags() | extra;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -2307,13 +2309,13 @@ static long number(NSString *json, const char *name, long otherwise)
     return at && sscanf(at + strlen(key), "%ld", &value) == 1 ? value : otherwise;
 }
 
-static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
+static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual, uint64_t extra)
 {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
-    uint64_t flags = ir_compat_flags();
+    uint64_t flags = ir_compat_flags() | extra;
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {
@@ -2340,12 +2342,13 @@ static void on_big_stack(void (^body)(void));
 // programs are specialized with the vertex program's output size,
 // `*vertex_output` (the vertex program sets it). A pixel program for
 // dual-source blending (`dual`) writes its second target as the first
-// target's second source. Uses an in-memory and on-disk IR cache; only
+// target's second source. `extra`: converter flags added to the mask for
+// this program (configure()). Uses an in-memory and on-disk IR cache; only
 // cache misses invoke `libmetalirconverter` (on a big stack).
-static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, char *err, size_t errlen, NSString **json)
+static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, uint64_t extra, char *err, size_t errlen, NSString **json)
 {
     static const uint32_t IR_MAGIC = 0x564D4952u; // "VMIR"
-    NSString *key = ir_cache_key(dxil, len, mode, dual);
+    NSString *key = ir_cache_key(dxil, len, mode, dual, extra);
     id<MTLLibrary> library = nil;
     NSString *entry = nil, *reflected = nil;
 
@@ -2391,7 +2394,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler);
+        configure(compiler, extra);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
@@ -2508,7 +2511,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
 
 static id<MTLFunction> convert(u64 dxil, u64 len, char *err, size_t errlen, NSString **json)
 {
-    return convert_as(dxil, len, PLAIN, NULL, 0, err, errlen, json);
+    return convert_as(dxil, len, PLAIN, NULL, 0, 0, err, errlen, json);
 }
 
 // "name":[x,y,z] in a reflection's text, into `out`.
@@ -2545,7 +2548,9 @@ static void on_big_stack(void (^body)(void))
 }
 
 // 6: a compute pipeline from a DXIL container that carries its root
-// signature; `threads` is its thread-group size.
+// signature; `threads` is its thread-group size. `kind` is 0, or 1 << 32 to
+// keep the converter's bounds checks for this program whatever the mask
+// drops (MACBOX_METAL_BOUNDS_SHADERS).
 struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
 static int use_binary_archive(void)
 {
@@ -2622,14 +2627,15 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
-    if (a->kind != 0) {
+    uint64_t bounds = a->kind == (1ull << 32) ? 1 : 0;
+    if (a->kind != 0 && !bounds) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
     }
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
-        id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
+        id<MTLFunction> function = convert_as(a->dxil, a->len, PLAIN, NULL, 0, bounds, a->err, sizeof(a->err), &json);
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) return 0;
         three(json, "tg_size", &a->threads_x);
@@ -2709,10 +2715,10 @@ static NTSTATUS make_graphics(void *p)
         NSString *json = nil;
         long vertex_output = 0;
         id<MTLFunction> first = a->kind == 3
-            ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
+            ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, 0, a->err, sizeof(a->err), NULL)
             : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
         id<MTLFunction> geometry = first && a->kind == 3
-            ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json)
+            ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, 0, a->err, sizeof(a->err), &json)
             : nil;
         // Dual-source blending: the first target's blending reads the
         // second source (MTLBlendFactorSource1Color to
@@ -2724,7 +2730,7 @@ static NTSTATUS make_graphics(void *p)
             dual |= factor >= 15 && factor <= 18;
         }
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
-            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
+            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, 0, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
             t = now_ns();
