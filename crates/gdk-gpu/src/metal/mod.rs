@@ -457,8 +457,15 @@ impl Metal {
     /// (`upload`) or into `memory`, rows `row_bytes` apart, on the CPU.
     #[cfg(test)]
     pub(crate) fn texture_region(&self, texture: Handle, upload: bool, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
+        self.texture_level_region(texture, 0, upload, size, memory, row_bytes);
+    }
+
+    /// As [`Self::texture_region`], for level `level`.
+    #[cfg(test)]
+    pub(crate) fn texture_level_region(&self, texture: Handle, level: u32, upload: bool, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
         let mut a = RegionArgs {
             texture,
+            level: u64::from(level),
             write: u64::from(upload),
             width: u64::from(size.0),
             height: u64::from(size.1),

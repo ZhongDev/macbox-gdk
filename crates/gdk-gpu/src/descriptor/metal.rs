@@ -3079,6 +3079,35 @@ pub(crate) fn static_sampler_table(samplers: &[gdk_shader::emit::root::RootSampl
     Some(gpu)
 }
 
+/// Whether D3D12's min/max sampler reductions reach Metal
+/// (`MACBOX_SAMPLER_REDUCTION=0`: such samplers average, as before).
+fn reduction_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_SAMPLER_REDUCTION").is_none_or(|v| v != "0"))
+}
+
+/// D3D12's filter reduction (bits 7-8: minimum 2, maximum 3) as Metal's
+/// `MTLSamplerReductionMode` (weighted average 0, minimum 1, maximum 2).
+/// Apple documents it as applied only when the min, mag and mip filters
+/// are all linear (`all_linear`, from the sampler's other arguments); the
+/// Metal suite prints what this GPU does otherwise. The first such
+/// samplers, then one at each power of two, are logged with their filter
+/// and whether they are all linear.
+fn sampler_reduction(filter: u32, all_linear: bool) -> u64 {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let mode = match filter >> 7 & 3 {
+        2 => 1,
+        3 => 2,
+        _ => return 0,
+    };
+    let on = reduction_on();
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 3 || n.is_power_of_two() {
+        tracing::info!(n, filter = format_args!("{filter:#x}"), all_linear, on, "metal: min/max reduction sampler");
+    }
+    if on { mode } else { 0 }
+}
+
 /// A D3D12 sampler description as Metal's.
 fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     let filter = w[0];
@@ -3109,11 +3138,13 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     let lod_min = if lod_min_f.is_finite() { lod_min_f.max(0.0) } else { 0.0 };
     let lod_max_f = f32::from_bits(w[12]);
     let lod_max = if lod_max_f.is_finite() { lod_max_f.max(lod_min) } else { f32::MAX };
+    let (min, mag) = if anisotropic { (1, 1) } else { (linear(4), linear(2)) };
+    // Metal: not mipmapped 0, nearest 1, linear 2.
+    let mip = 1 + linear(0);
     SamplerArgs {
-        min: if anisotropic { 1 } else { linear(4) },
-        mag: if anisotropic { 1 } else { linear(2) },
-        // Metal: not mipmapped 0, nearest 1, linear 2.
-        mip: 1 + linear(0),
+        min,
+        mag,
+        mip,
         u: address(w[1]),
         v: address(w[2]),
         w: address(w[3]),
@@ -3123,6 +3154,11 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         lod_max: u64::from(lod_max.to_bits()),
         border,
         normalized: 1,
+        // Min/max samplers (depth pyramids: the nearest or farthest depth
+        // of a texel's footprint) averaged give depths between the two, so
+        // tests against the pyramid depend on which side of an edge a
+        // texel falls.
+        reduction: sampler_reduction(filter, min == 1 && mag == 1 && mip == 2),
         ..Default::default()
     }
 }
@@ -3896,6 +3932,131 @@ mod tests {
         let inverted = sampler_args(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 4.0f32.to_bits(), 2.0f32.to_bits()]);
         assert_eq!(f32::from_bits(inverted.lod_min as u32), 4.0);
         assert_eq!(f32::from_bits(inverted.lod_max as u32), 4.0);
+        // Reductions (filter bits 7-8): average and comparison 0, minimum
+        // 1, maximum 2; a comparison sampler compares and does not reduce.
+        let reduction = |filter: u32| sampler_args(&[filter, 1, 1, 1, 0, 1, 4, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(reduction(0x15).reduction, 0);
+        assert_eq!(reduction(0x115).reduction, 1);
+        assert_eq!(reduction(0x195).reduction, 2);
+        assert_eq!(reduction(0x114).reduction, 1, "point mips: Metal averages, but the reduction is passed on");
+        let compare = reduction(0x95);
+        assert_eq!((compare.compare, compare.reduction), (3, 0));
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    const SAMPLER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-sampler.dxil"));
+
+    /// Runs sampler-test.hlsl: an R32 float texture `size` texels square
+    /// whose level n holds `levels[n]`, sampled at its centre through heap
+    /// samplers made from each D3D12 description (as the title's are,
+    /// `sampler_entry`) at each of `lods`. Value `[s][l]` is sampler `s`
+    /// at `lods[l]`; `None` without the bridge.
+    #[cfg(macbox_dxc_metal)]
+    fn sample_through_heap(name: &str, size: u32, levels: &[&[f32]], samplers: &[[u32; 13]], lods: [f32; 4]) -> Option<Vec<[f32; 4]>> {
+        use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        assert!(samplers.len() <= 4);
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return None;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 8 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let container = with_root_signature(SAMPLER, &layout.serialize()).expect("container");
+        let pipeline = match m.compute_pipeline(&container, false) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return None;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        let texture = m
+            .texture(crate::metal::TextureArgs {
+                kind: 2,
+                format: crate::metal::format::mtl::R32_FLOAT,
+                width: u64::from(size),
+                height: u64::from(size),
+                levels: levels.len() as u64,
+                usage: 1,
+                storage: 0,
+                ..Default::default()
+            })
+            .expect("texture");
+        for (level, texels) in levels.iter().enumerate() {
+            let side = (size >> level).max(1);
+            assert_eq!(texels.len(), (side * side) as usize, "level {level}");
+            let mut texels = texels.to_vec();
+            m.texture_level_region(texture.handle, level as u32, true, (side, side), texels.as_mut_ptr().cast(), side as usize * 4);
+        }
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (out, views, samplers_heap) = (alloc(), alloc(), alloc());
+        crate::metal::memory::wrap(out as usize, 1 << 16);
+        pages::name_buffer(out, 1 << 16);
+        let entries = [Entry { gpu: 0, view: texture.resource_id, metadata: 0 }, buffer(out, 64, &mut SlotMeta::default())];
+        let sampler_entries: Vec<Entry> = samplers.iter().map(|w| sampler_entry(*w)).collect();
+        assert!(sampler_entries.iter().all(|e| e.gpu != 0), "samplers made");
+        // SAFETY: the heaps' first entries.
+        unsafe {
+            std::ptr::copy_nonoverlapping(entries.as_ptr(), views as *mut Entry, entries.len());
+            std::ptr::copy_nonoverlapping(sampler_entries.as_ptr(), samplers_heap as *mut Entry, sampler_entries.len());
+        }
+        let (view_wrap, sampler_wrap) = (
+            m.wrap(views as *const u8, 1 << 16).expect("wrap the view heap"),
+            m.wrap(samplers_heap as *const u8, 1 << 16).expect("wrap the sampler heap"),
+        );
+        let words = [0u32, 0, 1, 0, lods[0].to_bits(), lods[1].to_bits(), lods[2].to_bits(), lods[3].to_bits()];
+        let arguments: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut s = crate::metal::Stream::default();
+        s.dispatch(pipeline.handle, pipeline.threads, (view_wrap.handle, sampler_wrap.handle), &arguments, [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        let finished = m.wait(serial, std::time::Duration::from_secs(10)) >= serial;
+        let errors = m.errors();
+        // SAFETY: the output's first words, once the GPU is done.
+        let values = unsafe { std::slice::from_raw_parts(out as *const f32, 16) }.to_vec();
+        pages::buffer_released(out, 1 << 16);
+        crate::metal::memory::unwrap(out as usize, 0);
+        for h in [view_wrap.handle, sampler_wrap.handle, texture.handle, pipeline.handle] {
+            m.release(h);
+        }
+        for at in [out, views, samplers_heap] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+        assert!(finished, "the GPU did not finish");
+        assert_eq!(errors, 0, "a command buffer ended in an error");
+        Some(values.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).take(samplers.len()).collect())
+    }
+
+    /// A D3D12 sampler description with filter `filter`, clamped
+    /// addresses, LOD range 0 to max.
+    #[cfg(macbox_dxc_metal)]
+    fn d3d12_sampler(filter: u32) -> [u32; 13] {
+        [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, f32::MAX.to_bits()]
+    }
+
+    /// Minimum and maximum samplers reduce a texel's footprint on Metal: a
+    /// 2x2 texture of 1, 2, 4 and 8 sampled at its centre gives their
+    /// average through a plain trilinear sampler, and 1 and 8 through
+    /// minimum and maximum ones. Printed, not checked, as Apple documents
+    /// them as unsupported: a minimum sampler with point mips there, and
+    /// with linear and point mips over a second level, below every level-0
+    /// texel, that has weight 0.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn min_max_samplers_reduce_on_metal() {
+        let name = "min_max_samplers_reduce_on_metal";
+        let level0: &[f32] = &[1.0, 2.0, 4.0, 8.0];
+        let samplers = [d3d12_sampler(0x15), d3d12_sampler(0x115), d3d12_sampler(0x195), d3d12_sampler(0x114)];
+        let Some(v) = sample_through_heap(name, 2, &[level0], &samplers, [0.0; 4]) else { return };
+        assert_eq!([v[0][0], v[1][0], v[2][0]], [3.75, 1.0, 8.0], "average, minimum, maximum");
+        let reduced = |v: f32| if v == 1.0 { "the minimum" } else { "not the minimum" };
+        println!("{name}: minimum with point mips, one level: {} ({})", reduced(v[3][0]), v[3][0]);
+        let Some(v) = sample_through_heap(name, 2, &[level0, &[0.5]], &samplers[1..], [0.0; 4]) else { return };
+        println!("{name}: minimum, two levels: linear mips {} ({}), point mips {} ({})", reduced(v[0][0]), v[0][0], reduced(v[2][0]), v[2][0]);
     }
 
     #[test]

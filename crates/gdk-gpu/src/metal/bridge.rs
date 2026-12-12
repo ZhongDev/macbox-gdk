@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 22;
+pub(crate) const ABI: u64 = 23;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -313,6 +313,8 @@ pub(crate) struct SamplerArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+    /// `MTLSamplerReductionMode`: weighted average 0, minimum 1, maximum 2.
+    pub(crate) reduction: u64,
 }
 
 /// The pipeline archive's counters (`archive_stats`); `flush` first waits
