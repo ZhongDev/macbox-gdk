@@ -986,6 +986,7 @@ fn pixel_quad_swizzle_and_dpp_validate_and_create_pipeline() {
             inputs: vec![],
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),

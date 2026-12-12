@@ -1377,6 +1377,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
             inputs: Vec::new(),
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: Vec::new(),
         },
         code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),

@@ -1993,6 +1993,7 @@ fn lower_ps_for_early_z(
             inputs: Vec::new(),
             input_addr: 0,
             db_shader_control,
+            cb_shader_mask: 0,
             patches: Vec::new(),
         },
         code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),

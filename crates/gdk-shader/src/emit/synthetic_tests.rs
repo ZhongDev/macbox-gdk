@@ -885,6 +885,7 @@ fn ordered_pixel_sections_use_rasterizer_ordered_views() {
             inputs: Vec::new(),
             input_addr: 0,
             db_shader_control,
+            cb_shader_mask: 0,
             patches: Vec::new(),
         },
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -1049,6 +1050,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             inputs: Vec::new(),
             input_addr: 1 << 8, // SV_Position.x in v0
             db_shader_control: 1 << 16,
+            cb_shader_mask: 0,
             patches: Vec::new(),
         },
         code: ps_bytes,

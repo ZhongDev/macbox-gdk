@@ -25,6 +25,7 @@ mod atomics;
 mod buffer;
 mod bvh;
 mod code_table;
+mod color_exports;
 mod pages;
 mod exchange;
 mod f64_cvt;
@@ -495,6 +496,9 @@ struct Lower<'a> {
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
+    /// The output element each `exp mrt<n>` writes
+    /// ([`color_exports::color_outputs`]).
+    color_outputs: [Option<usize>; 8],
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -1136,6 +1140,7 @@ impl<'a> Lower<'a> {
             no_barrier,
             split_barriers,
             half_outputs: half_outputs(&x.native.io),
+            color_outputs: color_exports::color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -10829,9 +10834,11 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
+                Target::Color(n) => self
+                    .color_outputs
+                    .get(usize::from(n))
+                    .copied()
+                    .flatten()
                     .map(|id| (id, ch)),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {

@@ -32,6 +32,7 @@ fn colour() -> NativeProgram {
             inputs: vec![],
             input_addr: 0xF02,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),

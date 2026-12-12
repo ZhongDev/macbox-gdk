@@ -74,6 +74,7 @@ fn pixel(words: &[u32], db_shader_control: u32, input_addr: u32) -> NativeProgra
             inputs: vec![],
             input_addr,
             db_shader_control,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),

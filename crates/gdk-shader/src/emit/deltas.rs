@@ -252,6 +252,7 @@ mod tests {
                 }],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: Vec::new(),
             },
             code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),

@@ -1956,6 +1956,7 @@ mod tests {
                     inputs: vec![],
                     input_addr: 1 << 3,
                     db_shader_control: 0,
+                    cb_shader_mask: 0,
                     patches: vec![],
                 },
                 code: words(case).iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2129,6 +2130,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2220,6 +2222,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3091,6 +3094,7 @@ mod tests {
                     }],
                     input_addr,
                     db_shader_control: 0,
+                    cb_shader_mask: 0,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3142,6 +3146,18 @@ mod tests {
         isg1: &[u8],
         osg1: &[u8],
     ) -> Result<HostShader, ShaderError> {
+        emit_pixel_with(words, inputs, input_addr, 0, isg1, osg1)
+    }
+
+    /// [`emit_pixel`] with the stage data's `CB_SHADER_MASK`.
+    fn emit_pixel_with(
+        words: &[u32],
+        inputs: Vec<crate::native::PsInput>,
+        input_addr: u32,
+        cb_shader_mask: u32,
+        isg1: &[u8],
+        osg1: &[u8],
+    ) -> Result<HostShader, ShaderError> {
         let native = super::NativeProgram {
             stage: super::HwStage::Ps,
             wave64: false,
@@ -3152,6 +3168,7 @@ mod tests {
                 inputs,
                 input_addr,
                 db_shader_control: 0,
+                cb_shader_mask,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3271,6 +3288,75 @@ mod tests {
         program(&[]).unwrap();
         let e = program(&[0xBEFE_0300]).unwrap_err(); // s_mov_b32 exec_lo, s0
         assert!(e.to_string().contains("a conditional export"), "{e}");
+    }
+
+    /// Targets 0 and 2 enabled (`CB_SHADER_MASK` 0xF0F) and exported as the
+    /// console numbers them, `mrt0` and `mrt1`: the second export writes
+    /// the `SV_Target2` element, and both are written whole. Where the mask
+    /// enables only target 0 (or is not known, 0) the exports keep their
+    /// rows, as before: `mrt1` has no element and `SV_Target2` stays
+    /// unwritten.
+    #[test]
+    fn compacted_colour_exports_write_the_enabled_targets() {
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0 (and v1 to v3)
+            0x7E02_02F2,
+            0x7E04_02F2,
+            0x7E06_02F2,
+            0x7E08_02F4, // v_mov_b32 v4, 2.0 (and v5 to v7)
+            0x7E0A_02F4,
+            0x7E0C_02F4,
+            0x7E0E_02F4,
+            0xF800_000F,
+            0x0302_0100, // exp mrt0, v0, v1, v2, v3
+            0xF800_181F,
+            0x0706_0504, // exp mrt1, v4, v5, v6, v7 done vm
+            0xBF81_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = crate::gfx10::decode(&code)
+            .unwrap()
+            .iter()
+            .map(|i| i.text(false))
+            .collect();
+        assert_eq!(text[4], "v_mov_b32 v4, 2.0");
+        assert_eq!(text[8], "exp mrt0, v0, v1, v2, v3");
+        assert_eq!(text[9], "exp mrt1, v4, v5, v6, v7 done vm");
+        let target = |row: u32| SigElement {
+            name: "SV_Target".into(),
+            index: row,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let osg1 = container::signature(&[target(0), target(2)], false);
+        let isg1 = rows(&[("SV_Position", 3, false)], true);
+        // Each target's row and the channels never written (the part's
+        // read-write mask, for an output).
+        let unwritten = |mask: u32| {
+            let out = emit_pixel_with(&words, vec![], 1 << 8, mask, &isg1, &osg1).unwrap();
+            let c = Container::parse(&out.dxil).unwrap();
+            let part = c.part(FourCC::OSG1).unwrap().data;
+            let n = crate::dxbc::u32_at(part, 0).unwrap() as usize;
+            let base = crate::dxbc::u32_at(part, 4).unwrap() as usize;
+            let rows: Vec<(u32, u8)> = (0..n)
+                .map(|i| {
+                    let at = base + 32 * i;
+                    (crate::dxbc::u32_at(part, at + 20).unwrap(), part[at + 25])
+                })
+                .collect();
+            (rows, out.dxil)
+        };
+        let (compacted, _) = unwritten(0xF0F);
+        assert_eq!(compacted, [(0, 0), (2, 0)]);
+        let (direct, one) = unwritten(0xF);
+        assert_eq!(direct, [(0, 0), (2, 0xF)]);
+        assert_eq!(unwritten(0).1, one);
     }
 
     /// The compiler reuses the j register (`v_mov` under a kill's EXEC) and
@@ -3444,6 +3530,7 @@ mod tests {
                     }],
                     input_addr: 2,
                     db_shader_control: 0,
+                    cb_shader_mask: 0,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3519,6 +3606,7 @@ mod tests {
                 }],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3742,6 +3830,7 @@ mod tests {
                 inputs: ps_inputs,
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3922,7 +4011,7 @@ mod tests {
             vgprs: 8,
             layout: vec![],
             used: vec![],
-            io: StageIo::Ps { inputs: ps_inputs, input_addr: 1 << 1, db_shader_control: 0, patches: vec![] },
+            io: StageIo::Ps { inputs: ps_inputs, input_addr: 1 << 1, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
             code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let element = |name: &str, kind: u8, index: u32, row: u32| SigElement {
@@ -4228,6 +4317,7 @@ mod tests {
                 }],
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
