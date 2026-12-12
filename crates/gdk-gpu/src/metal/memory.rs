@@ -709,7 +709,7 @@ fn evict_cold_spans(frame: u64) {
     }
     let mut retired: Vec<Wrap> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
-    let mut views: Vec<Handle> = Vec::new();
+    let mut views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>> = Vec::new();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
@@ -741,9 +741,7 @@ fn evict_cold_spans(frame: u64) {
         }
     }
     note_removed_wraps(&removed_wrap_ids);
-    for v in views {
-        bury_view(v);
-    }
+    drop(views);
     for w in &retired {
         bury_wrap(w);
     }
@@ -1826,6 +1824,9 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         super::texture::evict_unused(frame);
         evict_cold_spans(frame);
     }
+    if frame % 30 == 20 {
+        crate::descriptor::metal::evict_unused_typed(frame);
+    }
     let Some(m) = super::metal() else { return };
     let done = m.completed();
     drain_deferred_ids();
@@ -2036,7 +2037,8 @@ struct Removed {
     needs_wait: bool,
     wraps: Vec<Wrap>,
     ids: Vec<u32>,
-    views: Vec<Handle>,
+    /// Typed views of removed wraps, dropped (buried) once the locks are released.
+    views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>>,
 }
 
 impl Removed {
@@ -2054,9 +2056,7 @@ fn finish_removed(removed: Removed) {
         wait_for_gpu();
     }
     super::pages::free_ids(&removed.ids);
-    for v in removed.views {
-        bury_view(v);
-    }
+    drop(removed.views);
     for w in &removed.wraps {
         bury_wrap(w);
     }
@@ -2206,9 +2206,7 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
         super::pages::free_ids(&removed.ids);
         None
     };
-    for v in removed.views {
-        bury_view(v);
-    }
+    drop(removed.views);
     for w in &removed.wraps {
         bury_wrap(w);
     }
@@ -2429,8 +2427,8 @@ pub(crate) fn debug_stats() -> String {
         }
     }
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c}",
-        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
+        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} {}",
+        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20, crate::descriptor::metal::typed_stats()
     )
 }
 

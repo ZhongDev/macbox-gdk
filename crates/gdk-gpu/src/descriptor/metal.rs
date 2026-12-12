@@ -168,6 +168,9 @@ struct SlotMeta {
     /// liveness/eviction validation when `wrap_id == 0 && missed_va == 0`.
     cache_owner: Option<Arc<crate::metal::texture::MetalTexture>>,
     cache_sampler: bool,
+    /// The typed buffer view the entry names, which the slot then holds so
+    /// [`evict_unused_typed`] leaves it alone.
+    typed_view: Option<Arc<TypedView>>,
 }
 
 /// Direct-indexed sharded cache of resolved wrap-independent Metal descriptor
@@ -366,6 +369,9 @@ pub(crate) fn forget_cached_views(indices: &[u32]) {
     }
 }
 
+/// The typed views a stripe of slots holds, by slot.
+type TypedSlots = HashMap<u32, Arc<TypedView>>;
+
 /// A title heap's Metal twin.
 pub(crate) struct MetalHeap {
     sampler: bool,
@@ -408,6 +414,11 @@ pub(crate) struct MetalHeap {
     texback_bits: Box<[AtomicU64]>,
     /// Slots with entries the GPU has yet to write ([`MetalHeap::set`]).
     late_bits: Box<[AtomicU64]>,
+    /// The typed buffer view each slot's entry names, in the slot's stripe
+    /// (a lock taken under that stripe's `slot_locks` lock, or alone).
+    typed_slots: Box<[Mutex<TypedSlots>]>,
+    /// Lock-free bitset mirroring keys in `typed_slots` so other slots skip locking.
+    typed_bits: Box<[AtomicU64]>,
 }
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
@@ -480,6 +491,8 @@ impl MetalHeap {
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            typed_slots: (0..SLOT_LOCKS).map(|_| Mutex::new(HashMap::new())).collect(),
+            typed_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -1037,6 +1050,28 @@ impl MetalHeap {
         row[slot].store(wrap_id, Ordering::Release);
     }
 
+    /// Makes slot `index` hold typed view `view` (the one its next entry
+    /// names, if any) before that entry is written; the one it held.
+    fn set_typed(&self, index: u32, view: Option<Arc<TypedView>>) -> Option<Arc<TypedView>> {
+        let i = index as usize;
+        let bit = 1u64 << (i & 63);
+        let held = self.typed_bits[i >> 6].load(Ordering::Acquire) & bit != 0;
+        if view.is_none() && !held {
+            return None;
+        }
+        let mut stripe = self.typed_slots[(i >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+        match view {
+            Some(v) => {
+                self.typed_bits[i >> 6].fetch_or(bit, Ordering::Release);
+                stripe.insert(index, v)
+            }
+            None => {
+                self.typed_bits[i >> 6].fetch_and(!bit, Ordering::Release);
+                stripe.remove(&index)
+            }
+        }
+    }
+
     /// Clears slot `index` to unwritten while holding `BUILDING.read` and its stripe lock.
     #[allow(clippy::type_complexity)]
     fn clear_in_stripe(
@@ -1068,9 +1103,11 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        let old_typed = self.set_typed(index, None);
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
         self.set(index, unwritten_entry, false, old_tex.as_ref());
+        drop(old_typed);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write([0; 4]) };
@@ -1145,6 +1182,7 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        let old_typed = self.set_typed(index, None);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
@@ -1157,6 +1195,7 @@ impl MetalHeap {
             Some((wrap_id, chunk))
         };
         self.set(index, entry, false, old_tex.as_ref());
+        drop(old_typed);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -1246,7 +1285,9 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        let old_typed = self.set_typed(index, None);
         self.set(index, hit.entry, late, old_tex.as_ref());
+        drop(old_typed);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(hit.words) };
@@ -1372,7 +1413,9 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        let old_typed = self.set_typed(index, meta.typed_view.take());
         self.set(index, entry, late, old_tex.as_ref());
+        drop(old_typed);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -1616,10 +1659,12 @@ pub(crate) fn has_live_uses(wrap_id: u64) -> bool {
 
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
 /// until made again (a typed view's texture buffer and the wrap's GPU
-/// addresses are gone).
-fn forget_uses(wrap_id: u64) {
+/// addresses are gone). The typed views those slots held, for the caller
+/// to drop once its locks are released.
+fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
+    let mut held = Vec::new();
     let Some(list) = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|u| u.remove(&wrap_id)) else {
-        return;
+        return held;
     };
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1640,6 +1685,7 @@ fn forget_uses(wrap_id: u64) {
                 let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
                 let view = if null_view != 0 { null_view } else { default_stand };
                 h.set(slot as u32, Entry { view, ..Entry::default() }, false, None);
+                held.extend(h.set_typed(slot as u32, None));
                 added.push(slot as u32);
             }
         }
@@ -1649,6 +1695,7 @@ fn forget_uses(wrap_id: u64) {
             h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
     }
+    held
 }
 
 type LateEntry = (usize, u32, Entry, Option<Arc<crate::metal::texture::MetalTexture>>);
@@ -2370,6 +2417,15 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
                 if why == 3 && at + offset != 0 {
                     meta.missed_va = at + offset;
                 }
+                if why == 4 && TYPED_FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(
+                        address = format_args!("{:#x}", at + offset),
+                        size,
+                        dxgi = d[0],
+                        unordered,
+                        "metal: a typed buffer view could not be made; its slot reads a stand-in and drops its writes"
+                    );
+                }
                 return Entry { view: stand, ..entry };
             }
         }
@@ -2409,13 +2465,50 @@ fn stand_in(dxgi: u32) -> Option<u64> {
         .map(|(_, id)| *id)
 }
 
+/// A typed buffer view: a texture buffer over a wrap, or over a shadow
+/// buffer of ours (`buf_handle`). Held by [`TYPED`] or [`SHADOW_TYPED`] and
+/// by every heap slot whose entry names it ([`MetalHeap::set_typed`]), so
+/// [`evict_unused_typed`] only takes views no slot holds; dropping the last
+/// `Arc` buries its objects (`crate::metal::memory::GRAVE`), which work
+/// already submitted may still read.
+pub(crate) struct TypedView {
+    view_handle: Handle,
+    buf_handle: Handle,
+    resource_id: u64,
+    /// The frame it was last looked up in.
+    last_used: AtomicU64,
+}
+
+impl Drop for TypedView {
+    fn drop(&mut self) {
+        if self.view_handle != 0 {
+            crate::metal::memory::bury_view(self.view_handle);
+        }
+        if self.buf_handle != 0 {
+            crate::metal::memory::bury(self.buf_handle);
+        }
+    }
+}
+
 /// Sharded by wrap instance id: typed buffer views keyed by `wrap_id` ->
-/// `(buffer handle, offset in it, texels, Metal format) -> (view handle, resource id)`.
+/// `(buffer handle, offset in it, texels, Metal format)`.
 /// Keying by `wrap_id` makes [`wrap_gone`] O(1) instead of scanning the shard.
 const TYPED_SHARDS: usize = 16;
 type TypedKey = (Handle, u64, u64, u64);
-type TypedMap = HashMap<u64, HashMap<TypedKey, (Handle, u64)>>;
+type TypedMap = HashMap<u64, HashMap<TypedKey, Arc<TypedView>>>;
 static TYPED: [RwLock<Option<TypedMap>>; TYPED_SHARDS] = [const { RwLock::new(None) }; TYPED_SHARDS];
+static TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Typed views [`evict_unused_typed`] took, and typed views that could not
+/// be made (their slots read a stand-in and drop their writes).
+static TYPED_EVICTED: AtomicU64 = AtomicU64::new(0);
+static TYPED_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// More cached typed views than these (over wraps, shadows) and
+/// [`evict_unused_typed`] takes those no slot holds that went
+/// [`TYPED_MIN_AGE`] frames without a lookup.
+const TYPED_CAP: usize = 2048;
+const SHADOW_CAP: usize = 256;
+const TYPED_MIN_AGE: u64 = 60;
 
 #[inline]
 fn typed_shard(wrap_id: u64) -> &'static RwLock<Option<TypedMap>> {
@@ -2425,14 +2518,8 @@ fn typed_shard(wrap_id: u64) -> &'static RwLock<Option<TypedMap>> {
 /// Shadow typed SRV buffers for formats Metal lacks natively (`RGB32` `dxgi=6/7/8`,
 /// widened 12->16 B/element to `RGBA32`) and for unaligned (`offset % 16 != 0`)
 /// typed SRVs. Keyed by `wrap_id` so [`wrap_gone`] releases them in O(1).
-struct ShadowTyped {
-    view_handle: Handle,
-    buf_handle: Handle,
-    resource_id: u64,
-}
-
 type ShadowKey = (u64, u64, u32);
-type ShadowMap = HashMap<u64, HashMap<ShadowKey, ShadowTyped>>;
+type ShadowMap = HashMap<u64, HashMap<ShadowKey, Arc<TypedView>>>;
 static SHADOW_TYPED: RwLock<Option<ShadowMap>> = RwLock::new(None);
 static SHADOW_TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2471,6 +2558,7 @@ fn shadow_typed_view(
     texels: u64,
     dst_elem_bytes: u64,
     widen_w: Option<u32>,
+    meta: &mut SlotMeta,
 ) -> Result<u64, usize> {
     const MAX_SHADOW_BYTES: u64 = 16 << 20;
     let dst_bytes = texels.checked_mul(dst_elem_bytes).ok_or(0usize)?;
@@ -2478,15 +2566,16 @@ fn shadow_typed_view(
         return Err(0);
     }
     let key = (address, src_bytes, dxgi);
-    if let Some(id) = SHADOW_TYPED
+    let frame = crate::frame::current();
+    if let Some(tv) = SHADOW_TYPED
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(&wrap_id))
         .and_then(|w| w.get(&key))
-        .map(|s| s.resource_id)
+        .cloned()
     {
-        return Ok(id);
+        return Ok(hold_typed(tv, frame, meta));
     }
     let m = crate::metal::metal().ok_or(4usize)?;
     // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
@@ -2498,24 +2587,37 @@ fn shadow_typed_view(
         crate::metal::memory::bury(buf.handle);
         return Err(4);
     };
-    let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
-    if let Some(existing) = entry.get(&key) {
-        crate::metal::memory::bury_view(v.handle);
-        crate::metal::memory::bury(buf.handle);
-        return Ok(existing.resource_id);
+    let made = Arc::new(TypedView {
+        view_handle: v.handle,
+        buf_handle: buf.handle,
+        resource_id: v.resource_id,
+        last_used: AtomicU64::new(frame),
+    });
+    let tv = {
+        let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
+        match entry.get(&key) {
+            Some(existing) => existing.clone(),
+            None => {
+                entry.insert(key, made.clone());
+                SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
+                made
+            }
+        }
+    };
+    // Made twice at once: the loser's `made` is buried here.
+    Ok(hold_typed(tv, frame, meta))
+}
+
+/// Hands typed view `tv`, looked up in `frame`, to the slot `meta` is made
+/// for: its resource id.
+fn hold_typed(tv: Arc<TypedView>, frame: u64, meta: &mut SlotMeta) -> u64 {
+    if tv.last_used.load(Ordering::Relaxed) != frame {
+        tv.last_used.store(frame, Ordering::Relaxed);
     }
-    let id = v.resource_id;
-    entry.insert(
-        key,
-        ShadowTyped {
-            view_handle: v.handle,
-            buf_handle: buf.handle,
-            resource_id: id,
-        },
-    );
-    SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
-    Ok(id)
+    let id = tv.resource_id;
+    meta.typed_view = Some(tv);
+    id
 }
 
 /// Queries the Windows VM state and protection at `address` for rare
@@ -2613,7 +2715,7 @@ fn typed_view(
             _ => (format::mtl::RGBA32_SINT, 1u32),
         };
         let texels = effective / 12;
-        return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w));
+        return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w), meta);
     }
     let format = format::pixel(pc);
     if format == format::mtl::INVALID {
@@ -2624,42 +2726,48 @@ fn typed_view(
         if unordered {
             return Err(2);
         }
-        return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None);
+        return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None, meta);
     }
     let key = (place.handle, place.offset, width, format);
     let shard = typed_shard(place.wrap_id);
-    if let Some(&(_, id)) = shard
+    let frame = crate::frame::current();
+    if let Some(tv) = shard
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(&place.wrap_id))
         .and_then(|w| w.get(&key))
+        .cloned()
     {
-        return Ok(id);
+        return Ok(hold_typed(tv, frame, meta));
     }
     let mut typed = shard.write().unwrap_or_else(|e| e.into_inner());
     let by_wrap = typed.get_or_insert_with(HashMap::new).entry(place.wrap_id).or_default();
-    if let Some(&(_, id)) = by_wrap.get(&key) {
-        return Ok(id);
+    if let Some(tv) = by_wrap.get(&key) {
+        return Ok(hold_typed(tv.clone(), frame, meta));
     }
     let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, place.offset, width, format, bytes)).ok_or(4usize)?;
-    by_wrap.insert(key, (v.handle, v.resource_id));
-    Ok(v.resource_id)
+    let tv = Arc::new(TypedView { view_handle: v.handle, buf_handle: 0, resource_id: v.resource_id, last_used: AtomicU64::new(frame) });
+    by_wrap.insert(key, tv.clone());
+    TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
+    drop(typed);
+    Ok(hold_typed(tv, frame, meta))
 }
 
 /// Wrap instance `wrap_id` is released (`crate::metal::memory`): the slots
 /// made from it are made null, and its typed views are removed in O(1) and
-/// returned to be buried once in-flight GPU work finishes.
-pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
-    forget_uses(wrap_id);
-    let mut views = Vec::new();
+/// returned for the caller to drop once its locks are released (each is
+/// buried once in-flight GPU work finishes).
+pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Arc<TypedView>> {
+    let mut views = forget_uses(wrap_id);
     if let Some(removed) = typed_shard(wrap_id)
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|m| m.remove(&wrap_id))
     {
-        views.extend(removed.into_values().map(|(view, _)| view));
+        TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
+        views.extend(removed.into_values());
     }
     if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0
         && let Some(removed) = SHADOW_TYPED
@@ -2669,12 +2777,78 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
             .and_then(|m| m.remove(&wrap_id))
     {
         SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
-        for s in removed.into_values() {
-            views.push(s.view_handle);
-            views.push(s.buf_handle);
-        }
+        views.extend(removed.into_values());
     }
     views
+}
+
+/// Takes typed views out of [`TYPED`] (while more than [`TYPED_CAP`] are
+/// cached) and [`SHADOW_TYPED`] (more than [`SHADOW_CAP`]) that no heap slot
+/// holds and that went [`TYPED_MIN_AGE`] frames or more without a lookup:
+/// each is otherwise kept until its wrap goes, and long-lived wraps gather
+/// one per offset, width and format a title ever viewed. A view looked up
+/// again is made again (a shadow copied again from title memory).
+pub(crate) fn evict_unused_typed(frame: u64) {
+    evict_typed(frame, TYPED_CAP, SHADOW_CAP, &|_| true);
+}
+
+/// [`evict_unused_typed`] with caps of its own, over the wraps `wraps` names.
+fn evict_typed(frame: u64, typed_cap: usize, shadow_cap: usize, wraps: &dyn Fn(u64) -> bool) {
+    fn take_idle<K: Copy + Eq + std::hash::Hash>(
+        map: &mut HashMap<u64, HashMap<K, Arc<TypedView>>>,
+        frame: u64,
+        wraps: &dyn Fn(u64) -> bool,
+        out: &mut Vec<Arc<TypedView>>,
+    ) -> usize {
+        let before = out.len();
+        map.retain(|&wrap_id, by_key| {
+            if wraps(wrap_id) {
+                let idle: Vec<K> = by_key
+                    .iter()
+                    .filter(|(_, tv)| {
+                        Arc::strong_count(tv) == 1 && frame.saturating_sub(tv.last_used.load(Ordering::Relaxed)) >= TYPED_MIN_AGE
+                    })
+                    .map(|(&k, _)| k)
+                    .collect();
+                out.extend(idle.iter().filter_map(|k| by_key.remove(k)));
+            }
+            !by_key.is_empty()
+        });
+        out.len() - before
+    }
+    let mut taken: Vec<Arc<TypedView>> = Vec::new();
+    if TYPED_COUNT.load(Ordering::Relaxed) > typed_cap {
+        for shard in &TYPED {
+            // The shard's write lock keeps lookups from handing out a view
+            // between its count check and its removal.
+            let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_mut() {
+                let n = take_idle(map, frame, wraps, &mut taken);
+                TYPED_COUNT.fetch_sub(n, Ordering::Relaxed);
+            }
+        }
+    }
+    if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) > shadow_cap {
+        let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            let n = take_idle(map, frame, wraps, &mut taken);
+            SHADOW_TYPED_COUNT.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+    TYPED_EVICTED.fetch_add(taken.len() as u64, Ordering::Relaxed);
+    drop(taken);
+}
+
+/// Typed views cached over wraps and shadows, those evicted, and those that
+/// could not be made (`MACBOX_METAL_STATS`).
+pub(crate) fn typed_stats() -> String {
+    format!(
+        "typed={} shadow_typed={} typed_evicted={} typed_failed={}",
+        TYPED_COUNT.load(Ordering::Relaxed),
+        SHADOW_TYPED_COUNT.load(Ordering::Relaxed),
+        TYPED_EVICTED.load(Ordering::Relaxed),
+        TYPED_FAILED.load(Ordering::Relaxed)
+    )
 }
 
 /// Where `len` bytes at `va` sit in a wrap. A miss on readable committed
@@ -3707,5 +3881,195 @@ mod tests {
         drop(h);
         let late = LATE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!late.iter().any(|e| e.0 == at), "no entry is left for a heap made at its address");
+    }
+
+    /// Slots hold the typed views their entries name: one is evicted only
+    /// once no slot holds it and it went `TYPED_MIN_AGE` frames without a
+    /// lookup, and a wrap that goes hands back the views its slots held.
+    #[test]
+    fn typed_views_are_held_by_their_slots_and_evicted_once_idle() {
+        let name = "typed_views_are_held_by_their_slots_and_evicted_once_idle";
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        pages::name_buffer(at, 1 << 16);
+        // RGBA8_UNORM SRVs of 64 elements, from element 4 and from element 8.
+        let srv = |first: u32| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[4], d[6]) = (28, 1, first, 64);
+            d
+        };
+        let view = |first: u32| {
+            let mut meta = SlotMeta::default();
+            let e = buffer_view(at, 1 << 16, Some(&srv(first)), false, &mut meta);
+            let tv = meta.typed_view.take().expect("a typed view");
+            assert_eq!(e.view, tv.resource_id);
+            (tv, meta.wrap_id)
+        };
+        let (a, wrap_id) = view(4);
+        let (again, _) = view(4);
+        assert!(Arc::ptr_eq(&a, &again), "one view per key");
+        assert!(h.set_typed(1, Some(a.clone())).is_none());
+        assert!(h.set_typed(2, Some(again)).is_none());
+        let a_weak = Arc::downgrade(&a);
+        drop(a);
+        assert_eq!(a_weak.strong_count(), 3, "the cache and two slots");
+        let (b, _) = view(8);
+        let b_weak = Arc::downgrade(&b);
+        assert!(h.set_typed(3, Some(b)).is_none());
+
+        let only_ours = move |w: u64| w == wrap_id;
+        let used = a_weak.upgrade().unwrap().last_used.load(Ordering::Relaxed);
+        evict_typed(used + 1_000_000, 0, 0, &only_ours);
+        assert_eq!(a_weak.strong_count(), 3, "held by slots: kept at any age");
+        // Cleared, and written with a raw view.
+        let mut stripe = HashMap::new();
+        drop(h.clear_in_stripe(&mut stripe, 1, unwritten(false)));
+        let (mut last_chunk_wrap, epoch) = ((0u32, 0u64), crate::metal::memory::wrap_epoch());
+        let _ = h.write_inline_buffer_in_stripe(&mut stripe, 2, 41, at, 256, 0, false, [0; 4], 0, epoch, &mut last_chunk_wrap);
+        assert_eq!(a_weak.strong_count(), 1, "only the cache holds it");
+        evict_typed(used + TYPED_MIN_AGE - 1, 0, 0, &only_ours);
+        assert_eq!(a_weak.strong_count(), 1, "kept until it went TYPED_MIN_AGE frames unused");
+        let evicted = TYPED_EVICTED.load(Ordering::Relaxed);
+        evict_typed(used + TYPED_MIN_AGE, 0, 0, &only_ours);
+        assert_eq!(a_weak.strong_count(), 0, "evicted and buried");
+        assert!(TYPED_EVICTED.load(Ordering::Relaxed) > evicted);
+        assert_eq!(b_weak.strong_count(), 2, "the view a slot holds stays");
+
+        // The wrap goes: the slot that held the other view hands it back.
+        h.slot_wraps[3].store(wrap_id, Ordering::Relaxed);
+        h.note_use_chunk(wrap_id, 0);
+        let held = forget_uses(wrap_id);
+        assert!(held.len() == 1 && Weak::ptr_eq(&Arc::downgrade(&held[0]), &b_weak), "the slot's view");
+        assert_eq!(h.typed_bits[0].load(Ordering::Relaxed) & (1 << 3), 0);
+        drop(held);
+        pages::buffer_released(at, 1 << 16);
+        crate::metal::memory::unwrap(at as usize, 0);
+        assert_eq!(b_weak.strong_count(), 0, "gone with its wrap");
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Typed views evicted while idle are made again when slots name them
+    /// again: the GPU reads and writes through them in their formats, and a
+    /// shadow made again (an RGB32 SRV, widened) holds title memory as it is
+    /// now.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn typed_views_made_again_after_eviction_read_and_write_in_their_format() {
+        use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        let name = "typed_views_made_again_after_eviction_read_and_write_in_their_format";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let container = with_root_signature(TYPED, &layout.serialize()).expect("container");
+        let pipeline = match m.compute_pipeline(&container, false) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, uav, out, heap) = (alloc(), alloc(), alloc(), alloc());
+        for at in [data, uav, out] {
+            crate::metal::memory::wrap(at as usize, 1 << 16);
+            pages::name_buffer(at, 1 << 16);
+        }
+        let heap_wrap = m.wrap(heap as *const u8, 1 << 16).expect("wrap the heap");
+        // An RGBA8_UNORM SRV of 64 elements from element 4, an R32_UINT UAV
+        // of 64, and an R32G32B32_FLOAT SRV of 64 from byte 1024 (a shadow).
+        let mut rgba8 = [0u32; 10];
+        (rgba8[0], rgba8[1], rgba8[4], rgba8[6]) = (28, 1, 4, 64);
+        let mut rgb32 = [0u32; 10];
+        (rgb32[0], rgb32[1], rgb32[4], rgb32[6]) = (6, 1, 1024 / 12 + 1, 64);
+        let rgb32_at = data + u64::from(rgb32[4]) * 12;
+        let mut uav_desc = [0u32; 10];
+        (uav_desc[0], uav_desc[1], uav_desc[4]) = (42, 1, 64);
+        // Runs the shader over SRV `srv`; the floats it read, and checks the UAV.
+        let run = |srv: &[u32; 10]| -> (Vec<f32>, Vec<(Weak<TypedView>, u64)>) {
+            // SAFETY: inside the outputs.
+            unsafe {
+                std::ptr::write_bytes(out as *mut u8, 0, 1 << 16);
+                std::ptr::write_bytes(uav as *mut u8, 0, 1 << 16);
+            }
+            // As heap slots: the views live while the work runs.
+            let mut metas = [SlotMeta::default(), SlotMeta::default(), SlotMeta::default()];
+            let entries = [
+                Entry::default(),
+                buffer_view(data, 1 << 16, Some(srv), false, &mut metas[0]),
+                buffer_view(uav, 1 << 16, Some(&uav_desc), true, &mut metas[1]),
+                buffer(out, 1 << 16, &mut metas[2]),
+            ];
+            assert!(entries[1].view != 0 && entries[2].view != 0, "texture buffers made: {entries:?}");
+            // SAFETY: the heap's first four entries.
+            unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), heap as *mut Entry, 4) };
+            let arguments: Vec<u8> = [1u32, 2, 3, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut s = crate::metal::Stream::default();
+            s.dispatch(pipeline.handle, pipeline.threads, (heap_wrap.handle, 0), &arguments, [1, 1, 1]);
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0);
+            // SAFETY: the outputs' first words; the GPU is done.
+            let (floats, words) = unsafe { (std::slice::from_raw_parts(out as *const f32, 64), std::slice::from_raw_parts(uav as *const u32, 16)) };
+            for (k, w) in words.iter().enumerate() {
+                assert_eq!(*w, 3 * k as u32 + 1, "element {k} written in its format");
+            }
+            let held = metas.iter().filter_map(|meta| Some((Arc::downgrade(meta.typed_view.as_ref()?), meta.wrap_id))).collect();
+            (floats.to_vec(), held)
+        };
+        // Only these views' wraps, so other tests' views stay.
+        let evict = |held: &[(Weak<TypedView>, u64)]| {
+            assert_eq!(held.len(), 2, "the SRV and UAV slots held their views");
+            let latest = held.iter().map(|(w, _)| w.upgrade().unwrap().last_used.load(Ordering::Relaxed)).max().unwrap();
+            evict_typed(latest + TYPED_MIN_AGE, 0, 0, &|wrap_id| held.iter().any(|&(_, w)| w == wrap_id));
+            assert!(held.iter().all(|(w, _)| w.strong_count() == 0), "idle views evicted");
+        };
+        for round in 0..2u64 {
+            // Texel k: bytes (k + r, 2k, 3k, 255); RGB32 element k: (k + r, -k, 0.5k).
+            for k in 0..64u64 {
+                // SAFETY: inside `data`; the two ranges do not overlap.
+                unsafe {
+                    ((data + (4 + k) * 4) as *mut [u8; 4]).write([(k + round) as u8, 2 * k as u8, 3 * k as u8, 255]);
+                    ((rgb32_at + k * 12) as *mut [f32; 3]).write([(k + round) as f32, -(k as f32), 0.5 * k as f32]);
+                }
+            }
+            let (floats, held) = run(&rgba8);
+            for k in 0..16 {
+                let want = [(k as u64 + round) as f32 / 255.0, 2.0 * k as f32 / 255.0, 3.0 * k as f32 / 255.0, 1.0];
+                for (j, w) in want.iter().enumerate() {
+                    assert!((floats[k * 4 + j] - w).abs() < 1e-3, "round {round} texel {k} channel {j}: {} for {w}", floats[k * 4 + j]);
+                }
+            }
+            evict(&held);
+            let (floats, held) = run(&rgb32);
+            for k in 0..16 {
+                let want = [(k as u64 + round) as f32, -(k as f32), 0.5 * k as f32, 1.0];
+                assert_eq!(floats[k * 4..k * 4 + 4], want, "round {round} element {k} of the shadow");
+            }
+            evict(&held);
+        }
+        for at in [data, uav, out] {
+            pages::buffer_released(at, 1 << 16);
+            crate::metal::memory::unwrap(at as usize, 0);
+        }
+        m.release(heap_wrap.handle);
+        m.release(pipeline.handle);
+        for at in [data, uav, out, heap] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
     }
 }
