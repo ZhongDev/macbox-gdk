@@ -576,21 +576,64 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied(), |_, _| ())) };
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`): the plain one's fields,
+/// then a sampler feedback mip region (width, height, depth) where the
+/// plain one has its tail padding: 64 bytes, not the plain one's 56 and
+/// the region after them.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(align_of::<ResourceDesc1>() == 8);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, flags) == 48);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+#[cfg(windows)]
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
+    assert!(size_of::<ResourceDesc1>() == size_of::<D3D12_RESOURCE_DESC1>());
+    assert!(std::mem::offset_of!(D3D12_RESOURCE_DESC1, Flags) == 48);
+    assert!(std::mem::offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion) == 52);
+};
+
+impl ResourceDesc1 {
+    /// The plain description of the same resource.
+    fn desc(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
@@ -607,13 +650,10 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the title passes `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-    };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let count = if descs.is_null() { 0 } else { count as usize };
+    // SAFETY: the title passes `count` descriptions.
+    let descs = (0..count).map(|i| unsafe { descs.add(i).read_unaligned() }.desc());
+    let total = place(descs, |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -626,8 +666,8 @@ pub(crate) extern "system" fn allocation_info2(
 
 /// Resources placed one after another: the whole footprint, telling `each`
 /// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+fn place(
+    descs: impl Iterator<Item = ResourceDesc>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -635,7 +675,7 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
+        let Some(one) = footprint(&desc) else {
             tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
@@ -3733,6 +3773,47 @@ mod tests {
         );
         allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1));
         assert_eq!(info.size, u64::MAX);
+    }
+
+    /// `GetResourceAllocationInfo2` (0x360) reads the title's array of
+    /// `D3D12_RESOURCE_DESC1`, 64 bytes each (the plain description's 52
+    /// bytes of fields, then the sampler feedback mip region), and places
+    /// the resources as `GetResourceAllocationInfo` places the plain ones.
+    /// With the 72-byte stride it had, the second description was read 8
+    /// bytes late and the total was `u64::MAX`.
+    #[test]
+    fn allocation_info2_reads_64_byte_descriptions() {
+        let plain = [buffer(100), texture(256, 256, 28, 0), buffer(192 << 10)];
+        // The title's records as raw words: each plain description's first
+        // 13 words, then a mip region that is not zero.
+        let mut records = [[0u32; 16]; 3];
+        for (record, desc) in records.iter_mut().zip(&plain) {
+            // SAFETY: a plain description is 56 bytes (14 words).
+            let words: [u32; 14] = unsafe { std::mem::transmute_copy(desc) };
+            record[..13].copy_from_slice(&words[..13]);
+            record[13..].copy_from_slice(&[4, 4, 1]);
+        }
+        let mut each = [AllocationInfo1 { offset: 7, alignment: 7, size: 7 }; 3];
+        let mut total = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info2(&mut total, std::ptr::null(), 0, 3, records.as_ptr().cast(), each.as_mut_ptr());
+        let mut info = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info(&mut info, std::ptr::null(), 0, 3, plain.as_ptr());
+        assert_eq!(total, info);
+        assert_eq!(each[0], AllocationInfo1 { offset: 0, alignment: KIB_64, size: KIB_64 });
+        assert_eq!(each[1].offset, KIB_64);
+        assert_eq!(each[1].size, footprint(&plain[1]).unwrap().size);
+        assert_eq!(total.size, each[2].offset + each[2].size);
+        // Formats 189 and 190 are the console's colour formats here, not
+        // sampler feedback: they have sizes.
+        for format in [189, 190] {
+            let mut record = records[1];
+            record[8] = format;
+            allocation_info2(&mut total, std::ptr::null(), 0, 1, (&raw const record).cast(), each.as_mut_ptr());
+            assert_ne!(total.size, u64::MAX, "format {format}");
+        }
+        // No descriptions: nothing placed.
+        allocation_info2(&mut total, std::ptr::null(), 0, 2, std::ptr::null(), each.as_mut_ptr());
+        assert_eq!(total, AllocationInfo { size: 0, alignment: KIB_64 });
     }
 
     #[test]
