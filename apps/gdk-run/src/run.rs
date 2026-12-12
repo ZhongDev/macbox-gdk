@@ -82,7 +82,7 @@ pub fn run(
     println!("build          {hash}");
     // Rosetta cannot resume masked vector stores when they fault partway.
     let masked = gdk_loader::masked::masked_stores(&prepared.info, &original);
-    println!("masked stores  {}", gdk_loader::masked::summary(&masked));
+    println!("masked stores  {}", masked.summary());
     // Under Rosetta, tracking is off unless asked for, and the stores it
     // cannot resume are patched when it is on (`gdk_gpu::fault_tracking`).
     println!(
@@ -146,8 +146,13 @@ pub fn run(
     // tracking (`MACBOX_FAULT_TRACKING=1`) can run under Rosetta.
     if let (Some(which), Some(original)) = (patching, original) {
         let wanted = gdk_loader::masked::wanted_from(Some(&which));
-        let n =
-            gdk_loader::masked::patch(image.base() as u64, image.info(), &original, &wanted);
+        let n = gdk_loader::masked::patch(
+            image.base() as u64,
+            image.info(),
+            &original,
+            &masked.stores,
+            &wanted,
+        );
         println!("masked stores  {n} patched to plain stores");
     }
     // Optional 256-bit store splitting from an offline RVA list

@@ -30,6 +30,8 @@ pub struct ImageInfo {
     pub tls: Option<TlsInfo>,
     pub has_relocations: bool,
     pub has_exception_table: bool,
+    /// The exception directory (`.pdata`): its RVA and size.
+    pub exception_table: Option<(u32, u32)>,
     pub has_load_config: bool,
     pub codeview: Option<CodeViewInfo>,
 }
@@ -220,6 +222,10 @@ impl ImageInfo {
                     layout::file_flags::RELOCS_STRIPPED,
                 ),
             has_exception_table: dir_present(dir::EXCEPTION),
+            exception_table: file
+                .data_directory(dir::EXCEPTION)
+                .map(|d| (d.virtual_address.get(LE), d.size.get(LE)))
+                .filter(|&(rva, size)| rva != 0 && size != 0),
             has_load_config: dir_present(dir::LOAD_CONFIG),
             codeview,
         })
@@ -454,6 +460,9 @@ mod tests {
         assert!(!info.is_dll());
         assert!(info.entry_rva != 0);
         assert!(info.has_exception_table, "x64 images always carry .pdata");
+        let (pdata, size) = info.exception_table.expect(".pdata's place and size");
+        assert!(info.rva_to_file_offset(pdata).is_some());
+        assert_eq!(size % 12, 0, "12-byte RUNTIME_FUNCTION entries");
         assert!(info.sections.iter().any(|s| s.name.starts_with(".text")));
         let kernel32 = info
             .imports

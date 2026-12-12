@@ -3,11 +3,105 @@
 //!
 //! Rosetta cannot resume a masked store after a partial page fault.
 //! The scanner identifies stores that need compatibility handling. It
-//! reads bytes, not decoded instructions, so a match inside another
-//! instruction's bytes is possible, though rare.
+//! matches bytes, then keeps a match only where decoding forward from the
+//! nearest function bound in `.pdata` lands on it, so bytes inside another
+//! instruction (an immediate such as `mov eax, 0x397dc3c4`, or a
+//! displacement) are never patched: the patch's jump would overwrite that
+//! instruction and the next ones. A match with no bound before it in its
+//! section is kept, as before.
 
 use gdk_pe::ImageInfo;
 use gdk_pe::layout::section_flags;
+
+/// Function starts and ends from `.pdata`, sorted and deduplicated: places
+/// where an instruction starts, or the padding before one does.
+fn function_bounds(info: &ImageInfo, bytes: &[u8]) -> Vec<u32> {
+    let Some((rva, size)) = info.exception_table else {
+        return Vec::new();
+    };
+    let Some(table) = info
+        .rva_to_file_offset(rva)
+        .and_then(|at| bytes.get(at as usize..)?.get(..size as usize))
+    else {
+        return Vec::new();
+    };
+    let word = |e: &[u8; 12], i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+    let mut bounds: Vec<u32> = table
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .flat_map(|e| [word(e, 0), word(e, 4)])
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds
+}
+
+/// Instruction starts in one section, found by decoding forward from the
+/// last function bound before each place asked about. Places are asked
+/// about in increasing order, so a decode resumes from the instruction
+/// start the previous one reached when both follow the same bound: each
+/// function is decoded at most once.
+struct Starts<'a> {
+    bounds: &'a [u32],
+    /// The section's bytes and its RVA.
+    code: &'a [u8],
+    code_rva: u32,
+    /// The bound the last decode began at, and the last instruction start
+    /// it reached (at or before the place asked about).
+    from: u32,
+    reached: u32,
+}
+
+impl<'a> Starts<'a> {
+    fn new(bounds: &'a [u32], code: &'a [u8], code_rva: u32) -> Self {
+        Self {
+            bounds,
+            code,
+            code_rva,
+            from: u32::MAX,
+            reached: 0,
+        }
+    }
+
+    /// Whether an instruction starts at `rva`. With no bound before it in
+    /// the section, it is taken to.
+    fn at(&mut self, rva: u32) -> bool {
+        use iced_x86::{Decoder, DecoderOptions, Instruction};
+        let before = &self.bounds[..self.bounds.partition_point(|&b| b <= rva)];
+        let Some(&from) = before.last().filter(|&&b| b >= self.code_rva) else {
+            return true;
+        };
+        let start = if from == self.from && self.reached <= rva {
+            self.reached
+        } else {
+            from
+        };
+        let Some(code) = self.code.get((start - self.code_rva) as usize..) else {
+            return false;
+        };
+        let mut decoder = Decoder::with_ip(64, code, u64::from(start), DecoderOptions::NONE);
+        let mut ins = Instruction::default();
+        let mut last = start;
+        while decoder.can_decode() && decoder.ip() < u64::from(rva) {
+            last = decoder.ip() as u32;
+            decoder.decode_out(&mut ins);
+        }
+        let lands = decoder.ip() == u64::from(rva);
+        self.from = from;
+        self.reached = if lands { rva } else { last };
+        lands
+    }
+}
+
+/// The length iced-x86 gives the instruction at `at`, if it is a valid
+/// one: the patch checks its own decoding against it.
+#[cfg(any(windows, test))]
+fn instruction_len(code: &[u8], at: usize) -> Option<usize> {
+    let mut decoder = iced_x86::Decoder::new(64, code.get(at..)?, iced_x86::DecoderOptions::NONE);
+    let ins = decoder.decode();
+    (!ins.is_invalid()).then_some(ins.len())
+}
 
 /// One masked store found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,10 +149,33 @@ fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
     Some((kind, b2 & 4 != 0))
 }
 
+/// What the scan found: the masked stores, and how many byte matches it
+/// left alone because they lie inside another instruction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub stores: Vec<MaskedStore>,
+    pub inside: usize,
+}
+
+impl Scan {
+    /// One line for the start-up report.
+    pub fn summary(&self) -> String {
+        let mut line = summary(&self.stores);
+        if self.inside > 0 {
+            line.push_str(&format!(
+                "; {} more inside other instructions, left alone",
+                self.inside
+            ));
+        }
+        line
+    }
+}
+
 /// Every masked store in the executable sections of `bytes` (the image
 /// file `info` was parsed from), by RVA.
-pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Vec<MaskedStore> {
-    let mut found = Vec::new();
+pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Scan {
+    let bounds = function_bounds(info, bytes);
+    let mut scan = Scan::default();
     for s in info
         .sections
         .iter()
@@ -67,17 +184,20 @@ pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Vec<MaskedStore> {
         let start = (s.file_offset as usize).min(bytes.len());
         let end = start.saturating_add(s.file_size as usize).min(bytes.len());
         let code = &bytes[start..end];
+        let mut starts = Starts::new(&bounds, code, s.rva);
         for at in 0..code.len() {
-            if let Some((kind, wide)) = decode(code, at) {
-                found.push(MaskedStore {
-                    rva: s.rva + at as u32,
-                    kind,
-                    wide,
-                });
+            let Some((kind, wide)) = decode(code, at) else {
+                continue;
+            };
+            let rva = s.rva + at as u32;
+            if !starts.at(rva) {
+                scan.inside += 1;
+                continue;
             }
+            scan.stores.push(MaskedStore { rva, kind, wide });
         }
     }
-    found
+    scan
 }
 
 /// One line for the start-up report: how many of each kind, and the first
@@ -144,6 +264,192 @@ mod tests {
         assert_eq!(decode(&[0xc4, 0xe2, 0x44, 0x8e, 0x30], 0), None);
         // Too short.
         assert_eq!(decode(&[0xc4, 0xe2, 0x45, 0x8e], 0), None);
+    }
+
+    /// An image with one executable section of `code` at RVA 0x1000 and
+    /// `.pdata` entries for `functions` (begin, end) after it.
+    fn image(code: &[u8], functions: &[(u32, u32)]) -> (ImageInfo, Vec<u8>) {
+        let mut bytes = vec![0u8; 0x400];
+        bytes.extend_from_slice(code);
+        let pdata_at = bytes.len() as u32;
+        for &(begin, end) in functions {
+            bytes.extend_from_slice(&begin.to_le_bytes());
+            bytes.extend_from_slice(&end.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let section = |name: &str, rva, file_offset, size, characteristics| gdk_pe::SectionInfo {
+            name: name.to_owned(),
+            rva,
+            virtual_size: size,
+            file_offset,
+            file_size: size,
+            characteristics,
+        };
+        let pdata_size = 12 * functions.len() as u32;
+        let info = ImageInfo {
+            machine: 0x8664,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0x1_4000_0000,
+            size_of_image: 0x3000,
+            entry_rva: 0x1000,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections: vec![
+                section(
+                    ".text",
+                    0x1000,
+                    0x400,
+                    code.len() as u32,
+                    section_flags::MEM_EXECUTE,
+                ),
+                section(".pdata", 0x2000, pdata_at, pdata_size, 0),
+            ],
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: !functions.is_empty(),
+            exception_table: (!functions.is_empty()).then_some((0x2000, pdata_size)),
+            has_load_config: false,
+            codeview: None,
+        };
+        (info, bytes)
+    }
+
+    /// At 0x1000 a function that loads through a displacement whose bytes
+    /// read as a store, then a real store, ends at 0x100f and is padded
+    /// with `int3`s; at 0x1014 a store in code with no `.pdata` entry of
+    /// its own (a leaf), then `nop`s.
+    fn code() -> Vec<u8> {
+        let mut code = vec![
+            0x48, 0x8b, 0x05, 0xc4, 0xe2, 0x45, 0x8e, // mov rax, [rip + 0x8e45e2c4]
+            0x30, 0xc0, // xor al, al
+            0xc4, 0xe2, 0x45, 0x8e, 0x30, // vpmaskmovd [rax], ymm6, ymm4
+            0xc3, // ret
+            0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // padding
+            0xc4, 0xe2, 0x75, 0x8e, 0x11, // vpmaskmovd [rcx], ymm1, ymm2
+        ];
+        code.resize(0x40, 0x90);
+        code
+    }
+
+    #[test]
+    fn a_match_inside_an_immediate_is_not_an_instruction() {
+        // test bl, bl; mov eax, 0x397dc3c4; mov ecx, 0x11223344: bytes 3..
+        // read as `vextracti128 [rcx + disp32], ymm7, imm`.
+        let code = [
+            0x84, 0xdb, 0xb8, 0xc4, 0xc3, 0x7d, 0x39, 0xb9, 0x44, 0x33, 0x22, 0x11,
+        ];
+        assert!(decode(&code, 3).is_some());
+        assert!(!Starts::new(&[0x1000], &code, 0x1000).at(0x1003));
+        assert!(Starts::new(&[0x1000], &code, 0x1000).at(0x1002));
+        // No bound before it, or only one below the section: kept, as
+        // before.
+        assert!(Starts::new(&[], &code, 0x1000).at(0x1003));
+        assert!(Starts::new(&[0x1004], &code, 0x1000).at(0x1003));
+        assert!(Starts::new(&[0x800], &code, 0x1000).at(0x1003));
+    }
+
+    #[test]
+    fn pdata_gives_sorted_function_bounds() {
+        // Out of order, and one function ending where the next begins.
+        let (info, bytes) = image(
+            &code(),
+            &[(0x1020, 0x1030), (0x1000, 0x100f), (0x1030, 0x1040)],
+        );
+        assert_eq!(
+            function_bounds(&info, &bytes),
+            [0x1000, 0x100f, 0x1020, 0x1030, 0x1040]
+        );
+        // None, or a table that is not in the file.
+        let (mut info, bytes) = image(&code(), &[]);
+        assert!(function_bounds(&info, &bytes).is_empty());
+        info.exception_table = Some((0x9000, 12));
+        assert!(function_bounds(&info, &bytes).is_empty());
+    }
+
+    #[test]
+    fn only_stores_that_start_an_instruction_are_found() {
+        let (info, bytes) = image(&code(), &[(0x1020, 0x1030), (0x1000, 0x100f)]);
+        let store = |rva| MaskedStore {
+            rva,
+            kind: MaskedKind::Vpmaskmovd,
+            wide: true,
+        };
+        // The match in the displacement (0x1003) is left alone; the store
+        // after it, and the one reached from the function's end across its
+        // padding, are found.
+        let scan = masked_stores(&info, &bytes);
+        assert_eq!(scan.stores, [store(0x1009), store(0x1014)]);
+        assert_eq!(scan.inside, 1);
+        assert!(
+            scan.summary()
+                .ends_with("first at 0x1009 0x1014; 1 more inside other instructions, left alone"),
+            "{}",
+            scan.summary()
+        );
+        // Without `.pdata` every match is kept, as before.
+        let (info, bytes) = image(&code(), &[]);
+        let scan = masked_stores(&info, &bytes);
+        assert_eq!(scan.stores, [store(0x1003), store(0x1009), store(0x1014)]);
+        assert_eq!(scan.inside, 0);
+        assert!(!scan.summary().contains("inside"));
+    }
+
+    /// This test binary as the image: decoding from each function's start
+    /// in `.pdata` lands on its end, the premise of the filter, and every
+    /// store the scan keeps decodes as iced-x86 decodes it.
+    #[cfg(windows)]
+    #[test]
+    fn decoding_a_real_image_lands_on_its_function_ends() {
+        let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let info = ImageInfo::parse(&bytes).unwrap();
+        let bounds = function_bounds(&info, &bytes);
+        assert!(bounds.len() > 100, "{} bounds", bounds.len());
+        assert!(bounds.windows(2).all(|w| w[0] < w[1]));
+        let (rva, size) = info.exception_table.unwrap();
+        let at = info.rva_to_file_offset(rva).unwrap() as usize;
+        let (mut functions, mut landed) = (0, 0);
+        for e in bytes[at..at + size as usize].as_chunks::<12>().0 {
+            let word = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+            let (begin, end) = (word(0), word(4));
+            let Some((code, at)) = code_at(&info, &bytes, begin) else {
+                continue;
+            };
+            functions += 1;
+            landed += usize::from(Starts::new(&[begin], code, begin - at as u32).at(end));
+        }
+        assert!(functions > 100);
+        let share = landed * 100 / functions;
+        assert!(share >= 99, "{landed} of {functions} functions");
+        for m in masked_stores(&info, &bytes).stores {
+            let (code, at) = code_at(&info, &bytes, m.rva).unwrap();
+            assert!(length_agrees(code, at, &decode_store(code, at).unwrap()));
+        }
+    }
+
+    #[test]
+    fn resumed_decoding_agrees_with_decoding_from_the_bound() {
+        let code = code();
+        let bounds = [0x1000, 0x100f, 0x1020];
+        let mut resumed = Starts::new(&bounds, &code, 0x1000);
+        let starts: Vec<u32> = (0x1000..0x1000 + code.len() as u32)
+            .filter(|&rva| resumed.at(rva))
+            .collect();
+        let fresh: Vec<u32> = (0x1000..0x1000 + code.len() as u32)
+            .filter(|&rva| Starts::new(&bounds, &code, 0x1000).at(rva))
+            .collect();
+        assert_eq!(starts, fresh);
+        assert_eq!(
+            &starts[..10],
+            [
+                0x1000, 0x1007, 0x1009, 0x100e, 0x100f, 0x1010, 0x1011, 0x1012, 0x1013, 0x1014
+            ]
+        );
     }
 
     #[test]
@@ -455,38 +761,90 @@ fn code_at<'a>(info: &ImageInfo, file: &'a [u8], rva: u32) -> Option<(&'a [u8], 
     Some((code, (rva - s.rva) as usize))
 }
 
-/// Patches the stores of the image mapped at `base` that `wanted` picks
-/// to jump to trampolines of plain stores, and returns how many it
-/// patched. Before any title thread runs.
+/// Whether iced-x86 decodes the instruction at `at` in `code` to the
+/// length `store` has: a store decoded wrongly would be patched over the
+/// wrong bytes.
+#[cfg(any(windows, test))]
+fn length_agrees(code: &[u8], at: usize, store: &Store) -> bool {
+    instruction_len(code, at) == Some(store.len)
+}
+
+/// `stores` by RVA, without any whose patch would overlap the one before:
+/// two jumps over the same bytes would break both.
+#[cfg(any(windows, test))]
+fn without_overlaps(mut stores: Vec<(u32, Store)>) -> Vec<(u32, Store)> {
+    stores.sort_by_key(|&(rva, _)| rva);
+    let mut end = 0u64;
+    stores.retain(|(rva, s)| {
+        let rva = *rva;
+        let keep = u64::from(rva) >= end;
+        if keep {
+            end = u64::from(rva) + s.len.max(5) as u64;
+        } else {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                "store overlaps the one before; left as it is"
+            );
+        }
+        keep
+    });
+    stores
+}
+
+/// Patches the stores of the image mapped at `base` that `wanted` picks,
+/// out of those `found` by [`masked_stores`], to jump to trampolines of
+/// plain stores, and returns how many it patched. Before any title thread
+/// runs.
 #[cfg(windows)]
-pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize {
+pub fn patch(
+    base: u64,
+    info: &ImageInfo,
+    file: &[u8],
+    found: &[MaskedStore],
+    wanted: &Wanted,
+) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
         VirtualAlloc, VirtualProtect,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut stores: Vec<(u32, Store)> = masked_stores(info, file)
-        .into_iter()
+    let checked = |rva: u32, code: &[u8], at: usize, store: Store| {
+        let agrees = length_agrees(code, at, &store);
+        if !agrees {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                "store decodes to another length; left as it is"
+            );
+        }
+        agrees.then_some((rva, store))
+    };
+    let mut stores: Vec<(u32, Store)> = found
+        .iter()
         .filter(|m| wanted.picks(m.rva))
         .filter_map(|m| {
             let (code, at) = code_at(info, file, m.rva)?;
-            Some((m.rva, decode_store(code, at)?))
+            checked(m.rva, code, at, decode_store(code, at)?)
         })
         .collect();
     // Named RVAs the scan did not find: plain 256-bit stores .
     for &rva in &wanted.rvas {
-        if stores.iter().any(|(r, _)| *r == rva) {
+        if found.iter().any(|m| m.rva == rva) {
             continue;
         }
-        match code_at(info, file, rva).and_then(|(code, at)| decode_wide_move(code, at)) {
-            Some(store) => stores.push((rva, store)),
+        let Some((code, at)) = code_at(info, file, rva) else {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "not in code; left as it is");
+            continue;
+        };
+        match decode_wide_move(code, at) {
+            Some(store) => stores.extend(checked(rva, code, at, store)),
             None => tracing::warn!(
                 rva = format_args!("{rva:#x}"),
                 "not a masked store or a plain 256-bit store; left as it is"
             ),
         }
     }
+    let stores = without_overlaps(stores);
     if stores.is_empty() {
         return 0;
     }
@@ -672,6 +1030,41 @@ mod patch_tests {
         no(&[0xc5, 0xfc, 0x11, 0x00]);
         // Cut short.
         no(&[0xc4, 0xc1, 0x7c, 0x11, 0x40]);
+    }
+
+    #[test]
+    fn the_patch_checks_its_decoding_against_iced() {
+        for code in [
+            &[0xc4, 0xe2, 0x45, 0x8e, 0x30][..],
+            &[0xc4, 0xe2, 0x75, 0x8e, 0x54, 0x24, 0x10],
+            &[0xc4, 0xe2, 0x71, 0x2f, 0x15, 0, 1, 0, 0],
+            &[0xc4, 0xc3, 0x7d, 0x1d, 0x04, 0x50, 0x03],
+            &[0xc4, 0xe3, 0x7d, 0x39, 0x49, 0x10, 0x01],
+        ] {
+            let s = decode_store(code, 0).unwrap();
+            assert!(length_agrees(code, 0, &s), "{code:02x?}");
+        }
+        let s = decode_wide_move(&[0xc5, 0x7e, 0x7f, 0x49, 0x08], 0).unwrap();
+        assert!(length_agrees(&[0xc5, 0x7e, 0x7f, 0x49, 0x08], 0, &s));
+        // A length that is not the instruction's, and bytes cut short.
+        let mut s = decode_store(&[0xc4, 0xe2, 0x45, 0x8e, 0x30], 0).unwrap();
+        s.len = 6;
+        assert!(!length_agrees(&[0xc4, 0xe2, 0x45, 0x8e, 0x30, 0x90], 0, &s));
+        assert_eq!(instruction_len(&[0xc4, 0xe2, 0x45, 0x8e], 0), None);
+        assert_eq!(instruction_len(&[0x90], 1), None);
+    }
+
+    #[test]
+    fn overlapping_patches_keep_the_first() {
+        let s = |len| Store {
+            len,
+            ..decode_store(&[0xc4, 0xe2, 0x45, 0x8e, 0x30], 0).unwrap()
+        };
+        let kept = without_overlaps(vec![(0x20, s(7)), (0x10, s(5)), (0x12, s(5)), (0x15, s(5))]);
+        let rvas: Vec<u32> = kept.iter().map(|&(rva, _)| rva).collect();
+        // 0x12 is inside the first; 0x15 starts where it ends; 0x20 is
+        // clear of 0x15..0x1a.
+        assert_eq!(rvas, [0x10, 0x15, 0x20]);
     }
 
     #[test]
@@ -1430,6 +1823,10 @@ mod equivalence_tests {
                 s.len,
                 store.len(),
                 "case {case}: {store:02x?} decodes to the wrong length"
+            );
+            assert!(
+                length_agrees(&code, site, &s),
+                "case {case}: {store:02x?}: iced-x86 gives another length"
             );
             let run = |patch: bool, ctx: &mut Ctx, data: &mut Vec<u8>| -> After {
                 // SAFETY: our own code allocation, written and then run; the
