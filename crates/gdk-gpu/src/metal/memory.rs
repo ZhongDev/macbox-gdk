@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
 use super::Handle;
 
@@ -1880,16 +1881,87 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     }
 }
 
-/// Waits for the GPU to finish the work submitted so far, however long it
-/// takes: the title reuses unmapped pages for its own data, so work still
-/// to run there would write over it. Stops early only once the GPU has failed
-/// a command buffer since it began (a queue in an error state may not move).
+/// Waits for the GPU to finish the work submitted so far: the title reuses
+/// unmapped pages for its own data, so work still to run there would write
+/// over it. Gives up only when the GPU has failed a command buffer and then
+/// finished nothing for [`NO_PROGRESS`] ([`wait_for_serial`]).
 fn wait_for_gpu() {
     wait_for_serial(super::queue::pending_token());
 }
 
-/// Waits until the GPU has finished submission token `token` (with the same
-/// error-state bailout as [`wait_for_gpu`]).
+/// How long a wait goes on, once the GPU has failed a command buffer, while
+/// the completion word does not move.
+const NO_PROGRESS: Duration = Duration::from_secs(3);
+
+/// How [`drain`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drained {
+    /// The serial finished.
+    Reached,
+    /// The GPU has failed a command buffer and finished nothing for
+    /// [`NO_PROGRESS`].
+    NoProgress,
+}
+
+/// What a wait for `serial` sees: the completion word (`completed`, which
+/// every command buffer's completion handler raises, failed and ignored
+/// ones too), the error count, the shared event (`wait`, which returns
+/// once it reaches the serial or the slice passed; it does not fire for
+/// command buffers ignored after an error) and the clock. The event only
+/// wakes the wait; the serial is reached when either says so. A new error
+/// shortens the slice and never ends the wait: only a GPU in an error state
+/// that finishes nothing for [`NO_PROGRESS`] does (`stuck_at`: a completion
+/// word a wait already gave up at, which ends this one at once while the
+/// word stays there).
+fn drain(
+    serial: u64,
+    stuck_at: Option<u64>,
+    completed: impl Fn() -> u64,
+    errors: impl Fn() -> u64,
+    wait: impl Fn(u64, Duration) -> u64,
+    now: impl Fn() -> Duration,
+) -> Drained {
+    let mut last = completed();
+    if last >= serial {
+        return Drained::Reached;
+    }
+    if errors() > 0 && stuck_at == Some(last) {
+        return Drained::NoProgress;
+    }
+    let mut progressed = now();
+    loop {
+        let slice = if errors() > 0 { Duration::from_millis(1) } else { Duration::from_millis(100) };
+        if wait(serial, slice) >= serial {
+            return Drained::Reached;
+        }
+        let done = completed();
+        if done >= serial {
+            return Drained::Reached;
+        }
+        if done > last {
+            (last, progressed) = (done, now());
+        } else if errors() > 0 && now().saturating_sub(progressed) > NO_PROGRESS {
+            return Drained::NoProgress;
+        }
+    }
+}
+
+/// The completion word a wait last gave up at (+1; 0: none).
+static GAVE_UP_AT: AtomicU64 = AtomicU64::new(0);
+/// Since the last frame summary: waits that gave up, and waits after a GPU
+/// error that ran past 200 ms (which the wait before this one cut short).
+static GAVE_UP: AtomicU64 = AtomicU64::new(0);
+static LONG_AFTER_ERROR: AtomicU64 = AtomicU64::new(0);
+
+/// `(waits given up, long waits after a GPU error)` since the last call
+/// (the frame summary).
+pub(crate) fn take_drain_counts() -> (u64, u64) {
+    (GAVE_UP.swap(0, Ordering::Relaxed), LONG_AFTER_ERROR.swap(0, Ordering::Relaxed))
+}
+
+/// Waits until the GPU has finished submission token `token`, however long
+/// it takes, unless the GPU has failed a command buffer and then finished
+/// nothing for [`NO_PROGRESS`] ([`drain`]).
 pub(crate) fn wait_for_serial(token: u64) {
     let Some(serial) = super::queue::serial_for_token(token) else { return };
     let Some(m) = super::metal() else { return };
@@ -1897,31 +1969,58 @@ pub(crate) fn wait_for_serial(token: u64) {
         super::queue::advance_finished_tokens();
         return;
     }
-    let (started, errors) = (std::time::Instant::now(), m.errors());
-    while m.completed() < serial {
-        if m.errors() > 0 {
-            // Once Metal enters an error state, encodeSignalEvent does not fire
-            // on ignored command buffers even though completion handlers still
-            // advance `m.completed`. Avoid stalling 2 s per unmap.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
-                break;
+    let started = std::time::Instant::now();
+    let stuck_at = GAVE_UP_AT.load(Ordering::Relaxed).checked_sub(1);
+    let said = std::cell::Cell::new(4u64);
+    let ended = drain(
+        serial,
+        stuck_at,
+        || m.completed(),
+        || m.errors(),
+        |serial, slice| {
+            let waited = started.elapsed().as_secs();
+            if waited >= said.get() {
+                // 4, 8, 16 s ...: a wait this long is worth seeing.
+                said.set(said.get() * 2);
+                tracing::warn!(
+                    serial,
+                    completed = m.completed(),
+                    errors = m.errors(),
+                    seconds = waited,
+                    "metal: an unmapping is still waiting for the GPU"
+                );
             }
-            continue;
-        }
-        if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
-            break;
-        }
-        if m.errors() != errors {
-            break;
-        }
-    }
+            m.wait(serial, slice)
+        },
+        || started.elapsed(),
+    );
     super::queue::advance_finished_tokens();
     let waited = started.elapsed();
-    if waited > std::time::Duration::from_secs(2) {
+    if m.errors() > 0 && waited > Duration::from_millis(200) {
+        LONG_AFTER_ERROR.fetch_add(1, Ordering::Relaxed);
+    }
+    if waited > Duration::from_secs(2) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
             tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
+        }
+    }
+    match ended {
+        Drained::Reached => GAVE_UP_AT.store(0, Ordering::Relaxed),
+        Drained::NoProgress => {
+            let at = m.completed();
+            GAVE_UP_AT.store(at + 1, Ordering::Relaxed);
+            GAVE_UP.fetch_add(1, Ordering::Relaxed);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
+                tracing::error!(
+                    serial,
+                    completed = at,
+                    errors = m.errors(),
+                    ms = waited.as_secs_f64() * 1e3,
+                    "metal: the GPU failed work and has finished nothing since; an unmapping stopped waiting"
+                );
+            }
         }
     }
 }
@@ -2651,6 +2750,71 @@ mod tests {
         }
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(reserve as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A wait ends when the serial is reached, by the event or the
+    /// completion word, however long the GPU takes; after a GPU error it
+    /// keeps waiting while the completion word moves (a new error does not
+    /// end it), and gives up only once nothing finishes for `NO_PROGRESS`.
+    #[test]
+    fn a_wait_ends_on_completion_not_on_a_timer_after_an_error() {
+        use std::cell::Cell;
+        let ms = Duration::from_millis;
+        // A fake GPU: the clock moves by each slice waited; `done(t)` is the
+        // completion word at `t`, `event(t)` the event, `errors(t)` the count.
+        let run = |serial: u64,
+                   stuck_at: Option<u64>,
+                   done: &dyn Fn(Duration) -> u64,
+                   event: &dyn Fn(Duration) -> u64,
+                   errors: &dyn Fn(Duration) -> u64| {
+            let t = Cell::new(Duration::ZERO);
+            let ended = drain(
+                serial,
+                stuck_at,
+                || done(t.get()),
+                || errors(t.get()),
+                |_, slice| {
+                    t.set(t.get() + slice);
+                    event(t.get())
+                },
+                || t.get(),
+            );
+            (ended, t.get())
+        };
+        let never = |_: Duration| 0;
+        // (a) errors on entry, completion at 500 ms with no event: reached
+        // then (the old wait returned at 200 ms).
+        let (ended, at) = run(5, None, &|t| if t >= ms(500) { 5 } else { 4 }, &never, &|_| 1);
+        assert_eq!((ended, at), (Drained::Reached, ms(500)));
+        // (b) a new error mid-wait does not end it.
+        let (ended, at) = run(5, None, &|t| if t >= ms(1500) { 5 } else { 4 }, &never, &|t| 1 + (t >= ms(10)) as u64);
+        assert_eq!((ended, at), (Drained::Reached, ms(1500)));
+        // (c) the completion word frozen after an error: gives up past the
+        // no-progress window, and progress restarts the window.
+        let (ended, at) = run(5, None, &|_| 4, &never, &|_| 1);
+        assert_eq!(ended, Drained::NoProgress);
+        assert!(at > NO_PROGRESS && at < NO_PROGRESS + ms(10), "{at:?}");
+        let (ended, at) = run(9, None, &|t| if t >= ms(2500) { 6 } else { 4 }, &never, &|_| 1);
+        assert_eq!(ended, Drained::NoProgress);
+        assert!(at > ms(2500) + NO_PROGRESS, "{at:?}");
+        // ... and a later wait while the word still stands there ends at once.
+        let (ended, at) = run(5, Some(4), &|_| 4, &never, &|_| 1);
+        assert_eq!((ended, at), (Drained::NoProgress, Duration::ZERO));
+        let (ended, _) = run(5, Some(3), &|t| if t >= ms(20) { 5 } else { 4 }, &never, &|_| 1);
+        assert_eq!(ended, Drained::Reached, "the word moved since");
+        // (d) the event never fires (an ignored buffer) but the completion
+        // word passes the serial: reached within one slice.
+        let (ended, at) = run(5, None, &|_| 5 + 1, &never, &|_| 0);
+        assert_eq!((ended, at), (Drained::Reached, Duration::ZERO));
+        let (ended, at) = run(5, None, &|t| if t >= ms(30) { 5 } else { 4 }, &never, &|_| 0);
+        assert_eq!((ended, at), (Drained::Reached, ms(100)));
+        // (e) no errors: the event ends the wait, and with no progress the
+        // wait goes on (here until the event comes at 10 s).
+        let (ended, at) = run(5, None, &|_| 4, &|t| if t >= Duration::from_secs(10) { 5 } else { 4 }, &|_| 0);
+        assert_eq!((ended, at), (Drained::Reached, Duration::from_secs(10)));
+        // A stuck word given up at before counts for nothing while healthy.
+        let (ended, _) = run(5, Some(4), &|_| 4, &|t| if t >= ms(300) { 5 } else { 4 }, &|_| 0);
+        assert_eq!(ended, Drained::Reached);
     }
 
     #[test]

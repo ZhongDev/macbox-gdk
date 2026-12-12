@@ -572,6 +572,7 @@ impl Metal {
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
             let (freed_inner, stale_wraps) = memory::take_freed_counts();
+            let (drains_given_up, long_drains_after_error) = memory::take_drain_counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
@@ -596,6 +597,8 @@ impl Metal {
                 dropped = ?crate::list::metal::dropped(),
                 skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
+                drains_given_up,
+                long_drains_after_error,
                 completed = self.completed(),
                 "metal frame summary"
             );
