@@ -377,8 +377,117 @@ pub extern "system" fn XMemVirtualQuery(
 const ALIGNMENT_SHIFT: u64 = 24;
 const ALLOC_32BIT: u64 = 1 << 33;
 /// Our block header: the block's size and alignment, just below the
-/// pointer handed out.
+/// pointer handed out. The title can write it (an underrun), so a free
+/// trusts the layout recorded in [`BLOCKS`] instead; a header that no
+/// longer matches it is reported.
 const HEADER: usize = 2 * size_of::<usize>();
+
+/// What [`XMemAllocDefault`] handed out at an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    /// A block of the host heap, allocated with this layout.
+    Heap(Layout),
+    /// A whole reservation (`ALLOC_32BIT`).
+    Reserved,
+}
+
+/// A hash for keys that are addresses: one multiply, folded so the low
+/// bits the map's buckets use depend on every bit (blocks are 16-aligned).
+#[derive(Default, Clone, Copy)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        let h = (self.0 ^ n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+type BlockMap = HashMap<usize, Block, std::hash::BuildHasherDefault<AddressHasher>>;
+
+/// Shards of [`BLOCKS`], so that threads allocating at once seldom wait.
+const BLOCK_SHARDS: usize = 64;
+
+/// Every live [`XMemAllocDefault`] block and reservation by the address
+/// handed out: a free is served only for an address found here, and by
+/// what was recorded. A double free, an interior or foreign pointer, or
+/// attributes that differ from the allocation's then free nothing or the
+/// right thing, where a header read from title memory freed whatever it
+/// named in the heap the title's own objects live in. A stale free of an
+/// address handed out again since is not told apart.
+static BLOCKS: LazyLock<[Mutex<BlockMap>; BLOCK_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(BlockMap::default())));
+
+fn blocks(user: usize) -> MutexGuard<'static, BlockMap> {
+    let shard = ((user >> 4) ^ (user >> 10)) % BLOCK_SHARDS;
+    BLOCKS[shard].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records `block` at `user`; false, with nothing recorded, if the map
+/// cannot grow (no panic may cross the title's call).
+fn register(user: usize, block: Block) -> bool {
+    #[cfg(test)]
+    if tests::REFUSE_REGISTER.with(std::cell::Cell::get) {
+        return false;
+    }
+    let mut blocks = blocks(user);
+    if blocks.try_reserve(1).is_err() {
+        return false;
+    }
+    blocks.insert(user, block);
+    true
+}
+
+/// Takes the record of the block at `user`, if it is live.
+fn unregister(user: usize) -> Option<Block> {
+    blocks(user).remove(&user)
+}
+
+/// Frees nothing that is not live: the first ten such frees are logged,
+/// then every 1024th.
+fn refused_free(address: usize, attributes: u64) {
+    static REFUSED: AtomicUsize = AtomicUsize::new(0);
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 10 || n.is_multiple_of(1024) {
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            attributes = format_args!("{attributes:#x}"),
+            times = n,
+            "XMemFreeDefault: no live block there (a double, interior or foreign free); nothing freed"
+        );
+    }
+}
+
+/// Header words below a block that differ from its recorded layout at
+/// its free (the title wrote below its block), for tests.
+static HEADER_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Reports a block whose header the title overwrote: the first ten, then
+/// every 1024th.
+fn header_mismatch(address: usize, attributes: u64, layout: Layout, header: [usize; 2]) {
+    let n = HEADER_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 10 || n.is_multiple_of(1024) {
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            attributes = format_args!("{attributes:#x}"),
+            size = layout.size(),
+            align = layout.align(),
+            header = format_args!("[{:#x}, {:#x}]", header[0], header[1]),
+            times = n,
+            "XMemFreeDefault: the title wrote below its block; freed by the recorded layout"
+        );
+    }
+}
 
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
@@ -447,13 +556,18 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
-        return XMemVirtualAlloc(
+        let at = XMemVirtualAlloc(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+        if !at.is_null() && !register(at as usize, Block::Reserved) {
+            release_reservation(at);
+            return std::ptr::null_mut();
+        }
+        return at;
     }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
@@ -470,41 +584,68 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
+    let user = unsafe { block.add(layout.align()) };
+    if !register(user as usize, Block::Heap(layout)) {
+        // SAFETY: just allocated with `layout`, and handed to no one.
+        unsafe { dealloc(block, layout) };
+        return std::ptr::null_mut();
+    }
+    // SAFETY: as above.
     unsafe {
-        let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
     }
+    user.cast()
 }
 
-/// Frees what [`XMemAllocDefault`] returned, given the same attributes.
+/// Frees what [`XMemAllocDefault`] returned: what it recorded there,
+/// whatever the attributes say.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
-    // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // whole reservation, or a header-prefixed block.
-    unsafe {
-        if attributes & ALLOC_32BIT != 0 {
-            if gdk_gpu::alias_buffers() {
-                gdk_gpu::unalias_region(address as usize);
+    match unregister(address as usize) {
+        Some(Block::Heap(layout)) => {
+            let user = address.cast::<u8>();
+            // SAFETY: a live block of `layout` with the header below `user`.
+            unsafe {
+                let header = user.sub(HEADER).cast::<[usize; 2]>().read();
+                if header != [layout.size(), layout.align()] {
+                    header_mismatch(address as usize, attributes, layout, header);
+                }
+                dealloc(user.sub(layout.align()), layout);
             }
-            let freed = gdk_gpu::title_memory_freed(address as usize, 0);
-            if VirtualFree(address, 0, MEM_RELEASE) != 0
-                && let Some((at, len)) = freed
-            {
-                gdk_gpu::title_memory_remapped(at, len);
-            }
-            return;
         }
-        let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        Some(Block::Reserved) => release_reservation(address),
+        // A 32-bit reservation made some other way: the host checks
+        // `address`, as it did before every free was recorded.
+        None if attributes & ALLOC_32BIT != 0 => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    address = format_args!("{address:p}"),
+                    "XMemFreeDefault: a 32-bit free of no XMemAllocDefault block; released as a reservation"
+                );
+            });
+            release_reservation(address);
+        }
+        None => refused_free(address as usize, attributes),
+    }
+}
+
+/// Releases the whole reservation at `address`, unwrapping Metal's views of
+/// it and the write guards' notes first.
+fn release_reservation(address: *mut c_void) {
+    if gdk_gpu::alias_buffers() {
+        gdk_gpu::unalias_region(address as usize);
+    }
+    let freed = gdk_gpu::title_memory_freed(address as usize, 0);
+    // SAFETY: the host checks that `address` is a reservation's base.
+    if unsafe { VirtualFree(address, 0, MEM_RELEASE) } != 0
+        && let Some((at, len)) = freed
+    {
+        gdk_gpu::title_memory_remapped(at, len);
     }
 }
 
@@ -2463,6 +2604,7 @@ mod tests {
 
     #[test]
     fn alloc_honours_alignment_and_frees() {
+        let _one = default_blocks();
         for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
             let attributes = field << ALIGNMENT_SHIFT | 1 << 29; // a graphics type
             let p = XMemAlloc(100, attributes);
@@ -2475,6 +2617,147 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    /// Tests that hand out `XMemAllocDefault` blocks, one at a time: a
+    /// block freed by one may be handed out again to another at once, and
+    /// a free of it twice is what the record cannot tell apart.
+    static DEFAULT_BLOCKS: Mutex<()> = Mutex::new(());
+
+    fn default_blocks() -> MutexGuard<'static, ()> {
+        DEFAULT_BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What is recorded at `user`, left in place.
+    fn recorded(user: *mut c_void) -> Option<Block> {
+        blocks(user as usize).get(&(user as usize)).copied()
+    }
+
+    /// Whether the process heap (the title's and ours) is sound.
+    fn heap_valid() -> bool {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapValidate};
+        // SAFETY: the process heap, checked whole.
+        unsafe { HeapValidate(GetProcessHeap(), 0, std::ptr::null()) != 0 }
+    }
+
+    /// A block freed twice, or a pointer that is no block (inside one, on
+    /// the stack, from the heap directly), frees nothing; the heap stays
+    /// sound and allocates as before.
+    #[test]
+    fn frees_of_no_live_block_free_nothing() {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc, HeapFree};
+        let _one = default_blocks();
+        let attributes = 1 << 29;
+        let p = XMemAllocDefault(200, attributes);
+        assert!(!p.is_null());
+        assert!(matches!(recorded(p), Some(Block::Heap(_))));
+        XMemFreeDefault(p, attributes);
+        assert_eq!(recorded(p), None);
+        XMemFreeDefault(p, attributes);
+        XMemFreeDefault(p, attributes | ALLOC_32BIT);
+        let q = XMemAllocDefault(200, attributes);
+        assert!(!q.is_null());
+        XMemFreeDefault(q.wrapping_byte_add(16), attributes);
+        let mut local = [0u64; 4];
+        XMemFreeDefault(local.as_mut_ptr().cast(), attributes);
+        // SAFETY: a block of the process heap, freed below.
+        let foreign = unsafe { HeapAlloc(GetProcessHeap(), 0, 64) };
+        assert!(!foreign.is_null());
+        XMemFreeDefault(foreign, attributes);
+        assert!(heap_valid());
+        // SAFETY: still ours: nothing freed it.
+        assert_ne!(unsafe { HeapFree(GetProcessHeap(), 0, foreign) }, 0);
+        // SAFETY: 200 bytes, still live.
+        unsafe { q.cast::<u8>().write_bytes(0x5a, 200) };
+        XMemFreeDefault(q, attributes);
+        assert_eq!(recorded(q), None);
+        assert!(heap_valid());
+    }
+
+    /// A header the title overwrote is reported, and the block freed by
+    /// the layout recorded when it was handed out.
+    #[test]
+    fn a_forged_header_frees_by_the_recorded_layout() {
+        let _one = default_blocks();
+        let attributes = 0xc << ALIGNMENT_SHIFT; // 4 KiB alignment
+        let p = XMemAllocDefault(100, attributes);
+        assert!(!p.is_null());
+        let before = HEADER_MISMATCHES.load(Ordering::Relaxed);
+        // SAFETY: the header below the block, as an underrun writes it.
+        unsafe { p.byte_sub(HEADER).cast::<[usize; 2]>().write([2048, 32]) };
+        XMemFreeDefault(p, attributes);
+        assert!(HEADER_MISMATCHES.load(Ordering::Relaxed) > before);
+        assert_eq!(recorded(p), None);
+        assert!(heap_valid());
+    }
+
+    /// The record, not the attributes, picks how a block goes: a 32-bit
+    /// block freed without the bit is released as the reservation it is,
+    /// and a heap block freed with it goes back to the heap.
+    #[test]
+    fn frees_go_by_what_was_handed_out() {
+        let _one = default_blocks();
+        let p = XMemAllocDefault(4096, ALLOC_32BIT);
+        assert!(!p.is_null() && (p as usize) < 1 << 32);
+        assert_eq!(recorded(p), Some(Block::Reserved));
+        assert_eq!(query(p).host.State, MEM_COMMIT);
+        XMemFreeDefault(p, 0);
+        assert_eq!(recorded(p), None);
+        assert_ne!(query(p).host.State, MEM_COMMIT, "released");
+        let q = XMemAllocDefault(64, 0);
+        assert!(!q.is_null());
+        XMemFreeDefault(q, ALLOC_32BIT);
+        assert_eq!(recorded(q), None);
+        assert!(heap_valid());
+    }
+
+    /// A block that cannot be recorded is not handed out.
+    #[test]
+    fn an_unrecorded_block_is_not_handed_out() {
+        let _one = default_blocks();
+        REFUSE_REGISTER.with(|r| r.set(true));
+        let p = XMemAllocDefault(100, 0);
+        let q = XMemAllocDefault(4096, ALLOC_32BIT);
+        REFUSE_REGISTER.with(|r| r.set(false));
+        assert!(p.is_null() && q.is_null());
+        assert!(heap_valid());
+    }
+
+    /// Threads allocating and freeing at once leave every block unrecorded
+    /// once freed, and the heap sound.
+    #[test]
+    fn blocks_are_recorded_across_threads() {
+        let _one = default_blocks();
+        // A live block of this thread's is recorded until it is freed.
+        fn free(p: usize, attributes: u64) {
+            let p = p as *mut c_void;
+            assert!(matches!(recorded(p), Some(Block::Heap(_))));
+            XMemFreeDefault(p, attributes);
+        }
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let mut live = Vec::new();
+                    for k in 0..5000u64 {
+                        let attributes = ((k + t) % 9) << ALIGNMENT_SHIFT;
+                        let p = XMemAllocDefault(16 + (k as usize % 300), attributes);
+                        assert!(!p.is_null());
+                        live.push((p as usize, attributes));
+                        if k % 3 != 0 {
+                            let (p, attributes) = live.swap_remove((k as usize * 7) % live.len());
+                            free(p, attributes);
+                        }
+                    }
+                    for (p, attributes) in live {
+                        free(p, attributes);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(heap_valid());
     }
 
     #[test]
@@ -2575,6 +2858,9 @@ mod tests {
         /// mac: how many of this thread's next remaps of a view onto its
         /// section's heap fail (`view_on_heap`).
         pub(super) static REFUSE_REMAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Whether this thread's records of `XMemAllocDefault` blocks fail
+        /// (`register`).
+        pub(super) static REFUSE_REGISTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether this thread's joins of placeholders fail
         /// (`join_placeholders`).
         pub(super) static REFUSE_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3572,57 +3858,85 @@ pub mod low_guards {
 
         static TEST: Mutex<()> = Mutex::new(());
 
-        #[test]
-        fn a_refused_retry_leaves_the_guards_in_place() {
-            let _one = TEST.lock().unwrap();
+        /// Gives back the guards this test made in `[base, base + bytes)`.
+        fn unguard(base: usize, bytes: usize) {
+            let mut guards = guards();
+            for &(at, _) in guards
+                .iter()
+                .filter(|g| (base..base + bytes).contains(&g.0))
+            {
+                // SAFETY: a guard of ours, with nothing inside it.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            }
+            guards.retain(|g| !(base..base + bytes).contains(&g.0));
+        }
+
+        /// Up to `tries` runs of `run`, until one is not upset by other
+        /// tests' threads: they take address space too (their stacks, the
+        /// heap growing), and may take a hole while a retry has its guard
+        /// released.
+        fn untroubled(tries: usize, mut run: impl FnMut() -> bool) {
+            assert!(
+                (0..tries).any(|_| run()),
+                "other threads took the hole every time"
+            );
+        }
+
+        /// A free hole of `bytes`, guarded; `None` if another thread took it.
+        fn guarded_hole(bytes: usize) -> Option<usize> {
             // SAFETY: a fresh reservation, released at once.
-            let hole =
-                unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE, PAGE_NOACCESS) };
+            let hole = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE, PAGE_NOACCESS) };
             assert!(!hole.is_null());
-            let first = hole as usize;
             // SAFETY: ours.
             assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
-            assert!(guard(first, 4 * GRANULE));
-            guards().push((first, 4 * GRANULE));
-            let mut attempts = 0;
-            let result = retry(4 * GRANULE, || {
-                attempts += 1;
-                std::ptr::null_mut()
+            let hole = hole as usize;
+            guard(hole, bytes).then(|| {
+                guards().push((hole, bytes));
+                hole
+            })
+        }
+
+        #[test]
+        fn a_refused_retry_leaves_the_guards_in_place() {
+            let _one = TEST.lock().unwrap_or_else(|e| e.into_inner());
+            untroubled(20, || {
+                let Some(first) = guarded_hole(4 * GRANULE) else {
+                    return false;
+                };
+                let mut attempts = 0;
+                let result = retry(4 * GRANULE, || {
+                    attempts += 1;
+                    std::ptr::null_mut()
+                });
+                assert!(result.is_null());
+                assert_eq!(attempts, 1);
+                let kept = guards().contains(&(first, 4 * GRANULE));
+                unguard(first, 4 * GRANULE);
+                kept
             });
-            assert!(result.is_null());
-            assert_eq!(attempts, 1);
-            assert!(guards().contains(&(first, 4 * GRANULE)));
-            guards().retain(|&(base, _)| base != first);
-            // SAFETY: the guard the retry put back, ours.
-            assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
         }
 
         /// A released guard is guarded again around what took part of it.
         #[test]
         fn a_released_guard_is_guarded_again_around_what_took_it() {
-            let _one = TEST.lock().unwrap();
-            // A known hole of four granules: reserved, then freed.
-            // SAFETY: a fresh reservation, released at once.
-            let hole =
-                unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
-                    as usize;
-            assert_ne!(hole, 0);
-            // SAFETY: ours.
-            unsafe { VirtualFree(hole as *mut _, 0, MEM_RELEASE) };
-            assert!(guard(hole, 4 * GRANULE));
-            guards().push((hole, 4 * GRANULE));
-            let taken = retry(GRANULE, || {
-                // SAFETY: a reservation of the first granule at a known address.
-                unsafe { VirtualAlloc(hole as *const _, GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
-            }) as usize;
-            assert_eq!(taken, hole);
-            assert!(guards().contains(&(hole + GRANULE, 3 * GRANULE)));
-            guards().retain(|&(b, _)| b != hole + GRANULE);
-            // SAFETY: ours.
-            unsafe {
-                VirtualFree(taken as *mut _, 0, MEM_RELEASE);
-                VirtualFree((hole + GRANULE) as *mut _, 0, MEM_RELEASE);
-            }
+            let _one = TEST.lock().unwrap_or_else(|e| e.into_inner());
+            untroubled(20, || {
+                // A known hole of four granules, guarded.
+                let Some(hole) = guarded_hole(4 * GRANULE) else {
+                    return false;
+                };
+                let taken = retry(GRANULE, || {
+                    // SAFETY: a reservation of the first granule at a known address.
+                    unsafe { VirtualAlloc(hole as *const _, GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
+                }) as usize;
+                let rest = guards().contains(&(hole + GRANULE, 3 * GRANULE));
+                unguard(hole, 4 * GRANULE);
+                if taken != 0 {
+                    // SAFETY: ours.
+                    unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) };
+                }
+                taken == hole && rest
+            });
         }
     }
 }
