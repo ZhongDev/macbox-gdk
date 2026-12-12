@@ -385,6 +385,75 @@ struct Lanes {
     /// (with [`Lanes::ordered`] these keep their place, else they go
     /// behind the later reads).
     overtaken: [u64; 3],
+    /// Within a class, start the read submitted first, whichever lane it is
+    /// on ([`lanes_oldest`]), rather than sharing the workers among the
+    /// lanes by bytes.
+    oldest: bool,
+}
+
+/// Whether, within a priority class, the oldest submitted read starts
+/// first: `MACBOX_DSTORAGE_LANES=oldest`, the default, or `fair`.
+///
+/// A title that keeps one queue per batch slot at one priority (a ring of
+/// batches, each waited on or retired in order) has, with the workers
+/// shared fairly by bytes, every batch in flight split across the workers,
+/// so the oldest finishes about as late as the newest. Oldest first runs
+/// the batches in the order they were submitted, with the same total work.
+/// A small batch on another queue of the same class now waits for the
+/// reads submitted before it to start; `fair` shares as before. The
+/// classes' round robin is unchanged either way (high and real-time are
+/// one class).
+fn lanes_oldest() -> bool {
+    static OLDEST: OnceLock<bool> = OnceLock::new();
+    *OLDEST.get_or_init(|| std::env::var_os("MACBOX_DSTORAGE_LANES").is_none_or(|v| v != "fair"))
+}
+
+/// `MACBOX_DSTORAGE_STATS=1`: an INFO line about every 10 s with how many
+/// status entries were written and how long after their Submit, mean and
+/// longest: the time a title waits for a batch.
+fn batch_stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_DSTORAGE_STATS").is_some_and(|v| v == "1"))
+}
+
+/// Status entries written since the last line, the sum and the longest
+/// of their times from Submit, and when the last line was.
+struct BatchStats {
+    count: u64,
+    sum: std::time::Duration,
+    longest: std::time::Duration,
+    since: Option<std::time::Instant>,
+}
+
+static BATCHES: Mutex<BatchStats> = Mutex::new(BatchStats {
+    count: 0,
+    sum: std::time::Duration::ZERO,
+    longest: std::time::Duration::ZERO,
+    since: None,
+});
+
+/// Counts a status entry written `waited` after its Submit.
+fn batch_written(waited: std::time::Duration) {
+    let mut b = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    b.count += 1;
+    b.sum += waited;
+    b.longest = b.longest.max(waited);
+    let now = std::time::Instant::now();
+    let since = *b.since.get_or_insert(now);
+    if now.duration_since(since).as_secs() >= 10 {
+        tracing::info!(
+            batches = b.count,
+            mean_ms = format_args!("{:.2}", b.sum.as_secs_f64() * 1e3 / b.count as f64),
+            longest_ms = format_args!("{:.2}", b.longest.as_secs_f64() * 1e3),
+            "dstorage: status entries written, time from Submit"
+        );
+        *b = BatchStats {
+            count: 0,
+            sum: std::time::Duration::ZERO,
+            longest: std::time::Duration::ZERO,
+            since: Some(now),
+        };
+    }
 }
 
 /// mac: whether DirectStorage commands keep the sequence numbers of their
@@ -484,6 +553,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     since: None,
                     ordered: order_on(),
                     overtaken: [0; 3],
+                    oldest: lanes_oldest(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -506,7 +576,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        let lanes = if lanes_oldest() { "oldest" } else { "fair" };
+        tracing::info!(workers = started, lanes, "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -617,17 +688,26 @@ impl Lanes {
     }
 
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any). When it has not, the
+    /// its lane whose first read was submitted first ([`Lanes::oldest`]) or
+    /// that has started the fewest bytes, if the staging buffer has room
+    /// for it (or nothing else holds any). When it has not, the
     /// most deserving read that needs no staging (raw, or from memory) goes
     /// ahead of it rather than the worker sleeping: those never take room
     /// the waiting read needs, so it still starts as soon as it fits.
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let oldest = self.oldest;
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
+            .filter_map(|(&id, l)| {
+                let first = *l.reads.keys().next()?;
+                Some(if oldest {
+                    (first, 0, id)
+                } else {
+                    (l.clock, first, id)
+                })
+            })
             .min()?;
         let (&seq, read) = self.lanes.get(&id)?.reads.first_key_value()?;
         let staging = staging_bytes(read);
@@ -639,9 +719,10 @@ impl Lanes {
         self.begin(id, seq, staging)
     }
 
-    /// The most deserving read that needs no staging: by class time, lane
-    /// clock and sequence number, among the first [`UNSTAGED_SCAN`] reads
-    /// of each lane.
+    /// The most deserving read that needs no staging: by class time, then
+    /// lane clock and sequence number (or the sequence number alone with
+    /// [`Lanes::oldest`]), among the first [`UNSTAGED_SCAN`] reads of each
+    /// lane.
     fn unstaged(&self) -> Option<(u64, u64)> {
         self.lanes
             .iter()
@@ -651,7 +732,8 @@ impl Lanes {
                     .iter()
                     .take(UNSTAGED_SCAN)
                     .find(|(_, r)| staging_bytes(r) == 0)?;
-                Some(((self.clock[l.class], l.clock, seq), id, seq))
+                let clock = if self.oldest { 0 } else { l.clock };
+                Some(((self.clock[l.class], clock, seq), id, seq))
             })
             .min()
             .map(|(_, id, seq)| (id, seq))
@@ -778,7 +860,10 @@ impl Lanes {
                     }
                     lane.reads.insert(seq, request);
                 }
-                Command::Status(status) => {
+                Command::Status(mut status) => {
+                    if batch_stats_on() {
+                        status.submitted = Some(std::time::Instant::now());
+                    }
                     lane.statuses.insert(seq, status);
                 }
             }
@@ -850,6 +935,9 @@ impl Lane {
                 [u64::from(hr as u32), 0, 0],
             );
             entry.store(hr, Ordering::Release);
+            if let Some(at) = status.submitted {
+                batch_written(at.elapsed());
+            }
         }
     }
 }
@@ -999,6 +1087,8 @@ impl Drop for FileHold {
 struct Status {
     array: Array,
     index: u32,
+    /// When it was submitted, with `MACBOX_DSTORAGE_STATS=1`.
+    submitted: Option<std::time::Instant>,
 }
 
 impl Drop for Status {
@@ -1008,6 +1098,15 @@ impl Drop for Status {
 }
 
 impl Status {
+    /// Entry `index` of `array`, on which the caller took a reference.
+    fn new(array: Array, index: u32) -> Status {
+        Status {
+            array,
+            index,
+            submitted: None,
+        }
+    }
+
     fn entry(&self) -> &AtomicI32 {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
@@ -1033,7 +1132,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(this, Command::Status(Status::new(array, index)));
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -1769,6 +1868,7 @@ mod tests {
             since: None,
             ordered: false,
             overtaken: [0; 3],
+            oldest: false,
         }
     }
 
@@ -1806,6 +1906,159 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    /// With the oldest batch first, the round robin between priorities
+    /// stays; within one, the queue submitted first goes first.
+    #[test]
+    fn oldest_first_keeps_the_priorities_round_robin() {
+        let mut l = lanes(STAGING);
+        l.oldest = true;
+        l.lanes.insert(0, Lane::new(0, 4096));
+        l.lanes.insert(1, Lane::new(1, 4096));
+        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
+        for _ in 0..400 {
+            for id in 0..3 {
+                read(&mut l, id, 0, 4096);
+            }
+        }
+        for id in 0..3 {
+            l.submit(id);
+        }
+        let mut started = [0u32; 3];
+        for _ in 0..330 {
+            let job = l.start().unwrap();
+            started[job.lane as usize] += 1;
+            l.finish(&job, Ok(()));
+        }
+        assert_eq!(started, [30, 300, 0]);
+    }
+
+    /// Enqueues status entry `index` of `array` on lane `id`.
+    fn status_in(l: &mut Lanes, id: u64, array: Array, index: u32) {
+        add_ref_instance(array);
+        // SAFETY: an array we created.
+        unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
+        let lane = l.lanes.get_mut(&id).unwrap();
+        let status = Status::new(array, index);
+        lane.unsubmitted.push(Command::Status(status));
+    }
+
+    /// The title's batches, one per queue, start in the order they were
+    /// submitted (the order the title retires them in) whatever the bytes
+    /// each queue started before; fairly shared, they interleave.
+    #[test]
+    fn the_oldest_batch_starts_first() {
+        for oldest in [false, true] {
+            let mut l = lanes(STAGING);
+            l.oldest = oldest;
+            let array = status_array(3).cast::<Instance<StatusArray>>();
+            for id in 0..3 {
+                l.lanes.insert(id, Lane::new(2, 4096));
+            }
+            // Queue 2 has started more bytes before: fairness puts it last.
+            l.lanes.get_mut(&2).unwrap().clock = 1 << 30;
+            for (index, id) in [2, 0, 1].into_iter().enumerate() {
+                for _ in 0..4 {
+                    read(&mut l, id, 0, 4096);
+                }
+                status_in(&mut l, id, array, index as u32);
+                l.submit(id);
+            }
+            let order: Vec<u64> = (0..12)
+                .map(|_| {
+                    let job = l.start().unwrap();
+                    l.finish(&job, Ok(()));
+                    job.lane
+                })
+                .collect();
+            if oldest {
+                assert_eq!(order, [2, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 1]);
+            } else {
+                assert_ne!(order[..4], [2, 2, 2, 2], "{order:?}");
+            }
+            for index in 0..3 {
+                assert_eq!(result(array.cast(), index), S_OK);
+            }
+        }
+    }
+
+    /// Six workers kept busy, each read taking one step, over four queues
+    /// holding a batch of 24 equal reads and a status entry each, submitted
+    /// one after another: oldest first writes batch i's entry at step
+    /// 24 (i + 1); shared fairly, every entry comes near the end. The last
+    /// is written at the same step either way.
+    #[test]
+    fn oldest_first_completes_batches_in_turn() {
+        for oldest in [false, true] {
+            let mut l = lanes(STAGING);
+            l.oldest = oldest;
+            let array = status_array(4).cast::<Instance<StatusArray>>();
+            for id in 0..4 {
+                l.lanes.insert(id, Lane::new(2, 4096));
+                for _ in 0..24 {
+                    read(&mut l, id, 0, 4096);
+                }
+                status_in(&mut l, id, array, id as u32);
+                l.submit(id);
+            }
+            let mut running = std::collections::VecDeque::new();
+            let mut written = [0usize; 4];
+            for step in 1..=96 {
+                while running.len() < 6
+                    && let Some(job) = l.start()
+                {
+                    running.push_back(job);
+                }
+                let job = running.pop_front().unwrap();
+                l.finish(&job, Ok(()));
+                for (index, at) in written.iter_mut().enumerate() {
+                    if *at == 0 && result(array.cast(), index as u32) == S_OK {
+                        *at = step;
+                    }
+                }
+            }
+            if oldest {
+                assert_eq!(written, [24, 48, 72, 96]);
+            } else {
+                assert!(written.iter().all(|&at| at > 90), "{written:?}");
+            }
+        }
+    }
+
+    /// Oldest first, a read waiting for staging lets the oldest read that
+    /// needs none go ahead, whichever lane it is on; the status entry still
+    /// waits for the read that waited.
+    #[test]
+    fn oldest_first_lets_the_oldest_unstaged_read_go_ahead() {
+        let mut l = lanes(100);
+        l.oldest = true;
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, ZLIB, 60);
+        read(&mut l, 0, ZLIB, 60); // blocks on staging
+        read(&mut l, 0, MEMORY_SOURCE | ZLIB, 60); // memory source: 0 staging
+        status_in(&mut l, 0, array, 0);
+        read(&mut l, 1, 0, 16); // raw read on another lane, submitted later
+        l.submit(0);
+        l.submit(1);
+        let first = l.start().unwrap();
+        assert_eq!((first.lane, first.seq, first.staging), (0, 0, 60));
+        let lane0_mem = l.start().unwrap();
+        let lane1_raw = l.start().unwrap();
+        let mem = (lane0_mem.lane, lane0_mem.seq, lane0_mem.staging);
+        assert_eq!(mem, (0, 2, 0));
+        assert_eq!((lane1_raw.lane, lane1_raw.staging), (1, 0));
+        assert!(l.start().is_none());
+        l.finish(&lane0_mem, Ok(()));
+        l.finish(&lane1_raw, Ok(()));
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+        l.finish(&first, Ok(()));
+        let second = l.start().unwrap();
+        assert_eq!((second.lane, second.seq, second.staging), (0, 1, 60));
+        l.finish(&second, Ok(()));
+        assert_eq!(result(array.cast(), 0), S_OK);
     }
 
     #[test]
@@ -1849,7 +2102,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status::new(array, 0)));
         read(&mut l, 1, 0, 16); // raw read on another lane: 0 staging
         l.submit(0);
         l.submit(1);
@@ -1895,7 +2148,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -2125,7 +2378,8 @@ mod tests {
         read(&mut l, 0, PAGE_DESTINATION, 16);
         read(&mut l, 0, 0, 16);
         add_ref_instance(array);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        let status = Command::Status(Status::new(array, 0));
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status);
         l.submit_as(0, false);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -2158,7 +2412,7 @@ mod tests {
             add_ref_instance(array);
             // SAFETY: an array we created.
             unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         let mut started = Vec::new();
