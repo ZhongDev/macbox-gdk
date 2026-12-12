@@ -1079,6 +1079,7 @@ const SCC_MIN_MAX: &str = "s_min and s_max set SCC from the result";
 const SCC_OVERFLOW: &str = "s_add_i32, s_addk_i32 and s_sub_i32 leave SCC without a value";
 const ACC_MODS: &str = "VOP3 multiply-accumulates drop the accumulator's abs and neg";
 const CLASS_MODS: &str = "v_cmp_class_f32 applies abs and neg as host float operations";
+const SCC_LSHL_ADD: &str = "s_lshl<n>_add_u32 sets SCC from the result";
 const FLOOR_CVT: &str = "v_cvt_flr and v_cvt_rpi: NaN and the half";
 const MED3_ZERO: &str = "v_med3_f32 orders -0 and +0 as the host does";
 const CONSTANT_CMP: &str = "a constant compare removes the WARP device";
@@ -2921,6 +2922,28 @@ fn scalar_probes() -> Vec<Probe> {
         (r, Some(r != 0))
     };
     p.push(sop2_probe(0x27, fields.clone(), bfe_u));
+    // `s_lshl<n>_add_u32`: SCC is the carry out of the 64-bit
+    // (S0 << n) + S1, bits shifted out of S0 included (RDNA2 ISA).
+    for n in 1..=4u32 {
+        let f = move |i: [u32; 4]| {
+            let w = (u64::from(i[0]) << n) + u64::from(i[1]);
+            (w as u32, Some(w >> 32 != 0))
+        };
+        p.push(
+            scalar_out(sop2(0x2D + n as u16, 20, s(16), s(17)), ab.clone(), f)
+                .shows(SCC_LSHL_ADD, move |i| f(i).1 != Some(f(i).0 != 0)),
+        );
+    }
+    // `s_pack_{ll,lh,hh}_b32_b16`: D = {S1 half, S0 half}; no SCC.
+    p.push(sop2_probe(0x32, ab.clone(), |a, b| {
+        ((a & 0xFFFF) | (b << 16), None)
+    }));
+    p.push(sop2_probe(0x33, ab.clone(), |a, b| {
+        ((a & 0xFFFF) | (b & 0xFFFF_0000), None)
+    }));
+    p.push(sop2_probe(0x34, ab.clone(), |a, b| {
+        ((a >> 16) | (b & 0xFFFF_0000), None)
+    }));
     p.push(scalar(
         [sop2(0x28, 20, s(16), s(17)), vop1(0x01, 5, s(20))],
         fields,
@@ -3133,6 +3156,13 @@ fn scalar_signed_adds_set_scc_to_the_overflow() {
 #[test]
 fn scalar_min_max_set_scc_from_the_compare() {
     defect(scalar_probes(), SCC_MIN_MAX);
+}
+
+/// `s_lshl<n>_add_u32` sets SCC to the carry out of the 64-bit
+/// (S0 << n) + S1 (RDNA2 ISA). Was a defect: SCC was `result != 0`.
+#[test]
+fn scalar_lshl_adds_set_scc_from_the_carry() {
+    defect(scalar_probes(), SCC_LSHL_ADD);
 }
 
 /// `v_cvt_flr_i32_f32`/`v_cvt_rpi_i32_f32` saturate a NaN by its sign and
