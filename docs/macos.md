@@ -43,6 +43,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 |---|---|
 | `MACBOX_GPU=metal` | Use the native Metal backend (`tools/macos/run.sh` default; set `d3d12` for D3DMetal) |
 | `MACBOX_BCPACK_TABLES=<file>` | Optional override path for BCPack constant tables (defaults to bundled format tables) |
+| `MACBOX_BCPACK_OLD_BC7=1` | Read the BC7 dictionary of the BCPack tables as before its fix (skip the word after the index widths, 31 indices), for an A/B. Off by default: that reading differs from the console's decoder |
 | `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository) |
 | `MACBOX_SKIP_PIPELINES=<hash,...>` | Leave out pipelines that use these shaders (16-digit hashes), e.g. to drop an effect that renders wrongly. A workaround, not a fix |
 | `MACBOX_DATA_DIR=<dir>` | Override persistent save-data directory (must be outside this repository) |

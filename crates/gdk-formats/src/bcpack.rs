@@ -166,7 +166,12 @@ impl Reader<'_> {
 impl Tables {
     /// The format's built-in constant tables (`bcpack-tables.bin`).
     pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
+        Tables::builtin_with(false)
+    }
+
+    /// [`Tables::builtin`] read with [`Tables::parse_with`].
+    pub fn builtin_with(old_bc7: bool) -> Result<Tables, Error> {
+        Tables::parse_with(include_bytes!("bcpack-tables.bin"), old_bc7)
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
@@ -174,9 +179,18 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 32 i16).
+    /// Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, false)
+    }
+
+    /// [`Tables::parse`]; with `old_bc7` set, the BC7 dictionary's indices
+    /// are read as before their fix: the word after the widths is skipped and
+    /// the next 31 are taken, each one pixel early. Only for an A/B
+    /// (`MACBOX_BCPACK_OLD_BC7=1`): that reading differs from the console's
+    /// decoder.
+    pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -280,10 +294,16 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // 32 index words, pixel 0 first. Pixel 0's word holds the
+                // widths again in all entries but the first, yet the console's
+                // decoder reads it as an index: skipping it puts every stored
+                // index one pixel early. The last word spills into set 1,
+                // which no entry uses (0 bits).
+                if old_bc7 {
+                    r.u16();
+                }
+                let n = if old_bc7 { 31 } else { 32 };
+                for v in &mut ix.ix.as_flattened_mut()[..n] {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -2432,15 +2452,88 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// A dictionary entry stands in for a block the decoder made: pixel 0 is
+    /// the anchor (top bit clear) and holds the word after the widths (the
+    /// widths again in all entries but the first). No entry gives set 1 bits,
+    /// so it holds only the spilled 32nd word, which adds nothing to a block.
+    /// The old reading is the same words one pixel early.
     #[test]
     fn bc7_dictionary_indices_line_up() {
-        let t = Tables::builtin().unwrap();
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
+        let (t, old) = (
+            Tables::builtin().unwrap(),
+            Tables::builtin_with(true).unwrap(),
+        );
+        for (k, ((_, ix), (_, was))) in t.bc7.iter().zip(&old.bc7).enumerate() {
             let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+            assert!(anchor.contains(&ix.ix[0][0]), "entry {k}: {:?}", ix.ix);
+            assert_eq!(ix.bits[1], 0, "entry {k}");
+            assert_eq!(ix.ix[1][1..], [0; 15], "entry {k}");
+            assert_eq!(add_index(0, 2, ix.ix[1][0], ix.bits[1]), 0, "entry {k}");
+            if k > 0 {
+                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+                assert_eq!(ix.ix[0][0], widths, "entry {k}");
+            }
+            assert_eq!(
+                ix.ix.as_flattened()[1..],
+                was.ix.as_flattened()[..31],
+                "entry {k}"
+            );
         }
+    }
+
+    /// Word `w` after BC7 dictionary entry `k`'s index widths, straight from
+    /// the table file, where the BC7 entries (116 B: control, 24 endpoint
+    /// words, 2 widths, 32 index words) come last.
+    fn bc7_index_word(k: usize, w: usize) -> u16 {
+        const ENTRY: usize = 2 + 48 + 2 + 64;
+        let bytes = include_bytes!("bcpack-tables.bin");
+        let at = TABLES_SIZE - DICTIONARY * ENTRY + k * ENTRY + 52 + 2 * w;
+        u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    }
+
+    /// Hand-built one-block BC7 streams: both references to dictionary entry
+    /// k, zero residuals and a mode 6 control code (one subset, 4-bit
+    /// indices, as in the entries). The block's indices are the entry's, in
+    /// order from the word right after the widths, which is pixel 0's.
+    #[test]
+    fn bc7_dictionary_block_takes_the_entry_indices_in_order() {
+        let t = Tables::builtin().unwrap();
+        let (widths, per, _) = layout(7);
+        let code = (0..512)
+            .find(|&c| t.ctrl7[c] & 7 == 6 && (t.ctrl7[c] & 0xff) >> 6 == 1)
+            .expect("a mode 6 control code");
+        // A 4-bit symbol of each byte's even and odd bits ([`interleave`]).
+        let half = |v: u8| (0..4).fold(0u8, |acc, b| acc | (v >> (2 * b) & 1) << b);
+        let mut checked = 0;
+        for (k, (_, ix)) in t.bc7.iter().enumerate() {
+            if ix.bits != [4, 0] {
+                continue;
+            }
+            // Block 0's reference k + 1 is dictionary entry k; the endpoint
+            // reference is the same (delta 0).
+            let r = (k + 1) as u8;
+            let mut record = vec![0u8; widths.len() * per];
+            record[2] = half(r);
+            record[3] = half(r >> 1);
+            record[30] = (code & 31) as u8;
+            record[31] = (code >> 5) as u8;
+            let src = stream_with(&t, widths, &[0; 16], per, &[record], 4096);
+            let mut block = [0u8; 16];
+            decode(7, &src, &mut block, &t).unwrap();
+            let v = u128::from_le_bytes(block);
+            assert_eq!(v & 0x7f, 1 << 6, "entry {k}: mode 6");
+            // Mode 6: 7 mode bits, 8 x 7 endpoint bits, 2 p-bits, then the
+            // indices: the anchor (pixel 0) in 3 bits, the others in 4.
+            let mut at = 7 + 56 + 2;
+            for p in 0..16 {
+                let n = if p == 0 { 3 } else { 4 };
+                let got = (v >> at) as u16 & ((1 << n) - 1);
+                let want = bc7_index_word(k, p) & ((1 << n) - 1);
+                assert_eq!(got, want, "entry {k} pixel {p}");
+                at += n;
+            }
+            checked += 1;
+        }
+        assert!(checked > 250, "{checked} entries checked");
     }
 }

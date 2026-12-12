@@ -1140,14 +1140,21 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 /// Load BCPack constant tables from `MACBOX_BCPACK_TABLES` if set, otherwise
 /// use the built-in format constant tables bundled in `gdk-formats`.
+/// `MACBOX_BCPACK_OLD_BC7=1` reads the BC7 dictionary as before its fix, for
+/// an A/B.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
+    let old_bc7 = std::env::var_os("MACBOX_BCPACK_OLD_BC7").is_some_and(|v| v == "1");
+    if old_bc7 {
+        tracing::info!("dstorage: BCPack BC7 dictionary read the old way (MACBOX_BCPACK_OLD_BC7)");
+    }
     if let Some(path) = std::env::var_os("MACBOX_BCPACK_TABLES").filter(|v| !v.is_empty()) {
         let bytes = std::fs::read(&path)
             .map_err(|e| format!("reading {}: {e}", std::path::Path::new(&path).display()))?;
-        return Tables::parse(&bytes).map_err(|e| format!("parsing BCPack tables: {e}"));
+        return Tables::parse_with(&bytes, old_bc7)
+            .map_err(|e| format!("parsing BCPack tables: {e}"));
     }
-    Tables::builtin().map_err(|e| format!("parsing built-in BCPack tables: {e}"))
+    Tables::builtin_with(old_bc7).map_err(|e| format!("parsing built-in BCPack tables: {e}"))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
