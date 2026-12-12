@@ -545,6 +545,26 @@ mod tests {
         (0..0x400).map(|i| (i % 7) as f32 / 7.0).collect()
     }
 
+    /// A ramp with nothing at the Nyquist frequency: each value twice, so
+    /// its alternating sum is 0. The response layout keeps no Nyquist bin,
+    /// so the convolver leaves out that bin of the sum it transforms back,
+    /// which holds every past block of the stream that the response
+    /// reaches. For `delayed_half`, whose single impulse is as strong there
+    /// as anywhere, that costs [`ramp`] 7e-5 a sample on a stream's first
+    /// block and twice that on every later one, past the tolerance; this
+    /// input costs nothing, so any block on a stream can be checked.
+    fn paired_ramp() -> Vec<f32> {
+        (0..0x400).map(|i| (i / 2 % 7) as f32 / 7.0).collect()
+    }
+
+    /// Whether `output` is silence or, from sample 2 on (the first two hold
+    /// the end of the stream's previous block), `delayed_half`'s convolution
+    /// of `input`.
+    fn silence_or_delayed_half(input: &[f32], output: &[f32]) -> bool {
+        output.iter().all(|&s| s == 0.0)
+            || (2..0x400).all(|n| (output[n] - input[n - 2] * 0.5 * gain()).abs() < 1e-4)
+    }
+
     fn held_by(dsp: *mut Dsp) -> usize {
         registry()
             .slots
@@ -650,6 +670,29 @@ mod tests {
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 
+    /// Blocks after a stream's first carry its past ones in: from sample 2
+    /// on, each is the convolution of its own block, and samples 0 and 1
+    /// end the block before.
+    #[test]
+    fn later_blocks_of_a_stream_keep_the_convolution() {
+        let _serial = serial();
+        let (_base, dsp) = connect(2);
+        let (_ir, desc) = delayed_half();
+        let (_, stream) = activate(dsp, &desc).unwrap();
+        let input = paired_ramp();
+        for block in 0..4 {
+            let (output, _) = submit(stream, &input);
+            assert_delayed_half(&input, &output);
+            let carried = if block == 0 { [0.0; 2] } else { [input[0x3fe], input[0x3ff]] };
+            for n in 0..2 {
+                let want = carried[n] * 0.5 * gain();
+                assert!((output[n] - want).abs() < 1e-4, "block {block} sample {n}: {} vs {want}", output[n]);
+            }
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
     #[test]
     fn submits_race_deactivates_and_activates() {
         let _serial = serial();
@@ -659,12 +702,15 @@ mod tests {
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let submitter = scope.spawn(|| {
-                let input = ramp();
+                // How many blocks land on a stream before it is retired
+                // depends on the threads' timing, so the input is one that
+                // a stream's first and later blocks convolve alike.
+                let input = paired_ramp();
                 let mut blocks = 0;
                 while !done.load(Ordering::Relaxed) || blocks < 64 {
                     let (output, _) = submit(current.load(Ordering::Acquire), &input);
                     // either the convolution or, once retired, silence
-                    assert!(output[3] == 0.0 || (output[3] - input[1] * 0.5 * gain()).abs() < 1e-4);
+                    assert!(silence_or_delayed_half(&input, &output), "block {blocks}: {:?}", &output[..8]);
                     blocks += 1;
                 }
             });
