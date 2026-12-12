@@ -1513,21 +1513,8 @@ fn emit_form_with(
     for e in &mut prims {
         e.interp = 1;
     }
-    // A mesh group's id arrives multiplied by max(threads, vertices,
-    // primitives) (the code divides by that); the thread count is in PSV0
-    // from runtime info version 2 on.
-    // shortcut: older containers fall back to the group's lane count, right
-    // when the HLSL group fills its waves (a console title's do).
     let mesh_stride = match &native.io {
-        crate::native::StageIo::Ms(ms) => {
-            let psv = c.part(FourCC::PSV0).map(|p| p.data);
-            let threads = psv
-                .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
-                .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
-            threads.map_or(ms.threads, |t| {
-                t.max(ms.max_vertices).max(ms.max_primitives)
-            })
-        }
+        crate::native::StageIo::Ms(ms) => mesh_stride(c.part(FourCC::PSV0).map(|p| p.data), ms),
         _ => 0,
     };
     let parts = |st, res| lower::Parts {
@@ -1716,12 +1703,74 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     Ok(out)
 }
 
+/// What a console mesh program's group id arrives multiplied by:
+/// max(threads, vertices, primitives), the code dividing by that. The HLSL
+/// group's thread count, NumThreadsX * Y * Z, is in `psv` (`PSV0`) from
+/// runtime info version 2 on; X alone undercounts a 2-D or 3-D group.
+/// shortcut: older containers fall back to the group's lane count, right
+/// when the HLSL group fills its waves (a console title's do).
+fn mesh_stride(psv: Option<&[u8]>, ms: &crate::native::MeshIo) -> u32 {
+    let threads = psv
+        .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
+        .and_then(|d| {
+            let x = crate::dxbc::u32_at(d, 4 + 36).ok()?;
+            let y = crate::dxbc::u32_at(d, 4 + 40).ok()?;
+            let z = crate::dxbc::u32_at(d, 4 + 44).ok()?;
+            x.checked_mul(y)?.checked_mul(z).filter(|&n| n > 0)
+        })
+        .unwrap_or(ms.threads);
+    threads.max(ms.max_vertices).max(ms.max_primitives)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// The mesh group-id stride multiplies PSV0's three thread dimensions
+    /// and takes the output maxima with or without them.
+    #[test]
+    fn mesh_stride_multiplies_psv_thread_dimensions_and_applies_output_maxima() {
+        let psv = |info_size: u32, threads: Option<[u32; 3]>| {
+            let mut out = vec![0u8; 4 + info_size as usize];
+            out[0..4].copy_from_slice(&info_size.to_le_bytes());
+            if let Some(dims) = threads {
+                for (k, n) in dims.into_iter().enumerate() {
+                    out[4 + 36 + 4 * k..4 + 40 + 4 * k].copy_from_slice(&n.to_le_bytes());
+                }
+            }
+            out
+        };
+        let ms = |threads, max_vertices, max_primitives| crate::native::MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads,
+            max_vertices,
+            max_primitives,
+            topology: 2,
+            lds_bytes: 0,
+        };
+        let stride = |d: Option<&[u8]>, threads, v, p| super::mesh_stride(d, &ms(threads, v, p));
+        assert_eq!(stride(Some(&psv(48, Some([24, 1, 1]))), 32, 16, 16), 24);
+        // X alone gave 32 for these.
+        assert_eq!(stride(Some(&psv(48, Some([8, 8, 1]))), 64, 32, 32), 64);
+        assert_eq!(stride(Some(&psv(52, Some([4, 4, 4]))), 64, 16, 16), 64);
+        assert_eq!(stride(Some(&psv(48, Some([1, 1, 128]))), 128, 3, 1), 128);
+        assert_eq!(stride(Some(&psv(48, Some([8, 4, 1]))), 32, 64, 128), 128);
+        // No PSV0, or one before version 2: the lane count, and the maxima
+        // (the lane count alone gave 64 for the second).
+        assert_eq!(stride(None, 32, 16, 16), 32);
+        assert_eq!(stride(None, 64, 128, 256), 256);
+        assert_eq!(stride(Some(&psv(36, None)), 64, 128, 32), 128);
+        // Zeroed or overflowing dimensions fall back.
+        assert_eq!(stride(Some(&psv(48, Some([0, 0, 0]))), 64, 16, 16), 64);
+        assert_eq!(
+            stride(Some(&psv(48, Some([u32::MAX, 2, 1]))), 64, 16, 16),
+            64
+        );
+    }
 
     #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
