@@ -3175,7 +3175,8 @@ static const u64 K_BARRIER_NO_IND = 1ull << 32;
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
 // index counts to 2^24, instances to 2^26 vertex instances, groups to
 // 65,535 a dimension (x up to `widest`) and 2^20 a dispatch, mesh
-// dispatches one-dimensional, and a budget of 2^27 vertex instances or
+// dispatches one-dimensional (a record's y and z are no counts: it runs its
+// x groups, one in y and z), and a budget of 2^27 vertex instances or
 // threads per command buffer past which records run empty. Records past
 // the count run empty too. The clamped records go to the command buffer's
 // scratch, 20 bytes each (a budget word first); indirect draws are clamped
@@ -3200,7 +3201,7 @@ static const char *CLAMP_SOURCE =
     "        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));\n"
     "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
     "    } else {\n"
-    "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"
+    "        g = uint3(min(g.x, 65535u), 1u, 1u);\n"
     "    }\n"
     "    d[0] = g.x; d[1] = g.y; d[2] = g.z; d[3] = 0; d[4] = 0;\n"
     "    return g.x * g.y * g.z * (kind == 2 ? 64u : 128u);\n"

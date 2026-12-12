@@ -169,7 +169,7 @@ uint clamped(uint at) {
         dest.Store3(at, g);
     } else {
         uint3 g = load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        g = uint3(min(g.x, 65535u), 1u, 1u);
         cost = g.x * g.y * g.z * 128;
         dest.Store3(at, g);
     }
@@ -258,7 +258,7 @@ uint clamped(uint kind, uint slot, uint at, uint put) {
         dest.Store3(put, g);
     } else {
         uint3 g = load3(slot, at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        g = uint3(min(g.x, 65535u), 1u, 1u);
         cost = g.x * g.y * g.z * 128;
         dest.Store3(put, g);
     }
@@ -913,6 +913,18 @@ mod tests {
         assert_eq!(draws.iter().filter(|&&count| count != 0).count(), 2);
         let meshes = clamped(10, &[u32::MAX], 600, 1).unwrap();
         assert_eq!(meshes.iter().filter(|&&groups| groups != 0).count(), 16);
+    }
+
+    /// A console mesh dispatch is one-dimensional, so the y and z of a mesh
+    /// record are no counts: (x, 0, 0) runs its x groups and is charged
+    /// them, so of 17 records of 65,535 groups 16 fit the budget.
+    #[test]
+    fn mesh_records_with_no_y_or_z_run_and_are_charged_their_x_groups() {
+        let Some(meshes) = clamped(10, &[65_535, 0, 0], 17, 1) else {
+            return; // no host GPU here
+        };
+        assert_eq!(meshes.iter().filter(|&&groups| groups != 0).count(), 16);
+        assert!(meshes[..16].iter().all(|&groups| groups == 65_535));
     }
 
     /// The budget goes to the first records, in order: of 200 draws of

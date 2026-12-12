@@ -147,9 +147,10 @@ pub(crate) mod model {
             dest[put..put + 3].copy_from_slice(&g);
             g[0].wrapping_mul(g[1]).wrapping_mul(g[2]).wrapping_mul(64)
         } else {
-            let g = [w(0).min(65_535), w(1).min(1), w(2).min(1)];
+            // One-dimensional: y and z are no counts.
+            let g = [w(0).min(65_535), 1, 1];
             dest[put..put + 3].copy_from_slice(&g);
-            g[0] * g[1] * g[2] * 128
+            g[0] * 128
         }
     }
 
@@ -539,6 +540,11 @@ pub(crate) mod tests {
         assert_eq!(one(2, &[1 << 20, 4_096, 1], 1 << 20).0[..3], [0, 0, 0]);
         assert_eq!(one(2, &[8, 8, 0], 65_535), (vec![8, 8, 0, FRESH], 0));
         assert_eq!(one(10, &[70_000, 5, 9], 65_535), (vec![65_535, 1, 1, FRESH], 65_535 * 128));
+        // A console mesh record's y and z are no counts: (x, 0, 0) runs x
+        // groups and is charged them, and no x runs nothing.
+        assert_eq!(one(10, &[7, 0, 0], 65_535), (vec![7, 1, 1, FRESH], 7 * 128));
+        assert_eq!(one(10, &[5, 2, 0], 65_535), (vec![5, 1, 1, FRESH], 5 * 128));
+        assert_eq!(one(10, &[0, 7, 7], 65_535), (vec![0, 1, 1, FRESH], 0));
         // A garbage draw takes what is left of the budget; under a count
         // the records past it are not read.
         let garbage = draws(0, 128, u32::MAX, u32::MAX, 0);

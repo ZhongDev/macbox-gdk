@@ -2045,11 +2045,18 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
     });
 }
 
+/// `DispatchMesh(x, y, z)`: the console's mesh dispatches are
+/// one-dimensional and the title's mesh programs take `x` groups only, so
+/// it runs (x, 1, 1), as the D3D12 path does (`list::dispatch_mesh`).
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
+    if y.wrapping_mul(z) != 1 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+    }
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
-            r.current.stream.draw_mesh([x, y, z], p.threads);
+            r.current.stream.draw_mesh([x, 1, 1], p.threads);
         }
     });
 }
