@@ -2934,6 +2934,70 @@ impl Recording {
         }
     }
 
+    /// The twins of copy destination `to` (`texture::twins`), before the
+    /// copy: `to` is first brought up to date from its memory if it never
+    /// was, so the levels the copy leaves alone hold the title's bytes, not
+    /// undefined ones, when they are copied into a twin.
+    fn twins_before_copy(&mut self, to: &MetalTexture) -> Vec<(Arc<MetalTexture>, Vec<u32>)> {
+        let twins = crate::metal::texture::twins(to);
+        if !twins.is_empty() && !to.was_tried() {
+            self.fresh(to);
+        }
+        twins
+    }
+
+    /// After a copy wrote `size` texels of `to`'s level and slice at `at`,
+    /// the same into each of `twins` that holds that level: Metal keeps them
+    /// apart (another block format, another level count), so the copy does
+    /// not reach them by itself. A twin the GPU never wrote gets every level
+    /// it shares, which also brings in what copies wrote before it was made;
+    /// from then on it counts as GPU-written too.
+    fn copy_into_twins(
+        &mut self,
+        twins: Vec<(Arc<MetalTexture>, Vec<u32>)>,
+        to: &MetalTexture,
+        (level, slice): (u32, u32),
+        at: [u32; 3],
+        size: [u32; 3],
+    ) {
+        if twins.iter().all(|(_, levels)| !levels.contains(&level)) {
+            return;
+        }
+        let mut buffers = Vec::new();
+        let mut buffer = |bytes: usize| {
+            let b = crate::metal::metal()?.new_buffer_unzeroed(bytes.next_multiple_of(1 << 16))?;
+            buffers.push(TempBuffer(b.handle));
+            Some(b.handle)
+        };
+        let s = &mut self.current.stream;
+        s.barrier();
+        let mut copied = 0;
+        for (twin, levels) in &twins {
+            if !levels.contains(&level) {
+                continue;
+            }
+            let before = copied;
+            if twin.is_gpu_written() {
+                copied += u64::from(texture::copy_between(s, (to, level, slice, at), (twin, level, slice, at), size, &mut buffer));
+            } else {
+                let slices = if to.kind == 7 { 1 } else { to.depth_or_layers.max(1) };
+                for &l in levels {
+                    for sl in 0..slices {
+                        let whole = level_size(to, l);
+                        copied += u64::from(texture::copy_between(s, (to, l, sl, [0; 3]), (twin, l, sl, [0; 3]), whole, &mut buffer));
+                    }
+                }
+            }
+            if copied > before {
+                twin.gpu_wrote();
+            }
+        }
+        s.barrier();
+        texture::count_twin(0, copied);
+        self.current.temp_buffers.extend(buffers);
+        self.current.keep.extend(twins.into_iter().map(|(t, _)| t));
+    }
+
     /// `CopyTextureRegion` on the GPU: texture to texture, buffer rows to a
     /// texture (title memory, read as the GPU runs the copy) and a texture
     /// to buffer rows (written into title memory, which the title reads
@@ -3014,6 +3078,7 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    let twins = self.twins_before_copy(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
@@ -3021,6 +3086,7 @@ impl Recording {
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
                     to.gpu_wrote();
+                    self.copy_into_twins(twins, &to, (to_level, to_slice), at, dst_size);
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
                     return true;
@@ -3066,7 +3132,7 @@ impl Recording {
                 // Formats that differ but hold texels of one size: through a
                 // view of the source in the destination's format.
                 let source = if from.format == to.format {
-                    from.handle
+                    Some(from.handle)
                 } else {
                     let same = from_elem.is_some() && from_elem == to_elem;
                     let slices = if from.kind == 7 { 1 } else { from.depth_or_layers };
@@ -3074,7 +3140,11 @@ impl Recording {
                         return false;
                     }
                     match same.then(|| from.view((to.format, from.kind, 0, from.mips, 0, slices, 0))).flatten() {
-                        Some(v) => v.handle,
+                        Some(v) => Some(v.handle),
+                        // Block formats Metal makes no views between, of one
+                        // block size (BC3 and BC7): through a buffer
+                        // (`MACBOX_METAL_COPY_TWINS`).
+                        None if same && crate::copy_twins::on() => None,
                         None => {
                             static LOG_C1: AtomicU64 = AtomicU64::new(0);
                             if LOG_C1.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -3086,17 +3156,34 @@ impl Recording {
                 };
                 self.end_pass();
                 self.fresh(&from);
+                let twins = self.twins_before_copy(&to);
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
+                let mut buffers = Vec::new();
                 let s = &mut self.current.stream;
                 if bracket {
                     s.barrier();
                 }
-                s.copy_texture((source, level, slice), origin, size, (to.handle, to_level, to_slice), at);
+                match source {
+                    Some(source) => s.copy_texture((source, level, slice), origin, size, (to.handle, to_level, to_slice), at),
+                    None => {
+                        let mut buffer = |bytes: usize| {
+                            let b = crate::metal::metal()?.new_buffer_unzeroed(bytes.next_multiple_of(1 << 16))?;
+                            buffers.push(TempBuffer(b.handle));
+                            Some(b.handle)
+                        };
+                        if !texture::copy_between(s, (&from, level, slice, origin), (&to, to_level, to_slice, at), size, &mut buffer) {
+                            return false;
+                        }
+                        texture::count_twin(2, 1);
+                    }
+                }
                 if bracket {
                     s.barrier();
                 }
+                self.current.temp_buffers.extend(buffers);
                 to.gpu_wrote();
+                self.copy_into_twins(twins, &to, (to_level, to_slice), at, size);
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
                 true
@@ -3115,8 +3202,9 @@ impl Recording {
                     return false;
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
+                self.end_pass();
+                let twins = self.twins_before_copy(&to);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
-                    self.end_pass();
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
@@ -3127,7 +3215,6 @@ impl Recording {
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(alloc)) else {
                         return false;
                     };
-                    self.end_pass();
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(buf.handle, 0, pitch, image, to.handle, level, slice, at, size);
@@ -3140,6 +3227,7 @@ impl Recording {
                     });
                 }
                 to.gpu_wrote();
+                self.copy_into_twins(twins, &to, (level, slice), at, size);
                 self.current.keep.push(to);
                 true
             }
@@ -4057,6 +4145,154 @@ mod tests {
         for &buffer in &rows {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
         }
+    }
+
+    /// Level `level` of `tex` as the GPU holds it: its blocks (or texels),
+    /// row after row.
+    fn read_level(m: &crate::metal::Metal, tex: &MetalTexture, level: u32) -> Vec<u8> {
+        let (element, block) = crate::resource::element(tex.console_format).expect("an element");
+        let [w, h] = [tex.width, tex.height].map(|side| (side >> level).max(1));
+        let (row, rows) = (u64::from(w).div_ceil(block) * element, u64::from(h).div_ceil(block));
+        let out = test_buffer(1 << 16);
+        let (at, len) = buffer_bytes(out).expect("buffer memory");
+        let wrapped = m.wrap(at.cast_const(), len as usize).expect("wrap");
+        let mut stream = crate::metal::Stream::default();
+        stream.download(tex.handle, level, 0, [0; 3], [w, h, 1], wrapped.handle, 0, row, row * rows);
+        let serial = m.submit(&mut stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        m.release(wrapped.handle);
+        // SAFETY: the rows the GPU wrote; it is done.
+        unsafe { std::slice::from_raw_parts(at.cast_const(), (row * rows) as usize) }.to_vec()
+    }
+
+    /// Runs a list's segments on the GPU.
+    fn run(m: &crate::metal::Metal, mut r: Recording) {
+        r.close();
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        }
+    }
+
+    /// Two textures over one memory that Metal keeps apart (BC3 with three
+    /// levels, a BC7 view of two placed at its address), both uploaded
+    /// from title memory (blocks A): a copy of blocks B into the BC3
+    /// texture's level 0 reaches the BC7 one's level 0, which a later
+    /// refresh does not upload over, and leaves its level 1 alone. A BC7
+    /// texture of three levels placed there after the copy starts from it.
+    /// With `MACBOX_METAL_COPY_TWINS=0` the BC7 texture keeps blocks A.
+    /// A title copy from a BC3 texture into a BC7 one runs (through a
+    /// buffer) rather than being dropped, unless the switch is 0.
+    #[test]
+    fn copies_reach_textures_over_the_same_memory_in_another_block_format_or_level_count() {
+        use crate::resource::{ResourceDesc, test_texture_mips};
+        let name = "copies_reach_textures_over_the_same_memory_in_another_block_format_or_level_count";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const BC3: u32 = 77;
+        const BC7: u32 = 98;
+        const SIZE: u32 = 256;
+        // SW_64KB_S: the 3- and 2-level layouts put levels 0 and 1 at the same bytes.
+        const MODE: u32 = 0x100 | 9;
+        let errors = m.errors();
+        let rows = test_buffer(1 << 16);
+        let (rows_at, rows_len) = buffer_bytes(rows).expect("buffer memory");
+        crate::metal::memory::wrap(rows_at as usize, rows_len as usize);
+        // SAFETY: the buffer's 64 KiB, level 0's 64 x 64 blocks of 16 bytes.
+        let b = unsafe { std::slice::from_raw_parts_mut(rows_at, 1 << 16) };
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = (i * 13 % 251) as u8 ^ 0xa5;
+        }
+        let b = b.to_vec();
+        let footprint = PlacedFootprint { offset: 0, format: BC3, width: SIZE, height: SIZE, depth: 1, row_pitch: SIZE / 4 * 16 };
+        // A BC3 texture of three levels holding blocks A, a view of it at
+        // its address in `format` with `mips` levels, and both uploaded.
+        let placed = |bc3: This, format: u32, mips: u16| -> Arc<MetalTexture> {
+            let (memory, desc) = texture_memory(bc3).expect("title memory");
+            let mut d = desc;
+            (d.format, d.mip_levels) = (format, mips);
+            let mut words = [0u32; 14];
+            // SAFETY: 56 bytes in the description's layout.
+            unsafe { words.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
+            let view = crate::resource::texture_at(memory as u64, &words).expect("a placed view");
+            texture::texture(view).expect("its Metal texture")
+        };
+        let twins = |on: bool| {
+            crate::copy_twins::TEST_ON.set(Some(on));
+            let bc3 = test_texture_mips(u64::from(SIZE), SIZE, BC3, MODE, 3);
+            let (memory, desc) = texture_memory(bc3).expect("title memory");
+            let size = crate::resource::texture_layout(&desc).expect("a layout").size as usize;
+            // SAFETY: the texture's memory.
+            let a = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), size) };
+            for (i, x) in a.iter_mut().enumerate() {
+                *x = (i * 7 % 251) as u8 | 1;
+            }
+            let to = texture::texture(bc3).expect("the BC3 texture");
+            let other = placed(bc3, BC7, 2);
+            assert!(!Arc::ptr_eq(&to, &other), "two Metal textures");
+            let mut stream = crate::metal::Stream::default();
+            let staging = [to.refresh(1, &mut stream), other.refresh(1, &mut stream)];
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            drop(staging);
+            let a0 = read_level(m, &other, 0);
+            assert!(a0 != b, "blocks A, not B");
+            let a1 = read_level(m, &to, 1);
+            assert!(read_level(m, &other, 1) == a1, "level 1 at the same bytes, both uploaded");
+            let mut r = Recording::default();
+            assert!(r.copy_region(&CopyLocation::whole(bc3), [0; 3], &CopyLocation::placed(rows, footprint), None));
+            run(m, r);
+            assert!(read_level(m, &to, 0) == b, "the copy's own destination (on: {on})");
+            (bc3, to, other, a0, a1)
+        };
+
+        let (bc3, to, other, _, a1) = twins(true);
+        assert!(read_level(m, &other, 0) == b, "the copy reached the BC7 texture");
+        assert!(read_level(m, &other, 1) == a1, "the level it did not write is left alone");
+        assert!(other.is_gpu_written());
+        assert!(other.refresh(2, &mut crate::metal::Stream::default()).is_none(), "not uploaded over");
+        // Placed after the copy: started from it at its first upload.
+        let later = placed(bc3, BC7, 3);
+        assert!(!Arc::ptr_eq(&later, &other) && !Arc::ptr_eq(&later, &to));
+        texture::add_slot(&later);
+        let mut stream = crate::metal::Stream::default();
+        let staging = texture::refresh_untried(1 << 40, &mut stream);
+        let serial = m.submit(&mut stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        drop(staging);
+        texture::remove_slot(&later);
+        assert!(read_level(m, &later, 0) == b, "a twin made after the copy starts from it");
+        assert!(read_level(m, &later, 1) == a1);
+        crate::copy_twins::TEST_ON.set(Some(true));
+
+        // Off: as before, the twin keeps what title memory held.
+        let (_, _, other, a0, _) = twins(false);
+        assert!(read_level(m, &other, 0) == a0, "MACBOX_METAL_COPY_TWINS=0");
+
+        // A title copy between the two block formats.
+        for on in [true, false] {
+            crate::copy_twins::TEST_ON.set(Some(on));
+            let (src, dst) = (test_texture(64, 64, BC3, MODE), test_texture(64, 64, BC7, MODE));
+            let (memory, desc) = texture_memory(src).expect("title memory");
+            let size = crate::resource::texture_layout(&desc).expect("a layout").size as usize;
+            // SAFETY: the texture's memory.
+            for (i, x) in unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), size) }.iter_mut().enumerate() {
+                *x = (i * 5 % 241) as u8 | 2;
+            }
+            let mut r = Recording::default();
+            let copied = r.copy_region(&CopyLocation::whole(dst), [0; 3], &CopyLocation::whole(src), None);
+            assert!(copied == on, "a BC3 to BC7 copy runs only with the switch on");
+            run(m, r);
+            if on {
+                let (from, to) = (texture::texture(src).unwrap(), texture::texture(dst).unwrap());
+                assert!(read_level(m, &to, 0) == read_level(m, &from, 0), "BC3 blocks in the BC7 texture");
+            }
+        }
+        crate::copy_twins::TEST_ON.set(None);
+        assert_eq!(m.errors(), errors, "a command buffer ended in an error");
+        crate::metal::memory::unwrap(rows_at as usize, 0);
     }
 
     #[cfg(macbox_dxc_metal)]

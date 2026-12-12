@@ -1042,7 +1042,8 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
     }
-    if work.len() >= 2 {
+    let seeds = seeds(&work, frame);
+    let mut stagings = if work.len() >= 2 {
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         for (i, dw) in work.iter().enumerate() {
@@ -1081,7 +1082,9 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
         batch.finish().into_iter().collect()
-    }
+    };
+    start_from_twins(seeds, stream, &mut stagings);
+    stagings
 }
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
@@ -1251,7 +1254,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
     let t_detile = timed.then(std::time::Instant::now);
-    let out = if work.is_empty() {
+    let seeds = seeds(&work, frame);
+    let mut out = if work.is_empty() {
         Vec::new()
     } else if work.len() >= 2 {
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
@@ -1345,6 +1349,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if let Some(t0) = t_detile {
         UP_DETILE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+    start_from_twins(seeds, stream, &mut out);
     out
 }
 
@@ -1652,6 +1657,167 @@ pub(crate) fn note_unordered(t: &MetalTexture) {
 /// Marks `t` as GPU-written when a render pass targets it.
 pub(crate) fn note_target(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
+}
+
+impl MetalTexture {
+    /// The GPU wrote it (a target, a copy's destination, a shader's writes):
+    /// never uploaded from title memory again.
+    pub(crate) fn is_gpu_written(&self) -> bool {
+        self.gpu_written.load(Ordering::Relaxed)
+    }
+
+    /// An upload from title memory was tried, or the GPU wrote it.
+    pub(crate) fn was_tried(&self) -> bool {
+        self.tried.load(Ordering::Relaxed)
+    }
+}
+
+/// Levels copied into twins ([`twins`]) by copies, levels a twin made later
+/// was started from, and copies between block formats Metal views apart.
+static TWIN_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts `n` for [`TWIN_COUNTS`] entry `which`.
+pub(crate) fn count_twin(which: usize, n: u64) {
+    TWIN_COUNTS[which].fetch_add(n, Ordering::Relaxed);
+}
+
+/// [`TWIN_COUNTS`] since the last call (for the frame summary).
+pub(crate) fn take_twin_counts() -> [u64; 3] {
+    TWIN_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// The other textures at `t`'s memory that hold some of its levels at the
+/// same console bytes (`crate::copy_twins`), with those levels: another
+/// block format Metal makes no view of `t` in, or another level count.
+/// Not evicted, not targets (their contents are the GPU's), of the same
+/// kind, size, slices and samples. None while `MACBOX_METAL_COPY_TWINS=0`.
+pub(crate) fn twins(t: &MetalTexture) -> Vec<(Arc<MetalTexture>, Vec<u32>)> {
+    let Some(layout) = t.layout.as_ref().filter(|_| !t.target && crate::copy_twins::on()) else {
+        return Vec::new();
+    };
+    let keys = {
+        let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        match by.as_ref().and_then(|m| m.get(&t.memory)) {
+            Some(keys) if keys.len() >= 2 => keys.clone(),
+            _ => return Vec::new(),
+        }
+    };
+    let map = texture_shard(t.memory).read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_ref() else {
+        return Vec::new();
+    };
+    keys.iter()
+        .filter_map(|k| map.get(k))
+        .filter(|o| {
+            !std::ptr::eq(o.as_ref(), t)
+                && !o.is_evicted()
+                && !o.target
+                && (o.kind, o.width, o.height, o.depth_or_layers, o.samples)
+                    == (t.kind, t.width, t.height, t.depth_or_layers, t.samples)
+        })
+        .filter_map(|o| {
+            let levels: Vec<u32> = crate::copy_twins::shared_levels(layout, o.layout.as_ref()?)
+                .into_iter()
+                .filter(|&l| l < t.mips.min(o.mips))
+                .collect();
+            (!levels.is_empty()).then(|| (o.clone(), levels))
+        })
+        .collect()
+}
+
+/// Records into `stream` a copy of `size` texels from `from` (level, slice,
+/// origin) into `to` (level, slice, origin), textures whose texels are the
+/// same size: directly, through a view of `from` in `to`'s format, or, for
+/// block formats Metal views apart, through a buffer `buffer` gives (at
+/// least the bytes asked for). False if it could not be.
+#[allow(clippy::type_complexity)]
+pub(crate) fn copy_between(
+    stream: &mut Stream,
+    from: (&MetalTexture, u32, u32, [u32; 3]),
+    to: (&MetalTexture, u32, u32, [u32; 3]),
+    size: [u32; 3],
+    buffer: &mut dyn FnMut(usize) -> Option<Handle>,
+) -> bool {
+    let (f, level, slice, origin) = from;
+    let (t, to_level, to_slice, at) = to;
+    if f.format == t.format {
+        stream.copy_texture((f.handle, level, slice), origin, size, (t.handle, to_level, to_slice), at);
+        return true;
+    }
+    if format::view_compatible(f.format, t.format) {
+        let slices = if f.kind == kind::THREE { 1 } else { f.depth_or_layers };
+        if let Some(v) = f.view((t.format, f.kind, 0, f.mips, 0, slices, 0)) {
+            stream.copy_texture((v.handle, level, slice), origin, size, (t.handle, to_level, to_slice), at);
+            return true;
+        }
+    }
+    let Some((element, block)) = crate::resource::element(f.console_format) else {
+        return false;
+    };
+    if crate::resource::element(t.console_format) != Some((element, block)) {
+        return false;
+    }
+    let row = u64::from(size[0]).div_ceil(block) * element;
+    let image = row * u64::from(size[1]).div_ceil(block);
+    let Some(buf) = buffer((image * u64::from(size[2])) as usize) else {
+        return false;
+    };
+    stream.download(f.handle, level, slice, origin, size, buf, 0, row, image);
+    stream.barrier();
+    stream.upload(buf, 0, row, image, t.handle, to_level, to_slice, at, size);
+    true
+}
+
+/// Of textures `work` uploads for the first time, those with a twin the GPU
+/// wrote before frame `frame` ([`twins`]): the twin last written, and the
+/// levels to start them from it. A copy recorded in this frame may not have
+/// run before this frame's uploads, so it waits for the next.
+fn seeds(work: &[DirtyWork], frame: u64) -> Vec<(Arc<MetalTexture>, Arc<MetalTexture>, Vec<u32>)> {
+    work.iter()
+        .filter(|dw| !dw.tried && !dw.tex.target)
+        .filter_map(|dw| {
+            let (from, levels) = twins(&dw.tex)
+                .into_iter()
+                .filter(|(o, _)| {
+                    let written = o.written.load(Ordering::Relaxed);
+                    o.is_gpu_written() && written != u64::MAX && written < frame
+                })
+                .max_by_key(|(o, _)| o.written.load(Ordering::Relaxed))?;
+            Some((dw.tex.clone(), from, levels))
+        })
+        .collect()
+}
+
+/// Records into `stream`, after the uploads it holds, the copy of each
+/// seed's levels from the twin the GPU wrote ([`seeds`]); the twin then
+/// counts as GPU-written too. Buffers for copies between block formats
+/// Metal views apart go into `staging`.
+fn start_from_twins(seeds: Vec<(Arc<MetalTexture>, Arc<MetalTexture>, Vec<u32>)>, stream: &mut Stream, staging: &mut Vec<Staging>) {
+    if seeds.is_empty() {
+        return;
+    }
+    stream.barrier();
+    let mut buffer = |bytes: usize| {
+        let (handle, _, kept) = stage(bytes)?;
+        staging.push(kept);
+        Some(handle)
+    };
+    for (t, from, levels) in seeds {
+        let slices = if t.kind == kind::THREE { 1 } else { t.depth_or_layers.max(1) };
+        let mut copied = 0;
+        for &level in &levels {
+            let depth = if t.kind == kind::THREE { (t.depth_or_layers >> level).max(1) } else { 1 };
+            let size = [(t.width >> level).max(1), (t.height >> level).max(1), depth];
+            for slice in 0..slices {
+                copied += u64::from(copy_between(stream, (&from, level, slice, [0; 3]), (&t, level, slice, [0; 3]), size, &mut buffer));
+            }
+        }
+        if copied > 0 {
+            t.gpu_wrote();
+            count_twin(1, u64::from(levels.len() as u32));
+        }
+    }
+    stream.barrier();
 }
 
 /// Standard pooled staging chunk size (8 MiB) and maximum chunks retained

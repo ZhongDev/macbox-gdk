@@ -637,6 +637,7 @@ impl Metal {
                 freed_inner,
                 stale_wraps,
                 stale_binds = texture::take_stale_binds(),
+                copy_twins = ?texture::take_twin_counts(),
                 late_entries = crate::descriptor::metal::take_late_writes(),
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),

@@ -172,6 +172,11 @@ mod tdr;
 mod wait_probe;
 mod whole_changed;
 mod hot_pages;
+// mac: which levels textures over one memory share, for copies into
+// twins (`MACBOX_METAL_COPY_TWINS`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod copy_twins;
 // Each frame's time, present to present, for the frame line; plain std, so
 // its tests run everywhere.
 #[cfg(any(windows, test))]
