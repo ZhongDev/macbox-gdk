@@ -130,6 +130,15 @@ pub struct Connection {
 
 struct State {
     streams: Vec<Option<OpusDecoder>>,
+    /// Decoders of deactivated streams, kept for the next activation of as
+    /// many channels: a decoder holds about 150 KB of buffers, and making
+    /// and freeing one takes the process heap's lock several times on the
+    /// title's thread. At most one per stream.
+    spare: Vec<OpusDecoder>,
+    /// Where a packet decodes before its frames are copied out: the
+    /// longest packet of two channels, made once per connection rather
+    /// than once per packet.
+    scratch: Vec<f32>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -204,6 +213,8 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
+            spare: Vec::new(),
+            scratch: vec![0.0; MAX_FRAMES * 2],
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
@@ -267,7 +278,14 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let State {
+        streams,
+        spare,
+        scratch,
+        ..
+    } = &mut *state;
+    let most_spares = streams.len();
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -278,7 +296,14 @@ pub extern "system" fn XApuEnqueueCommand(
             } else if !(1..=2).contains(&channels) {
                 E_INVALIDARG
             } else {
-                match OpusDecoder::new(48_000, channels as usize) {
+                // A kept decoder, reset to what a new one is (opus-pure's
+                // reset is that, in place).
+                let kept = spare
+                    .iter()
+                    .rposition(|d| d.channels() == channels as usize)
+                    .map(|i| spare.swap_remove(i))
+                    .and_then(|mut d| d.reset_state().is_ok().then_some(d));
+                match kept.map_or_else(|| OpusDecoder::new(48_000, channels as usize), Ok) {
                     Ok(d) => {
                         *decoder = Some(d);
                         S_OK
@@ -287,7 +312,13 @@ pub extern "system" fn XApuEnqueueCommand(
                 }
             };
         }
-        DEACTIVATE => *decoder = None,
+        DEACTIVATE => {
+            if let Some(d) = decoder.take()
+                && spare.len() < most_spares
+            {
+                spare.push(d);
+            }
+        }
         RESET => {
             if let Some(d) = decoder {
                 let _ = d.reset_state();
@@ -298,7 +329,7 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(d, scratch, connection.options, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             }
         }
@@ -320,7 +351,13 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    scratch: &mut [f32],
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -333,14 +370,20 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let pcm = &mut scratch[..MAX_FRAMES * channels];
+    // Zeroed as far as the packet decodes, as the fresh buffer each packet
+    // used to get was: the decoder adds into its output on some mode
+    // changes, and only those samples are kept.
+    let span = opus_pure::packet::samples(packet, 48_000).map_or(MAX_FRAMES, |n| n.min(MAX_FRAMES));
+    pcm[..span * channels].fill(0.0);
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
             return;
         }
     };
+    debug_assert!(decoded <= span, "decoded past the packet");
     let first = (command.first_frame as usize).min(decoded);
     let frames = (decoded - first)
         .min(command.frame_count as usize)
@@ -672,5 +715,285 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    /// Packets that move between SILK, hybrid and CELT and between frame
+    /// sizes, of a tone with noise, for `channels` channels.
+    fn mode_changing_packets(channels: usize) -> Vec<Vec<u8>> {
+        use opus_pure::{Bandwidth, Signal};
+        let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+        // (signal, bandwidth, bits per second, frame in samples)
+        let modes = [
+            (Signal::Voice, Bandwidth::Wideband, 12_000, 960),
+            (Signal::Voice, Bandwidth::Fullband, 32_000, 960),
+            (Signal::Music, Bandwidth::Fullband, 96_000, 480),
+            (Signal::Voice, Bandwidth::Narrowband, 10_000, 1920),
+            (Signal::Music, Bandwidth::Fullband, 64_000, 960),
+            (Signal::Voice, Bandwidth::Superwideband, 24_000, 960),
+            (Signal::Voice, Bandwidth::Wideband, 16_000, 2880),
+            (Signal::Music, Bandwidth::Fullband, 128_000, 240),
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut t = 0usize;
+        let mut packets = Vec::new();
+        for round in 0..3 {
+            for &(signal, bandwidth, rate, frames) in &modes {
+                encoder.signal_type = Some(signal);
+                encoder.force_bandwidth = Some(bandwidth);
+                encoder.bitrate_bps = rate + round * 4000;
+                let pcm: Vec<f32> = (0..frames * channels)
+                    .map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let n = (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+                        let at = (t + i / channels) as f32 / 48_000.0;
+                        let f = if i % channels == 0 { 330.0 } else { 523.0 };
+                        (at * f * std::f32::consts::TAU).sin() * 0.4 + n * 0.1
+                    })
+                    .collect();
+                t += frames;
+                let mut packet = vec![0u8; 4000];
+                let n = encoder.encode(&pcm, frames, &mut packet).unwrap();
+                packet.truncate(n);
+                packets.push(packet);
+            }
+        }
+        // The TOC byte's configuration: 0-11 SILK, 12-15 hybrid, 16-31 CELT.
+        let modes =
+            |range: std::ops::Range<u8>| packets.iter().any(|p| range.contains(&(p[0] >> 3)));
+        assert!(
+            modes(0..12) && modes(12..16) && modes(16..32),
+            "SILK, hybrid and CELT"
+        );
+        packets
+    }
+
+    /// A connection of `streams` streams, eight commands each.
+    fn connect(streams: u32, options: u32) -> (*mut Connection, *mut u8) {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams,
+            commands_per_stream: 8,
+            memory: 0x8_0000,
+            frames_per_output: 0,
+            options,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        (handle, output.memory.cast())
+    }
+
+    /// Queues a command and takes its result.
+    fn run(handle: *mut Connection, command: *const CommandId) -> ApuResult {
+        assert_eq!(
+            XApuEnqueueCommand(handle, command, std::ptr::null_mut()),
+            S_OK
+        );
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+        // SAFETY: written by `XApuDequeueResult`.
+        unsafe { result.assume_init() }
+    }
+
+    fn activate(handle: *mut Connection, stream: u32, channels: u32) -> HRESULT {
+        let activate = Activate {
+            id: id(ACTIVATE, stream),
+            channels,
+            init_length: 0,
+            init: std::ptr::null(),
+            start_pitch: 1.0,
+            processing_length: 0,
+            processing: std::ptr::null_mut(),
+        };
+        run(handle, (&raw const activate).cast()).error
+    }
+
+    fn deactivate(handle: *mut Connection, stream: u32) {
+        let command = id(DEACTIVATE, stream);
+        assert_eq!({ run(handle, &command).error }, S_OK);
+    }
+
+    /// Decodes `packet` on `stream`, keeping frames `first..first + count`,
+    /// and returns the bytes written.
+    fn decode_packet(
+        handle: *mut Connection,
+        base: *mut u8,
+        stream: u32,
+        packet: &[u8],
+        first: u32,
+        count: u32,
+    ) -> Vec<u8> {
+        // SAFETY: inside the connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, packet.len()) };
+        let out = base.wrapping_add(0x1_0000);
+        let command = Process {
+            id: id(PROCESS, stream),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: first,
+            frame_count: count,
+            input_length: packet.len() as u32,
+            input: base,
+            output_length: 0x6_0000,
+            output: out,
+        };
+        let result = run(handle, (&raw const command).cast());
+        let (error, length) = (result.error, result.output_length);
+        assert_eq!(error, S_OK);
+        // SAFETY: the decoder wrote `length` bytes there.
+        unsafe { std::slice::from_raw_parts(out, length as usize) }.to_vec()
+    }
+
+    /// What a packet gave when each had a new zeroed buffer: a decoder of
+    /// its own, every frame kept as the command asks, interleaved or not.
+    fn reference(
+        decoder: &mut OpusDecoder,
+        packet: &[u8],
+        first: usize,
+        count: usize,
+        deinterleaved: bool,
+    ) -> Vec<u8> {
+        let channels = decoder.channels();
+        let mut pcm = vec![0f32; MAX_FRAMES * channels];
+        let decoded = decoder.decode(packet, MAX_FRAMES, &mut pcm).unwrap();
+        let first = first.min(decoded);
+        let frames = (decoded - first).min(count);
+        let kept = &pcm[first * channels..(first + frames) * channels];
+        if deinterleaved && channels == 2 {
+            let (left, right): (Vec<f32>, Vec<f32>) =
+                kept.as_chunks::<2>().0.iter().map(|f| (f[0], f[1])).unzip();
+            left.iter()
+                .chain(&right)
+                .flat_map(|s| s.to_le_bytes())
+                .collect()
+        } else {
+            kept.iter().flat_map(|s| s.to_le_bytes()).collect()
+        }
+    }
+
+    /// A connection decodes every packet into one buffer it keeps: with
+    /// that buffer full of NaN before each packet, SILK, hybrid and CELT
+    /// packets and the changes between them, mono and stereo, interleaved
+    /// and not, trimmed or whole, come out bit for bit as they did into a
+    /// new zeroed buffer each.
+    #[test]
+    fn a_kept_scratch_decodes_bit_for_bit_like_a_fresh_one() {
+        for channels in [1u32, 2] {
+            let packets = mode_changing_packets(channels as usize);
+            for options in [0, DEINTERLEAVED_OUTPUT] {
+                let (handle, base) = connect(2, options);
+                assert_eq!(activate(handle, 1, channels), S_OK);
+                let mut fresh = OpusDecoder::new(48_000, channels as usize).unwrap();
+                for (n, packet) in packets.iter().enumerate() {
+                    // SAFETY: a connection from `connect`.
+                    lock(unsafe { &*handle }).scratch.fill(f32::NAN);
+                    let (first, count) = match n % 4 {
+                        0 => (0, u32::MAX),
+                        1 => (120, 600),
+                        2 => (0, 100),
+                        _ => (5000, 10),
+                    };
+                    let got = decode_packet(handle, base, 1, packet, first, count);
+                    let deinterleaved = options != 0;
+                    let want = reference(
+                        &mut fresh,
+                        packet,
+                        first as usize,
+                        count as usize,
+                        deinterleaved,
+                    );
+                    assert_eq!(
+                        got, want,
+                        "channels {channels} options {options} packet {n}"
+                    );
+                }
+                assert_eq!(XApuDisconnect(handle), S_OK);
+            }
+        }
+    }
+
+    /// A stream activated again takes a kept decoder of its channel count,
+    /// and decodes as a stream of a new connection does; the scratch
+    /// buffer stays the same allocation throughout.
+    #[test]
+    fn a_kept_decoder_decodes_as_a_new_one() {
+        for channels in [1u32, 2] {
+            let packets = mode_changing_packets(channels as usize);
+            let (handle, base) = connect(4, 0);
+            // SAFETY: a connection from `connect`.
+            let connection = unsafe { &*handle };
+            let scratch = |c: &Connection| {
+                let state = lock(c);
+                (state.scratch.as_ptr(), state.scratch.capacity())
+            };
+            let before = scratch(connection);
+            assert_eq!(activate(handle, 0, channels), S_OK);
+            for packet in &packets[..9] {
+                decode_packet(handle, base, 0, packet, 0, u32::MAX);
+            }
+            deactivate(handle, 0);
+            assert_eq!(lock(connection).spare.len(), 1);
+            // Another channel count leaves it; the same one takes it.
+            assert_eq!(activate(handle, 2, 3 - channels), S_OK);
+            assert_eq!(lock(connection).spare.len(), 1);
+            assert_eq!(activate(handle, 3, channels), S_OK);
+            assert!(lock(connection).spare.is_empty());
+
+            let (other, other_base) = connect(1, 0);
+            assert_eq!(activate(other, 0, channels), S_OK);
+            for (n, packet) in packets.iter().enumerate() {
+                let kept = decode_packet(handle, base, 3, packet, 0, u32::MAX);
+                let new = decode_packet(other, other_base, 0, packet, 0, u32::MAX);
+                assert_eq!(kept, new, "channels {channels} packet {n}");
+            }
+            // RESET, as before, starts the stream over as well.
+            let reset = id(RESET, 3);
+            assert_eq!({ run(handle, &reset).error }, S_OK);
+            let (third, third_base) = connect(1, 0);
+            assert_eq!(activate(third, 0, channels), S_OK);
+            for packet in &packets[..6] {
+                let kept = decode_packet(handle, base, 3, packet, 0, u32::MAX);
+                let new = decode_packet(third, third_base, 0, packet, 0, u32::MAX);
+                assert_eq!(kept, new, "channels {channels} after a reset");
+            }
+            assert_eq!(scratch(connection), before);
+            for h in [handle, other, third] {
+                assert_eq!(XApuDisconnect(h), S_OK);
+            }
+        }
+    }
+
+    /// A connection keeps at most one decoder per stream, whatever the
+    /// channel counts of the streams activated and deactivated.
+    #[test]
+    fn kept_decoders_are_bounded_by_the_streams() {
+        let (handle, _) = connect(3, 0);
+        // SAFETY: a connection from `connect`.
+        let connection = unsafe { &*handle };
+        for round in 0..6u32 {
+            for stream in 0..3 {
+                let channels = 1 + (stream + round) % 2;
+                assert_eq!(activate(handle, stream, channels), S_OK);
+            }
+            for stream in 0..3 {
+                deactivate(handle, stream);
+            }
+            assert!(lock(connection).spare.len() <= 3);
+        }
+        assert_eq!(lock(connection).spare.len(), 3);
+        // One over: the stream activated takes one and its deactivate frees
+        // it instead of keeping a fourth.
+        let extra = OpusDecoder::new(48_000, 2).unwrap();
+        lock(connection).spare.push(extra);
+        assert_eq!(activate(handle, 0, 1), S_OK);
+        assert_eq!(lock(connection).spare.len(), 3);
+        deactivate(handle, 0);
+        assert_eq!(lock(connection).spare.len(), 3);
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }

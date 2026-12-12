@@ -336,6 +336,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            std::mem::take(&mut *lock(&SPARE_VOICES));
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -385,6 +386,36 @@ struct Voice {
     skip: usize,
     ended: bool,
     trace: Trace,
+    /// The frame being decoded: its bytes, copied out of the input with
+    /// the heap locked, and its samples. Kept with the voice, so decoding
+    /// allocates nothing once they have grown to a frame.
+    frame_bytes: Vec<u8>,
+    frame: Vec<i16>,
+}
+
+impl Voice {
+    fn new(skip: usize) -> Voice {
+        Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip,
+            ended: false,
+            trace: Trace::new(),
+            frame_bytes: Vec::new(),
+            frame: Vec::new(),
+        }
+    }
+
+    /// As `new` leaves a voice, keeping what its buffers have allocated.
+    fn reset(&mut self, skip: usize) {
+        self.decoder = None;
+        self.pcm.clear();
+        self.skip = skip;
+        self.ended = false;
+        self.trace = Trace::new();
+        self.frame_bytes.clear();
+        self.frame.clear();
+    }
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -405,6 +436,22 @@ struct Trace {
     ended_ms: Option<u128>,
 }
 
+impl Trace {
+    fn new() -> Trace {
+        Trace {
+            since: Instant::now(),
+            produced: 0,
+            taken: 0,
+            takes: 0,
+            partial_takes: 0,
+            frames: 0,
+            bad_frames: 0,
+            peak: 0,
+            ended_ms: None,
+        }
+    }
+}
+
 struct Xma {
     /// Host address of the context array.
     array: usize,
@@ -419,6 +466,13 @@ struct Xma {
     /// the voice's lock held, which keeps the two in step.
     occupied: Vec<AtomicU64>,
 }
+
+/// Voices disabled and kept for the next enable, at most one per context:
+/// enabling and disabling run on the title's submit with the command lock
+/// held, and a boxed voice is a heap allocation of several KB that would
+/// take the process heap's lock each time. Filled only by disables, so
+/// contexts never enabled cost nothing; freed with the contexts.
+static SPARE_VOICES: Mutex<Vec<Box<Voice>>> = Mutex::new(Vec::new());
 
 impl Xma {
     const EMPTY: Xma = Xma {
@@ -484,23 +538,22 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
-        *slot = Some(Box::new(Voice {
-            decoder: None,
-            pcm: VecDeque::new(),
-            skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
-            ended: false,
-            trace: Trace {
-                since: Instant::now(),
-                produced: 0,
-                taken: 0,
-                takes: 0,
-                partial_takes: 0,
-                frames: 0,
-                bad_frames: 0,
-                peak: 0,
-                ended_ms: None,
-            },
-        }));
+        let skip = context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES;
+        // A voice enabled again starts over in its own box; another takes a
+        // spare one if there is one.
+        match slot.as_mut() {
+            Some(voice) => voice.reset(skip),
+            None => {
+                let spare = lock(&SPARE_VOICES).pop();
+                *slot = Some(match spare {
+                    Some(mut voice) => {
+                        voice.reset(skip);
+                        voice
+                    }
+                    None => Box::new(Voice::new(skip)),
+                });
+            }
+        }
         self.occupied[index as usize / 64].fetch_or(1 << (index % 64), Ordering::Release);
         drop(slot);
         wake_decoder();
@@ -532,6 +585,10 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        let mut spare = lock(&SPARE_VOICES);
+        if spare.len() < self.voices.len() {
+            spare.push(voice);
+        }
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -644,9 +701,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.frame.clear();
+                decoder.flush(&mut voice.frame);
+                voice.pcm.extend(&voice.frame);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -664,6 +721,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     };
     let read = context.field(2, 0, 26) as usize;
     // The frame is copied out with the heap locked and decoded after.
+    let frame_bytes = &mut voice.frame_bytes;
     let Some((at, frame)) = with_heap_bytes(
         address & !0x7ff,
         packets as usize * xma::PACKET_BYTES,
@@ -673,7 +731,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             } else {
                 read
             };
-            (at, xma::read_frame(data, at))
+            (at, xma::read_frame_into(data, at, frame_bytes))
         },
     ) else {
         context.set_field(0, 20 + current, 1, 0);
@@ -688,15 +746,17 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let pcm = &mut voice.frame;
+    pcm.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    let data = &voice.frame_bytes;
+    if let Err(e) = decoder.decode(data, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&data[..data.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
@@ -1420,6 +1480,99 @@ mod tests {
         assert!(slot_size(&Xma::EMPTY.voices) <= 32);
     }
 
+    /// A voice disabled and enabled again, on its own context or another,
+    /// reuses a box and starts as a new one would: no samples from before,
+    /// a fresh trace and decoder, and its own start skip applied. The spare
+    /// boxes never outnumber the contexts, and releasing the contexts frees
+    /// them.
+    #[test]
+    fn xma_reenabled_voices_reuse_boxes_and_start_clean() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 2, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let array = request.arrays[4].cast::<u32>();
+        let context = |index: usize| Context(array.wrapping_add(16 * index));
+        // Two packets, input 0 valid, no output ring (so the decoding thread
+        // leaves the voice alone); 48 kHz mono; a start skip of `skip`
+        // subframes.
+        let set_up = |index: usize, skip: u32| {
+            let c = context(index);
+            c.set(0, 2 | 1 << 20);
+            c.set(1, 3 << 27 | skip << 24);
+            c.set(2, 32);
+            c.set(5, input_apu);
+        };
+        let voice_ptr = |index: usize| {
+            lock(&xma().voices[index])
+                .as_deref()
+                .map(|v| v as *const Voice)
+        };
+        let decode_one = |index: usize| {
+            let x = xma();
+            let mut slot = lock(&x.voices[index]);
+            let voice = slot.as_mut().unwrap();
+            assert!(decode(context(index), voice));
+            voice.pcm.len()
+        };
+
+        set_up(0, 0);
+        xma().enable(0);
+        let first = voice_ptr(0).unwrap();
+        assert_eq!(decode_one(0), xma::FRAME_SAMPLES);
+        assert_eq!(decode_one(0), 2 * xma::FRAME_SAMPLES);
+        // Enabled again while enabled: the same box, emptied.
+        set_up(0, 1);
+        xma().enable(0);
+        assert_eq!(voice_ptr(0), Some(first));
+        {
+            let x = xma();
+            let slot = lock(&x.voices[0]);
+            let voice = slot.as_ref().unwrap();
+            assert!(voice.pcm.is_empty() && voice.decoder.is_none() && !voice.ended);
+            assert_eq!((voice.trace.frames, voice.skip), (0, xma::SUBFRAME_SAMPLES));
+        }
+        // The skip of one subframe is applied to the first frame.
+        assert_eq!(decode_one(0), xma::FRAME_SAMPLES - xma::SUBFRAME_SAMPLES);
+
+        // Disabled, its box is kept and the next voice enabled takes it.
+        xma().disable(0);
+        assert_eq!(lock(&SPARE_VOICES).len(), 1);
+        set_up(1, 2);
+        xma().enable(1);
+        assert_eq!(voice_ptr(1), Some(first));
+        assert!(lock(&SPARE_VOICES).is_empty());
+        assert_eq!(
+            decode_one(1),
+            xma::FRAME_SAMPLES - 2 * xma::SUBFRAME_SAMPLES
+        );
+        assert_eq!(lock(&xma().voices[1]).as_ref().unwrap().trace.frames, 1);
+
+        // Never more spares than contexts: with one box over, a disable
+        // frees its voice instead of keeping it.
+        set_up(0, 0);
+        xma().enable(0);
+        xma().disable(0);
+        xma().disable(1);
+        assert_eq!(lock(&SPARE_VOICES).len(), 2);
+        lock(&SPARE_VOICES).push(Box::new(Voice::new(0)));
+        xma().enable(0);
+        xma().disable(0);
+        assert_eq!(lock(&SPARE_VOICES).len(), 2);
+
+        ApuFree(input);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        assert!(lock(&SPARE_VOICES).is_empty(), "released with the contexts");
+    }
+
     /// A pass visits the enabled voices and only those, in ascending order
     /// of context, from whichever word of the bitmap their bits are in; it
     /// reports whether there was one.
@@ -1551,23 +1704,7 @@ mod tests {
         context.set(3, first);
         context.set(4, second);
         context.set(5, input_apu);
-        let mut voice = Voice {
-            decoder: None,
-            pcm: VecDeque::new(),
-            skip: 0,
-            ended: false,
-            trace: Trace {
-                since: Instant::now(),
-                produced: 0,
-                taken: 0,
-                takes: 0,
-                partial_takes: 0,
-                frames: 0,
-                bad_frames: 0,
-                peak: 0,
-                ended_ms: None,
-            },
-        };
+        let mut voice = Voice::new(0);
         let mut step = |expect_next: u32| {
             let before = voice.pcm.len();
             assert!(decode(context, &mut voice));

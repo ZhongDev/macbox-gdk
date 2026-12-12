@@ -129,12 +129,36 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
+    Some(Frame {
+        data: out,
+        bits: meta.bits,
+        start: meta.start,
+        next: meta.next,
+    })
+}
+
+/// What [`read_frame_into`] found besides the frame's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMeta {
+    pub bits: usize,
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
+/// [`read_frame`] into a buffer the caller keeps, which is cleared first:
+/// a decoder reading frame after frame allocates nothing once the buffer
+/// has grown to the largest frame. On `None` the buffer's contents are
+/// unspecified.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    out.reserve(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
     for _ in 0..bits / 8 {
         out.push(cursor.byte()?);
@@ -145,12 +169,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    Some(FrameMeta { bits, start, next })
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
@@ -1658,6 +1677,75 @@ mod tests {
                 }
                 decoder.flush(&mut pcm);
                 assert_eq!(pcm.len(), frames * per_frame + per_frame / 2);
+            }
+        }
+    }
+
+    /// `read_frame` as it was before `read_frame_into`: a new buffer per frame.
+    fn read_frame_reference(data: &[u8], start: usize) -> Option<Frame> {
+        let mut cursor = Cursor { data, pos: start };
+        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bits.div_ceil(8));
+        let mut cursor = Cursor { data, pos: start };
+        for _ in 0..bits / 8 {
+            out.push(cursor.byte()?);
+        }
+        let tail = (bits % 8) as u32;
+        if tail != 0 {
+            out.push((cursor.bits(tail)? << (8 - tail)) as u8);
+        }
+        let next = next_frame(data, start, cursor.pos);
+        Some(Frame {
+            data: out,
+            bits,
+            start,
+            next,
+        })
+    }
+
+    /// One buffer reused across frames of noise streams and noise packets,
+    /// at frame starts and at arbitrary bits, gives the bytes, length and
+    /// next start that a fresh buffer gives.
+    #[test]
+    fn reading_into_a_kept_buffer_matches_a_fresh_one() {
+        let mut noise = Noise(0x6a09_e667_f3bc_c909);
+        let mut kept = Vec::new();
+        let mut compare = |data: &[u8], start: usize| {
+            let fresh = read_frame_reference(data, start);
+            let into = read_frame_into(data, start, &mut kept);
+            match (&fresh, into) {
+                (None, None) => {}
+                (Some(f), Some(m)) => {
+                    assert_eq!((f.bits, f.start, f.next), (m.bits, m.start, m.next));
+                    assert_eq!(f.data, kept);
+                }
+                _ => panic!("start {start}: {fresh:?} against {into:?}"),
+            }
+            let wrapped = read_frame(data, start);
+            assert_eq!(
+                wrapped.map(|f| (f.data, f.bits, f.next)),
+                fresh.map(|f| (f.data, f.bits, f.next))
+            );
+        };
+        for round in 0..40 {
+            let packets = 1 + round % 4;
+            let density = [0, 0, 1, 2][round / 3 % 4];
+            let data = match round % 2 {
+                0 => noise.bytes(packets * PACKET_BYTES, density),
+                _ => noise_stream(&mut noise, packets, density).0,
+            };
+            let mut at = packet(&data, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize);
+            let mut walked = 0;
+            while let Some(bit) = at.filter(|_| walked < 64) {
+                compare(&data, bit);
+                at = read_frame_reference(&data, bit).and_then(|f| f.next);
+                walked += 1;
+            }
+            for _ in 0..64 {
+                compare(&data, noise.below(data.len() * 8));
             }
         }
     }
