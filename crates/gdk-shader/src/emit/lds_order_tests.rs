@@ -35,7 +35,7 @@ const ORDER: Mac = Mac {
     whole_wave: false,
     whole_wave_no_lds: false,
     code_table_loads: false,
-    cross_page_reads: false,
+    no_page_split: false,
     frame_seconds_at: None,
     uniform_strict: false,
     halves_order: false,

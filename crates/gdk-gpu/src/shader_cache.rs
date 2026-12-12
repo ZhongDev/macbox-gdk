@@ -492,12 +492,12 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
-    // And title-memory reads across a page (`MACBOX_CROSS_PAGE_READS=1`);
-    // off, nothing.
-    let key = if options.cross_page_reads {
+    // And title-memory accesses across a page left whole
+    // (`MACBOX_PAGE_SPLIT=0`); split (the default), nothing.
+    let key = if options.no_page_split {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"cross page reads");
+        h.update(b"no page split");
         *h.finalize().as_bytes()
     } else {
         key
@@ -669,7 +669,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         // Per program (`host_shader_with`, `MACBOX_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
-        cross_page_reads: crate::mac_switches::cross_page_reads(),
+        no_page_split: crate::mac_switches::no_page_split(),
         frame_seconds_at: None,
         // The pipeline selects its counted variant when a command counts threads.
         thread_counts: false,
@@ -1283,14 +1283,15 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { code_table_loads: false, ..off }));
     }
 
-    /// Title-memory reads across a page (`Options::cross_page_reads`) change
-    /// the translation, so the cache keys on them; off, nothing changes.
+    /// Title-memory accesses across a page left whole
+    /// (`Options::no_page_split`) change the translation, so the cache keys
+    /// on them; split (the default), nothing changes.
     #[test]
-    fn the_cache_keys_on_cross_page_reads() {
-        let off = gdk_shader::emit::Options::default();
-        let on = gdk_shader::emit::Options { cross_page_reads: true, ..off };
-        assert_ne!(translation_build(off), translation_build(on));
-        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { cross_page_reads: false, ..off }));
+    fn the_cache_keys_on_no_page_split() {
+        let split = gdk_shader::emit::Options::default();
+        let whole = gdk_shader::emit::Options { no_page_split: true, ..split };
+        assert_ne!(translation_build(split), translation_build(whole));
+        assert_eq!(translation_build(split), translation_build(gdk_shader::emit::Options { no_page_split: false, ..split }));
     }
 
     /// The frame time in place of a constant dword

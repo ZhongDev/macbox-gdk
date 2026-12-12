@@ -2044,79 +2044,232 @@ fn a_scalar_load_wrapping_past_32_bits_is_read_a_dword_a_call() {
     assert_eq!(wide, [(Some(0xffff_fff0), Some(0xF))]);
 }
 
-/// Mac (`Mac::cross_page_reads`, macOS port): a scalar load of four
-/// dwords from title memory (a pointer in root constants) gains the next
-/// page's lookup (in a block only lanes whose read crosses run)
-/// (its level-1 block and its entry, two loads) and a one-dword load
-/// through that page's view for each of the four dwords (all four are
-/// stored, so none is dropped as unused); off, the lowering is as before.
-#[test]
-fn a_title_memory_read_looks_up_the_next_page_only_with_the_setting() {
-    let words = [
-        0xBE85_0380, // s_mov_b32 s5, 0: the table at s4
-        0xF408_0202,
-        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0: the UAV
-        0xF408_0300,
-        0xFA00_0000, // s_load_dwordx4 s[12:15], s[0:1], 0: title memory
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0x7E02_020C, // v_mov_b32 v1, s12
-        0xE070_0000,
-        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:0
-        0x7E02_020D, // v_mov_b32 v1, s13
-        0xE070_0004,
-        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
-        0x7E02_020E, // v_mov_b32 v1, s14
-        0xE070_0008,
-        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:8
-        0x7E02_020F, // v_mov_b32 v1, s15
-        0xE070_000C,
-        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:12
-        S_ENDPGM,
-    ];
-    let layout = || {
-        vec![
-            RootParam {
-                root: RootType::Constants,
-                table_offset_dwords: 0,
-                sgprs: 4,
-                base_register: 0,
-                user_data: 0,
-                slot: 0,
-            },
-            RootParam {
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                sgprs: 1,
-                base_register: 0,
-                user_data: 4,
-                slot: 1,
-            },
-        ]
-    };
-    let used = || {
-        vec![UsedResource {
-            kind: ResourceType::Uav,
+/// The root constants holding two title-memory pointers (`s[0:1]`,
+/// `s[2:3]`) and a table holding a UAV (`s4`).
+fn pointers_and_a_uav() -> (Vec<RootParam>, Vec<UsedResource>) {
+    let layout = vec![
+        RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 4,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        },
+        RootParam {
             root: RootType::Table,
             table_offset_dwords: 0,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 4,
+            sgprs: 1,
+            base_register: 0,
             user_data: 4,
             slot: 1,
-        }]
-    };
-    let lowered = |cross_page_reads| {
-        let mac = super::Mac {
-            cross_page_reads,
-            ..Default::default()
+        },
+    ];
+    let used = vec![UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    }];
+    (layout, used)
+}
+
+/// `s_load_dword*` (`op` 0-4: 1 to 16 dwords) into `s[sdata..]` from
+/// `s[sbase:sbase+1] + offset`.
+fn s_load(op: u32, sdata: u8, sbase: u8, offset: u32) -> [u32; 2] {
+    [
+        0xF400_0000 | op << 18 | u32::from(sdata) << 6 | u32::from(sbase) >> 1,
+        0xFA00_0000 | offset,
+    ]
+}
+
+/// GLOBAL `op` with address `s[saddr:saddr+1] + vaddr`, data from `data`,
+/// result to `vdst`.
+fn global_data(op: u32, vdst: u8, vaddr: u8, data: u8, saddr: u8) -> [u32; 2] {
+    [
+        0x37 << 26 | op << 18 | 2 << 14,
+        u32::from(vaddr) | u32::from(data) << 8 | u32::from(saddr) << 16 | u32::from(vdst) << 24,
+    ]
+}
+
+/// A program that reads `count` dwords from title memory at the pointer in
+/// `s[0:1]` (`s_load_dword*` where `scalar`, else `global_load_dword*`)
+/// and stores each to the UAV in its table, so none is unused; lowered
+/// with `mac`.
+fn title_memory_load(count: u8, scalar: bool, mac: super::Mac) -> Lowered {
+    let op = count.trailing_zeros();
+    let mut w = vec![0xBE85_0380]; // s_mov_b32 s5, 0: the table at s4
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the UAV
+    w.push(0x7E00_0280); // v_mov_b32 v0, 0
+    if scalar {
+        w.extend(s_load(op, 16, 0, 0)); // s[16:]: the dwords
+    } else {
+        // global_load_dword (12), x2 (13), x3 (15), x4 (14) into v[1:]
+        let op = [12, 13, 15, 14][usize::from(count) - 1];
+        w.extend(global_data(op, 1, 0, 0, 0));
+    }
+    w.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+    for k in 0..count {
+        let v = if scalar {
+            w.push(0x7E00_0000 | 20 << 17 | 1 << 9 | (16 + u32::from(k))); // v_mov_b32 v20, s(16+k)
+            20
+        } else {
+            1 + u32::from(k)
         };
-        lower_mac(&words, layout(), used(), false, mac).expect("lower")
-    };
-    let (off, on) = (lowered(false), lowered(true));
-    assert!(off.memory && on.memory);
-    let entries = |l: &Lowered| l.raw_load_args.iter().filter(|a| a.1 == Some(3)).count();
-    assert_eq!(entries(&on), entries(&off) + 1, "the next page's entry: {:?}", on.raw_load_args);
-    assert_eq!(on.raw_load_args.len(), off.raw_load_args.len() + 2 + 4, "{:?}", on.raw_load_args);
+        // buffer_store_dword v, off, s[8:11], 0 offset:4k
+        w.extend([0xE070_0000 | (4 * u32::from(k)), 0x8002_0000 | v << 8]);
+    }
+    w.push(S_ENDPGM);
+    let (layout, used) = pointers_and_a_uav();
+    lower_mac(&w, layout, used, false, mac).expect("lower")
+}
+
+/// A program that stores `count` dwords (`global_store_dword*`) at the
+/// title-memory pointer in `s[2:3]`; lowered with `mac`.
+fn title_memory_store(count: u8, mac: super::Mac) -> Lowered {
+    let mut w = vec![0x7E00_0280]; // v_mov_b32 v0, 0
+    for k in 0..count {
+        // v_mov_b32 v(1+k), k + 1 (inline constants 129 on)
+        w.push(0x7E00_0000 | (1 + u32::from(k)) << 17 | 1 << 9 | (129 + u32::from(k)));
+    }
+    // global_store_dword (28), x2 (29), x3 (31), x4 (30) from v[1:]
+    let op = [28, 29, 31, 30][usize::from(count) - 1];
+    w.extend(global_data(op, 0, 0, 1, 2));
+    w.push(S_ENDPGM);
+    let (layout, used) = pointers_and_a_uav();
+    lower_mac(&w, layout, used, false, mac).expect("lower")
+}
+
+/// The split's own `Mac`: off with `whole`.
+fn page_split(whole: bool) -> super::Mac {
+    super::Mac {
+        no_page_split: whole,
+        ..Default::default()
+    }
+}
+
+/// Mac (`pages`, after larp 9150c78a5): a load of 2 to 16 dwords from title
+/// memory that may cross a 64 KiB page gains the next page's lookup (its
+/// level-1 block and its entry, two loads of the page table) and a
+/// one-dword load of each dword past the first, all in a block apart from
+/// the first lookup's, which only lanes whose load crosses run; the load
+/// itself is as without the split. A one-dword load gains nothing.
+#[test]
+fn a_title_memory_load_looks_up_the_next_page_only_where_it_crosses() {
+    for (count, scalar) in [
+        (2, false),
+        (3, false),
+        (4, false),
+        (2, true),
+        (4, true),
+        (8, true),
+        (16, true),
+    ] {
+        let label = format!("{count} dwords, scalar {scalar}");
+        let whole = title_memory_load(count, scalar, page_split(true));
+        let split = title_memory_load(count, scalar, page_split(false));
+        assert!(whole.memory && split.memory, "{label}");
+        let [loads, table] = &split.raw_loads;
+        assert_eq!(
+            table.len(),
+            whole.raw_loads[1].len() + 2,
+            "{label}: the next page's lookup"
+        );
+        // The next page's lookup: in a block of its own.
+        let next = table[table.len() - 1];
+        assert_eq!(table[table.len() - 2], next, "{label}: {table:?}");
+        assert!(
+            !table[..table.len() - 2].contains(&next),
+            "{label}: {table:?}"
+        );
+        // The loads of title memory, by block: the load as before, then
+        // one more for each dword past the first, in a block of their own.
+        let mut memory = std::collections::BTreeMap::<usize, usize>::new();
+        for &b in loads {
+            *memory.entry(b).or_default() += 1;
+        }
+        for b in table {
+            *memory.get_mut(b).expect("a table load") -= 1;
+        }
+        memory.retain(|_, n| *n > 0);
+        let (n, more) = (usize::from(count), usize::from(count) - 1);
+        let mut counts: Vec<usize> = memory.values().copied().collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [more, n], "{label}: {loads:?} {table:?}");
+        let (&tail, _) = memory
+            .iter()
+            .find(|&(_, &c)| c == more)
+            .expect("the dwords past the first");
+        assert!(!table.contains(&tail), "{label}: {loads:?} {table:?}");
+        // One dword each, as the level-1 block is read (constant masks).
+        let ones = |l: &Lowered| l.raw_load_args.iter().filter(|a| a.1 == Some(1)).count();
+        assert_eq!(
+            ones(&split),
+            ones(&whole) + more + 1,
+            "{label}: {:?}",
+            split.raw_load_args
+        );
+    }
+    let whole = title_memory_load(1, false, page_split(true));
+    let split = title_memory_load(1, false, page_split(false));
+    assert_eq!(split.raw_loads, whole.raw_loads, "one dword");
+}
+
+/// Mac (`pages`): a store of 2 to 4 dwords into title memory that may cross
+/// a 64 KiB page is the one store it was (mask `(1 << n) - 1`) in lanes
+/// whose store does not cross, and a one-dword store each (mask 1) in a
+/// block of their own in lanes whose store does, after the next page's
+/// lookup; the next page is marked there and not where the store does not
+/// cross. A one-dword store is as without the split.
+#[test]
+fn a_title_memory_store_is_split_only_where_it_crosses() {
+    for count in 2..=4u8 {
+        let label = format!("{count} dwords");
+        let whole = title_memory_store(count, page_split(true));
+        let split = title_memory_store(count, page_split(false));
+        assert!(split.memory && split.memory_writes, "{label}");
+        let mask = i64::from((1u8 << count) - 1);
+        assert_eq!(
+            whole.raw_store_args.iter().map(|a| a.1).collect::<Vec<_>>(),
+            [Some(mask)],
+            "{label}"
+        );
+        let stores = &split.raw_store_args;
+        assert_eq!(stores.len(), 1 + usize::from(count), "{label}: {stores:?}");
+        assert_eq!(
+            stores[0].1,
+            Some(mask),
+            "{label}: the store that does not cross"
+        );
+        let (fast, split_block) = (stores[0].0, stores[1].0);
+        assert_ne!(fast, split_block, "{label}: {stores:?}");
+        assert!(
+            stores[1..]
+                .iter()
+                .all(|&(b, m)| b == split_block && m == Some(1)),
+            "{label}: {stores:?}"
+        );
+        // The next page's entry, which the mark alone did not need.
+        assert_eq!(
+            split.raw_loads[1].len(),
+            whole.raw_loads[1].len() + 1,
+            "{label}"
+        );
+        // As without the split: the first page's mark and the next page's,
+        // only where the store crosses.
+        assert_eq!(
+            split.shape.atomics.len(),
+            whole.shape.atomics.len(),
+            "{label}"
+        );
+    }
+    let whole = title_memory_store(1, page_split(true));
+    let split = title_memory_store(1, page_split(false));
+    assert_eq!(split.raw_store_args, whole.raw_store_args, "one dword");
 }
 
 /// With `Mac::frame_seconds_at`, an

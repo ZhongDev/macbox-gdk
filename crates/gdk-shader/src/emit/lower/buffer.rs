@@ -689,8 +689,13 @@ impl Lower<'_> {
                 args.push(self.s.m.i32(4));
             }
             let at = self.begin_guarded(guard);
-            let void = self.s.t.void;
-            self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            if op == 140 {
+                // Title memory may cross a page (`pages`).
+                self.raw_buffer_store(&args);
+            } else {
+                let void = self.s.t.void;
+                self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            }
             self.mark_view_write(args[0], byte, bytes, None);
             self.end_guarded(at, &[]);
             return Ok(());

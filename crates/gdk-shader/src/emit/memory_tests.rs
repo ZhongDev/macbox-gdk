@@ -1819,10 +1819,17 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
         w.extend(buffer_store_dword(2 + k, 8, 16 + 4 * u16::from(k)));
     }
     w.push(S_ENDPGM);
+    pointers_and_a_uav(&w, 7, mac)
+}
+
+/// The one-thread compute program `w` (of `vgprs` VGPRs) with title-memory
+/// pointers in root constants (user SGPRs 0-3) and a table holding a raw
+/// UAV (SGPR 4), lowered with `mac` and validated where a validator is.
+fn pointers_and_a_uav(w: &[u32], vgprs: u16, mac: lower::Mac) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 7,
+        vgprs,
         layout: vec![
             RootParam {
                 root: RootType::Constants,
@@ -1908,12 +1915,12 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
 }
 
 /// Four dwords from 8 bytes before the end of one host copy's last page,
-/// where another copy's first page follows (macOS port's test, with
-/// the Mac switch): with `Mac::cross_page_reads` the first two are the first
-/// copy's last, the other two the second copy's first, and no page is
-/// marked. Without it, as on main-mac before, the two on the next page lie
-/// past the first copy's end and read 0. Each with and without four-dword
-/// loads (`Mac::wide_loads`, `MACBOX_SHADER_OPT=64` in our runs).
+/// where another copy's first page follows (macOS port's test): split
+/// (`lower::pages`, the default) the first two are the first copy's last,
+/// the other two the second copy's first, and no page is marked. With
+/// `Mac::no_page_split`, as before, the two on the next page lie past the
+/// first copy's end and read 0. Each with and without four-dword loads
+/// (`Mac::wide_loads`, `MACBOX_SHADER_OPT=64` in our runs).
 #[test]
 fn runs_across_two_copies_read_both() {
     const PAGE: u64 = 0x1_0000;
@@ -1931,7 +1938,7 @@ fn runs_across_two_copies_read_both() {
     let mut ran = 0;
     for (cross, wide) in [(false, false), (true, false), (false, true), (true, true)] {
         let shader = four_dwords_at_a_pointer(lower::Mac {
-            cross_page_reads: cross,
+            no_page_split: !cross,
             wide_loads: wide,
             ..Default::default()
         });
@@ -1991,6 +1998,217 @@ fn runs_across_two_copies_read_both() {
                 .filter(|&b| out[3][b / 32] >> (b % 32) & 1 != 0)
                 .collect();
             assert!(marked.is_empty(), "{label}: pages marked: {marked:?}");
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// A program that loads sixteen dwords (`s_load_dwordx16`) at the pointer
+/// in user SGPRs 2-3 and stores them to dwords 0-15 of its UAV, then
+/// stores 1, 2, 3, 4 (`global_store_dwordx4`) at the pointer in user SGPRs
+/// 0-1; lowered with `mac`.
+fn sixteen_in_four_out(mac: lower::Mac) -> HostShader {
+    let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
+    w.extend(s_load(4, 16, 2, 0)); // s[16:31]: sixteen dwords at the pointer
+    w.push(v_mov_b32(0, ZERO));
+    for k in 0..4u8 {
+        // Inline constants 129..=132 are 1..=4.
+        w.push(v_mov_b32(1 + k, 129 + u16::from(k)));
+    }
+    w.push(S_WAITCNT_ALL);
+    for k in 0..16u8 {
+        w.push(v_mov_b32(5, 16 + u16::from(k)));
+        w.extend(buffer_store_dword(5, 8, 4 * u16::from(k)));
+    }
+    w.extend(global(30, 0, 0, 1, 0, 0)); // global_store_dwordx4 v0, v[1:4], s[0:1]
+    w.push(S_ENDPGM);
+    pointers_and_a_uav(&w, 6, mac)
+}
+
+/// The output of [`sixteen_in_four_out`] lowered with `mac`, run with the
+/// load at `load` and the store at `store` in title memory, through
+/// `table` and the heap `views`: per view read back (the UAV, the copies,
+/// then the written-pages bitmap). `None` without a device of that kind.
+fn run_sixteen_in_four_out(
+    mac: lower::Mac,
+    warp: bool,
+    (load, store): (u64, u64),
+    table: &[u32],
+    views: &[View],
+) -> Option<Vec<Vec<u32>>> {
+    let shader = sixteen_in_four_out(mac);
+    let host = Host::new(warp).ok()?;
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+    let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+    for u in &shader.user_data {
+        if u.root == RootType::Constants {
+            let words = [
+                store as u32,
+                (store >> 32) as u32,
+                load as u32,
+                (load >> 32) as u32,
+            ];
+            ud[u.index as usize] = words[u.dword as usize];
+        }
+    }
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(ud)),
+                    (
+                        1,
+                        Root::View {
+                            srv: true,
+                            data: table.to_vec(),
+                        },
+                    ),
+                    (2, Root::Uav(2 * 4096 / 32)),
+                ],
+                views,
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("warp {warp}: {e}"));
+    Some(out)
+}
+
+/// The bits set in a written-pages bitmap.
+fn marked(bits: &[u32]) -> Vec<usize> {
+    (0..bits.len() * 32)
+        .filter(|&b| bits[b / 32] >> (b % 32) & 1 != 0)
+        .collect()
+}
+
+/// A scalar load of sixteen dwords from 24 bytes before the end of one host
+/// copy's only page, and a store of four from 8 bytes before it, where
+/// another copy's first page follows (`lower::pages`): split, the load
+/// reads six dwords of the first copy and ten of the second, the store
+/// writes two dwords of each and nothing past the first copy, and both
+/// pages are marked written. With `Mac::no_page_split`, as before, the
+/// load's dwords on the next page read 0 and the store's are dropped (past
+/// the first copy's end); the marks are the same.
+#[test]
+fn a_store_and_a_wide_load_across_two_copies_reach_both() {
+    const PAGE: u64 = 0x1_0000;
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let first: Vec<u32> = (0..PAGE as u32 / 4).map(|k| 0x1000_0000 + k).collect();
+    let second: Vec<u32> = (0..64).map(|k| 0x2000_0000 + k).collect();
+    let mut table = page_table(1, 3);
+    let page = (TITLE as u32 >> 16 & 0xFFF) as usize;
+    let entry = 4096 + 2 * (4096 + page);
+    table[entry + 2..entry + 4].copy_from_slice(&[5, (TITLE + PAGE) as u32]);
+    let views = [
+        View::RawUav(16),
+        View::Memory(&first),
+        View::Pair,
+        View::NullPair,
+        View::Pair,
+        View::Memory(&second),
+        View::Pair,
+    ];
+    let at = (TITLE + PAGE - 24, TITLE + PAGE - 8);
+    let last = first.len();
+    let mut ran = 0;
+    for split in [true, false] {
+        let mac = lower::Mac {
+            no_page_split: !split,
+            ..Default::default()
+        };
+        for warp in [false, true] {
+            let label = format!("split {split}, warp {warp}");
+            let Some(out) = run_sixteen_in_four_out(mac, warp, at, &table, &views) else {
+                eprintln!("no SM 6.6 device ({label}); skipped");
+                continue;
+            };
+            let (head, tail) = if split {
+                (&second[..10], &[3, 4][..])
+            } else {
+                (&[0; 10][..], &second[..2])
+            };
+            assert_eq!(
+                out[0][..6],
+                first[last - 6..],
+                "{label}: the load's first page"
+            );
+            assert_eq!(out[0][6..], *head, "{label}: the load's next page");
+            assert_eq!(
+                out[1][..last - 2],
+                first[..last - 2],
+                "{label}: the first copy before the store"
+            );
+            assert_eq!(
+                out[1][last - 2..],
+                [1, 2],
+                "{label}: the store's first page"
+            );
+            assert_eq!(out[2][..2], *tail, "{label}: the store's next page");
+            assert_eq!(
+                out[2][2..],
+                second[2..],
+                "{label}: the second copy past the store"
+            );
+            assert_eq!(
+                marked(&out[3]),
+                [4096 + page, 4096 + page + 1],
+                "{label}: pages written"
+            );
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// The same accesses where one copy holds both pages but the page table
+/// names only the first (no copy holds the next, as on Metal where no title
+/// buffer covers it): split, they reach the next page's bytes through the
+/// first copy, as without the split, and the load marks no page missed.
+#[test]
+fn a_store_and_a_wide_load_into_a_page_no_copy_names_stay_in_their_copy() {
+    const PAGE: u64 = 0x1_0000;
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let both: Vec<u32> = (0..2 * PAGE as u32 / 4).map(|k| 0x1000_0000 + k).collect();
+    let table = page_table(1, 3);
+    let page = (TITLE as u32 >> 16 & 0xFFF) as usize;
+    let views = [
+        View::RawUav(16),
+        View::Memory(&both),
+        View::Pair,
+        View::NullPair,
+        View::Pair,
+    ];
+    let at = (TITLE + PAGE - 24, TITLE + PAGE - 8);
+    let end = PAGE as usize / 4;
+    let mut ran = 0;
+    for split in [true, false] {
+        let mac = lower::Mac {
+            no_page_split: !split,
+            ..Default::default()
+        };
+        for warp in [false, true] {
+            let label = format!("split {split}, warp {warp}");
+            let Some(out) = run_sixteen_in_four_out(mac, warp, at, &table, &views) else {
+                eprintln!("no SM 6.6 device ({label}); skipped");
+                continue;
+            };
+            assert_eq!(out[0][..], both[end - 6..end + 10], "{label}: the load");
+            let mut want = both.clone();
+            want[end - 2..end + 2].copy_from_slice(&[1, 2, 3, 4]);
+            assert_eq!(out[1], want, "{label}: the store");
+            assert_eq!(
+                marked(&out[2]),
+                [4096 + page, 4096 + page + 1],
+                "{label}: pages written"
+            );
             ran += 1;
         }
     }

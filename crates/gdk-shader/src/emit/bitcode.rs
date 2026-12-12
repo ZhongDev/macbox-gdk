@@ -232,11 +232,11 @@ pub(crate) struct Module {
     /// Structures chosen between by a condition: `(cond, other)` by the
     /// one taken where `cond` holds. [`Module::extract`] chooses the field.
     pub chosen: Map<V, (V, V)>,
-    /// Loads whose first four fields may lie on the next page of title
-    /// memory: per field, the condition under which it does and the load
-    /// (of that one dword, through that page's view) whose first field is
-    /// then taken instead. [`Module::extract`] chooses. Mac
-    /// (`lower::pages`, macOS port).
+    /// Loads of title memory that may cross onto the next page: per field
+    /// of the first four, the condition under which the access crosses and
+    /// the value (the dword read through its own page's copy) then taken
+    /// instead. [`Module::extract`] chooses. Mac (`lower::pages`, macOS
+    /// port).
     pub tails: Map<V, [Option<(V, V)>; 4]>,
 }
 
@@ -321,6 +321,18 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// `c` where `v` is `base + c` for an integer constant `c` (an `add`
+    /// instruction with `base` first); `None` otherwise.
+    pub fn added_constant(&self, v: V, base: V) -> Option<i64> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts.get(i as usize)?.op {
+            Op::Bin(Bin::Add, a, b) if a == base => self.int_value(b),
+            _ => None,
+        }
     }
 
     /// The value of an integer constant; `None` for anything else.
@@ -456,10 +468,7 @@ impl Module {
         };
         let tail = self.tails.get(&agg).and_then(|fields| *fields.get(index as usize)?);
         match tail {
-            Some((cond, other)) => {
-                let y = self.push(block, ty, Op::Extract(other, 0));
-                self.select(block, cond, y, x)
-            }
+            Some((cond, y)) => self.select(block, cond, y, x),
             None => x,
         }
     }

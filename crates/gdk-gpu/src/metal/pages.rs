@@ -7,17 +7,19 @@
 //! On Metal the memory holding a page is title memory itself, through its
 //! wrap (`super::memory`): the GPU reads and writes it with no copy, so
 //! nothing is brought up to date before a submission or copied back after
-//! one, and the written-pages bitmap shaders mark is scratch nobody reads
-//! ([`bitmap`]). Each wrap has an id; each view heap's twin keeps a pair of
-//! entries per id after the title's slots (`first + 2 id`, both the wrap's
-//! GPU address and length) and the null pair after them, and has a table
-//! ([`Table`]) naming them. Which wrap holds each page changes as wraps
-//! come and go ([`added`], [`unmap`], under the wraps' lock), and every
-//! table is written in place then: a page's entry changes only where memory
-//! was committed or released, which no GPU work in flight reads. A pair
-//! outlives its wrap until its id is freed ([`free_ids`], once no work in
-//! flight may index it): work already committed bakes pair indices into
-//! its root views, and keeps reading the memory it was recorded against.
+//! one; the written-pages bitmap shaders mark ([`bitmap`], both pages of a
+//! write that crosses one) only tells tracked textures and heaps over those
+//! pages to refresh ([`drain_bitmap`]). Each wrap has an id; each view
+//! heap's twin keeps a pair of entries per id after the title's slots
+//! (`first + 2 id`, both the wrap's GPU address and length) and the null
+//! pair after them, and has a table ([`Table`]) naming them. Which wrap
+//! holds each page changes as wraps come and go ([`added`], [`unmap`],
+//! under the wraps' lock), and every table is written in place then: a
+//! page's entry changes only where memory was committed or released, which
+//! no GPU work in flight reads. A pair outlives its wrap until its id is
+//! freed ([`free_ids`], once no work in flight may index it): work already
+//! committed bakes pair indices into its root views, and keeps reading the
+//! memory it was recorded against.
 //!
 //! A page is named only where a title buffer draws and dispatches use
 //! covers it (one with a view in a heap, a root view, a root address read

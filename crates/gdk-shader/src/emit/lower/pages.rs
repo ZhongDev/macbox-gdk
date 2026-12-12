@@ -1,59 +1,105 @@
-//! Reads of title memory that cross a 64 KiB page (`emit`, "Title memory").
+//! Title-memory accesses that cross a 64 KiB page (`emit`, "Title memory").
 //! A lookup in the page table finds the host copy that holds the page of an
-//! access's first byte; the access's dwords are then read through that
-//! copy's view at offsets from there. The page after it may be another
-//! copy's (two host copies next to each other, or none there): through the
-//! first copy's view those dwords are past its end and read 0, where the
-//! console reads the memory that is there. So a read whose bytes reach the
-//! next page looks that page up as well, only where they do, and each of
-//! its dwords that lies there is read through that page's copy.
+//! access's first byte; the access's dwords are then read or written
+//! through that copy's view at offsets from there. The page after it may be
+//! another copy's (two host copies next to each other, or none there; on
+//! Metal each wrap is a copy of its own, so a run of 64 KiB views mapped
+//! apart is one per page): through the first copy's view those dwords are
+//! past its end, where the console reaches the memory that is there. So an
+//! access of more than a dword whose bytes reach the next page looks that
+//! page up as well, only in the lanes where they do, and each of its dwords
+//! that lies there goes through that page's copy ([`Lower::page_split`]).
 //!
-//! macOS port (upstream, , open when taken). On
-//! the Mac line behind [`Mac::cross_page_reads`]
-//! (`emit::Options::cross_page_reads`, `MACBOX_CROSS_PAGE_READS=1`), off
-//! by default: off, [`Lower::memory`] makes its one lookup as before and
-//! no load gains the tail loads. The line lacks upstream's wrap fix (a run
-//! that starts before its copy, `raw_run`); this one does not need it.
+//! A dword lies on the next page where its first byte does: an access at an
+//! address that is not a multiple of 4 is read and written in dwords from
+//! there, as without the split, so only its whole dwords move. Where no
+//! copy holds the next page but the first page's copy holds the access's
+//! bytes (on Metal a wrap whose next page no title buffer covers), they
+//! are reached through that copy, as without the split.
+//!
+//! What lanes that do not cross run: the lookup's page test and a branch
+//! around the crossing lanes' code; for a load, a select per dword past the
+//! first (and its phi); for a store, a branch to the one store it was.
+//!
+//! macOS port, after larp 9150c78a5 and MiniXS 4997a464 and 1b926481 (one
+//! test for the whole access, a compact path for lanes that cross). On by
+//! default; off with [`Mac::no_page_split`] (`MACBOX_PAGE_SPLIT=0`).
 
 use super::*;
 
 /// What this module keeps of a translation ([`Lower::pages`]).
 #[derive(Default)]
 pub(super) struct Pages {
-    /// Reads of title memory that may cross onto the next page, by handle
-    /// ([`Lower::page_tail`]).
-    tails: Map<V, Tail>,
+    /// Reads of title memory that may cross onto the next page, by the
+    /// handle [`Lower::memory`] gave for them.
+    reads: Map<V, Read>,
+    /// Writes of title memory that may cross, likewise.
+    writes: Map<V, Crossing>,
     /// The read being looked up lies in one page, as its caller knows
     /// (a BVH node).
     pub(super) one_page: bool,
 }
 
-/// A read of title memory whose bytes may reach the next page, kept by the
-/// handle [`Lower::memory`] gave for it.
+/// Where the dwords of an access that may cross lie.
 #[derive(Clone, Copy)]
-pub(super) struct Tail {
+struct Split {
     /// The offset [`Lower::memory`] gave with the handle.
     given: V,
-    /// The view of the copy holding the access's last byte where that lies
-    /// on the next page; the null view's elsewhere.
-    handle: V,
-    /// The access's offset in that copy (below 0 by what lies on the first
-    /// page).
-    at: V,
-    /// Whether the access crosses, and its bytes before the page's end.
+    /// The access crosses, in a lane that accesses.
     crosses: V,
-    before: V,
+    /// The access's first byte's offset in its 64 KiB page.
+    in_page: V,
+}
+
+/// A read that may cross: each dword past its first as the lanes that
+/// cross read it (a phi; undefined in the others).
+struct Read {
+    split: Split,
+    words: Vec<V>,
+}
+
+/// Where the dwords of an access that may cross go: the first page's view
+/// and the next page's (its view and the access's offset in its copy; the
+/// first page's where that copy is used instead, and for a write in lanes
+/// that do not cross), and the properties of their handles.
+#[derive(Clone, Copy)]
+struct Crossing {
+    split: Split,
+    first: V,
+    next: V,
+    next_at: V,
+    props: (u32, u32),
 }
 
 impl Lower<'_> {
     /// `dx.op.rawBufferLoad.f32` of the handle, index, offset, mask and
-    /// alignment in `args`, in `block`; through the handle of a read that
-    /// may cross a page, with its tail loads ([`Lower::tail_load`]).
+    /// alignment in `args`, in `block`. Through the handle of a read that
+    /// may cross a page, each field of the result is the dword the lanes
+    /// that cross read through its own page's copy ([`Module::tails`]),
+    /// where the load is at a constant offset from the access's start.
+    // shortcut: a load at an offset computed otherwise (a byte or half's
+    // dword, which lies on the access's first page) reads as without the
+    // split.
     pub(super) fn raw_buffer_load(&mut self, block: usize, args: &[V]) -> V {
-        match self.pages.tails.get(&args[0]) {
-            Some(&tail) => self.tail_load(block, args, tail),
-            None => self.raw_op(block, args),
+        let r = self.raw_op(block, args);
+        let Some(read) = self.pages.reads.get(&args[0]) else {
+            return r;
+        };
+        let Some(first) = self.dword_from(read.split, args[1]) else {
+            return r;
+        };
+        let fields = self.s.m.int_value(args[3]).map_or(0xF, |mask| mask as u8);
+        let mut tails = [None; 4];
+        for (j, field) in tails.iter_mut().enumerate() {
+            let n = first + j;
+            if fields >> j & 1 != 0 && n > 0 {
+                *field = read.words.get(n - 1).map(|&w| (read.split.crosses, w));
+            }
         }
+        if tails.iter().any(Option::is_some) {
+            self.s.m.tails.insert(r, tails);
+        }
+        r
     }
 
     fn raw_op(&mut self, block: usize, args: &[V]) -> V {
@@ -67,104 +113,199 @@ impl Lower<'_> {
         )
     }
 
-    /// After [`Lower::memory`]'s lookup for a read of `bytes` bytes at
-    /// `(hi:lo)`, which gave `handle` and `offset`: where the read reaches
-    /// the next page (in the `active` lanes), that page's lookup, a miss
-    /// marked as the first page's is. Loads through `handle` then take the
-    /// dwords on that page from its copy ([`Lower::tail_load`]). May end
+    /// `dx.op.rawBufferStore.i32` of `args` (handle, offset, index, four
+    /// values, mask, alignment) in the current block. Through the handle of
+    /// a write that may cross a page, the lanes that cross store each dword
+    /// through its own page's copy instead. May end in a new block.
+    pub(super) fn raw_buffer_store(&mut self, args: &[V]) {
+        let void = self.s.t.void;
+        let write = self.pages.writes.get(&args[0]).copied();
+        let first = write.and_then(|w| self.dword_from(w.split, args[1]));
+        let (Some(w), Some(first)) = (write, first) else {
+            self.s.op(
+                self.cur,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                args,
+            );
+            return;
+        };
+        let fields = self.s.m.int_value(args[7]).map_or(0xF, |mask| mask as u8);
+        let (head, whole, split, join) = (
+            self.cur,
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s
+            .m
+            .terminate(head, Term::CondBr(w.split.crosses, split, whole));
+        self.s
+            .op(whole, "rawBufferStore.i32", Attr::NoUnwind, void, 140, args);
+        self.s.m.terminate(whole, Term::Br(join));
+        self.cur = split;
+        let (u, one) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1));
+        for j in (0..4).filter(|j| fields >> j & 1 != 0) {
+            let (h, at) = self.crossing_dword(&w, args[0], first + j);
+            let one_dword = [h, at, u, args[3 + j], u, u, u, one, args[8]];
+            self.s.op(
+                self.cur,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &one_dword,
+            );
+        }
+        self.s.m.terminate(self.cur, Term::Br(join));
+        self.cur = join;
+    }
+
+    /// Which dword of the access `at` is: 0 at the offset
+    /// [`Lower::memory`] gave, `n` at that plus the constant `4n`.
+    fn dword_from(&self, split: Split, at: V) -> Option<usize> {
+        if at == split.given {
+            return Some(0);
+        }
+        let x = self.s.m.added_constant(at, split.given)?;
+        (x >= 0 && x % 4 == 0).then_some((x / 4) as usize)
+    }
+
+    /// After [`Lower::memory`]'s lookup `first` for an access of `bytes`
+    /// bytes at `(hi:lo)` (in the `active` lanes): where its bytes reach
+    /// the next page, that page's lookup, its mark (a write's page, or a
+    /// read's that no copy holds and the first page's copy does not reach),
+    /// and for a read every dword past the first through its own page's
+    /// copy. Loads and stores through `first.handle` then take those
+    /// ([`Lower::raw_buffer_load`], [`Lower::raw_buffer_store`]). May end
     /// in a new block.
-    pub(super) fn page_tail(
+    pub(super) fn page_split(
         &mut self,
         lo: V,
         hi: V,
         bytes: u32,
-        handle: V,
-        offset: V,
+        write: bool,
+        first: &MemoryEntry,
         active: Option<V>,
     ) {
         let c = self.cur;
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        let (page, low, size) = (k(self, 1 << 16), k(self, 0xFFFF), k(self, bytes));
+        let (low, limit) = (k(self, 0xFFFF), k(self, 0x1_0000 - bytes));
         let in_page = self.s.m.bin(c, Bin::And, lo, low);
-        let before = self.s.m.bin(c, Bin::Sub, page, in_page);
-        let mut crosses = self.s.m.cmp(c, pred::IUGT, size, before);
+        // Its last byte lies on the next page.
+        let mut crosses = self.s.m.cmp(c, pred::IUGT, in_page, limit);
         if let Some(active) = active {
             crosses = self.s.m.bin(c, Bin::And, crosses, active);
         }
-        let null = self.memory_null();
+        let split = Split {
+            given: first.offset,
+            crosses,
+            in_page,
+        };
         let guard = self.begin_guarded(Some(crosses));
+        // That page's lookup: past 4 GiB or into another 256 MiB region too.
         let (last, mask) = (k(self, bytes - 1), k(self, 0xFFFF));
         let (end_lo, end_hi) = self.add64(lo, hi, last, false);
         let end_hi = self.s.m.bin(self.cur, Bin::And, end_hi, mask);
         let (entry, block, l1) = self.memory_page(end_lo, end_hi);
+        let (view, start) = self.memory_pair(entry);
         let c = self.cur;
-        let map = self.s.memory_handle();
-        let (k3, first) = (k(self, 3), k(self, 4096 * 4));
-        let at = self.s.m.bin(c, Bin::Shl, entry, k3);
-        let at = self.s.m.bin(c, Bin::Add, at, first);
-        let (u, two, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(3), k(self, 4));
-        let r = self.raw_op(c, &[map, at, u, two, al]);
-        let [view, start] = [0, 1].map(|j| {
-            let x = self.s.m.extract(c, r, j);
-            self.as_int(x)
-        });
-        // A page no copy holds reads 0 and is marked missed.
+        let null = self.memory_null();
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
-        let missed = self.memory_mark_index(entry, block, l1);
-        let bitmap = self.s.memory_dirty_handle();
-        let marking = self.begin_guarded(Some(miss));
-        self.mark_memory_bit(bitmap, missed);
-        self.end_guarded(marking, &[]);
-        let zero = k(self, 0);
-        let [view, start] = self.end_guarded(guard, &[(view, null), (start, zero)])[..] else {
-            unreachable!("two values in, two out")
-        };
-        let c = self.cur;
-        let tail = self.s.heap_handle(c, view, false, true, (11, 0));
-        self.s.view_index.remove(&tail);
-        let at = self.s.m.bin(c, Bin::Sub, lo, start);
-        self.pages.tails.insert(
-            handle,
-            Tail {
-                given: offset,
-                handle: tail,
-                at,
-                crosses,
-                before,
-            },
+        // A page no copy holds whose bytes the first page's copy holds as
+        // well (named only where a title buffer covers it, on Metal: the
+        // same wrap) is reached through that copy, as without the split.
+        let dims = self
+            .s
+            .m
+            .named_struct("dx.types.Dimensions", vec![self.s.t.i32; 4]);
+        let u = self.s.m.undef(self.s.t.i32);
+        let d = self.s.op(
+            c,
+            "getDimensions",
+            Attr::ReadOnly,
+            dims,
+            72,
+            &[first.handle, u],
         );
+        let size = self.s.m.extract(c, d, 0);
+        let end = k(self, bytes);
+        let end = self.s.m.bin(c, Bin::Add, first.offset, end);
+        let held = self.s.m.cmp(c, pred::IULE, end, size);
+        let past = self.s.m.cmp(c, pred::IULE, first.offset, end);
+        let held = self.s.m.bin(c, Bin::And, held, past);
+        let keep = self.s.m.bin(c, Bin::And, miss, held);
+        let marked = self.memory_mark_index(entry, block, l1);
+        let bitmap = self.s.memory_dirty_handle();
+        if write {
+            // Written, or missed: the same bit.
+            self.mark_memory_bit(bitmap, marked);
+        } else {
+            let t = self.s.m.bool(true);
+            let missed = self.s.m.bin(c, Bin::Xor, held, t);
+            let missed = self.s.m.bin(c, Bin::And, miss, missed);
+            let at = self.begin_guarded(Some(missed));
+            self.mark_memory_bit(bitmap, marked);
+            self.end_guarded(at, &[]);
+        }
+        let c = self.cur;
+        // Through the same kind of view as the first page.
+        let view = if first.props.0 & 0x1000 != 0 {
+            let one = k(self, 1);
+            self.s.m.bin(c, Bin::Add, view, one)
+        } else {
+            view
+        };
+        let next_at = self.s.m.bin(c, Bin::Sub, lo, start);
+        let view = self.s.m.select(c, keep, first.view, view);
+        let next_at = self.s.m.select(c, keep, first.offset, next_at);
+        let mut w = Crossing {
+            split,
+            first: first.view,
+            next: view,
+            next_at,
+            props: first.props,
+        };
+        if write {
+            let pairs = [(view, first.view), (next_at, first.offset)];
+            let [next, next_at] = self.end_guarded(guard, &pairs)[..] else {
+                unreachable!("two values in, two out")
+            };
+            (w.next, w.next_at) = (next, next_at);
+            self.pages.writes.insert(first.handle, w);
+            return;
+        }
+        let (u, one, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), k(self, 4));
+        let f = self.s.m.undef(self.s.t.f32);
+        let mut words = Vec::new();
+        for n in 1..bytes.div_ceil(4) as usize {
+            let (h, at) = self.crossing_dword(&w, first.handle, n);
+            let c = self.cur;
+            let r = self.raw_op(c, &[h, at, u, one, al]);
+            words.push((self.s.m.extract(c, r, 0), f));
+        }
+        let words = self.end_guarded(guard, &words);
+        self.pages.reads.insert(first.handle, Read { split, words });
     }
 
-    /// A raw load through the handle of a read of title memory that may
-    /// reach the next page ([`Lower::page_tail`]): each of its dwords is
-    /// also read through that page's copy, a load each (the access's
-    /// offset there is below 0, and an offset wraps from one load to the
-    /// next, not within a load), and taken from there where it lies on
-    /// that page ([`Module::tails`]).
-    pub(super) fn tail_load(&mut self, block: usize, args: &[V], tail: Tail) -> V {
-        let r = self.raw_op(block, args);
-        // How far this load is from the access's start.
-        let moved = if args[1] == tail.given {
-            self.s.m.i32(0)
-        } else {
-            self.s.m.bin(block, Bin::Sub, args[1], tail.given)
-        };
-        let fields = self.s.m.int_value(args[3]).map_or(0xF, |mask| mask as u8);
-        let one = self.s.m.i8(1);
-        let mut tails = [None; 4];
-        for (k, field) in tails.iter_mut().enumerate() {
-            if fields >> k & 1 == 0 {
-                continue;
-            }
-            let step = self.s.m.i32(4 * k as u32);
-            let from = self.s.m.bin(block, Bin::Add, moved, step);
-            let past = self.s.m.cmp(block, pred::SGE, from, tail.before);
-            let past = self.s.m.bin(block, Bin::And, tail.crosses, past);
-            let at = self.s.m.bin(block, Bin::Add, tail.at, from);
-            let there = self.raw_op(block, &[tail.handle, at, args[2], one, args[4]]);
-            *field = Some((past, there));
+    /// The handle and offset of dword `n` of an access that crosses (in a
+    /// block only such lanes run): through the first page's copy (`handle`)
+    /// where the dword's first byte lies on that page, else the next's.
+    fn crossing_dword(&mut self, w: &Crossing, handle: V, n: usize) -> (V, V) {
+        if n == 0 {
+            return (handle, w.split.given);
         }
-        self.s.m.tails.insert(r, tails);
-        r
+        let c = self.cur;
+        let step = self.s.m.i32(4 * n as u32);
+        let from = self.s.m.i32(0x1_0000 - 4 * n as u32);
+        let next = self.s.m.cmp(c, pred::IUGE, w.split.in_page, from);
+        let view = self.s.m.select(c, next, w.next, w.first);
+        let base = self.s.m.select(c, next, w.next_at, w.split.given);
+        let at = self.s.m.bin(c, Bin::Add, base, step);
+        let h = self.s.heap_handle(c, view, false, true, w.props);
+        self.s.view_index.remove(&h);
+        (h, at)
     }
 }

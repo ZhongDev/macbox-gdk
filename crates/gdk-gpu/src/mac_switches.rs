@@ -643,19 +643,19 @@ pub(crate) fn code_table_loads() -> bool {
     })
 }
 
-/// Whether a read of title memory that crosses onto the next 64 KiB page
-/// reads that page's copy (`gdk_shader::emit::Options::cross_page_reads`):
-/// `MACBOX_CROSS_PAGE_READS=1`, macOS port (, open
-/// when taken). Off by default: the dwords past the first page then read
-/// through its copy, 0 where another copy follows, as before.
-pub(crate) fn cross_page_reads() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("MACBOX_CROSS_PAGE_READS").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("MACBOX_CROSS_PAGE_READS=1: a title-memory read that crosses onto the next page reads that page's copy");
+/// Whether title-memory accesses of more than a dword that cross onto the
+/// next 64 KiB page are left whole (`gdk_shader::emit::Options::no_page_split`):
+/// `MACBOX_PAGE_SPLIT=0`, macOS port. Split by default: the dwords on the
+/// next page are read and written through that page's copy (on Metal, its
+/// own wrap). Left whole, they go through the first page's, past its end.
+pub(crate) fn no_page_split() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = !setting(std::env::var("MACBOX_PAGE_SPLIT").ok().as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_PAGE_SPLIT=0: title-memory accesses across a 64 KiB page go through the first page's copy");
         }
-        on
+        off
     })
 }
 

@@ -144,17 +144,16 @@
 //!   access's first and last byte: what the host copies back) and for each
 //!   page with no copy an access reached, or for an address whose 256 MiB
 //!   region has no block, bit `level-1 index` (block 0's bits). Reads there
-//!   give 0, writes are dropped. With [`Options::cross_page_reads`] (Mac,
-//!   macOS port) a read of more than a dword whose bytes
-//!   reach the next 64 KiB page looks that page up too and reads its
-//!   dwords there through that page's memory, which need not be the first
-//!   page's (without it they lie past the first page's copy and read 0
-//!   where another copy follows). In such a program (and one with root
-//!   parameters past its user SGPRs) root SRVs and UAVs are title memory
-//!   too: no root views; the shader reads their addresses as user data
-//!   (root type [`RootType::Descriptor`] in [`HostShader::user_data`],
-//!   dword 0 the address's low dword, 1 the high), and the host must have
-//!   a copy holding each such address.
+//!   give 0, writes are dropped. An access of more than a dword whose
+//!   bytes reach the next 64 KiB page looks that page up too and reaches
+//!   its dwords there through that page's memory, which need not be the
+//!   first page's (Mac, macOS port; not with [`Options::no_page_split`],
+//!   where they lie past the first page's copy). In such a program (and
+//!   one with root parameters past its user SGPRs) root SRVs and UAVs are
+//!   title memory too: no root views; the shader reads their addresses as
+//!   user data (root type [`RootType::Descriptor`] in
+//!   [`HostShader::user_data`], dword 0 the address's low dword, 1 the
+//!   high), and the host must have a copy holding each such address.
 //! * **View addresses** ([`HostShader::view_addresses`]): a buffer
 //!   descriptor's dwords 0-1 read as numbers (the BVH SRV's base address)
 //!   and an image descriptor's dwords 1-3 read only for sizes come from the
@@ -916,15 +915,15 @@ pub struct Options {
     /// table (their display LUT of one value). The shader cache keys on
     /// it. Mac.
     pub code_table_loads: bool,
-    /// A read of title memory of more than a dword (scalar and global
-    /// loads, root views read as title memory) whose bytes reach the next
-    /// 64 KiB page looks that page up as well, in the lanes whose read
-    /// crosses, and takes each dword that lies there through that page's
-    /// copy (`lower::pages`; macOS port,). Off,
-    /// those dwords are read through the first page's copy, past its end
-    /// where the next page is another copy's: 0. The shader cache keys on
-    /// it. Mac.
-    pub cross_page_reads: bool,
+    /// An access of title memory of more than a dword (scalar and global
+    /// loads and stores, root views read and written as title memory)
+    /// whose bytes reach the next 64 KiB page is not split: its dwords
+    /// there go through the first page's copy, past its end where the next
+    /// page is another copy's (`lower::pages`; macOS port). Without it (the
+    /// default) the lanes whose access crosses look that page up as well
+    /// and reach each dword there through that page's copy. The shader
+    /// cache keys on it. Mac.
+    pub no_page_split: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1567,7 +1566,7 @@ fn emit_form_with(
             bvh_miss: options.bvh_miss,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
-            cross_page_reads: options.cross_page_reads,
+            no_page_split: options.no_page_split,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

@@ -906,6 +906,182 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     m.release(pipeline.handle);
 }
 
+/// Title memory as the title's GPU heaps map it: 64 KiB views of one
+/// section's pages out of physical order, each its own wrap
+/// (`memory::wrap_slice`), so a page's physically next page holds other
+/// memory. A translated program (`gdk_shader::emit`, through the page
+/// table) loads sixteen dwords (`s_load_dwordx16`) from 24 bytes and four
+/// (`global_load_dwordx4`) from 8 bytes before the end of such a view, and
+/// stores four (`global_store_dwordx4`) 8 bytes before the end of another.
+/// Split (`lower::pages`, the default), each dword reaches its own page:
+/// the loads read the next view's first dwords, the store writes them, and
+/// the pages physically after the first views stay as they were. Left
+/// whole (`Options::no_page_split`), what the dwords past the first view
+/// reach is printed: 0 and dropped where the converter checks a raw
+/// view's bounds, the physically next page where it does not.
+#[test]
+fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, RootParam, RootType};
+    const PAGE: usize = 64 << 10;
+    const END: usize = PAGE / 4;
+    let name = "title_memory_accesses_across_views_mapped_apart_reach_each_page";
+    let Some(m) = bridge(name) else { return };
+    if !crate::watch::rosetta() {
+        println!("SKIPPED {name}: requires Rosetta mach_vm_remap");
+        return;
+    }
+
+    // GFX10: loads at s[2:3], stores at s[0:1], the loaded dwords out at s[4:5].
+    let s_load = |op: u32, sdata: u32, sbase: u32| [0xF400_0000 | op << 18 | sdata << 6 | sbase >> 1, 0xFA00_0000];
+    let global = |op: u32, vdst: u32, data: u32, saddr: u32, offset: u32| {
+        [0xDC00_0000 | op << 18 | 2 << 14 | offset, data << 8 | saddr << 16 | vdst << 24]
+    };
+    let v_mov = |vdst: u32, src: u32| 0x7E00_0000 | vdst << 17 | 1 << 9 | src;
+    let mut words = Vec::new();
+    words.extend(s_load(4, 16, 2)); // s_load_dwordx16 s[16:31], s[2:3], 0
+    words.push(v_mov(0, 128)); // v0 = 0
+    words.extend(global(14, 5, 0, 2, 16)); // global_load_dwordx4 v[5:8], v0, s[2:3] offset:16
+    for k in 0..4 {
+        words.extend([v_mov(1 + k, 255), 0xC0DE_0001 + k]);
+    }
+    words.push(0xBF8C_0000); // s_waitcnt
+    words.extend(global(30, 0, 1, 0, 0)); // global_store_dwordx4 v0, v[1:4], s[0:1]
+    for k in 0..20 {
+        let v = if k < 16 {
+            words.push(v_mov(9, 16 + k));
+            9
+        } else {
+            5 + k - 16
+        };
+        words.extend(global(28, 0, v, 4, 4 * k)); // global_store_dword v0, v, s[4:5] offset:4k
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 10,
+        layout: vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 6, base_register: 0, user_data: 0, slot: 0 }],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container = Container::parse(&empty_dxbc).expect("empty dxbc");
+    let ir = gdk_shader::ir::build(&native.code, false, native.vgprs).expect("ir");
+    let st = gdk_shader::structure::structure(&ir).expect("structure");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("resources");
+    let io = gdk_shader::io::raise(&ir, &native).expect("io");
+
+    // Section slices: the loads' views are 2 then 0, the store's 6 then 4;
+    // 3 and 7 follow the first views physically.
+    let section = crate::alias::MetalPhysicalHeap::new(8 * PAGE).expect("a physical section");
+    let slices = section.cpu_address() as *mut u32;
+    let (src, dst) = (Memory::new(2 * PAGE), Memory::new(2 * PAGE));
+    for (mem, at) in [(&src, [2, 0]), (&dst, [6, 4])] {
+        pages::name_buffer(mem.at as u64, mem.len as u64);
+        for (k, slice) in at.into_iter().enumerate() {
+            let view = mem.at as usize + k * PAGE;
+            // SAFETY: our committed view; `section` outlives it (unwrapped below).
+            assert!(unsafe { section.alias_view(view, slice * PAGE, PAGE) }, "alias view {k}");
+            let (handle, offset, gpu) = section.slice(slice * PAGE);
+            memory::wrap_slice(view, PAGE, handle, offset, gpu);
+        }
+    }
+    let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap twin");
+    let (table, _) = heap.memory().expect("the twin's page table");
+    let bitmap = pages::bitmap().expect("the written-pages bitmap");
+    let out = Memory::new(PAGE);
+    memory::wrap(out.at as usize, out.len);
+    pages::name_buffer(out.at as u64, out.len as u64);
+
+    // SAFETY: the section's slice `k`, 64 KiB of our shared buffer.
+    let slice = |k: usize| unsafe { std::slice::from_raw_parts_mut(slices.add(k * END), END) };
+    let run = |no_page_split: bool| -> Vec<u32> {
+        for (k, w) in src.words().iter_mut().enumerate() {
+            *w = 0x5000_0000 + k as u32;
+        }
+        dst.words().fill(0);
+        out.words().fill(0xdead);
+        for (k, w) in slice(3).iter_mut().enumerate() {
+            *w = 0x3333_0000 + k as u32;
+        }
+        slice(7).fill(0x7777_7777);
+        let options = Options { no_page_split, ..Default::default() };
+        let sh = emit::emit_with(&container, &native, &ir, &st, &io, &res, options).expect("emit");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let program = with_root_signature(&sh.dxil, &built.root.serialize()).expect("container");
+        let pipeline = m.compute_pipeline(&program, false).expect("pipeline");
+        let mut ud = vec![0u32; sh.user_data_dwords() as usize];
+        let pointers = [dst.at as u64 + PAGE as u64 - 8, src.at as u64 + PAGE as u64 - 24, out.at as u64];
+        for u in sh.user_data.iter().filter(|u| u.root == RootType::Constants) {
+            let p = pointers[u.dword as usize / 2];
+            ud[u.index as usize] = (p >> (32 * (u.dword % 2))) as u32;
+        }
+        let stage = &built.stages[0];
+        let mut arguments = Vec::new();
+        for i in 0..built.root.params.len() as u32 {
+            if stage.user_data.is_some_and(|(p, _)| p == i) {
+                arguments.extend(ud.iter().flat_map(|w| w.to_le_bytes()));
+                continue;
+            }
+            let gpu = if stage.memory == Some(i) {
+                table
+            } else if stage.memory_dirty == Some(i) {
+                bitmap
+            } else {
+                panic!("parameter {i} of {:?}", built.root.params);
+            };
+            arguments.resize(arguments.len().next_multiple_of(8), 0);
+            arguments.extend(gpu.to_le_bytes());
+        }
+        let mut s = Stream::default();
+        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        m.release(pipeline.handle);
+        out.words()[..20].to_vec()
+    };
+
+    let want: Vec<u32> = (END - 6..END + 10).chain(END - 2..END + 2).map(|k| 0x5000_0000 + k as u32).collect();
+    let loaded = run(false);
+    assert_eq!(loaded, want, "split: the loads read each view's own page");
+    let stored = &dst.words()[END - 2..END + 2];
+    assert_eq!(stored, [0xC0DE_0001, 0xC0DE_0002, 0xC0DE_0003, 0xC0DE_0004], "split: the store");
+    assert!(dst.words()[END + 2..].iter().all(|&w| w == 0), "split: the next view past the store");
+    assert!(slice(7).iter().all(|&w| w == 0x7777_7777), "split: no write past the store's first view");
+
+    let loaded = run(true);
+    let next = |w: &[u32]| w.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" ");
+    println!(
+        "{name}: left whole, the load's dwords past its first view read [{}] (that view's next page {:#x}..), \
+         the store's [{}] reached its next view and [{}] the page physically after its first",
+        next(&loaded[6..16]),
+        0x5000_0000 + END,
+        next(&dst.words()[END..END + 2]),
+        next(&slice(7)[..2]),
+    );
+
+    for mem in [&src, &dst] {
+        for k in 0..2 {
+            memory::unwrap(mem.at as usize + k * PAGE, PAGE);
+        }
+        pages::buffer_released(mem.at as u64, mem.len as u64);
+    }
+    memory::unwrap(out.at as usize, 0);
+    pages::buffer_released(out.at as u64, out.len as u64);
+    drop(heap);
+    drop(section);
+}
+
 #[cfg(macbox_dxc_metal)]
 const COUNT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-count.dxil"));
 

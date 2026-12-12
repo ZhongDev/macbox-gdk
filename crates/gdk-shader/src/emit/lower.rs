@@ -190,6 +190,10 @@ pub(crate) struct Lowered {
     /// mask of the dwords each reads.
     #[cfg(test)]
     pub raw_load_args: Vec<(Option<u32>, Option<u32>)>,
+    /// Mac: the blocks of the written raw buffer stores, and the mask of
+    /// the dwords each writes where a constant.
+    #[cfg(test)]
+    pub raw_store_args: Vec<(usize, Option<i64>)>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -609,6 +613,9 @@ pub(super) const LOOP_LIMIT: u32 = 1 << 14;
 struct MemoryEntry {
     handle: V,
     offset: V,
+    /// The heap index `handle` was made from, and its properties.
+    view: V,
+    props: (u32, u32),
     /// Block × 4096 + page in the block.
     entry: V,
     block: V,
@@ -1445,7 +1452,7 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        let (iu, void) = (self.s.m.undef(self.s.t.i32), self.s.t.void);
+        let iu = self.s.m.undef(self.s.t.i32);
         // Title memory is looked up (and its pages marked written) only in
         // the lanes that write.
         let at = self.begin_guarded(guard);
@@ -1460,8 +1467,7 @@ impl<'a> Lower<'a> {
             args.resize(3 + 4, iu);
             args.push(self.s.m.i8((1u8 << n) - 1));
             args.push(self.s.m.i32(4));
-            self.s
-                .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            self.raw_buffer_store(&args);
             let bytes = self.s.m.i32(4 * u32::from(n));
             self.mark_view_write(h, off, bytes, None);
             self.end_guarded(at, &[]);
@@ -2036,6 +2042,12 @@ impl<'a> Lower<'a> {
             raw_loads,
             #[cfg(test)]
             raw_load_args,
+            #[cfg(test)]
+            raw_store_args: {
+                let name = "dx.op.rawBufferStore.i32";
+                let blocks = self.s.m.written_call_blocks(name);
+                blocks.into_iter().zip(self.s.m.int_call_args(name, 8)).collect()
+            },
             dxil: {
                 if let Some(keep) = self.keep {
                     mesh::renumber_rows(&mut self.s.inputs, keep);
@@ -5665,9 +5677,13 @@ impl<'a> Lower<'a> {
     /// [`super::shader::MEMORY_SPACE`]; the root UAV `u0` there takes a bit
     /// per page written and per page or 256 MiB region missed. May end in a
     /// new block: callers take [`Lower::cur`] afresh.
-    // shortcut: one lookup per access, so its bytes are taken to lie in one
-    // host copy of title memory (any access within a 64 KiB page does);
-    // with `Mac::cross_page_reads` a read's next page is looked up (`pages`).
+    //
+    // An access of more than a dword whose bytes reach the next 64 KiB page
+    // looks that page up as well, in the lanes where they do, and its
+    // dwords there go through that page's copy (`pages`): loads and stores
+    // through the handle take them from there. Not with
+    // `Mac::no_page_split`, nor for a BVH node (`Pages::one_page`): then
+    // one lookup per access, so its bytes are taken to lie in one host copy.
     pub(crate) fn memory(
         &mut self,
         lo: V,
@@ -5698,7 +5714,8 @@ impl<'a> Lower<'a> {
             self.mark_memory_bit(bitmap, first);
             self.end_guarded(at, &[]);
         }
-        if write && bytes > 1 {
+        let split = bytes > 4 && !self.pages.one_page && !self.x.mac.no_page_split;
+        if write && bytes > 1 && !split {
             // A multi-byte write crossing a 64 KiB boundary can enter another
             // 256 MiB region or cross 4 GiB, so look up its last byte in the
             // page table rather than offsetting `e.entry`.
@@ -5722,8 +5739,8 @@ impl<'a> Lower<'a> {
             self.mark_memory_bit(bitmap, second);
             self.end_guarded(at, &[]);
         }
-        if !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
-            self.page_tail(lo, hi, bytes, e.handle, e.offset, active);
+        if split {
+            self.page_split(lo, hi, bytes, write, &e, active);
         }
         (e.handle, e.offset)
     }
@@ -5810,41 +5827,56 @@ impl<'a> Lower<'a> {
     /// [`Self::memory`]'s lookup in the page table.
     fn memory_entry(&mut self, lo: V, hi: V, write: bool, coherent: bool) -> MemoryEntry {
         let (entry, block, l1) = self.memory_page(lo, hi);
+        let (view, start) = self.memory_pair(entry);
         let c = self.cur;
-        let map = self.s.memory_handle();
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        let (k3, first) = (k(self, 3), k(self, 4096 * 4));
-        let at = self.s.m.bin(c, Bin::Shl, entry, k3);
-        let at = self.s.m.bin(c, Bin::Add, at, first);
-        // The entry's two dwords in one load: view, then start.
-        let (u, mask, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(3), k(self, 4));
-        let r = self.raw_buffer_load(c, &[map, at, u, mask, al]);
-        let [view, start] = [0, 1].map(|j| {
-            let x = self.s.m.extract(c, r, j);
-            self.as_int(x)
-        });
         let null = self.memory_null();
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
-        // Views come in pairs: the raw SRV, then the raw UAV of one copy.
-        // Globally coherent reads also use the UAV with `IsGloballyCoherent`
-        // (`0x4000`) so they bypass non-coherent per-core read caches.
-        let (view, props) = if write || coherent {
-            let one = k(self, 1);
-            let coh = if coherent { 0x4000 } else { 0 };
-            (self.s.m.bin(c, Bin::Add, view, one), (11 | 0x1000 | coh, 0))
-        } else {
-            (view, (11, 0))
-        };
+        let (view, props) = self.memory_view(view, write, coherent);
         let handle = self.s.heap_handle(c, view, false, true, props);
         // Pages written here are marked in the page table's bitmap.
         self.s.view_index.remove(&handle);
         MemoryEntry {
             handle,
             offset: self.s.m.bin(c, Bin::Sub, lo, start),
+            view,
+            props,
             entry,
             block,
             l1,
             miss,
+        }
+    }
+
+    /// The two dwords of page-table entry `entry`, in one load: the view of
+    /// the copy holding the page, then the title address it starts at.
+    fn memory_pair(&mut self, entry: V) -> (V, V) {
+        let c = self.cur;
+        let map = self.s.memory_handle();
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        let (k3, first) = (k(self, 3), k(self, 4096 * 4));
+        let at = self.s.m.bin(c, Bin::Shl, entry, k3);
+        let at = self.s.m.bin(c, Bin::Add, at, first);
+        let (u, mask, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(3), k(self, 4));
+        let r = self.raw_buffer_load(c, &[map, at, u, mask, al]);
+        let [view, start] = [0, 1].map(|j| {
+            let x = self.s.m.extract(c, r, j);
+            self.as_int(x)
+        });
+        (view, start)
+    }
+
+    /// The heap index and properties of the handle through which an access
+    /// reaches the copy whose pair starts at `view`.
+    fn memory_view(&mut self, view: V, write: bool, coherent: bool) -> (V, (u32, u32)) {
+        // Views come in pairs: the raw SRV, then the raw UAV of one copy.
+        // Globally coherent reads also use the UAV with `IsGloballyCoherent`
+        // (`0x4000`) so they bypass non-coherent per-core read caches.
+        if write || coherent {
+            let one = self.s.m.i32(1);
+            let coh = if coherent { 0x4000 } else { 0 };
+            (self.s.m.bin(self.cur, Bin::Add, view, one), (11 | 0x1000 | coh, 0))
+        } else {
+            (view, (11, 0))
         }
     }
 
