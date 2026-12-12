@@ -34,6 +34,11 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// When the last frame began: milliseconds since [`EPOCH`], plus 1 (0:
+/// none has).
+static BEGUN_AT: AtomicU64 = AtomicU64::new(0);
+/// What [`BEGUN_AT`] counts from: set when the first frame begins.
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -103,6 +108,25 @@ pub(crate) extern "system" fn schedule(
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
+}
+
+/// [`current`], for the stall watch and crash reports (`gdk_loader`).
+pub fn begun() -> u64 {
+    current()
+}
+
+/// How long ago the last frame began; None before the first. Atomics and
+/// the clock only: a crash report may ask.
+pub fn since_begun() -> Option<Duration> {
+    let at = BEGUN_AT.load(Ordering::Relaxed).checked_sub(1)?;
+    let now = EPOCH.get()?.elapsed().as_millis() as u64;
+    Some(Duration::from_millis(now.saturating_sub(at)))
+}
+
+/// Notes that a frame began now.
+fn began() {
+    let ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    BEGUN_AT.store(ms + 1, Ordering::Relaxed);
 }
 
 #[cfg(all(windows, test))]
@@ -182,6 +206,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        began();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -283,6 +308,9 @@ mod tests {
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut next), S_OK);
         assert!(early == second + 1 && next == early + 1);
         assert!(LAST[0].load(Ordering::Relaxed) >= 2);
+        // The stall watch's view: frames begun, the last one just now.
+        assert!(begun() >= next);
+        assert!(since_begun().is_some_and(|ago| ago < Duration::from_millis(500)));
 
         // The title's loop (the clock is global, so in the same test): an
         // origin poll that times out (and starts the frame), then a

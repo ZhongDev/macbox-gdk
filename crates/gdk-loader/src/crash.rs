@@ -26,6 +26,12 @@
 //! title data (strings), and logs get shared: `MACBOX_CRASH_MEMORY=0`
 //! leaves the record out.
 //!
+//! Each report says how long ago the last frame began, once the stall
+//! watch knows the frame count (`crate::stall`), which also writes every
+//! thread's stack to its file at the first write to address 0 (how a title
+//! may end itself on purpose) or unhandled exception, waiting for it a few
+//! seconds at most.
+//!
 //! With `MACBOX_MEMORY_TRACE=1` ([`gdk_core::memory_trace`]), an unhandled
 //! exception also writes the history of title memory kept until then to a
 //! file of its own beside the crash log (`memory-trace-<process>-<time>.log`),
@@ -118,13 +124,18 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", report_end());
+    let text = with_report_end(text);
     eprint!("{text}");
     append_to_log(&text);
 }
 
-fn append_to_log(text: &str) {
+/// `text` as [`log_crash`] records it: then the host and the title's last
+/// debug output.
+pub(crate) fn with_report_end(text: &str) -> String {
+    format!("{text}\n{}", report_end())
+}
+
+pub(crate) fn append_to_log(text: &str) {
     let Some(file) = LOG.get() else { return };
     let _ = append_record(file, text);
 }
@@ -863,6 +874,11 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // First: the stall watch's dumps leave this thread alone for a while.
+    // SAFETY: a plain query (it reads the thread's own block).
+    gdk_core::exceptions::mark(unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadId()
+    });
     // A trap of the title's that `MACBOX_STEP_OVER` lets it go on behind.
     // SAFETY: the system passes valid exception pointers.
     if unsafe { step_over(info) } {
@@ -899,7 +915,35 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, to_file, false) };
     }
+    // SAFETY: as above.
+    if writes_zero(unsafe { &*(*info).ExceptionRecord }) {
+        // A write to address 0: no bug writes exactly there, a title ending
+        // itself on purpose does (a watchdog that saw its frames stop). Every
+        // thread's stack, before a handler of the title's takes over.
+        stacks_at_crash("the first write to address 0");
+    }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Whether `record` is an access violation writing address 0.
+fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
+    record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && record.ExceptionInformation[0] == 1
+        && record.ExceptionInformation[1] == 0
+}
+
+/// Has the stall watch write every thread's stack, once a run, and says
+/// where (`why` names the moment).
+fn stacks_at_crash(why: &'static str) {
+    if let Some(path) = crate::stall::dump_for_crash(why) {
+        let text = format!(
+            "MacBox: every thread's stack at {why} is in {}\n",
+            path.display()
+        );
+        eprint!("{text}");
+        append_to_log(&text);
+    }
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -910,6 +954,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true, true) };
+    stacks_at_crash("the first unhandled exception");
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -1099,6 +1144,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
         context.R14,
         context.R15
     ));
+    if let Some(frames) = crate::stall::frames_line() {
+        line(frames);
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
@@ -1459,6 +1507,78 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                     null_mut(),
                 )
             };
+        }
+        if context.Rip == 0 {
+            break;
+        }
+        frames.push(context.Rip);
+    }
+}
+
+/// [`unwind_into`] over a copy of another thread's stack, taken while the
+/// thread was suspended and walked once it runs again, so that no lock of
+/// the unwinder's is taken while it stands still: `copy` holds the `len`
+/// bytes from `context.Rsp` up, at the same address modulo 16, then zeros
+/// (what one step may read past the frames copied). The stack pointer and
+/// the registers a function saves or keeps its frame in are moved into the
+/// copy where they point into the copied stack; a frame register that
+/// points anywhere else ends the walk. Pushes no more than [`MAX_FRAMES`].
+pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
+    let mut aligned = Aligned16(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    let (real, start) = (context.Rsp as usize, copy.as_ptr() as usize);
+    let len = len.min(copy.len());
+    let (low, high) = (start, start + len);
+    let moved = |value: u64| {
+        let value = value as usize;
+        (if (real..real + len).contains(&value) {
+            value - real + start
+        } else {
+            value
+        }) as u64
+    };
+    let move_all = |c: &mut CONTEXT| {
+        for register in [
+            &mut c.Rsp, &mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13,
+            &mut c.R14, &mut c.R15,
+        ] {
+            *register = moved(*register);
+        }
+    };
+    move_all(context);
+    while frames.len() < MAX_FRAMES {
+        let rsp = context.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
+            break;
+        }
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if entry.is_null() {
+            // SAFETY: `rsp` is inside the copy.
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
+            context.Rsp += 8;
+        } else if !frame_register_inside(context, image, entry, low, high) {
+            break;
+        } else {
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`; the context is ours, and
+            // what it points the unwind at is the copy, whose zeros after
+            // `len` take reads past the frames copied.
+            unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image,
+                    context.Rip,
+                    entry,
+                    context,
+                    &mut data,
+                    &mut frame,
+                    null_mut(),
+                )
+            };
+            move_all(context);
         }
         if context.Rip == 0 {
             break;

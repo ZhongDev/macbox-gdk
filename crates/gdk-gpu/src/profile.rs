@@ -255,17 +255,20 @@ pub(crate) fn place(id: u32) -> usize {
 
 /// mac: the current thread is taking an exception (called first thing by
 /// the runtime's vectored handlers): the sampler leaves it alone for a
-/// while. Two loads when the sampler is off; no lock, no system call.
+/// while, and so do the stall watch's stack dumps
+/// (`gdk_core::exceptions`). With the sampler off, a load and at most one
+/// store; no lock, no system call.
 #[cfg(windows)]
 #[inline]
 pub(crate) fn excepted() {
     use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: a plain query (it reads the thread's own block).
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    gdk_core::exceptions::mark(id);
     if !ON.load(Relaxed) {
         return;
     }
-    // SAFETY: a plain query (it reads the thread's own block).
-    let at = place(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
-    mark(at, ROUND.load(Relaxed) + 1, QUIET_ROUNDS.load(Relaxed));
+    mark(place(id), ROUND.load(Relaxed) + 1, QUIET_ROUNDS.load(Relaxed));
 }
 
 /// Marks place `at` as having taken an exception in `round` (the

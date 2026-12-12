@@ -255,6 +255,13 @@ pub fn run(
     }
     gdk_loader::report_crashes();
     gdk_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Every thread's stack when frames stop (`MACBOX_STALL_S`) or at a crash,
+    // and the frame count in crash reports.
+    gdk_loader::watch_stalls(
+        temp.with_file_name("stacks.txt"),
+        gdk_gpu::frame::begun,
+        gdk_gpu::frame::since_begun,
+    );
     gdk_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);

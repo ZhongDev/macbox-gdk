@@ -36,7 +36,9 @@
 #   tools/macos/test-run.sh --summary
 #
 # A run's status is `ok`, `crashed` (the title ended before the measuring
-# window did), `no-input` (it never asked for input), `no-press` (macbox's count of wrapped title memory, `wraps` in
+# window did), `stalled` (no frame began for `MACBOX_STALL_S` seconds at
+# some point, crashed after it or not: `stacks.txt` beside `crashes.log`
+# has every thread's stack), `no-input` (it never asked for input), `no-press` (macbox's count of wrapped title memory, `wraps` in
 # the frame summaries, did not move after the press: the title probably did
 # not take it, so the window measured the start screen) or `no-data`.
 set -eu
@@ -176,6 +178,7 @@ while [ "$run" -le "$runs" ]; do
     close_title
     pid=""
     grep -q 'unhandled exception' "$log" 2> /dev/null && status=crashed
+    grep -q 'no frame begun' "$log" 2> /dev/null && status=stalled
 
     # Did the press take? `wraps` holds still on the start screen and moves
     # once the title loads. Summaries come every 5 s.
