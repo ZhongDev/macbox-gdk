@@ -23,9 +23,10 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
-/// A hash of what this translator is built from: its sources, manifest and
-/// build script, the workspace's lock file and the compiler's version. Caches
-/// of translations key on it, so a changed translator never serves an old
+/// A hash of what this translator is built from: its sources (but the
+/// modules only its tests compile, `build.rs`), manifest and build script,
+/// the workspace's lock file and the compiler's version. Caches of
+/// translations key on it, so a changed translator never serves an old
 /// translation.
 pub const SOURCE_HASH: &str = env!("MACBOX_SHADER_SOURCE_HASH");
 
