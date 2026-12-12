@@ -318,3 +318,120 @@ fn a16_and_g16_lay_out_their_own_operands() {
         }
     }
 }
+
+const IMAGE_SAMPLE_CL: u32 = 0x21;
+const IMAGE_SAMPLE_B_CL: u32 = 0x26;
+const IMAGE_SAMPLE_L_O: u32 = 0x34;
+const IMAGE_SAMPLE_LZ_O: u32 = 0x37;
+
+/// Samples with offsets (`_lz_o`, `_l_o`): the offset word is the first
+/// address, immediates in DXIL. Over the 4x4 texture whose texel `i`
+/// holds `i`, at (0.375, 0.625), texel (1, 2): offsets (1, 0) and (-1, 1)
+/// read texels 10 and 12, with 32-bit and with 16-bit (a16) coordinates.
+/// Over the texture whose level `n` holds `n`, `_l_o` at LOD 2 (after the
+/// offset word) reads 2. All were refused.
+#[test]
+fn samples_with_offsets_read_the_offset_texel() {
+    let (mut words, used) = prefix();
+    let mut at = 0;
+    for (offset, a16) in [
+        (1u32, false),
+        (0x013F, false),
+        (1, true),
+        (0x013F, true),
+    ] {
+        words.extend(v_mov_literal(1, offset));
+        if a16 {
+            words.extend(v_mov_literal(2, 0x3900_3600));
+        } else {
+            words.extend(v_mov_literal(2, 0.375f32.to_bits()));
+            words.extend(v_mov_literal(3, 0.625f32.to_bits()));
+        }
+        let [w0, w1] = mimg(IMAGE_SAMPLE_LZ_O, DIM_2D, 1, 1, 10, 24, 16);
+        words.extend([w0, w1 | if a16 { A16 } else { 0 }]);
+        words.extend(buffer_store_dword(10, 20, at));
+        at += 4;
+    }
+    // image_sample_l_o v10, v[1:4] (offset (1, 0), s, t, LOD 2) of the levels.
+    words.extend(v_mov_literal(1, 1));
+    words.extend(v_mov_literal(2, 0.25f32.to_bits()));
+    words.extend(v_mov_literal(3, 0.25f32.to_bits()));
+    words.extend(v_mov_literal(4, 2.0f32.to_bits()));
+    words.extend(mimg(IMAGE_SAMPLE_L_O, DIM_2D, 1, 1, 10, 8, 16));
+    words.extend(buffer_store_dword(10, 20, at));
+    words.push(S_ENDPGM);
+    let shader = lower_cs32_mac(
+        &words,
+        &used,
+        true,
+        (false, false, false),
+        Default::default(),
+    );
+    let texels: Vec<[f32; 4]> = (0..16).map(|i| [i as f32, 0.0, 0.0, 1.0]).collect();
+    let views = [
+        View::Levels(32, 6),
+        View::RawUav(5),
+        View::Texture(4, 4, &texels),
+    ];
+    let want = [10.0f32, 12.0, 10.0, 12.0, 2.0].map(f32::to_bits);
+    for (label, got) in run(&shader, &views, 0, want.len()) {
+        assert_eq!(got, want, "{label}");
+    }
+}
+
+/// Samples with a least level of detail (`_cl`, `_b_cl`) in compute, with
+/// derivatives from the quad: lanes 1/16 apart in u and v over the
+/// 32x32 texture whose level `n` holds `n` pick level 1, a bias of 1
+/// level 2; the clamp (the root constant, after the coordinates) raises
+/// it. Both were refused.
+#[test]
+fn samples_with_a_clamp_take_the_least_level() {
+    let (prefix, used) = prefix();
+    let quad = [
+        0x1B << 25 | 3 << 17 | 129,          // v_and_b32 v3, 1, v0
+        0xD548_0004,                         // v_bfe_u32 v4, v0, 1, 1
+        256 | 129 << 9 | 129 << 18,          //
+        0x25 << 25 | 3 << 17 | 3 << 9 | 132, // v_add_nc_u32 v3, 4, v3
+        0x25 << 25 | 4 << 17 | 4 << 9 | 132, // v_add_nc_u32 v4, 4, v4
+        0x7E06_0D03,                         // v_cvt_f32_u32 v3, v3
+        0x7E08_0D04,                         // v_cvt_f32_u32 v4, v4
+        0x08 << 25 | 3 << 17 | 3 << 9 | 255, // v_mul_f32 v3, 1/16, v3
+        0x3D80_0000,
+        0x08 << 25 | 4 << 17 | 4 << 9 | 255, // v_mul_f32 v4, 1/16, v4
+        0x3D80_0000,
+        0x7E0A_0200, // v_mov_b32 v5, s0: the clamp
+    ];
+    // (opcode, first address, bias, the level at clamps 0, 2, 3 and -1)
+    let forms = [
+        (IMAGE_SAMPLE_CL, 3, None, [1.0f32, 2.0, 3.0, 1.0]),
+        (IMAGE_SAMPLE_B_CL, 2, Some(1.0f32), [2.0, 2.0, 3.0, 2.0]),
+    ];
+    let views = [View::Levels(32, 6), View::RawUav(1), View::Levels(32, 6)];
+    for (op, vaddr, bias, levels) in forms {
+        let mut words = prefix.clone();
+        words.extend(quad);
+        if let Some(b) = bias {
+            words.extend(v_mov_literal(2, b.to_bits()));
+        }
+        words.extend(mimg(op, DIM_2D, 0xF, vaddr, 10, 8, 16));
+        words.extend(buffer_store_dword(10, 20, 0));
+        words.push(S_ENDPGM);
+        // The 1.6 validator refuses implicit derivatives in compute.
+        let shader = lower_cs32_mac(
+            &words,
+            &used,
+            false,
+            (false, false, false),
+            Default::default(),
+        );
+        for (clamp, want) in [0.0f32, 2.0, 3.0, -1.0].into_iter().zip(levels) {
+            for (label, got) in run(&shader, &views, clamp.to_bits(), 1) {
+                assert_eq!(
+                    f32::from_bits(got[0]),
+                    want,
+                    "{label}: {op:#x}, clamp {clamp}"
+                );
+            }
+        }
+    }
+}

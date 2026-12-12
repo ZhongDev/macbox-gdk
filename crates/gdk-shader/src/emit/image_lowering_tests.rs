@@ -200,3 +200,49 @@ fn g16_samples_translate_in_every_dimension() {
         );
     }
 }
+
+/// Sample offsets become DXIL's immediates: an offset word that is not a
+/// constant, or one with an offset past -8..7, is refused (by name), as
+/// is a form with no precedent (`image_sample_b_o`). A comparison sample
+/// with a clamp (`image_sample_c_cl`) translates in a pixel program.
+#[test]
+fn sample_offsets_are_constants_in_range() {
+    let lz_o = mimg(0x37, 1, 0x3, 8, 4, 8, 16); // image_sample_lz_o v[4:5], v[8:10]
+    let refused = |body: &[u32]| pixel(body, Mac::default()).err().map(|e| e.to_string());
+    let mut eight = v_mov_literal(8, 8).to_vec();
+    eight.extend(lz_o);
+    let e = refused(&eight);
+    assert!(
+        e.as_deref().is_some_and(|e| e.contains("past -8..7")),
+        "{e:?}"
+    );
+    // v8 = s0, user data (the view table's place).
+    let mut computed = vec![0x7E10_0200];
+    computed.extend(lz_o);
+    let e = refused(&computed);
+    assert!(
+        e.as_deref().is_some_and(|e| e.contains("not constant")),
+        "{e:?}"
+    );
+    let mut b_o = v_mov_literal(8, 1).to_vec();
+    b_o.extend(mimg(0x35, 1, 0x3, 8, 4, 8, 16));
+    let e = refused(&b_o);
+    assert!(
+        e.as_deref().is_some_and(|e| e.contains("image_sample_b_o")),
+        "{e:?}"
+    );
+    let mut ok = v_mov_literal(8, 0x013F).to_vec();
+    ok.extend(lz_o);
+    validate(
+        &pixel(&ok, Mac::default())
+            .expect("an offset of (-1, 1)")
+            .dxil,
+    );
+    // image_sample_c_cl v[4:5], v[8:11] (reference, s, t, clamp) dmask:0x1
+    let c_cl = mimg(0x29, 1, 0x1, 8, 4, 8, 16);
+    validate(
+        &pixel(&c_cl, Mac::default())
+            .expect("a comparison sample with a clamp")
+            .dxil,
+    );
+}
