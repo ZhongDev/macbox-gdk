@@ -1128,3 +1128,82 @@ pub(super) mod gpu {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
+
+/// A long chain of scalar code from a value the host waves do not compute
+/// alike (`v_readfirstlane`), deciding a branch around a store: narrowing
+/// the scalars alike a round at a time (`in_step`) took a round per link.
+fn a_long_scalar_chain(links: usize) -> Vec<u32> {
+    let mut w = start();
+    w.push(vop1(20, 2, 256)); // v_readfirstlane_b32 s20, v0
+    w.extend(std::iter::repeat_n(0x8014_8114, links)); // s_add_u32 s20, s20, 1
+    w.extend([0xBF06_8014, scc1(2)]); // s_cmp_eq_u32 s20, 0
+    w.extend(store(1, 4));
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`with_a_retry`]'s tail `tails` times, each after `between` vector adds:
+/// every one makes the lowering start over once more, at a later block.
+fn many_retries(tails: usize, between: usize) -> Vec<u32> {
+    let mut w = under_a_group_branch();
+    assert_eq!(w.pop(), Some(S_ENDPGM));
+    for _ in 0..tails {
+        w.extend(std::iter::repeat_n(0x4A02_0281, between)); // v_add_nc_u32 v1, 1, v1
+        w.extend([
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            scc1(1),
+            0x9614_8100,    // s_absdiff_i32 s20, s0, 1
+            0x8515_8081,    // s_cselect_b32 s21, 1, 0
+            vop1(5, 1, 21), // v_mov_b32 v5, s21
+        ]);
+    }
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Lane masks narrowed `masks` times in a row, each by a compare of another
+/// register, with `run` vector adds after each, then stored.
+fn narrowed(masks: u32, run: usize) -> Vec<u32> {
+    let mut w = start();
+    w.push(SAVE);
+    for i in 0..masks {
+        w.push(0x7DA4_0080 | (i % 16 + 1) << 9); // v_cmpx_eq_u32 exec, 0, v[i]
+        w.extend(std::iter::repeat_n(0x4A02_0281, run));
+        w.extend(store(1, 4 * i));
+    }
+    w.push(RESTORE);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Translation time of synthetic programs in halves with the walk (the
+/// macOS defaults' path for wave64 compute on a 32-lane host), and the
+/// retries each makes. Run with `cargo test --release -p gdk-shader
+/// bench_translation -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: cargo test --release -p gdk-shader bench_translation -- --ignored --nocapture"]
+fn bench_translation() {
+    for (what, words) in [
+        ("scalar chain of 500", a_long_scalar_chain(500)),
+        ("scalar chain of 2000", a_long_scalar_chain(2000)),
+        ("scalar chain of 5000", a_long_scalar_chain(5000)),
+        ("40 retries", many_retries(40, 20)),
+        ("120 retries", many_retries(120, 20)),
+        ("48 narrowed masks", narrowed(48, 8)),
+    ] {
+        let (t, mut runs) = (std::time::Instant::now(), 0u32);
+        let mut out = None;
+        while runs < 3 || t.elapsed().as_millis() < 500 {
+            lower::RETRIES.set(0);
+            out = Some(
+                halves(&words, false, walking()).map(|l| (l.dxil.len(), lower::RETRIES.get())),
+            );
+            runs += 1;
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3 / f64::from(runs);
+        println!("{what}: {ms:.2} ms per translation over {runs}: {out:?}");
+    }
+}

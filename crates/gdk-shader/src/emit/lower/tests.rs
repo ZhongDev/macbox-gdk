@@ -1864,6 +1864,116 @@ fn lds_in_a_loop_on_a_lane_value_gets_no_barrier() {
     assert!(barriers_at(&wave64(&w)).is_none());
 }
 
+/// `v_readfirstlane_b32 s20, v0`, then `links` of `s_add_u32 s20, s20, 1`
+/// and a branch on s20 around an LDS write before a read: a chain of scalar
+/// code from a value the host waves need not compute alike.
+fn scalar_chain(links: usize) -> Vec<u32> {
+    let mut w = vec![V_LSHLREV_V1_2_V0, 0x7E28_0500];
+    w.extend(std::iter::repeat_n(S_ADD_S20_1, links));
+    w.extend([0xBF06_8014, 0xBF85_0002]); // s_cmp_eq_u32 s20, 0; s_cbranch_scc1
+    w.extend(DS_WRITE_V1_V0);
+    w.extend(DS_READ_V2_V1_4);
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`super::in_step`] works the fixed point out in a few sweeps, however
+/// long a chain of scalar code from a value the waves need not compute alike
+/// is, and gives the answer of narrowing the whole set a round at a time
+/// ([`super::barriers::in_step_reference`]), which takes a round per link.
+#[test]
+fn in_step_takes_few_sweeps_over_a_long_scalar_chain() {
+    for links in [0, 1, 40, 2000] {
+        let p = wave64(&scalar_chain(links));
+        let st = structure::structure(&p).unwrap();
+        let (step, sweeps) = super::barriers::in_step_sweeps(&p, &st);
+        assert!(sweeps <= 2, "{links} links: {sweeps} sweeps");
+        assert_eq!(step, super::barriers::in_step_reference(&p, &st), "{links} links");
+        // The write under the branch on s20 is not in step; the read after
+        // the join is.
+        let write = (0..p.blocks.len())
+            .find(|&b| p.blocks[b].insts.iter().any(|i| i.name().starts_with("ds_write")))
+            .unwrap();
+        let read = (0..p.blocks.len())
+            .find(|&b| p.blocks[b].insts.iter().any(|i| i.name().starts_with("ds_read")))
+            .unwrap();
+        assert!(!step[write] && step[read], "{links} links: {step:?}");
+    }
+}
+
+/// A loop whose counter enters from a scalar load (alike in every wave) and
+/// comes round from the loop's own scalar code is in step; coming round from
+/// a lane (`v_readfirstlane`) it is not. Programs from scalar sources,
+/// chains and branches or loops on them give the reference's answer too.
+#[test]
+fn in_step_matches_the_reference_on_loops_and_generated_programs() {
+    const LOAD_S20: [u32; 3] = [0xF400_0500, 0xFA00_0000, 0xBF8C_C07F]; // s_load_dword s20, s[0:1]
+    const READ_S20_V2: u32 = 0x7E28_0502; // v_readfirstlane_b32 s20, v2
+    for (back, in_step) in [(S_ADD_S20_1, true), (READ_S20_V2, false)] {
+        let mut w = vec![V_LSHLREV_V1_2_V0];
+        w.extend(LOAD_S20);
+        let body = [&DS_WRITE_V1_V0[..], &DS_READ_V2_V1_4, &[back, S_CMP_LT_S20_4]].concat();
+        w.extend(&body);
+        w.extend([0xBF85_0000 | (-(body.len() as i32 + 1) as u32 & 0xFFFF), S_ENDPGM]);
+        let p = wave64(&w);
+        let st = structure::structure(&p).unwrap();
+        let step = super::in_step(&p, &st);
+        let body = (0..p.blocks.len())
+            .find(|&b| p.blocks[b].insts.iter().any(|i| i.name().starts_with("ds_write")))
+            .unwrap();
+        assert!(!p.blocks[body].phis.is_empty(), "the counter's phi");
+        assert_eq!(step[body], in_step, "{step:?}");
+        assert_eq!(step, super::barriers::in_step_reference(&p, &st));
+    }
+    let sources: [&[u32]; 3] = [&[S_MOV_S20_0], &[0x7E28_0500], &LOAD_S20];
+    for source in sources {
+        for links in [0, 1, 7] {
+            for looped_too in [false, true] {
+                let mut w = vec![V_LSHLREV_V1_2_V0];
+                w.extend(source);
+                w.extend(std::iter::repeat_n(S_ADD_S20_1, links));
+                w.extend([0xBF06_8014, 0xBF85_0002]); // s_cmp_eq_u32 s20, 0; s_cbranch_scc1
+                w.extend(DS_WRITE_V1_V0);
+                let mut w = if looped_too {
+                    looped(&w, &[DS_READ_V2_V1_4, DS_WRITE_V1_V0].concat(), S_CMP_LT_S20_S21)
+                } else {
+                    w.extend(DS_READ_V2_V1_4);
+                    w.push(S_ENDPGM);
+                    w
+                };
+                if looped_too {
+                    w.insert(1, READFIRSTLANE_S21_V0);
+                }
+                let p = wave64(&w);
+                let st = structure::structure(&p).unwrap();
+                assert_eq!(
+                    super::barriers::in_step_sweeps(&p, &st).0,
+                    super::barriers::in_step_reference(&p, &st),
+                    "{source:x?}, {links} links, loop {looped_too}"
+                );
+            }
+        }
+    }
+}
+
+/// Time of [`super::in_step`] on [`scalar_chain`]s. Run with `cargo test
+/// --release -p gdk-shader bench_in_step -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: cargo test --release -p gdk-shader bench_in_step -- --ignored --nocapture"]
+fn bench_in_step() {
+    for links in [500, 2000, 5000] {
+        let p = wave64(&scalar_chain(links));
+        let st = structure::structure(&p).unwrap();
+        let (t, mut runs) = (std::time::Instant::now(), 0u32);
+        while runs < 3 || t.elapsed().as_millis() < 300 {
+            std::hint::black_box(super::in_step(&p, &st));
+            runs += 1;
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3 / f64::from(runs);
+        println!("in_step, chain of {links}: {ms:.3} ms over {runs}");
+    }
+}
+
 #[test]
 fn a_write_after_another_lanes_read_syncs_before_it() {
     let mut w = vec![V_LSHLREV_V1_2_V0];

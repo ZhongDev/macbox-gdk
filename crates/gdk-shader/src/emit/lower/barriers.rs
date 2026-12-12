@@ -163,6 +163,202 @@ pub(crate) fn split_wave_barriers_in(
 /// itself), and the regions and the scalars are narrowed together to a
 /// fixed point. With an indirect branch, the blocks each lane runs once.
 pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
+    let step = in_step_sweeps(p, st).0;
+    // Tests: every program a test lowers gets the reference's answer (the
+    // small ones: the reference is quadratic, and the benchmarks are large).
+    #[cfg(test)]
+    if p.blocks
+        .iter()
+        .map(|b| b.insts.len() + b.phis.len())
+        .sum::<usize>()
+        <= 400
+    {
+        assert_eq!(
+            step,
+            in_step_reference(p, st),
+            "in_step differs from its reference"
+        );
+    }
+    step
+}
+
+/// [`in_step`], and the sweeps over the program it took.
+///
+/// The greatest fixed point, worked out in place over tables indexed by
+/// value: a value leaves `alike` once its definition fails, and the sweeps
+/// go in reverse postorder, so a chain of scalar code from a value not alike
+/// falls in one sweep (one more per loop that feeds it back). Narrowing the
+/// whole set once per round ([`in_step_reference`]) took a round per link of
+/// such a chain, quadratic in a long unrolled one. The start (every scalar
+/// input and phi, and the scalar writes of instructions that read scalars
+/// only, no lane masks, and compute what every wave can) holds the fixed
+/// point; a value leaves only when its definition fails under a set that
+/// still holds it (`step` only grows with `alike`); and the sweeps stop when
+/// one changes nothing. So the answer is the reference's.
+pub(crate) fn in_step_sweeps(p: &Program, st: &Structured) -> (Vec<bool>, usize) {
+    let Some(regions) = halves::branch_regions(st) else {
+        return (once_per_lane(p), 0);
+    };
+    let n = p.blocks.len();
+    let scalar = |r: Reg| matches!(r, Reg::S(_) | Reg::Scc);
+    // Not EXEC or VCC: lane masks.
+    let mask = |r: Reg| matches!(r, Reg::S(k) if [EXEC, EXEC + 1, VCC, VCC + 1].contains(&k));
+    // Scalar writes no host wave can compute alike: other lanes' values,
+    // hardware state, atomics, coherent loads (the group may write them).
+    let own = |inst: &Inst| {
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Sop { .. } => {
+                name.starts_with("s_getreg")
+                    || name.starts_with("s_sendmsg")
+                    || name.contains("waveid")
+            }
+            Fields::Smem { cache, .. } => {
+                !(name.starts_with("s_load") || name.starts_with("s_buffer_load")) || cache.glc
+            }
+            _ => true,
+        }
+    };
+    // Values are numbered densely from 0 (`ir`), each written once.
+    let mut values = 0;
+    let mut bump = |v: Value| values = values.max(v.0 as usize + 1);
+    for &(_, v) in &p.inputs {
+        bump(v);
+    }
+    for block in &p.blocks {
+        for phi in &block.phis {
+            bump(phi.value);
+            phi.args.iter().for_each(|&a| bump(a));
+        }
+        for inst in &block.insts {
+            inst.reads
+                .iter()
+                .chain(&inst.writes)
+                .for_each(|&(_, v)| bump(v));
+        }
+    }
+    // Regions of branches on a lane or on something no scalar code computes
+    // are never in step; the rest are while their scalars are alike.
+    let mut divergent = vec![false; n];
+    let mut on_scalars: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (d, region) in &regions {
+        let LaneExit::Branch { when, .. } = st.exits[*d] else {
+            continue;
+        };
+        let scalars: Option<Vec<usize>> = st
+            .bools
+            .support(when)
+            .into_iter()
+            .map(|a| match a {
+                Atom::Uniform(v) => {
+                    bump(v);
+                    Some(v.0 as usize)
+                }
+                _ => None,
+            })
+            .collect();
+        let blocks = region
+            .iter()
+            .enumerate()
+            .filter_map(|(b, &r)| r.then_some(b));
+        match scalars {
+            None => blocks.for_each(|b| divergent[b] = true),
+            Some(scalars) => {
+                let blocks: Vec<usize> = blocks.collect();
+                if !blocks.is_empty() {
+                    on_scalars.push((scalars, blocks));
+                }
+            }
+        }
+    }
+    let mut input = vec![false; values];
+    let mut alike = vec![false; values];
+    for &(r, v) in &p.inputs {
+        if scalar(r) {
+            input[v.0 as usize] = true;
+            alike[v.0 as usize] = true;
+        }
+    }
+    // Per block, the instructions that can write a value alike.
+    let mut kept: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for block in &p.blocks {
+        for phi in block.phis.iter().filter(|f| scalar(f.reg)) {
+            alike[phi.value.0 as usize] = true;
+        }
+        let mut can = Vec::new();
+        for (i, inst) in block.insts.iter().enumerate() {
+            if !own(inst)
+                && inst.reads.iter().all(|&(r, _)| scalar(r) && !mask(r))
+                && inst.writes.iter().any(|&(r, _)| scalar(r))
+            {
+                for &(r, w) in &inst.writes {
+                    if scalar(r) {
+                        alike[w.0 as usize] = true;
+                    }
+                }
+                can.push(i);
+            }
+        }
+        kept.push(can);
+    }
+    // Unreachable blocks last.
+    let mut order = crate::ir::reverse_postorder(&p.blocks);
+    if order.len() < n {
+        let mut listed = vec![false; n];
+        order.iter().for_each(|&b| listed[b] = true);
+        order.extend((0..n).filter(|&b| !listed[b]));
+    }
+    let mut step = vec![true; n];
+    let mut sweeps = 0;
+    loop {
+        sweeps += 1;
+        for (s, &d) in step.iter_mut().zip(&divergent) {
+            *s = !d;
+        }
+        for (scalars, blocks) in &on_scalars {
+            if !scalars.iter().all(|&v| alike[v]) {
+                blocks.iter().for_each(|&b| step[b] = false);
+            }
+        }
+        let mut changed = false;
+        let mut narrow = |v: Value, alike: &mut [bool]| {
+            let v = v.0 as usize;
+            if alike[v] && !input[v] {
+                alike[v] = false;
+                changed = true;
+            }
+        };
+        for &b in &order {
+            let block = &p.blocks[b];
+            // Every host wave enters by the same edge.
+            let entered = step[b] && block.preds.iter().all(|&q| step[q]);
+            for phi in &block.phis {
+                if !entered || !phi.args.iter().all(|a| alike[a.0 as usize]) {
+                    narrow(phi.value, &mut alike);
+                }
+            }
+            for &i in &kept[b] {
+                let inst = &block.insts[i];
+                if !inst.reads.iter().all(|&(_, v)| alike[v.0 as usize]) {
+                    for &(r, w) in &inst.writes {
+                        if scalar(r) {
+                            narrow(w, &mut alike);
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            return (step, sweeps);
+        }
+    }
+}
+
+/// [`in_step`] as it was worked out before [`in_step_sweeps`]: the whole
+/// set narrowed once per round, a round per link of a chain. Kept for the
+/// tests, which check that both give the same answer.
+#[cfg(test)]
+pub(crate) fn in_step_reference(p: &Program, st: &Structured) -> Vec<bool> {
     let Some(regions) = halves::branch_regions(st) else {
         return once_per_lane(p);
     };
