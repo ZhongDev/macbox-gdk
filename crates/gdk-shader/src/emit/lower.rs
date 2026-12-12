@@ -2852,6 +2852,40 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// Float modifiers on a float's bits: `abs` clears the sign bit (bit
+    /// `sign`), then `neg` flips it.
+    fn sign_mods(&mut self, mut x: V, abs: bool, neg: bool, sign: u32) -> V {
+        let c = self.cur;
+        if abs {
+            let m = self.s.m.i32((1 << sign) - 1);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if neg {
+            let m = self.s.m.i32(1 << sign);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        x
+    }
+
+    /// Source `k`'s bits with no modifiers applied: the DPP source, the
+    /// operand, or its SDWA select.
+    fn src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        match self.src0 {
+            Some(x) if k == 0 => Ok(x),
+            _ => {
+                let x = self.operand(inst, &op)?;
+                Ok(match Self::sdwa_src(inst, k) {
+                    Some((sel, sext)) => self.select_bits(x, sel, sext),
+                    None => x,
+                })
+            }
+        }
+    }
+
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -7270,9 +7304,12 @@ impl<'a> Lower<'a> {
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
                 let acc = match self.floats.get(&acc) {
-                    Some(&x) => x,
-                    None => {
+                    Some(&x) if (v.abs | v.neg) >> 2 == 0 => x,
+                    _ => {
+                        // VOP3 abs[2]/neg[2] apply to the accumulator, as
+                        // sign-bit moves on its bits.
                         let x = self.i32_of(acc)?;
+                        let x = self.sign_mods(x, v.abs >> 2 & 1 != 0, v.neg >> 2 & 1 != 0, 31);
                         self.as_float(x)
                     }
                 };
@@ -8141,6 +8178,8 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
+                // VOP3 abs[2]/neg[2] apply to it, on the half's bits.
+                let x = self.sign_mods(x, v.abs >> 2 & 1 != 0, v.neg >> 2 & 1 != 0, 15);
                 self.f16_to_f32(c, x)
             } else {
                 self.half_fsrc(inst, 2)?
@@ -8960,24 +8999,19 @@ impl<'a> Lower<'a> {
             "f32" | "f16" if op == "class" => {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
+                // The modifiers move the sign bit (a host float abs or
+                // negate may flush a denormal or quiet a signalling NaN).
                 let f16 = ty == "f16";
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                let (abs, neg) = (v.abs & 1 != 0, v.neg & 1 != 0);
                 let x = if f16 {
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
-                    };
-                    let mut h = self.half_src(inst, 0)?;
-                    if v.abs & 1 != 0 {
-                        let m = self.s.m.i32(0x7FFF);
-                        h = self.s.m.bin(c, Bin::And, h, m);
-                    }
-                    if v.neg & 1 != 0 {
-                        let s = self.s.m.i32(0x8000);
-                        h = self.s.m.bin(c, Bin::Xor, h, s);
-                    }
-                    h
+                    let h = self.half_src(inst, 0)?;
+                    self.sign_mods(h, abs, neg, 15)
                 } else {
-                    let x = self.fsrc(inst, 0)?;
-                    self.as_int(x)
+                    let x = self.src_bits(inst, 0)?;
+                    self.sign_mods(x, abs, neg, 31)
                 };
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);

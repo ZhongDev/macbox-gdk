@@ -1077,6 +1077,8 @@ const F16_ROUND: &str = "f16 results round toward zero";
 const F16_TWICE: &str = "f16 arithmetic rounds in f32 first, as the host chooses";
 const SCC_MIN_MAX: &str = "s_min and s_max set SCC from the result";
 const SCC_OVERFLOW: &str = "s_add_i32, s_addk_i32 and s_sub_i32 leave SCC without a value";
+const ACC_MODS: &str = "VOP3 multiply-accumulates drop the accumulator's abs and neg";
+const CLASS_MODS: &str = "v_cmp_class_f32 applies abs and neg as host float operations";
 const FLOOR_CVT: &str = "v_cvt_flr and v_cvt_rpi: NaN and the half";
 const MED3_ZERO: &str = "v_med3_f32 orders -0 and +0 as the host does";
 const CONSTANT_CMP: &str = "a constant compare removes the WARP device";
@@ -1239,6 +1241,34 @@ fn arithmetic_probes() -> Vec<Probe> {
                 move |i| vec![mods_out_kept(x(i, fma), m)],
             ),
         );
+    }
+    // VOP3 v_fmac_f32, v_mac_f32 and v_mac_legacy_f32: abs[2] and neg[2]
+    // apply to the accumulator v5 = c (RDNA2, measured on gfx1031 by the
+    // RDNA2 project).
+    for m in source_mods() {
+        if (m.abs | m.neg) >> 2 == 0 {
+            continue;
+        }
+        for (op, f, ours) in [
+            (0x12Bu16, fma as F3, mad as F3),
+            (0x11F, mad, mad),
+            (0x106, mad_legacy, mad_legacy),
+        ] {
+            let x = move |i: [u32; 4], f: F3| f(i[0], i[1], mods_in(i[2], 2, m));
+            let mut body = vec![vop1(0x01, 5, v(3))];
+            body.extend(vop3(op, 5, [v(1), v(2), 0], m));
+            p.push(
+                probe(body, abc_small.clone(), tolerant(1, m), move |i| {
+                    vec![x(i, f)]
+                })
+                .shows_where(FMA, move |i| vec![x(i, f)], move |i| vec![x(i, ours)])
+                .shows_where(
+                    ACC_MODS,
+                    move |i| vec![x(i, f)],
+                    move |i| vec![f(i[0], i[1], i[2])],
+                ),
+            );
+        }
     }
     for m in source_mods().into_iter().chain(output_mods()) {
         p.push(vop3_f3(
@@ -1526,16 +1556,52 @@ fn class(x: u32) -> u32 {
     }
 }
 
-#[test]
-fn class_compares_match_the_hardware() {
+fn class_probes() -> Vec<Probe> {
     let masks: Vec<u32> = (0..10).map(|k| 1 << k).chain([0x3FF, 0x3, 0x204]).collect();
     let inputs = pairs(F32_EDGES, &masks);
-    assert_clean(check(&[probe(
+    let mut p = vec![probe(
         with_vcc(vopc(0x88, v(1), 2)),
-        inputs,
+        inputs.clone(),
         INT,
         |i| vec![i[1] >> class(i[0]) & 1],
-    )]));
+    )];
+    // VOP3 with abs and neg on the operand: the class of the modified
+    // bits, a denormal still a denormal and a signalling NaN still
+    // signalling.
+    for m in [
+        M { abs: 1, ..NONE },
+        M { neg: 1, ..NONE },
+        M {
+            abs: 1,
+            neg: 1,
+            ..NONE
+        },
+    ] {
+        let mut body = vop3(0x88, 20, [v(1), v(2), 0], m).to_vec();
+        body.extend(vop3(0x101, 5, [int(0), int(1), s(20)], NONE));
+        p.push(
+            probe(body, inputs.clone(), INT, move |i| {
+                vec![i[1] >> class(mods_in(i[0], 0, m)) & 1]
+            })
+            .shows(CLASS_MODS, |i| {
+                denormal(i[0]) || (nan(i[0]) && i[0] & 0x40_0000 == 0)
+            }),
+        );
+    }
+    p
+}
+
+#[test]
+fn class_compares_match_the_hardware() {
+    assert_clean(check(&class_probes()));
+}
+
+/// `v_cmp_class_f32`'s abs and neg move the sign bit of the operand's
+/// bits. Was a defect: they were host float operations, which may flush
+/// a denormal (classed as a zero) or quiet a signalling NaN.
+#[test]
+fn class_compares_take_their_modifiers_on_the_bits() {
+    defect(class_probes(), CLASS_MODS);
 }
 
 /// Conversions, whose results become indices, addresses and counts.
@@ -2322,6 +2388,57 @@ fn sixteen_bit_probes() -> Vec<Probe> {
             }),
         );
     }
+    // VOP3 v_fmac_f16: abs[2] and neg[2] apply to the accumulator, the
+    // half of v5 = c that op_sel[3] picks; the other half is kept.
+    for m in source_mods() {
+        if (m.abs | m.neg) >> 2 == 0 {
+            continue;
+        }
+        for high in [false, true] {
+            let m = M {
+                opsel: if high { 8 } else { 0 },
+                ..m
+            };
+            let sh = if high { 16 } else { 0 };
+            let acc = move |i: [u32; 4], mods: bool| {
+                let mut x = i[2] >> sh & 0xFFFF;
+                if mods && m.abs >> 2 != 0 {
+                    x &= 0x7FFF;
+                }
+                if mods && m.neg >> 2 != 0 {
+                    x ^= 0x8000;
+                }
+                x
+            };
+            let r = move |i: [u32; 4], rtz: bool, mods: bool| {
+                let x = to_f16(h(i[0]).mul_add(h(i[1]), h(acc(i, mods))), rtz);
+                vec![if high {
+                    i[2] & 0xFFFF | x << 16
+                } else {
+                    i[2] & 0xFFFF_0000 | x
+                }]
+            };
+            let mut body = vec![vop1(0x01, 5, v(3))];
+            body.extend(vop3(0x136, 5, [v(1), v(2), 0], m));
+            p.push(
+                f16_tags(
+                    probe(body, ins.clone(), Kind::Halves { ulps: 0 }, move |i| {
+                        r(i, false, true)
+                    }),
+                    move |i, rtz| r(i, rtz, true),
+                    move |i| vec![i[0], i[1], acc(i, true)],
+                )
+                .shows(F16_DOUBLE, move |i| {
+                    twice(h(i[0]).mul_add(h(i[1]), h(acc(i, true))))
+                })
+                .shows_where(
+                    ACC_MODS,
+                    move |i| r(i, false, true),
+                    move |i| r(i, false, false),
+                ),
+            );
+        }
+    }
     // v_pk_fmac_f16: both halves accumulate into v5 = c.
     let m = |i: [u32; 4], rtz: bool| {
         let r = |s: u32| to_f16(h(i[0] >> s).mul_add(h(i[1] >> s), h(i[2] >> s)), rtz);
@@ -2990,6 +3107,17 @@ fn f16_arithmetic_rounds_once() {
     let mut p = sixteen_bit_probes();
     p.extend(mix_probes());
     defect(p, F16_TWICE);
+}
+
+/// VOP3 `v_fmac_f32`, `v_mac_f32`, `v_mac_legacy_f32` and `v_fmac_f16`
+/// apply abs[2] and neg[2] to the accumulator (RDNA2, measured on gfx1031
+/// by the RDNA2 project). Was a defect: the accumulator was read as is, so
+/// `neg` gave a * b + c where the program asked for a * b - c.
+#[test]
+fn multiply_accumulates_take_the_accumulator_modifiers() {
+    let mut p = arithmetic_probes();
+    p.extend(sixteen_bit_probes());
+    defect(p, ACC_MODS);
 }
 
 /// `s_add_i32`, `s_addk_i32` and `s_sub_i32` set SCC to their signed

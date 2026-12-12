@@ -243,6 +243,22 @@ fn vop3_conversion_modifiers_affect_the_lowering() {
 }
 
 #[test]
+fn vop3_accumulator_modifiers_affect_the_lowering() {
+    // v_fmac_f32, v_mac_f32, v_mac_legacy_f32 and v_fmac_f16 v0, v1, v2 in
+    // VOP3: abs[2] and neg[2] name the accumulator v0.
+    for op in [0x12Bu32, 0x11F, 0x106, 0x136] {
+        let word0 = 0xD400_0000 | op << 16;
+        let srcs = 0x0002_0501; // v1, v2
+        let plain = lower_valu(&[word0, srcs]).unwrap().dxil;
+        let abs = lower_valu(&[word0 | 4 << 8, srcs]).unwrap().dxil;
+        let neg = lower_valu(&[word0, srcs | 4 << 29]).unwrap().dxil;
+        assert_ne!(plain, abs, "abs[2] was dropped for op {op:#x}");
+        assert_ne!(plain, neg, "neg[2] was dropped for op {op:#x}");
+        assert_ne!(abs, neg, "op {op:#x}");
+    }
+}
+
+#[test]
 fn the_24_bit_multiplies_lower_both_halves() {
     // VOP2 `op v0, v1, v2`: v_mul_i32_i24 and v_mul_u32_u24 (the low
     // dword) and v_mul_hi_i32_i24 and v_mul_hi_u32_u24 (the high one).
