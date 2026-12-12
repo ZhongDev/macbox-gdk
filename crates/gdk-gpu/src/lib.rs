@@ -264,6 +264,34 @@ pub fn metal_memory_unmapping(at: usize, len: usize) {
     }
 }
 
+/// The title is about to free or decommit its memory with
+/// `VirtualFree(at, len)`: `[at, at + len)`, or with no length the whole
+/// allocation at `at`. The address may hold other memory the moment the
+/// call returns (Wine maps fresh pages there), so what the GPU side holds
+/// of the old memory goes first: every Metal wrap over the extent (not only
+/// the one starting at `at`), and what the write guards and texture
+/// copy-backs noted of its blocks. Returns the extent, for
+/// [`title_memory_remapped`] once more after the free (a guard taken
+/// meanwhile would hold the new memory).
+#[cfg(windows)]
+pub fn title_memory_freed(at: usize, len: usize) -> Option<(usize, usize)> {
+    let (base, len) = watch::title_memory_freed_extent(at, len)?;
+    if metal::on() {
+        metal::memory::unwrap_freed(base, len);
+    }
+    watch::title_memory_remapped(base, len);
+    Some((base, len))
+}
+
+/// The title was given a fresh reservation `[at, at + len)`: any Metal wrap
+/// still over it is of memory freed without the runtime seeing, and goes.
+#[cfg(windows)]
+pub fn title_memory_reserved(at: usize, len: usize) {
+    if metal::on() && at != 0 {
+        metal::memory::unwrap_stale(at, len);
+    }
+}
+
 /// Defers the GPU wait when unmapping an XMem view backed by a `MetalPhysicalHeap`.
 #[cfg(windows)]
 pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {

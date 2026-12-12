@@ -99,6 +99,95 @@ fn gpu_writes_land_in_memory_read_only_when_wrapped() {
     unsafe { VirtualProtect(memory.at.cast(), memory.len, old, &mut old) };
 }
 
+/// A title's `VirtualFree` of a whole allocation unwraps every wrap in it,
+/// not only one starting at its base: pieces committed and wrapped apart,
+/// and a window `cover_committed` placed inside. Wine gives freed addresses
+/// fresh pages while a wrap keeps the old ones for the GPU, so a wrap left
+/// behind would take the GPU's writes to the same addresses committed
+/// again, and the CPU would read zeros there.
+#[test]
+fn a_title_free_unwraps_its_whole_allocation_and_memory_there_again_sees_the_gpu() {
+    let Some(m) = bridge("a_title_free_unwraps_its_whole_allocation_and_memory_there_again_sees_the_gpu") else {
+        return;
+    };
+    const P: usize = 1 << 16;
+    let commit = |at: usize, len: usize| {
+        // SAFETY: inside our reservation.
+        assert_eq!(unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) } as usize, at);
+    };
+    // SAFETY: a fresh reservation, freed below.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * P, MEM_RESERVE, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    let before = memory::counts().1;
+    commit(base + P, 2 * P);
+    memory::wrap(base + P, 2 * P);
+    commit(base + 4 * P, 2 * P);
+    memory::wrap(base + 4 * P, 2 * P);
+    commit(base + 7 * P, P);
+    assert!(memory::cover_committed((base + 7 * P + 16) as u64, 256));
+    assert_eq!(memory::counts().1, before + 3);
+    assert_eq!(crate::title_memory_freed(base, 0), Some((base, 8 * P)));
+    assert!(memory::range_unwrapped(base, base + 8 * P), "a wrap outlived the free");
+    assert_eq!(memory::counts().1, before);
+    // SAFETY: ours, no longer used.
+    assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+
+    // The same addresses reserved and committed again, as the title does.
+    // SAFETY: a fresh reservation at addresses just freed, freed below.
+    let again = unsafe { VirtualAlloc(base as *const _, 8 * P, MEM_RESERVE, PAGE_READWRITE) } as usize;
+    if again != base {
+        println!("the addresses were taken meanwhile; the second half did not run");
+        return;
+    }
+    commit(base + P, 2 * P);
+    memory::wrap(base + P, 2 * P);
+    let place = memory::translate((base + P) as u64, 4096).expect("wrapped");
+    let mut s = Stream::default();
+    s.fill(place.handle, place.offset, 4096, 0xcd);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    // SAFETY: committed, and the GPU is done.
+    let b = unsafe { std::slice::from_raw_parts((base + P) as *const u8, 4096) };
+    assert!(b.iter().all(|&x| x == 0xcd), "the GPU wrote other pages: {:x?}", &b[..8]);
+    memory::unwrap(base + P, 2 * P);
+    // SAFETY: ours, no longer used.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+/// A fresh reservation drops a wrap still over its addresses (memory freed
+/// without the runtime seeing), so a commit there wraps the new pages
+/// instead of keeping the old wrap of the same start and length.
+#[test]
+fn a_fresh_reservation_drops_wraps_of_freed_memory() {
+    if bridge("a_fresh_reservation_drops_wraps_of_freed_memory").is_none() {
+        return;
+    }
+    const P: usize = 1 << 16;
+    // SAFETY: a fresh allocation, freed below behind the wrap's back.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * P, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    memory::wrap(base, 2 * P);
+    let old = memory::translate(base as u64, 16).expect("wrapped").wrap_id;
+    // SAFETY: ours; freed as the C heap frees, with no hook.
+    assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    // SAFETY: the same addresses, free now.
+    let again = unsafe { VirtualAlloc(base as *const _, 2 * P, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    if again != base {
+        memory::unwrap(base, 2 * P);
+        println!("the addresses were taken meanwhile; the test did not run");
+        return;
+    }
+    crate::title_memory_reserved(base, 2 * P);
+    assert!(memory::range_unwrapped(base, base + 2 * P), "the stale wrap stayed");
+    memory::wrap(base, 2 * P);
+    let new = memory::translate(base as u64, 16).expect("wrapped again").wrap_id;
+    assert_ne!(new, old, "the old wrap was kept");
+    memory::unwrap(base, 2 * P);
+    // SAFETY: ours, no longer used.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
 #[test]
 fn the_completion_word_moves_with_no_wait() {
     let Some(m) = bridge("the_completion_word_moves_with_no_wait") else { return };

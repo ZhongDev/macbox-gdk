@@ -571,6 +571,7 @@ impl Metal {
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
+            let (freed_inner, stale_wraps) = memory::take_freed_counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
@@ -585,6 +586,8 @@ impl Metal {
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
+                freed_inner,
+                stale_wraps,
                 stale_binds = texture::take_stale_binds(),
                 late_entries = crate::descriptor::metal::take_late_writes(),
                 outside_wraps = crate::unwrapped_views::take(),

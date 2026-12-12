@@ -1979,6 +1979,88 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     }
 }
 
+/// Wraps a title free removed besides the one at the address it freed
+/// (pieces committed apart, windows `cover_committed` placed inside), and
+/// stale wraps found under a fresh reservation, since the last frame
+/// summary. Each used to outlive its memory: Wine gives freed addresses
+/// fresh pages, while a wrap keeps the old ones for the GPU.
+static FREED_INNER: AtomicU64 = AtomicU64::new(0);
+static STALE_UNDER_RESERVE: AtomicU64 = AtomicU64::new(0);
+
+/// `(inner wraps a title free removed, stale wraps under fresh
+/// reservations)` since the last call (the frame summary).
+pub(crate) fn take_freed_counts() -> (u64, u64) {
+    (FREED_INNER.swap(0, Ordering::Relaxed), STALE_UNDER_RESERVE.swap(0, Ordering::Relaxed))
+}
+
+/// The title frees or decommits `[at, at + len)`, the whole allocation or
+/// part of one: every wrap and span over any of it goes, not only the one
+/// starting at `at`, and the GPU work that may still use them is waited
+/// for, as [`unwrap`] does.
+pub(crate) fn unwrap_freed(at: usize, len: usize) {
+    if super::metal().is_none() || len == 0 {
+        return;
+    }
+    let (removed, inner) = {
+        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let inner = map.range(at.saturating_add(1)..at.saturating_add(len)).count() as u64;
+        (remove_in(&mut map, at, len), inner)
+    };
+    if inner != 0 {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                len,
+                inner,
+                "metal: a title free unwrapped wraps inside its allocation"
+            );
+        }
+        FREED_INNER.fetch_add(inner, Ordering::Relaxed);
+    }
+    if !removed.is_empty() {
+        finish_removed(removed);
+    }
+}
+
+/// The title was given a fresh reservation `[at, at + len)`: a wrap still
+/// over any of it holds memory freed without our seeing (the address was
+/// free), so it goes before a commit there could reuse it.
+pub(crate) fn unwrap_stale(at: usize, len: usize) {
+    if super::metal().is_none() || len == 0 {
+        return;
+    }
+    if range_unwrapped(at, at.saturating_add(len)) {
+        return;
+    }
+    let removed = {
+        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let stale = map
+            .range(..at.saturating_add(len))
+            .rev()
+            .take_while(|&(&start, w)| start + w.len > at)
+            .count() as u64;
+        if stale != 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    at = format_args!("{at:#x}"),
+                    len,
+                    stale,
+                    "metal: a fresh reservation found wraps of freed memory"
+                );
+            }
+            STALE_UNDER_RESERVE.fetch_add(stale, Ordering::Relaxed);
+        }
+        remove_in(&mut map, at, len)
+    };
+    if !removed.is_empty() {
+        finish_removed(removed);
+    }
+}
+
 /// Sorts and coalesces overlapping or adjacent `(start, len)` ranges into
 /// minimal disjoint `[start, end)` intervals.
 fn coalesce_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {

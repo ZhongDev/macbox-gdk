@@ -227,6 +227,10 @@ pub extern "system" fn XMemVirtualAlloc(
             .insert(at as usize, (at as usize).saturating_add(size));
         gdk_gpu::metal_physical_reserved(at as usize, size);
     }
+    // A fresh reservation: no wrap of ours can rightly be over it.
+    if !at.is_null() && base.is_null() {
+        gdk_gpu::title_memory_reserved(at as usize, size);
+    }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         gdk_gpu::title_memory_committed(at as usize, size);
     }
@@ -428,8 +432,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             if gdk_gpu::alias_buffers() {
                 gdk_gpu::unalias_region(address as usize);
             }
-            gdk_gpu::metal_memory_unmapping(address as usize, 0);
-            VirtualFree(address, 0, MEM_RELEASE);
+            let freed = gdk_gpu::title_memory_freed(address as usize, 0);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0
+                && let Some((at, len)) = freed
+            {
+                gdk_gpu::title_memory_remapped(at, len);
+            }
             return;
         }
         let user = address.cast::<u8>();
@@ -1974,10 +1982,13 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
-/// Hooks the title's `VirtualFree` so Metal unwraps any GPU buffer covering
-/// the allocation before the OS frees or recycles the address range.
+/// Hooks the title's `VirtualFree` so Metal unwraps every GPU buffer over
+/// the memory it frees (the whole allocation for a release), and the write
+/// guards forget what they noted of it, before the OS frees or recycles the
+/// address range (`gdk_gpu::title_memory_freed`).
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    let mut freed = None;
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
         if in_direct_reservation(address as usize, size.max(1)) {
             return 1;
@@ -2004,7 +2015,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
             }
             return 1;
         }
-        gdk_gpu::metal_memory_unmapping(addr, size);
+        freed = gdk_gpu::title_memory_freed(addr, size);
     } else {
         if kind & MEM_RELEASE != 0 && size == 0 {
             let res_len = DIRECT_RESERVATIONS
@@ -2021,11 +2032,20 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
                 }
             }
         }
-        let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
-        gdk_gpu::metal_memory_unmapping(address as usize, len);
+        if kind & MEM_RELEASE != 0 {
+            freed = gdk_gpu::title_memory_freed(address as usize, size);
+        }
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    // A guard another thread took between the cleanup and the free would
+    // hold the new memory as the old: forget once more.
+    if ok != 0
+        && let Some((at, len)) = freed
+    {
+        gdk_gpu::title_memory_remapped(at, len);
+    }
+    ok
 }
 
 /// [`title_virtual_free`] for the title's imports of `VirtualFree`.

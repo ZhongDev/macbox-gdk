@@ -31,8 +31,11 @@
 //! the addresses showing them as written.
 //!
 //! shortcut: a system call writing into a guarded block fails; the known
-//! ones (file reads, DirectStorage) open their blocks first. Memory freed
-//! and allocated again while a tracker holds it is not seen.
+//! ones (file reads, DirectStorage) open their blocks first. The title's
+//! own `VirtualFree` forgets what was noted of the memory it frees
+//! ([`title_memory_freed_extent`]); memory freed some other way (the C
+//! heap's own releases, direct system calls) and allocated again while a
+//! tracker holds it is not seen.
 //!
 //! Under Rosetta (Wine on macOS) memory is tracked only when asked for, with
 //! the stores Rosetta cannot resume rewritten at load time: see
@@ -472,10 +475,22 @@ fn note_opened(page: usize) {
 /// `[first, last)` is about to be guarded, or shows something new: not
 /// open from a fault any more.
 fn forget_opened(first: usize, last: usize) {
-    if opened_faults() {
-        for page in first..last {
-            let _ = opened_slot(page).compare_exchange(page as u64 + 1, 0, Ordering::AcqRel, Ordering::Relaxed);
+    if !opened_faults() {
+        return;
+    }
+    if last.saturating_sub(first) > OPENED_BLOCKS.len() {
+        // A range wider than the table (a multi-GiB release): visit each
+        // slot once instead of each block.
+        for slot in &OPENED_BLOCKS {
+            let cur = slot.load(Ordering::Relaxed);
+            if cur != 0 && (first..last).contains(&(cur as usize - 1)) {
+                let _ = slot.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
         }
+        return;
+    }
+    for page in first..last {
+        let _ = opened_slot(page).compare_exchange(page as u64 + 1, 0, Ordering::AcqRel, Ordering::Relaxed);
     }
 }
 
@@ -527,6 +542,18 @@ fn faulted_recently(page: usize, frame: u64) -> bool {
 /// Clears recent-fault markers for `[first, last)` when memory is remapped or
 /// no tracker holds it any more so a reused VA never inherits an old fault.
 fn forget_faulted(first: usize, last: usize) {
+    if last.saturating_sub(first) > FAULTED_PAGES.len() {
+        // As in `forget_opened`: each slot once, not each block. (Blocks
+        // are 64 KiB, so user addresses' block numbers fit the 32 bits a
+        // slot keeps.)
+        for slot in &FAULTED_PAGES {
+            let cur = slot.load(Ordering::Relaxed);
+            if cur != 0 && (first..last).contains(&((cur & 0xFFFF_FFFF) as usize)) {
+                let _ = slot.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
     for page in first..last {
         let slot = faulted_slot(page);
         let cur = slot.load(Ordering::Relaxed);
@@ -3339,6 +3366,43 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
     }
 }
 
+/// What the title's `VirtualFree(at, len)` frees or decommits: the
+/// page-rounded `[at, at + len)`, or with no length the whole allocation
+/// at `at` (its regions while their allocation base is `at`, as the host
+/// frees them all). `None` when there is nothing there to free (a length
+/// of 0 away from an allocation's base fails in the host).
+pub fn title_memory_freed_extent(at: usize, len: usize) -> Option<(usize, usize)> {
+    const HOST_PAGE: usize = 0x1000;
+    if at == 0 {
+        return None;
+    }
+    if len != 0 {
+        let lo = at & !(HOST_PAGE - 1);
+        let hi = at.checked_add(len)?.checked_next_multiple_of(HOST_PAGE)?;
+        return Some((lo, hi - lo));
+    }
+    let len = allocation_len(at);
+    (len != 0).then_some((at, len))
+}
+
+/// The length of the allocation whose base is `at`: its regions, while they
+/// start from `at` (guarded and open pages are regions of their own).
+/// 0 when `at` is no allocation's base.
+pub(crate) fn allocation_len(at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut len = 0usize;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at.wrapping_add(len) as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.AllocationBase as usize != at || info.RegionSize == 0 {
+            return len;
+        }
+        len = len.saturating_add(info.RegionSize);
+    }
+}
+
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write.
 pub fn title_memory_remapped(at: usize, len: usize) {
@@ -4193,7 +4257,8 @@ pub(crate) mod tests {
     /// test failed in 7 of 150 full runs on an M5 Pro, whichever drew the
     /// address; 2 of 300 with this). The title's own memory does not go
     /// this way: the runtime tells the guards when it unmaps it
-    /// ([`title_memory_remapped`]).
+    /// ([`title_memory_remapped`]), and the title's `VirtualFree` forgets
+    /// what was noted of what it frees ([`title_memory_freed_extent`]).
     pub(crate) fn free(p: usize) {
         if still_watched(p) {
             return;
@@ -4204,20 +4269,7 @@ pub(crate) mod tests {
 
     /// Whether the guards guard or hold a page of the allocation at `p`.
     pub(crate) fn still_watched(p: usize) -> bool {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-        // The allocation's length: its regions, while they start from `p`
-        // (guarded and open pages are regions of their own).
-        let mut len = 0;
-        loop {
-            // SAFETY: plain data filled in by the query.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: a valid out pointer of the right size.
-            let n = unsafe { VirtualQuery((p + len) as *const _, &mut info, size_of_val(&info)) };
-            if n == 0 || info.AllocationBase as usize != p || info.RegionSize == 0 {
-                break;
-            }
-            len += info.RegionSize;
-        }
+        let len = allocation_len(p);
         let (first, last) = (p / PAGE, (p + len).div_ceil(PAGE));
         let g = guards();
         g.protected.range(first..last).next().is_some()
@@ -4843,6 +4895,41 @@ pub(crate) mod tests {
         let t = track(p, 2 * PAGE, true).expect("tracked");
         assert_eq!(t.take_split(p, p + 2 * PAGE), (vec![(p, p + PAGE)], vec![(p + PAGE, p + 2 * PAGE)]));
         assert!(t.take(p, p + 2 * PAGE).is_empty(), "both taken");
+        drop(t);
+        free(p);
+    }
+
+    /// The title frees guarded memory and is given the same addresses
+    /// again: what the guards noted of the old memory goes with the free
+    /// (`title_memory_freed`), so a take guards the new memory and sees its
+    /// writes. Left noted, the new memory stayed writable (a block still in
+    /// `protected` is not guarded again) and its writes went unseen.
+    #[test]
+    fn memory_freed_and_allocated_again_is_guarded_and_seen() {
+        let p = pool(2);
+        assert_eq!(title_memory_freed_extent(p + 0x10, 0x20), Some((p, 0x1000)), "host pages");
+        assert_eq!(title_memory_freed_extent(p + PAGE, 0), None, "not the allocation's base");
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        let _ = t.take(p, p + 2 * PAGE);
+        assert!(read_only(p) && read_only(p + PAGE));
+        assert_eq!(crate::title_memory_freed(p, 0), Some((p, 2 * PAGE)), "the whole allocation");
+        // SAFETY: our allocation, no longer used.
+        assert_ne!(unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) }, 0);
+        title_memory_remapped(p, 2 * PAGE);
+        // SAFETY: the same addresses, free now.
+        let q = unsafe {
+            VirtualAlloc(p as *const _, 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        if q != p {
+            // Another test was given the addresses meanwhile.
+            drop(t);
+            return;
+        }
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)], "what the addresses show is new");
+        assert!(read_only(p) && read_only(p + PAGE), "the new memory is guarded");
+        // SAFETY: committed; the guard's fault opens it.
+        unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(1) };
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)], "its write is seen");
         drop(t);
         free(p);
     }
