@@ -1907,8 +1907,9 @@ enum Drained {
 /// What a wait for `serial` sees: the completion word (`completed`, which
 /// every command buffer's completion handler raises, failed and ignored
 /// ones too), the error count, the shared event (`wait`, which returns
-/// once it reaches the serial or the slice passed; it does not fire for
-/// command buffers ignored after an error) and the clock. The event only
+/// once it reaches the serial or the slice passed; Metal may not signal it
+/// for failed or ignored command buffers, so their completion handler
+/// raises it) and the clock. The event only
 /// wakes the wait; the serial is reached when either says so. A new error
 /// shortens the slice and never ends the wait: only a GPU in an error state
 /// that finishes nothing for [`NO_PROGRESS`] does (`stuck_at`: a completion

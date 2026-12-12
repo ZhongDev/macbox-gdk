@@ -423,6 +423,16 @@ impl Metal {
         a
     }
 
+    /// Settles failed submits `first` and then `second` on an event and a
+    /// count of their own, as a submit's completion handler does.
+    #[cfg(test)]
+    pub(crate) fn fail_serials(&self, first: u64, second: u64) -> bridge::FailSerialsArgs {
+        let mut a = bridge::FailSerialsArgs { first, second, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::FailSerials, &mut a) };
+        a
+    }
+
     /// Copies a 2D region of level 0, slice 0 of a shared texture from
     /// (`upload`) or into `memory`, rows `row_bytes` apart, on the CPU.
     #[cfg(test)]

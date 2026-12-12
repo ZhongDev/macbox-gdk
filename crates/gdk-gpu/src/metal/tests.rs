@@ -249,6 +249,24 @@ fn converter_flags_follow_the_family_and_level_unless_a_whole_mask_is_set() {
     assert_eq!(a.live, flags(a.device_family as u32, fast, whole.as_deref()), "this process's flags");
 }
 
+/// A submit whose command buffer fails is counted and raises the event to
+/// its serial, as a failed or ignored one may never signal it: a wait for
+/// that serial ends signalled, and an earlier failure settled late does not
+/// lower the event.
+#[test]
+fn a_failed_submit_raises_the_event_to_its_serial() {
+    let Some(m) = bridge("a_failed_submit_raises_the_event_to_its_serial") else { return };
+    let start = Instant::now();
+    let a = m.fail_serials(7, 3);
+    assert_eq!(a.after_first, 7, "the event after the failed serial 7");
+    assert_eq!(a.after_second, 7, "serial 3 settled late lowered the event");
+    assert_eq!(a.woke, 1, "the wait for serial 7 ran out");
+    assert!(start.elapsed() < Duration::from_secs(4), "the wait took {:?}", start.elapsed());
+    assert_eq!(a.counted, 2);
+    // The bridge's own event and error count are not touched.
+    assert_eq!(m.errors(), 0);
+}
+
 /// binding-test.hlsl: MacBox's host binding contract (user data at b0,
 /// root views in space 1, the space-2 tables, a static sampler, both heaps
 /// directly indexed), compiled by the build script's DXC.

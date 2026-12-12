@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 20
+#define ABI 21
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3642,6 +3642,28 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
             e.localizedDescription.UTF8String ?: "?");
 }
 
+// Raises `ev` to `target` from the CPU, never lowering it past another CPU
+// raise. A GPU signal landing between the read and the write can still be
+// lowered; that only delays waiters, which also read the completion word.
+static os_unfair_lock event_raise_lock = OS_UNFAIR_LOCK_INIT;
+static void raise_event(id<MTLSharedEvent> ev, u64 target)
+{
+    os_unfair_lock_lock(&event_raise_lock);
+    if (ev.signaledValue < target) ev.signaledValue = target;
+    os_unfair_lock_unlock(&event_raise_lock);
+}
+
+// A submit's command buffer ended in an error: count it, and raise `ev` to
+// its serial. A failed or ignored (code 1) command buffer may never signal
+// the event it encoded, so without this, waits on it ran to their timeout
+// and the scratch, TLAB, rect and depth rings, which recycle by the event's
+// value, kept its slots until a later submit succeeded.
+static void fail_serial(id<MTLSharedEvent> ev, _Atomic u64 *errors, u64 serial)
+{
+    if (errors) atomic_fetch_add(errors, 1);
+    raise_event(ev, serial);
+}
+
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
@@ -5655,8 +5677,8 @@ static NTSTATUS submit(void *p)
             (void)rect_scratch;
             (void)depth_scratch;
             (void)cb_retain;
-            if (done.status == MTLCommandBufferStatusError && error_word) {
-                atomic_fetch_add(error_word, 1);
+            if (done.status == MTLCommandBufferStatusError) {
+                fail_serial(event, error_word, serial);
                 report_error(done, serial);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
@@ -6151,6 +6173,38 @@ static NTSTATUS ir_flags(void *p)
     return 0;
 }
 
+// 19: settles failed submits `first` and then `second` as their completion
+// handlers do, on an event and a count of its own: the event's value after
+// each, whether a wait for `first` begun before them ended signalled, and
+// how many failures were counted.
+struct fail_serials_args { u64 first, second, after_first, after_second, woke, counted; };
+static NTSTATUS fail_serials(void *p)
+{
+    struct fail_serials_args *a = p;
+    @autoreleasepool {
+        id<MTLSharedEvent> ev = [device newSharedEvent];
+        if (!ev) return 0;
+        _Atomic u64 counted = 0;
+        __block BOOL woke = NO;
+        u64 first = a->first;
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        dispatch_group_t waiter = dispatch_group_create();
+        dispatch_group_async(waiter, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_signal(started);
+            woke = [ev waitUntilSignaledValue:first timeoutMS:5000];
+        });
+        dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+        fail_serial(ev, &counted, a->first);
+        a->after_first = ev.signaledValue;
+        fail_serial(ev, &counted, a->second);
+        a->after_second = ev.signaledValue;
+        dispatch_group_wait(waiter, DISPATCH_TIME_FOREVER);
+        a->woke = woke;
+        a->counted = atomic_load(&counted);
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6171,6 +6225,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer,
     archive_stats,
     ir_flags,
+    fail_serials,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

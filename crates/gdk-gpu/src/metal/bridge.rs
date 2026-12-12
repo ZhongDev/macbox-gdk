@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 20;
+pub(crate) const ABI: u64 = 21;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +47,8 @@ pub(crate) enum Call {
     ArchiveStats = 17,
     #[cfg(test)]
     IrFlags = 18,
+    #[cfg(test)]
+    FailSerials = 19,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -344,6 +346,22 @@ pub(crate) struct IrFlagsArgs {
     pub(crate) flags: u64,
     pub(crate) device_family: u64,
     pub(crate) live: u64,
+}
+
+/// Failed submits `first` and then `second`, settled as their completion
+/// handlers do on an event and a count of their own (`fail_serials`): the
+/// event's value after each, whether a wait for `first` begun before them
+/// ended signalled (1), and the failures counted.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct FailSerialsArgs {
+    pub(crate) first: u64,
+    pub(crate) second: u64,
+    pub(crate) after_first: u64,
+    pub(crate) after_second: u64,
+    pub(crate) woke: u64,
+    pub(crate) counted: u64,
 }
 
 #[cfg(test)]
