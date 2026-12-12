@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use windows_sys::Win32::Foundation::EXCEPTION_BREAKPOINT;
+use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
     EXCEPTION_POINTERS, RaiseException,
@@ -12,6 +12,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 const TEST_LOG: &str = "MACBOX_TEST_CRASH_LOG";
 const TEST_FAULT_LOG: &str = "MACBOX_TEST_FAULT_LOG";
 const TEST_THROW_LOG: &str = "MACBOX_TEST_THROW_LOG";
+const TEST_TRACE_LOG: &str = "MACBOX_TEST_TRACE_LOG";
+const TEST_TRACE_CODE: &str = "MACBOX_TEST_TRACE_CODE";
 
 #[test]
 fn first_chance_breakpoint_logging() {
@@ -171,4 +173,121 @@ fn an_unhandled_throw_without_metadata_is_reported() {
         "{report}"
     );
     assert!(!report.contains("0xc0000005"), "{report}");
+}
+
+/// With `MACBOX_MEMORY_TRACE=1`, an unhandled exception of any kind (an
+/// access violation, a breakpoint) writes the events kept until then to a
+/// file beside the crash log, after the records there; without it, no file.
+#[test]
+fn an_unhandled_exception_saves_the_memory_trace() {
+    if let Some(log) = std::env::var_os(TEST_TRACE_LOG) {
+        use gdk_core::memory_trace::{self, Kind};
+        gdk_loader::log_crashes_to(PathBuf::from(log));
+        gdk_loader::report_crashes();
+        memory_trace::record(
+            Kind::VirtualAllocated,
+            0x7_0000_0000,
+            0x1_0000,
+            [0x3000, 0, 4],
+        );
+        memory_trace::record(
+            Kind::PhysicalUnmapping,
+            0x7_0000_0000,
+            0x1_0000,
+            [0xabc0, 0, 5],
+        );
+        memory_trace::record(
+            Kind::StorageVirtualWrite,
+            0x7_0000_8000,
+            0x100,
+            [0, 0x400, 0],
+        );
+        memory_trace::record(Kind::GpuCompleted, 0, 0, [5, 9, 0]);
+        let code: u32 = std::env::var(TEST_TRACE_CODE).unwrap().parse().unwrap();
+        let parameters = [0usize, 0x7_0000_8010];
+        // SAFETY: raises an exception nobody handles, with the parameters
+        // of a read of that address; the process ends in the filter.
+        unsafe { RaiseException(code, 1, 2, parameters.as_ptr()) };
+        unreachable!("a noncontinuable exception");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for (code, traced) in [
+        (EXCEPTION_ACCESS_VIOLATION as u32, true),
+        (EXCEPTION_BREAKPOINT as u32, true),
+        (EXCEPTION_ACCESS_VIOLATION as u32, false),
+    ] {
+        let run = dir.path().join(format!("{code:x}-{traced}"));
+        std::fs::create_dir(&run).unwrap();
+        let log = run.join("crashes.log");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "an_unhandled_exception_saves_the_memory_trace",
+                "--nocapture",
+            ])
+            .env(TEST_TRACE_LOG, &log)
+            .env(TEST_TRACE_CODE, code.to_string())
+            .env_remove("MACBOX_MEMORY_TRACE");
+        if traced {
+            child.env("MACBOX_MEMORY_TRACE", "1");
+        }
+        let output = child.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "the exception ends the process: {stderr}"
+        );
+        let report = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            report.contains(&format!("unhandled exception {code:#010x} at ")),
+            "{report}"
+        );
+        let traces: Vec<PathBuf> = std::fs::read_dir(&run)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("memory-trace-")
+            })
+            .collect();
+        if !traced {
+            assert!(traces.is_empty(), "{traces:?}");
+            assert!(!stderr.contains("memory trace"), "{stderr}");
+            continue;
+        }
+        assert_eq!(traces.len(), 1, "{stderr}");
+        assert!(stderr.contains("memory trace saved to "), "{stderr}");
+        let trace = std::fs::read_to_string(&traces[0]).unwrap();
+        assert!(
+            trace.starts_with(&format!("MacBox: unhandled exception {code:#010x} at ")),
+            "{trace}"
+        );
+        assert!(trace.contains("\nrsp 0x"), "{trace}");
+        let events = [
+            "1 virtual-allocated address=0x700000000 length=0x10000 type=0x3000 flags=0x0 protect=0x4\n",
+            "2 physical-unmapping address=0x700000000 length=0x10000 section=0xabc0 offset=0x0 token=0x5\n",
+            "3 storage-virtual-write address=0x700008000 length=0x100 options=0x0 file-offset=0x400\n",
+            "4 gpu-completed token=0x5 serial=0x9\n",
+        ];
+        let at: Vec<usize> = events
+            .iter()
+            .map(|e| {
+                trace
+                    .find(e)
+                    .unwrap_or_else(|| panic!("no {e:?} in {trace}"))
+            })
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{trace}");
+        assert!(
+            trace.contains("memory trace virtual: 1 events kept of 1, from event 1, 0 lost\n"),
+            "{trace}"
+        );
+        if code == EXCEPTION_ACCESS_VIOLATION as u32 {
+            assert!(trace.contains("\nfault 0x700008010: "), "{trace}");
+        }
+    }
 }

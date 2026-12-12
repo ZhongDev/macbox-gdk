@@ -25,6 +25,12 @@
 //! readable, so a read cannot fault inside the report. The words can hold
 //! title data (strings), and logs get shared: `MACBOX_CRASH_MEMORY=0`
 //! leaves the record out.
+//!
+//! With `MACBOX_MEMORY_TRACE=1` ([`gdk_core::memory_trace`]), an unhandled
+//! exception also writes the history of title memory kept until then to a
+//! file of its own beside the crash log (`memory-trace-<process>-<time>.log`),
+//! after both records: the exception, the region of the address it names
+//! and of each register, then the events.
 
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -364,6 +370,7 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    gdk_core::memory_trace::init();
     STEP_OVER.get_or_init(|| {
         let asked = std::env::var("MACBOX_STEP_OVER").unwrap_or_default();
         if asked
@@ -1020,13 +1027,20 @@ fn read_cstr(at: usize, max: usize) -> Option<String> {
 
 /// Prints the report of an exception, and appends it to the crash log when
 /// `to_file`; with `memory` (unhandled ones), then the memory at its
-/// registers ([`register_memory`]) as a second record.
+/// registers ([`register_memory`]) as a second record, and the memory
+/// trace, if one is kept, to its own file ([`write_memory_trace`]).
 ///
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, memory: bool) {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    // Stopped first, so that nothing the report does goes into it.
+    let trace = if memory {
+        gdk_core::memory_trace::finish()
+    } else {
+        None
+    };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
@@ -1118,6 +1132,19 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
             append_to_log(&text);
         }
     }
+    // Last: the longest to write, and what the records above need not wait for.
+    if let Some(trace) = trace {
+        let header = format!(
+            "MacBox: {what} {:#010x} at {}{detail}",
+            code as u32,
+            locate(at)
+        );
+        match write_memory_trace(&trace, &header, record, context) {
+            Ok(Some(path)) => eprintln!("  memory trace saved to {}", path.display()),
+            Ok(None) => {}
+            Err(error) => eprintln!("  saving the memory trace failed: {error}"),
+        }
+    }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
         let bytes = read_guarded(*address, *len);
@@ -1128,6 +1155,77 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
             file.display()
         );
     }
+}
+
+/// Writes `trace` to a new file beside the crash log, after `header` (the
+/// report's first line) and the regions of the address an access violation
+/// names and of each register: what they were when the history stopped, to
+/// set beside its events. None without a crash log.
+fn write_memory_trace(
+    trace: &gdk_core::memory_trace::Snapshot<'_>,
+    header: &str,
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+    context: &CONTEXT,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    use std::io::Write;
+    let Some(log) = LOG.get() else {
+        return Ok(None);
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let path = log.with_file_name(format!("memory-trace-{}-{now}.log", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
+    writeln!(out, "{header}")?;
+    let c = context;
+    let named = (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2)
+        .then(|| ("fault", record.ExceptionInformation[1] as u64));
+    let registers = [
+        ("rip", c.Rip),
+        ("rax", c.Rax),
+        ("rbx", c.Rbx),
+        ("rcx", c.Rcx),
+        ("rdx", c.Rdx),
+        ("rsi", c.Rsi),
+        ("rdi", c.Rdi),
+        ("rsp", c.Rsp),
+        ("rbp", c.Rbp),
+        ("r8", c.R8),
+        ("r9", c.R9),
+        ("r10", c.R10),
+        ("r11", c.R11),
+        ("r12", c.R12),
+        ("r13", c.R13),
+        ("r14", c.R14),
+        ("r15", c.R15),
+    ];
+    for (name, value) in named.into_iter().chain(registers) {
+        let value = value as usize;
+        // Small numbers are no addresses.
+        if value < 0x1_0000 {
+            continue;
+        }
+        if let Some(region) = query(value) {
+            writeln!(
+                out,
+                "{name} {value:#x}: region {:#x} +{:#x}, allocation {:#x}, state {:#x}, protect {:#x}, type {:#x}",
+                region.BaseAddress as usize,
+                region.RegionSize,
+                region.AllocationBase as usize,
+                region.State,
+                region.Protect,
+                region.Type,
+            )?;
+        }
+    }
+    trace.write_to(&mut out)?;
+    out.flush()?;
+    Ok(Some(path))
 }
 
 /// Words listed below and in all around a register's value ([`words_near`]).

@@ -254,13 +254,16 @@ impl Segment {
     /// memory once the GPU has finished running this segment, and notifies
     /// `crate::watch` of any GPU writes into title memory.
     pub(crate) fn finish_downloads(&self) {
+        use gdk_core::memory_trace::{Kind, record};
         for d in &self.buffer_downloads {
             if d.len > 0 {
+                record(Kind::GpuDownload, d.dst_va as usize, d.len, [0; 3]);
                 let _writing = crate::watch::writing(d.dst_va as usize, d.len);
                 crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
             }
         }
         for &(at, len) in &self.gpu_writes {
+            record(Kind::GpuWrote, at, len, [0; 3]);
             crate::watch::notify_written(at, len);
         }
     }

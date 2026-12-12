@@ -24,6 +24,7 @@ use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
+use gdk_core::memory_trace::{self, Kind};
 use gdk_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
@@ -677,6 +678,15 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        if let Err(hr) = result {
+            let request = &job.request.request;
+            memory_trace::record(
+                Kind::StorageFailed,
+                request.destination as usize,
+                request.destination_size as usize,
+                [request.options, u64::from(hr as u32), 0],
+            );
+        }
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -831,9 +841,15 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            let entry = status.entry();
+            let hr = first.unwrap_or(S_OK);
+            memory_trace::record(
+                Kind::StorageStatus,
+                entry.as_ptr() as usize,
+                0,
+                [u64::from(hr as u32), 0, 0],
+            );
+            entry.store(hr, Ordering::Release);
         }
     }
 }
@@ -1359,6 +1375,12 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        memory_trace::record(
+            Kind::StorageVirtualWrite,
+            request.destination as usize,
+            len,
+            [request.options, request.offset, 0],
+        );
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
         let _writing = gdk_gpu::kernel_will_write(request.destination as usize, len);

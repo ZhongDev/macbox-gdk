@@ -4,9 +4,12 @@
 //! * [`policy`]: the runtime half of rule, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`memory_trace`]: `MACBOX_MEMORY_TRACE`, a history of title memory
+//!   written out at a crash.
 
 pub mod config;
 pub mod logging;
+pub mod memory_trace;
 pub mod policy;
 
 pub use config::Config;

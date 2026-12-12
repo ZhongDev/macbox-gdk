@@ -677,7 +677,15 @@ fn land_raw(
         ONCE.call_once(|| tracing::warn!(?e, mip, slice, desc = ?layout.desc, "a texture copied back could not be tiled (logged once)"));
         return;
     }
-    if TICKETS.while_valid(ticket, || write_title(ticket.at, &tiled)) {
+    if TICKETS.while_valid(ticket, || {
+        gdk_core::memory_trace::record(
+            gdk_core::memory_trace::Kind::TextureBack,
+            ticket.at,
+            tiled.len(),
+            [ticket.owner as u64, 0, 0],
+        );
+        write_title(ticket.at, &tiled)
+    }) {
         count(LANDED, 1);
         count(BYTES, tiled.len() as u64);
     } else {

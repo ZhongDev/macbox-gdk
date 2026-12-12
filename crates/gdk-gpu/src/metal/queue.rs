@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use gdk_core::memory_trace::{self, Kind};
+
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
@@ -155,8 +157,8 @@ pub(crate) fn advance_finished_tokens() {
             }
         }
     }
-    if advanced != 0 {
-        FINISHED_SEQ.fetch_max(advanced, Ordering::Release);
+    if advanced != 0 && FINISHED_SEQ.fetch_max(advanced, Ordering::Release) < advanced {
+        memory_trace::record(Kind::GpuCompleted, 0, 0, [advanced, done, 0]);
     }
 }
 
@@ -369,6 +371,12 @@ fn pay(owed: Owed) {
         crate::texback::land_all_metal(&texbacks);
     }
     for (address, what, bytes) in owed.writes {
+        memory_trace::record(
+            Kind::OwedWrite,
+            address as usize,
+            bytes,
+            [owed.serial, 0, 0],
+        );
         what.write(address as *mut u8, bytes);
     }
     for &(fence, value) in &owed.signals {

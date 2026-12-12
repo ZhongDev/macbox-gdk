@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+gdk-core.workspace = true
 gdk-gpu.workspace = true
 gdk-loader.workspace = true
 gdk-pe.workspace = true

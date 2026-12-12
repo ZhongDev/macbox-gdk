@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
+use gdk_core::memory_trace::{self, Kind};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -276,6 +277,14 @@ pub extern "system" fn XMemVirtualAlloc(
                 "XMemVirtualAlloc refused"
             );
         }
+    }
+    if !at.is_null() {
+        memory_trace::record(
+            Kind::VirtualAllocated,
+            at as usize,
+            size,
+            [kind.into(), flags, protect.into()],
+        );
     }
     if !at.is_null() && ours && !direct_metal {
         placeholder_reserved(at as usize, size);
@@ -597,6 +606,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
     }
+    memory_trace::record(Kind::HeapAllocated, user as usize, size, [attributes, 0, 0]);
     user.cast()
 }
 
@@ -615,6 +625,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
                 if header != [layout.size(), layout.align()] {
                     header_mismatch(address as usize, attributes, layout, header);
                 }
+                memory_trace::record(
+                    Kind::HeapFreed,
+                    address as usize,
+                    layout.size() - layout.align(),
+                    [attributes, 0, 0],
+                );
                 dealloc(user.sub(layout.align()), layout);
             }
         }
@@ -641,12 +657,20 @@ fn release_reservation(address: *mut c_void) {
     if gdk_gpu::alias_buffers() {
         gdk_gpu::unalias_region(address as usize);
     }
+    memory_trace::record(
+        Kind::VirtualFreeRequested,
+        address as usize,
+        0,
+        [MEM_RELEASE.into(), 0, 0],
+    );
     let freed = gdk_gpu::title_memory_freed(address as usize, 0);
     // SAFETY: the host checks that `address` is a reservation's base.
-    if unsafe { VirtualFree(address, 0, MEM_RELEASE) } != 0
-        && let Some((at, len)) = freed
-    {
-        gdk_gpu::title_memory_remapped(at, len);
+    if unsafe { VirtualFree(address, 0, MEM_RELEASE) } != 0 {
+        let (at, len) = freed.unwrap_or((address as usize, 0));
+        memory_trace::record(Kind::VirtualFreed, at, len, [MEM_RELEASE.into(), 0, 0]);
+        if freed.is_some() {
+            gdk_gpu::title_memory_remapped(at, len);
+        }
     }
 }
 
@@ -863,6 +887,16 @@ impl Physical {
     /// Forgets page `number`; once numbers are given again, it is free.
     fn free(&mut self, number: usize) {
         if let Some(slice) = self.pages.remove(&number) {
+            memory_trace::record(
+                Kind::PhysicalFreed,
+                number,
+                0,
+                [
+                    Arc::as_ptr(&slice.section) as u64,
+                    (slice.index * PAGE) as u64,
+                    0,
+                ],
+            );
             self.unmapped_until.remove(&slice.key(0));
             if let Some(free) = &mut self.free {
                 free_number(free, number);
@@ -1051,6 +1085,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         };
         let mut page = 0;
         for (length, section) in sections {
+            memory_trace::record(
+                Kind::PhysicalAllocated,
+                first + page * FRAMES,
+                length * PAGE,
+                [Arc::as_ptr(&section) as u64, 0, 0],
+            );
             for index in 0..length {
                 let slice = Slice {
                     section: section.clone(),
@@ -1115,6 +1155,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     };
+    memory_trace::record(
+        Kind::PhysicalAllocated,
+        first,
+        size,
+        [Arc::as_ptr(&section) as u64, 0, 0],
+    );
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -1277,6 +1323,16 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             return false;
         };
         let k = (n * PAGE - within).min(data.len() - done);
+        memory_trace::record(
+            Kind::StoragePhysicalWrite,
+            0,
+            k,
+            [
+                Arc::as_ptr(&slice.section) as u64,
+                (slice.index * PAGE + within) as u64,
+                0,
+            ],
+        );
         view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         (within, done) = (0, done + k);
     }
@@ -1324,8 +1380,20 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    let view = View::map(slice, *n)?;
+    // The bytes land while the window is open, after this event.
+    memory_trace::record(
+        Kind::StoragePhysicalWrite,
+        0,
+        len,
+        [
+            Arc::as_ptr(&slice.section) as u64,
+            (slice.index * PAGE + offset % PAGE) as u64,
+            0,
+        ],
+    );
     Some(PageWindow {
-        view: View::map(slice, *n)?,
+        view,
         within: offset % PAGE,
         len,
         pages: pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or(&[]).to_vec(),
@@ -1391,6 +1459,12 @@ pub extern "system" fn XMemMapPhysicalPages(
         let mut slices = Vec::with_capacity(n);
         for (i, page) in pages.iter().enumerate() {
             let Some(slice) = physical.pages.get(page) else {
+                memory_trace::record(
+                    Kind::PhysicalMapFailed,
+                    base + i * PAGE,
+                    PAGE,
+                    [0, 0, *page as u64],
+                );
                 unknown_page(base, i, *page);
                 return std::ptr::null_mut();
             };
@@ -1433,6 +1507,11 @@ pub extern "system" fn XMemMapPhysicalPages(
                 Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
             })
             .count();
+        let backing = [
+            Arc::as_ptr(&first.section) as u64,
+            (first.index * PAGE) as u64,
+            0,
+        ];
         if !map_with_batch(
             &mut physical,
             base + i * PAGE,
@@ -1440,6 +1519,12 @@ pub extern "system" fn XMemMapPhysicalPages(
             first,
             batched_aliased.as_mut(),
         ) {
+            memory_trace::record(
+                Kind::PhysicalMapFailed,
+                base + i * PAGE,
+                run * PAGE,
+                backing,
+            );
             if direct_overwrite {
                 // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
                 unsafe { gdk_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
@@ -1608,7 +1693,19 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let mut batched_aliased: Option<Vec<(usize, Vec<usize>)>> = direct_overwrite.then(Vec::new);
         let mut off = 0;
         for (run_len, slice) in source_runs {
-            if !map_with_batch(&mut physical, to + off, run_len, slice, batched_aliased.as_mut()) {
+            let backing = [
+                Arc::as_ptr(&slice.section) as u64,
+                (slice.index * PAGE) as u64,
+                0,
+            ];
+            if !map_with_batch(
+                &mut physical,
+                to + off,
+                run_len,
+                slice,
+                batched_aliased.as_mut(),
+            ) {
+                memory_trace::record(Kind::PhysicalMapFailed, to + off, run_len, backing);
                 if direct_overwrite {
                     // SAFETY: caller owns direct reservation `[to + off, to + len)`.
                     unsafe { gdk_gpu::metal_detach_view(to + off, len - off) };
@@ -1804,6 +1901,16 @@ fn map_with_batch(
             return false;
         }
     }
+    memory_trace::record(
+        Kind::PhysicalMapped,
+        base,
+        len,
+        [
+            Arc::as_ptr(&slice.section) as u64,
+            (slice.index * PAGE) as u64,
+            0,
+        ],
+    );
     // Register Metal wraps before `title_memory_remapped` notifies write-watch
     // trackers, so concurrent texture refreshes never treat newly mapped pages
     // as detached/unwrapped zeros.
@@ -2106,6 +2213,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             let lo = at.max(base);
             let hi = (at + size).min(end);
             let wait_serial = batch_wait_serial;
+            memory_trace::record(
+                Kind::PhysicalUnmapping,
+                lo,
+                hi - lo,
+                [
+                    Arc::as_ptr(&slice.section) as u64,
+                    (slice.index * PAGE + (lo - at)) as u64,
+                    wait_serial.unwrap_or(0),
+                ],
+            );
             gdk_gpu::physical_unmapped(at);
             let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
@@ -2195,6 +2312,18 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         if let Some(serial) = wait_serial {
             max_wait_serial = max_wait_serial.max(serial);
         }
+        // The whole view goes; what of it lies outside the range is mapped
+        // again below (physical-mapped events of their own).
+        memory_trace::record(
+            Kind::PhysicalUnmapping,
+            at,
+            size,
+            [
+                Arc::as_ptr(&slice.section) as u64,
+                (slice.index * PAGE) as u64,
+                wait_serial.unwrap_or(0),
+            ],
+        );
         gdk_gpu::physical_unmapped(at);
         // mac: stage 2's GPU side (`=gpu`); the remnants are mapped again below.
         if gdk_gpu::physical_gpu_mode() {
@@ -2327,6 +2456,12 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// guards forget what they noted of it, before the OS frees or recycles the
 /// address range (`gdk_gpu::title_memory_freed`).
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    memory_trace::record(
+        Kind::VirtualFreeRequested,
+        address as usize,
+        size,
+        [kind.into(), 0, 0],
+    );
     let mut freed = None;
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
         if in_direct_reservation(address as usize, size.max(1)) {
@@ -2360,6 +2495,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
             if wait_serial != 0 {
                 gdk_gpu::metal_wait_serial(wait_serial);
             }
+            memory_trace::record(Kind::VirtualFreed, lo, len, [kind.into(), 0, 0]);
             return 1;
         }
         freed = gdk_gpu::title_memory_freed(addr, size);
@@ -2388,6 +2524,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 {
+        let (at, len) = freed.unwrap_or((address as usize, size));
+        memory_trace::record(Kind::VirtualFreed, at, len, [kind.into(), 0, 0]);
+    }
     // A guard another thread took between the cleanup and the free would
     // hold the new memory as the old: forget once more.
     if ok != 0

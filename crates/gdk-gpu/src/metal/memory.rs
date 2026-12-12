@@ -2023,6 +2023,12 @@ pub(crate) fn wait_for_serial(token: u64) {
         Drained::Reached => GAVE_UP_AT.store(0, Ordering::Relaxed),
         Drained::NoProgress => {
             let at = m.completed();
+            gdk_core::memory_trace::record(
+                gdk_core::memory_trace::Kind::GpuWaitGaveUp,
+                0,
+                0,
+                [token, serial, at],
+            );
             GAVE_UP_AT.store(at + 1, Ordering::Relaxed);
             GAVE_UP.fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicU64 = AtomicU64::new(0);
