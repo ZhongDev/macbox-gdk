@@ -1838,9 +1838,16 @@ macro_rules! once {
 }
 
 /// A view description from its words, with the format as the host has it.
+/// A cube is a cube array of one (most detailed mip and mip count kept,
+/// the minimum LOD moved from word 6 to 8, first face 0), the type shaders
+/// declare for cube image operations; not with `MACBOX_CUBE_ARRAYS=0`.
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
+    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 && !crate::mac_switches::no_cube_arrays() {
+        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
+        (words[6], words[7], words[8]) = (0, 1, words[6]);
+    }
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -3001,6 +3008,28 @@ pub(crate) fn raw_views_long() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cube's description is a one-cube array's, with its mips and
+    /// minimum LOD (from larp e99c259f1).
+    #[test]
+    fn a_cube_view_is_a_cube_array_of_one() {
+        if crate::mac_switches::no_cube_arrays() {
+            return;
+        }
+        let cube = [28, 9, 0x1688, 0, 2, 4, 1.5f32.to_bits(), 0, 0, 0];
+        let desc = srv_desc(&cube);
+        assert_eq!(desc.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+        // SAFETY: the union member of that dimension.
+        let array = unsafe { desc.Anonymous.TextureCubeArray };
+        assert_eq!((array.MostDetailedMip, array.MipLevels), (2, 4));
+        assert_eq!((array.First2DArrayFace, array.NumCubes), (0, 1));
+        assert_eq!(array.ResourceMinLODClamp, 1.5);
+        // A cube array stays as it is.
+        let arrays = [28, 10, 0x1688, 0, 0, 1, 6, 2, 0, 0];
+        // SAFETY: as above.
+        let array = unsafe { srv_desc(&arrays).Anonymous.TextureCubeArray };
+        assert_eq!((array.First2DArrayFace, array.NumCubes), (6, 2));
+    }
 
     #[test]
     fn raw_views_hold_2_gib_under_wine_and_512_mib_elsewhere() {

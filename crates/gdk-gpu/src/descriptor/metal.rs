@@ -2132,11 +2132,18 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
         6 => 4,
         7 => 8,
         8 => 7,
-        9 => 5,
+        9 => cube_kind(),
         10 => 6,
         _ => 2,
     };
     Entry { view: null_texture(kind, dxgi, unordered).unwrap_or(0), ..Entry::default() }
+}
+
+/// The Metal texture type of a cube view: a cube array of one cube, which
+/// is what shaders declare for cube image operations (`gdk_shader`'s
+/// `Options::no_cube_arrays`), or a cube with `MACBOX_CUBE_ARRAYS=0`.
+fn cube_kind() -> u64 {
+    if crate::mac_switches::no_cube_arrays() { 5 } else { 6 }
 }
 
 /// A 1×1 texture of Metal type `kind` over zeros of ours, of DXGI format
@@ -2330,7 +2337,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     // agree for these): 1D/1D array are backed by 2D/2D array of height 1
     // because Apple's Metal Shader Converter lowers DXIL Texture1D/1DArray
     // accesses to texture2d / texture2d_array; 2D, 2D array, 2D MS, 2D MS
-    // array, 3D, cube, cube array.
+    // array, 3D, cube (a one-cube array, `cube_kind`), cube array.
     let raw_kind = match dimension {
         2 => 2,
         3 => 3,
@@ -2339,7 +2346,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         6 => 4,
         7 => 8,
         8 => 7,
-        9 => 5,
+        9 => cube_kind(),
         10 => 6,
         _ => t.kind,
     };
@@ -3574,10 +3581,45 @@ mod tests {
         distinct.dedup();
         assert_eq!(distinct.len(), ids.len(), "one per type and kind");
         assert_eq!(null_view(Some(&srv(42, 4)), true).view, ids[0], "made once");
+        // A cube is a one-cube array, the type shaders declare for cubes.
+        if !crate::mac_switches::no_cube_arrays() {
+            assert_eq!(null_view(Some(&srv(28, 10)), false).view, ids[2], "a null cube is a null cube array");
+        }
         // A null typed buffer view: no range, a texture buffer.
         let b = null_view(Some(&srv(42, 1)), false);
         assert_eq!((b.gpu, b.metadata), (0, 0));
         assert_ne!(b.view, 0);
+    }
+
+    /// A title's cube view (D3D12 dimension 9) of a 2D array texture is a
+    /// Metal cube array of one cube (type 6, 6 slices from the first), the
+    /// type shaders declare for cube image operations; a cube array view
+    /// (dimension 10) of two cubes from slice 6 has 12 slices.
+    #[test]
+    fn cube_views_are_cube_arrays() {
+        let name = "cube_views_are_cube_arrays";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        if crate::mac_switches::no_cube_arrays() {
+            println!("{name}: MACBOX_CUBE_ARRAYS=0, cube views stay cubes; not checked");
+            return;
+        }
+        const RGBA8_UNORM: u32 = 28;
+        let resource = crate::resource::test_texture_layers(4, 4, RGBA8_UNORM, 1, 18);
+        let t = crate::metal::texture::texture(resource).expect("a Metal texture");
+        assert_eq!((t.kind, t.depth_or_layers), (3, 18), "a 2D array");
+        // Format from the texture, default mapping, mip 0 of 1; a cube's
+        // minimum LOD in word 6, an array's first face and cubes in 6 and 7.
+        let cube = [0, 9, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+        let array = [0, 10, 0x1688, 0, 0, 1, 6, 2, 0, 0];
+        let swizzle = srv_swizzle(t.format, 0x1688);
+        for (desc, slice, slices) in [(cube, 0, 6), (array, 6, 12)] {
+            let e = texture_entry(resource, Some(&desc), false, &mut SlotMeta::default()).expect("a view");
+            let want = t.view((t.format, 6, 0, 1, slice, slices, swizzle)).expect("a cube array view");
+            assert_eq!(e.view, want.resource_id, "dimension {}: a cube array of {slices} slices from {slice}", desc[1]);
+        }
     }
 
     #[cfg(macbox_dxc_metal)]

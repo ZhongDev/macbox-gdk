@@ -730,6 +730,23 @@ pub(crate) fn per_lane_branches() -> bool {
     })
 }
 
+/// Whether cube image operations declare a cube, not a cube array, and
+/// cube views stay cubes (`gdk_shader::emit::Options::no_cube_arrays`):
+/// `MACBOX_CUBE_ARRAYS=0`. Cube arrays by default: a shader reads the
+/// slice its face operand names (8 × the slice plus the face) and cube
+/// views are one-cube arrays to match (`crate::descriptor`, both
+/// backends). Read once, so translations and views agree.
+pub(crate) fn no_cube_arrays() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = !setting(std::env::var("MACBOX_CUBE_ARRAYS").ok().as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_CUBE_ARRAYS=0: cube image operations sample the first cube of a view, and cube views are cubes");
+        }
+        off
+    })
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdk_shader::emit::Options::wide_loads`): bit 64 of
 /// `MACBOX_SHADER_OPT`, as in 64bitMango 759c4d6b and

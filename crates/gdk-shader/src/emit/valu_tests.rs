@@ -1773,7 +1773,7 @@ fn lower_cs32_with(
 }
 
 /// [`lower_cs32_with`], with the Mac line's settings `mac`.
-fn lower_cs32_mac(
+pub(super) fn lower_cs32_mac(
     words: &[u32],
     used: &[(u8, ResourceType, u32, u8)],
     validate: bool,
@@ -1873,7 +1873,7 @@ fn lower_cs32_mac(
 
 /// User data for [`lower_cs32`]'s programs: the root constant `k`, both
 /// tables from heap index 0.
-fn user_data_cs32(shader: &HostShader, k: u32) -> Vec<u32> {
+pub(super) fn user_data_cs32(shader: &HostShader, k: u32) -> Vec<u32> {
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
         ud[u.index as usize] = match (u.root, u.slot) {

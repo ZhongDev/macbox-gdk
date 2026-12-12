@@ -513,6 +513,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And cube image operations as cubes, not cube arrays
+    // (`MACBOX_CUBE_ARRAYS=0`); cube arrays (the default), nothing.
+    let key = if options.no_cube_arrays {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no cube arrays");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // A frame-time substitution depends on the selected constant-buffer offset.
     let key = if let Some(byte) = options.frame_seconds_at {
         let mut h = blake3::Hasher::new();
@@ -700,6 +710,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         code_table_loads: crate::mac_switches::code_table_loads(),
         no_page_split: crate::mac_switches::no_page_split(),
         per_lane_branches: crate::mac_switches::per_lane_branches(),
+        no_cube_arrays: crate::mac_switches::no_cube_arrays(),
         frame_seconds_at: None,
         // The pipeline selects its counted variant when a command counts threads.
         thread_counts: false,
@@ -1342,6 +1353,17 @@ mod tests {
                 ..wave
             })
         );
+    }
+
+    /// Cube image operations as cubes (`Options::no_cube_arrays`) change
+    /// the translation, so the cache keys on them; cube arrays (the
+    /// default), nothing changes.
+    #[test]
+    fn the_cache_keys_on_no_cube_arrays() {
+        let arrays = gdk_shader::emit::Options::default();
+        let cubes = gdk_shader::emit::Options { no_cube_arrays: true, ..arrays };
+        assert_ne!(translation_build(arrays), translation_build(cubes));
+        assert_eq!(translation_build(arrays), translation_build(gdk_shader::emit::Options { no_cube_arrays: false, ..arrays }));
     }
 
     /// The frame time in place of a constant dword

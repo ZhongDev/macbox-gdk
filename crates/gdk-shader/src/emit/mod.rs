@@ -299,8 +299,12 @@ mod thread_counts_tests;
 mod halves_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+#[cfg(test)]
+mod image_lowering_tests;
 #[cfg(all(test, windows))]
 mod image_store_tests;
+#[cfg(all(test, windows))]
+mod image_tests;
 #[cfg(test)]
 mod lds_float_tests;
 #[cfg(test)]
@@ -956,6 +960,16 @@ pub struct Options {
     /// and reach each dword there through that page's copy. The shader
     /// cache keys on it. Mac.
     pub no_page_split: bool,
+    /// Image operations of dimension cube (`dim:3`) declare a cube
+    /// (`TextureCube`), as before: the face operand's slice (8 × the slice
+    /// plus the face) is not read, so every slice past the first samples
+    /// the first cube, and a cube's size query gives depth 1. Without it
+    /// (the default) they declare a cube array (`TextureCubeArray`) and
+    /// sample the face operand's slice, a size query gives 6 × the cubes,
+    /// and pixel programs' level queries on cubes translate; host cube
+    /// views are one-cube arrays to match (`gdk-gpu`'s descriptors,
+    /// `MACBOX_CUBE_ARRAYS=0`). The shader cache keys on it.
+    pub no_cube_arrays: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1604,6 +1618,7 @@ fn emit_form_with(
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             no_page_split: options.no_page_split,
+            no_cube_arrays: options.no_cube_arrays,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

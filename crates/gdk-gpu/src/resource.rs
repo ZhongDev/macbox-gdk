@@ -3136,6 +3136,12 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
+    test_texture_layers(width, height, format, layout, 1)
+}
+
+/// [`test_texture`] of `layers` array slices.
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_layers(width: u64, height: u32, format: u32, layout: u32, layers: u16) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3148,7 +3154,7 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         alignment: 0,
         width,
         height,
-        depth_or_array_size: 1,
+        depth_or_array_size: layers,
         mip_levels: 1,
         format,
         sample_count: 1,

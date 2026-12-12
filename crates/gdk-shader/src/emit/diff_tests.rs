@@ -193,7 +193,8 @@ Buffer<float> unorm8 : register(t5, space2);
 Buffer<float> half16 : register(t6, space2);
 Buffer<float4> snorm8x4 : register(t7, space2);
 RWTexture2D<uint> ut : register(u2);
-TextureCube cubet : register(t8, space2);
+// A one-cube array, as the runtime views cubes (`View::Cube`).
+TextureCubeArray cubet : register(t8, space2);
 #define FMT(numeric, data) ((numeric) << 4 | (data))
 #define CS [RootSignature(RS)] [numthreads(8, 8, 1)] \
     void cs(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID, \
@@ -504,8 +505,8 @@ const CS_CASES: &[(&str, &str)] = &[
             float a = (d.x & 3) - 1.5, b = (d.y & 3) - 1.5;
             uint ax = i % 3;
             float3 dir = ax == 0 ? float3(sg, a, b) : ax == 1 ? float3(a, sg, b) : float3(a, b, sg);
-            float4 p = cubet.SampleLevel(smp, dir, 0);
-            float4 q = cubet.SampleLevel(smp, -dir.zxy, 0);
+            float4 p = cubet.SampleLevel(smp, float4(dir, 0), 0);
+            float4 q = cubet.SampleLevel(smp, float4(-dir.zxy, 0), 0);
             outb.Store4(16 * (d.y * 16 + d.x), asuint(p + q * 3));
         }"#,
     ),
@@ -530,11 +531,11 @@ const CS_CASES: &[(&str, &str)] = &[
     (
         "size queries",
         r#"CS {
-            uint w, h, l, cw, ch, cl;
+            uint w, h, l, cw, ch, cn, cl;
             tex.GetDimensions(d.x >> 4, w, h, l);
-            cubet.GetDimensions(d.y >> 4, cw, ch, cl);
+            cubet.GetDimensions(d.y >> 4, cw, ch, cn, cl);
             float r = tex.Load(int3(d.xy & 3, 0)).x;
-            outb.Store4(16 * (d.y * 16 + d.x), uint4(w * 7 + h, l + asuint(r), cw * 3 + ch, cl));
+            outb.Store4(16 * (d.y * 16 + d.x), uint4(w * 7 + h, l + asuint(r), cw * 3 + ch + 1000 * cn, cl));
         }"#,
     ),
     // Gathers with offsets computed per lane (programmable offsets).
@@ -1208,8 +1209,8 @@ fn cube_gradients_pick_the_level() {
             float len = exp2(k.y + k.z * i - 4.0);
             float3 gx = 4.0 * p + (0.6 * u + 0.8 * v) * len;
             float3 gy = 4.0 * p + (0.8 * u - 0.6 * v) * (0.5 * len);
-            float l = cubet.SampleGrad(smp, p, gx, gy).x;
-            float lc = cubet.SampleGrad(smp, p, gx, gy, k.x).x;
+            float l = cubet.SampleGrad(smp, float4(p, 0), gx, gy).x;
+            float lc = cubet.SampleGrad(smp, float4(p, 0), gx, gy, k.x).x;
             outb.Store2(8 * i, asuint(float2(l, lc)));
         }"#;
     let cs_c = translate(&compile(&console, &dir, src, "cs", "cs_6_5")).unwrap();

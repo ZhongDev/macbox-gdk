@@ -220,6 +220,9 @@ pub(crate) struct Mac {
     /// first page's copy, past its end (`lower::pages`,
     /// `emit::Options::no_page_split`; macOS port).
     pub no_page_split: bool,
+    /// Cube image operations declare a cube, not a cube array, and leave
+    /// the face operand's slice unread (`emit::Options::no_cube_arrays`).
+    pub no_cube_arrays: bool,
     /// The dword at this byte of a table's constant buffer, loaded at a
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
     /// `emit::Options::frame_seconds_at`).
