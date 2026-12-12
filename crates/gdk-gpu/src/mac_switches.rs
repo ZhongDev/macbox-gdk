@@ -84,9 +84,11 @@ fn quick(value: Option<&str>, default: bool) -> [bool; 2] {
 /// barriers at its common blocks cannot order by themselves gets the finer
 /// order of `gdk_shader::emit::lower::lds_order`
 /// (`gdk_shader::emit::Options::lds_order`; `internal notes`,
-/// "Shared LDS"): only with `MACBOX_HALVES_LDS_ORDER=1`. Exact where it
-/// applies; a program it cannot order stays refused, or runs unsynced with
-/// `MACBOX_HALVES_SHARED_LDS=1`.
+/// "Shared LDS"): only with `MACBOX_HALVES_LDS_ORDER=1`
+/// (`tools/macos/run.sh` turns it on). Exact where it applies; a program
+/// it cannot order stays refused, or runs unsynced with
+/// `MACBOX_HALVES_SHARED_LDS=1`. Its barriers sync the group and fence
+/// group-shared memory, which is all LDS needs; they order no UAV.
 pub(crate) fn lds_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

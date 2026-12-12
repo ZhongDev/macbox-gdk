@@ -49,7 +49,7 @@ Add `--console series-x` after the executable path to report Series X instead of
 ```bash
 cargo test --workspace        # host unit tests
 cargo xtask policy            # clean-room asset and compliance checks
-tools/macos/test-metal.sh     # 131 synthetic Metal GPU tests under Wine
+tools/macos/test-metal.sh     # 132 synthetic Metal GPU tests under Wine
 ```
 
 ## Changelog
@@ -78,7 +78,7 @@ tools/macos/test-metal.sh     # 131 synthetic Metal GPU tests under Wine
 
 - [ ] Cut remaining CPU time spent scanning and mirroring large shader-visible descriptor heaps during heavy multi-zone streaming.
 - [ ] Cap long-session Metal texture/heap/staging allocations so extended runs stay flat on unified memory.
-- [ ] Expand exact wave64-to-SIMD32 cross-half LDS/UAV ordering (`MACBOX_HALVES_ORDER`, `MACBOX_HALVES_LDS_ORDER`, `MACBOX_HALVES_ACROSS`) with minimal barrier cost.
+- [ ] Expand exact wave64-to-SIMD32 cross-half UAV ordering (`MACBOX_HALVES_ORDER`, whose group barriers fence group-shared memory but not UAVs yet, and `MACBOX_HALVES_ACROSS`) with minimal barrier cost. LDS ordering (`MACBOX_HALVES_LDS_ORDER`, `MACBOX_SPLIT_LDS_BARRIERS`) is on by default.
 - [ ] Reduce per-frame `gpu_ms` through tighter encoder batching, IR lowering cleanup, and redundant barrier elimination.
 - [ ] Grow synthetic test coverage in `tests/fixtures/hle-probe` and `tools/macos/test-metal.sh`.
 

@@ -168,6 +168,27 @@ fn flag_loop(leak: bool) -> Vec<u32> {
     w
 }
 
+/// The flag under one branch, with no loop: the lanes other than lane 5
+/// take a branch in which lane 40 sets dword 0 and then each reads it (a
+/// test of the flag whose value nothing uses); then every lane reads it (1
+/// in every lane on the console).
+fn flag_under_a_branch() -> Vec<u32> {
+    let mut w = cleared();
+    w.extend([
+        cmpx_ne(5, 0),
+        execz(10),
+        sop1(6, 0x04, EXEC), // s_mov_b64 s[6:7], exec
+        cmpx_eq_v0(40),
+        v_mov(6, 1),
+        v_mov(8, 0),
+    ]);
+    w.extend(ds(DS_WRITE, 0, 8, 6, 0, 0)); // ds_write_b32 v8, v6
+    w.extend([sop1(EXEC, 0x04, 6), v_mov(6, 0)]);
+    w.extend(ds(DS_READ, 0, 6, 0, 0, 6)); // ds_read_b32 v6, v6
+    all_read(&mut w, 0);
+    w
+}
+
 /// A maximum: the lanes other than lane 5 raise dword 0 to their thread id
 /// under a branch (`also_min`: and lower dword 0 to it), then every lane
 /// reads it (63 in every lane on the console).
@@ -221,7 +242,16 @@ fn counted() -> Vec<u32> {
 /// The hand-encoded words are the instructions their comments name.
 #[test]
 fn the_test_programs_are_what_their_comments_say() {
-    let programs: [(Vec<u32>, &[&str]); 5] = [
+    let programs: [(Vec<u32>, &[&str]); 6] = [
+        (
+            flag_under_a_branch(),
+            &[
+                "s_mov_b64 exec, s[2:3]\nv_cmpx_ne_u32 exec, 5, v0\ns_cbranch_execz",
+                "s_mov_b64 s[6:7], exec\nv_cmpx_eq_u32 exec, 40, v0\nv_mov_b32 v6, 1\n\
+                 v_mov_b32 v8, 0\nds_write_b32 v8, v6\ns_mov_b64 exec, s[6:7]\nv_mov_b32 v6, 0\n\
+                 ds_read_b32 v6, v6\ns_mov_b64 exec, s[2:3]\nv_mov_b32 v4, 0\nds_read_b32 v4, v4",
+            ],
+        ),
         (
             writers_then_readers(),
             &[
@@ -408,6 +438,45 @@ fn the_setting_orders_what_was_refused() {
         let both = lowered(&words, ORDER, false, unsynced).expect("ordered");
         assert_eq!(both.dxil, l.dxil);
     }
+}
+
+/// Under narrow waves (D3DMetal, the Metal backend), with unsynced LDS and
+/// LDS rounds on, as `tools/macos/run.sh` has them: the barriers of narrow
+/// waves already order the programs whose divergent code only writes, and
+/// `lds_rounds` the flag loop, with as many barriers as the setting places
+/// instead; a flag set and read under one branch is ordered by neither and
+/// runs with no barrier, and the setting gives it two (after the clear,
+/// before the read every lane makes). (With `Options::halves_whole_wave`
+/// the walk, before this lowering, can open that branch for the barriers
+/// of narrow waves instead.)
+#[test]
+fn under_narrow_waves_the_order_adds_barriers_only_where_the_others_give_up() {
+    let unsynced = HalvesLocal {
+        reads: true,
+        lds: true,
+    };
+    let rounds = Mac {
+        lds_rounds: true,
+        ..Mac::default()
+    };
+    for (words, without) in [
+        (writers_then_readers(), 2),
+        (group_maximum(false), 2),
+        (flag_loop(false), 2),
+        (flag_under_a_branch(), 0),
+    ] {
+        let off = lowered(&words, rounds, true, unsynced).expect("translates");
+        let on = Mac {
+            lds_order: true,
+            ..rounds
+        };
+        let on = lowered(&words, on, true, unsynced).expect("translates");
+        assert_eq!((off.split_barriers, on.split_barriers), (without, 2));
+    }
+    assert_eq!(
+        placed(&flag_under_a_branch()).unwrap(),
+        ["end", "ds_read_b32"]
+    );
 }
 
 /// The setting changes nothing where the barriers of `narrow_waves` already
@@ -747,12 +816,18 @@ mod gpu {
 
     /// With the two barriers every lane of both halves reads what the
     /// console's one wave reads: the dword lane 40 set (1), the flag (1),
-    /// the maximum of the thread ids that take part (63).
+    /// the maximum of the thread ids that take part (63), the flag set
+    /// under a branch (1).
     #[test]
     fn both_halves_read_what_the_console_reads_on_every_gpu() {
         let mut failed = differences("writers then readers", &writers_then_readers(), 1);
         failed.extend(differences("flag loop", &flag_loop(false), 1));
         failed.extend(differences("maximum", &group_maximum(false), 63));
+        failed.extend(differences(
+            "flag under a branch",
+            &flag_under_a_branch(),
+            1,
+        ));
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
