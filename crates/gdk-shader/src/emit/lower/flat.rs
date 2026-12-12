@@ -79,9 +79,15 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        // Mac (`Mac::wide_loads`): the dwords of the load four a call.
+        // Mac (`Mac::wide_loads`): the dwords of the load four a call; of
+        // title memory also at an offset computed at run time.
         if let (None, Some(h), true) = (sub, h, n > 1 && self.x.mac.wide_loads) {
-            for (k, x) in self.wide_dwords(h, off, n).into_iter().enumerate() {
+            let words = if a.param == MEMORY && !self.x.mac.no_wide_memory {
+                self.wide_memory_dwords(h, off, n)
+            } else {
+                self.wide_dwords(h, off, n)
+            };
+            for (k, x) in words.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

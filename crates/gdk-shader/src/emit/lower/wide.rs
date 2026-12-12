@@ -4,7 +4,7 @@
 //! `lower.rs` stays under the asset policy's file size limit.
 
 use super::Lower;
-use crate::emit::bitcode::{Bin, V};
+use crate::emit::bitcode::{Bin, Term, V, pred};
 
 impl Lower<'_> {
     /// Mac (`Mac::wide_loads`, after 64bitMango 759c4d6b and
@@ -59,5 +59,66 @@ impl Lower<'_> {
             }
         }
         out
+    }
+
+    /// Title memory ([`Lower::memory`]): `count` dwords of ONE console load
+    /// (`global_load_dwordx2` to `x4`, `s_load_dwordx2` to `x16`) from byte
+    /// `addr` of the host copy `h`, read four a call where `addr` is
+    /// computed at run time too, as the BVH node fetch reads them
+    /// (`bvh::raw_dwords`). The offset is the address less its copy's
+    /// start, below 4 GiB for an access the copy holds, so the per-dword
+    /// offsets never wrap and a call for four reads the bytes four calls
+    /// read. Where they would wrap (an access that starts before its
+    /// copy's start, on the page that copy took: `addr + 4 * count` past
+    /// 2^32), the lanes read a dword a call as before, in a block of their
+    /// own. Dwords on the next 64 KiB page still come through that page's
+    /// copy ([`Lower::raw_buffer_load`], `lower::pages`): each call's offset
+    /// is the access's plus a constant. Not with `Mac::no_wide_memory`.
+    pub(super) fn wide_memory_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        let head = self.cur;
+        let limit = self.s.m.i32(0u32.wrapping_sub(4 * count));
+        let fits = self.s.m.cmp(head, pred::IULE, addr, limit);
+        let (wide, narrow, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(head, Term::CondBr(fits, wide, narrow));
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut arms = Vec::new();
+        for (block, per_call) in [(wide, 4), (narrow, 1)] {
+            self.cur = block;
+            let mut words = Vec::with_capacity(count as usize);
+            for first in (0..count).step_by(per_call) {
+                let n = (count - first).min(per_call as u32);
+                let c = self.cur;
+                // The first dword at the access's offset, as the split
+                // takes it (`pages`); the others at it plus a constant.
+                let a = if first == 0 && per_call == 4 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                };
+                let mask = self.s.m.i8((1u8 << n) - 1);
+                let r = self.raw_buffer_load(c, &[h, a, u, mask, al]);
+                for k in 0..n {
+                    let x = self.s.m.extract(c, r, k);
+                    words.push(self.as_int(x));
+                }
+            }
+            self.s.m.terminate(self.cur, Term::Br(join));
+            arms.push((self.cur, words));
+        }
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        (0..count as usize)
+            .map(|k| {
+                let phi = self.s.m.phi(join, i32t);
+                let args = arms.iter().map(|(b, w)| (w[k], *b)).collect();
+                self.s.m.set_phi(phi, args);
+                phi
+            })
+            .collect()
     }
 }

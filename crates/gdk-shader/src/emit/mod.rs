@@ -872,6 +872,14 @@ pub struct Options {
     /// (`lower::Mac::wide_loads`; after 64bitMango 759c4d6b and
     /// upstream/upstream port c36971b2). The shader cache keys on it. Mac.
     pub wide_loads: bool,
+    /// With [`Options::wide_loads`]: loads of title memory (through the
+    /// page table, at offsets computed at run time) are read a dword a
+    /// call, as before (`MACBOX_WIDE_MEMORY=0`). Without it (the default)
+    /// they are read four dwords a call too, as the BVH node fetch is, but
+    /// in lanes whose offsets would wrap past 32 bits
+    /// (`lower::Lower::wide_memory_dwords`; after the fork's d2d0cc5).
+    /// The shader cache keys on it. Mac.
+    pub no_wide_memory: bool,
     /// 16-bit float results are the host's conversion
     /// (`dx.op.legacyF32ToF16`, toward zero by a step back where the
     /// program's MODE asks for that) instead of rounded in integer code,
@@ -1634,6 +1642,7 @@ fn emit_form_with(
             walk: options.halves_walk,
             across: options.halves_across,
             wide_loads: options.wide_loads,
+            no_wide_memory: options.no_wide_memory,
             f16_host: options.f16_host,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,

@@ -413,6 +413,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And title-memory loads a dword a call under it, as before
+    // (`MACBOX_WIDE_MEMORY=0`); four a call (the default), nothing.
+    let key = if options.wide_loads && options.no_wide_memory {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no wide memory");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And f16 results through the host's conversion (`MACBOX_F16_HOST=1`);
     // off, nothing.
     let key = if options.f16_host {
@@ -720,6 +730,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
+        no_wide_memory: crate::mac_switches::no_wide_memory(),
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
@@ -1537,6 +1548,18 @@ mod tests {
         let fast = gdk_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(gdk_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    /// Title-memory loads a dword a call (`Options::no_wide_memory`) change
+    /// translations only with four-dword loads, so the cache keys on it
+    /// there; the default keeps the key without it.
+    #[test]
+    fn the_cache_keys_on_no_wide_memory() {
+        let wide = gdk_shader::emit::Options { wide_loads: true, ..Default::default() };
+        let narrow = gdk_shader::emit::Options { no_wide_memory: true, ..wide };
+        assert_ne!(translation_build(wide), translation_build(narrow));
+        let off = gdk_shader::emit::Options::default();
+        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { no_wide_memory: true, ..off }));
     }
 
     /// Minimums and maximums as before (`Options::no_fast_min_max`) change

@@ -2005,6 +2005,69 @@ fn runs_across_two_copies_read_both() {
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
 
+/// Four dwords from 8 bytes before the first byte of a host copy that
+/// starts 8 bytes into its page (one that took its first page): the
+/// access's offset in the copy is -8, so its dwords there are at
+/// 0xffff_fff8, 0xffff_fffc, 0 and 4 as a dword a call adds them, the
+/// first two past the copy's end (0 on D3D12) and the others its first
+/// two. With four-dword loads (`Mac::wide_loads`) the same: a load whose
+/// offsets would wrap past 32 bits is read a dword a call
+/// (`Lower::wide_memory_dwords`); one call from 0xffff_fff8 would read
+/// past 2^32 instead.
+#[test]
+fn a_wide_load_from_before_its_copys_start_reads_as_a_dword_a_call() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let copy: Vec<u32> = (0..64).map(|k| 0x3000_0000 + k).collect();
+    let mut table = page_table(1, 3);
+    let entry = 4096 + 2 * (4096 + (TITLE as u32 >> 16 & 0xFFF) as usize);
+    table[entry + 1] = TITLE as u32 + 8;
+    let want = [0, 0, copy[0], copy[1]];
+    let mut ran = 0;
+    for (wide, no_wide_memory) in [(false, false), (true, true), (true, false)] {
+        let shader = four_dwords_at_a_pointer(lower::Mac {
+            wide_loads: wide,
+            no_wide_memory,
+            ..Default::default()
+        });
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let label = format!("{label}, wide {wide}, a dword a call {no_wide_memory}");
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 device ({label}); skipped");
+                continue;
+            };
+            let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+            let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                if u.root == RootType::Constants {
+                    ud[u.index as usize] = [TITLE as u32, (TITLE >> 32) as u32, 0, 0][u.dword as usize];
+                }
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (1, Root::View { srv: true, data: table.clone() }),
+                            (2, Root::Uav(2 * 4096 / 32)),
+                        ],
+                        views: &[View::RawUav(8), View::Memory(&copy), View::Pair, View::NullPair, View::Pair],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(out[0][..4], want, "{label}: the scalar load");
+            assert_eq!(out[0][4..], want, "{label}: the global load");
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
 /// A program that loads sixteen dwords (`s_load_dwordx16`) at the pointer
 /// in user SGPRs 2-3 and stores them to dwords 0-15 of its UAV, then
 /// stores 1, 2, 3, 4 (`global_store_dwordx4`) at the pointer in user SGPRs
@@ -2118,13 +2181,14 @@ fn a_store_and_a_wide_load_across_two_copies_reach_both() {
     let at = (TITLE + PAGE - 24, TITLE + PAGE - 8);
     let last = first.len();
     let mut ran = 0;
-    for split in [true, false] {
+    for (split, wide) in [(true, false), (false, false), (true, true), (false, true)] {
         let mac = lower::Mac {
             no_page_split: !split,
+            wide_loads: wide,
             ..Default::default()
         };
         for warp in [false, true] {
-            let label = format!("split {split}, warp {warp}");
+            let label = format!("split {split}, wide {wide}, warp {warp}");
             let Some(out) = run_sixteen_in_four_out(mac, warp, at, &table, &views) else {
                 eprintln!("no SM 6.6 device ({label}); skipped");
                 continue;
@@ -2190,13 +2254,14 @@ fn a_store_and_a_wide_load_into_a_page_no_copy_names_stay_in_their_copy() {
     let at = (TITLE + PAGE - 24, TITLE + PAGE - 8);
     let end = PAGE as usize / 4;
     let mut ran = 0;
-    for split in [true, false] {
+    for (split, wide) in [(true, false), (false, false), (true, true), (false, true)] {
         let mac = lower::Mac {
             no_page_split: !split,
+            wide_loads: wide,
             ..Default::default()
         };
         for warp in [false, true] {
-            let label = format!("split {split}, warp {warp}");
+            let label = format!("split {split}, wide {wide}, warp {warp}");
             let Some(out) = run_sixteen_in_four_out(mac, warp, at, &table, &views) else {
                 eprintln!("no SM 6.6 device ({label}); skipped");
                 continue;

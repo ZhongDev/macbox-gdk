@@ -183,12 +183,18 @@ pub(crate) struct Mac {
     pub across: bool,
     /// The dwords of one console load are read four a call where the
     /// four's offset is a constant below 2^32 (`Lower::raw_dwords`,
-    /// `emit::Options::wide_loads`). The console reads each dword past a
+    /// `emit::Options::wide_loads`), and from title memory also where it is
+    /// computed at run time (`Lower::wide_memory_dwords`) unless
+    /// [`Mac::no_wide_memory`]. The console reads each dword past a
     /// view's end as zero and keeps those before; D3DMetal answers a
     /// four-dword call reaching past the end the same way, dword by dword
     /// (64bitMango 759c4d6b measured it, and Metal's bounds-checked pool
     /// views). Table and heap views on Metal are not measured.
     pub wide_loads: bool,
+    /// With [`Mac::wide_loads`]: title-memory loads at offsets computed at
+    /// run time are read a dword a call, as before (`Lower::wide_memory_dwords`,
+    /// `emit::Options::no_wide_memory`, `MACBOX_WIDE_MEMORY=0`).
+    pub no_wide_memory: bool,
     /// 16-bit float results through the host's conversion, and the fused
     /// `v_fma_f16` as an f32 multiply-add ([`super::host16`],
     /// `emit::Options::f16_host`; from staged-copy): the exact forms' results

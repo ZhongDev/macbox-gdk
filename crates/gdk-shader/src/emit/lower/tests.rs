@@ -2482,6 +2482,54 @@ fn a_title_memory_load_looks_up_the_next_page_only_where_it_crosses() {
     assert_eq!(split.raw_loads, whole.raw_loads, "one dword");
 }
 
+/// Mac (`Mac::wide_loads`, after the fork's d2d0cc5): a load of 2 to 16
+/// dwords from title memory at a pointer reads them four a call (masks 3,
+/// 7 and 15 for the last group) where its offsets in its copy do not wrap,
+/// and a dword a call, as with `Mac::no_wide_memory`, in a block of its own
+/// where they would. Page split or not, the split's own loads are the same.
+#[test]
+fn title_memory_loads_at_pointers_are_read_four_dwords_a_call() {
+    for (count, scalar) in [(2, false), (3, false), (4, false), (2, true), (4, true), (8, true), (16, true)] {
+        for whole in [false, true] {
+            let label = format!("{count} dwords, scalar {scalar}, page split {}", !whole);
+            let mac = |no_wide_memory| super::Mac {
+                wide_loads: true,
+                no_wide_memory,
+                ..page_split(whole)
+            };
+            let (wide, narrow) = (title_memory_load(count, scalar, mac(false)), title_memory_load(count, scalar, mac(true)));
+            // The loads of more than a dword besides the page table's pairs.
+            let masks = |l: &Lowered| -> Vec<u32> {
+                let mut m: Vec<u32> = l.raw_load_args.iter().filter_map(|a| a.1).filter(|&m| m != 1).collect();
+                m.sort_unstable();
+                m
+            };
+            let mut groups: Vec<u32> = (0..u32::from(count))
+                .step_by(4)
+                .map(|first| (1 << (u32::from(count) - first).min(4)) - 1)
+                .collect();
+            let pairs = masks(&narrow);
+            assert!(pairs.iter().all(|&m| m == 3), "{label}: {:?}", narrow.raw_load_args);
+            groups.extend(&pairs);
+            groups.sort_unstable();
+            assert_eq!(masks(&wide), groups, "{label}: {:?}", wide.raw_load_args);
+            // A dword a call where the offsets would wrap: as without it.
+            let ones = |l: &Lowered| l.raw_load_args.iter().filter(|a| a.1 == Some(1)).count();
+            assert_eq!(ones(&wide), ones(&narrow), "{label}");
+            let [loads, table] = &wide.raw_loads;
+            let blocks = |l: &[usize]| l.iter().copied().collect::<std::collections::BTreeSet<_>>();
+            let wide_blocks = blocks(loads).len() - blocks(table).len();
+            assert!(wide_blocks >= 2, "{label}: {loads:?} {table:?}");
+            println!(
+                "{label}: DXIL instructions {} -> {}, title-memory loads on the common path {count} -> {}",
+                narrow.shape.instructions,
+                wide.shape.instructions,
+                groups.len() - pairs.len()
+            );
+        }
+    }
+}
+
 /// Mac (`pages`): a store of 2 to 4 dwords into title memory that may cross
 /// a 64 KiB page is the one store it was (mask `(1 << n) - 1`) in lanes
 /// whose store does not cross, and a one-dword store each (mask 1) in a

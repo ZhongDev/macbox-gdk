@@ -1101,7 +1101,8 @@ fn title_memory_is_read_and_written_through_the_page_table() {
 /// stores four (`global_store_dwordx4`) 8 bytes before the end of another.
 /// Split (`lower::pages`, the default), each dword reaches its own page:
 /// the loads read the next view's first dwords, the store writes them, and
-/// the pages physically after the first views stay as they were. Left
+/// the pages physically after the first views stay as they were; also
+/// with the loads read four dwords a call (`Options::wide_loads`). Left
 /// whole (`Options::no_page_split`), what the dwords past the first view
 /// reach is printed: 0 and dropped where the converter checks a raw
 /// view's bounds, the physically next page where it does not.
@@ -1190,7 +1191,7 @@ fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
 
     // SAFETY: the section's slice `k`, 64 KiB of our shared buffer.
     let slice = |k: usize| unsafe { std::slice::from_raw_parts_mut(slices.add(k * END), END) };
-    let run = |no_page_split: bool| -> Vec<u32> {
+    let run = |no_page_split: bool, wide_loads: bool| -> Vec<u32> {
         for (k, w) in src.words().iter_mut().enumerate() {
             *w = 0x5000_0000 + k as u32;
         }
@@ -1200,7 +1201,7 @@ fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
             *w = 0x3333_0000 + k as u32;
         }
         slice(7).fill(0x7777_7777);
-        let options = Options { no_page_split, ..Default::default() };
+        let options = Options { no_page_split, wide_loads, ..Default::default() };
         let sh = emit::emit_with(&container, &native, &ir, &st, &io, &res, options).expect("emit");
         let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
         let program = with_root_signature(&sh.dxil, &built.root.serialize()).expect("container");
@@ -1238,14 +1239,16 @@ fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
     };
 
     let want: Vec<u32> = (END - 6..END + 10).chain(END - 2..END + 2).map(|k| 0x5000_0000 + k as u32).collect();
-    let loaded = run(false);
+    let loaded = run(false, false);
     assert_eq!(loaded, want, "split: the loads read each view's own page");
+    // Four dwords a call (`Options::wide_loads`): the same dwords.
+    assert_eq!(run(false, true), want, "split, wide: the loads read each view's own page");
     let stored = &dst.words()[END - 2..END + 2];
     assert_eq!(stored, [0xC0DE_0001, 0xC0DE_0002, 0xC0DE_0003, 0xC0DE_0004], "split: the store");
     assert!(dst.words()[END + 2..].iter().all(|&w| w == 0), "split: the next view past the store");
     assert!(slice(7).iter().all(|&w| w == 0x7777_7777), "split: no write past the store's first view");
 
-    let loaded = run(true);
+    let loaded = run(true, false);
     let next = |w: &[u32]| w.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" ");
     println!(
         "{name}: left whole, the load's dwords past its first view read [{}] (that view's next page {:#x}..), \

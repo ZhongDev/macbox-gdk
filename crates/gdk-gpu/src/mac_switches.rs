@@ -817,6 +817,22 @@ pub(crate) fn wide_loads() -> bool {
     })
 }
 
+/// Whether, with [`wide_loads`], loads of title memory (at offsets
+/// computed at run time, through the page table) are read a dword a call
+/// as before (`gdk_shader::emit::Options::no_wide_memory`):
+/// `MACBOX_WIDE_MEMORY=0`. By default they are read four dwords a call too.
+pub(crate) fn no_wide_memory() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let value = std::env::var("MACBOX_WIDE_MEMORY").ok();
+        let off = !setting(value.as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_WIDE_MEMORY=0: title-memory loads are read a dword a call");
+        }
+        off
+    })
+}
+
 /// `MACBOX_SHADER_OPT`'s bit 64; off when unset or unreadable.
 fn shader_opt_wide(value: Option<&str>) -> bool {
     let bits = value.map(str::trim).and_then(|v| match v.strip_prefix("0x") {

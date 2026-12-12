@@ -490,6 +490,13 @@ impl<'a> Lower<'a> {
         }
         let coherent = cache.glc || self.device_sync;
         let (h, off) = self.memory(lo, hi, 4 * count, false, coherent, None);
+        // Mac (`Mac::wide_loads`): four dwords a call.
+        if count > 1 && self.x.mac.wide_loads && !self.x.mac.no_wide_memory {
+            for (k, x) in self.wide_memory_dwords(h, off, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         for k in 0..count {
             let four = self.s.m.i32(4 * k);
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);
