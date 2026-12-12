@@ -684,6 +684,18 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And retries started over from the first block, as before they
+    // resumed (`MACBOX_SHADER_RESUME=0`): the same translations, kept apart
+    // so that turning it off translates again. Resumed (the default),
+    // nothing.
+    let key = if gdk_shader::emit::resume_retries() {
+        key
+    } else {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"restart retries");
+        *h.finalize().as_bytes()
+    };
     if key == *build {
         return build;
     }

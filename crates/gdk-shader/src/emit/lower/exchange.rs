@@ -208,7 +208,7 @@ pub(super) struct Kept {
 pub(super) type LiveFor = (Vec<Value>, Set<(Value, usize)>);
 
 /// The exchanges of one program.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct State {
     /// Blocks every lane runs exactly once, when first asked.
     once: Option<Vec<bool>>,

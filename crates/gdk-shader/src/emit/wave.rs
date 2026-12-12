@@ -133,6 +133,7 @@ pub(crate) enum Shape {
 
 /// The section starting at instruction `start` of a block: its restore
 /// index and the shapes of the values it writes.
+#[derive(Clone)]
 pub(crate) struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,

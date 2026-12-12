@@ -99,7 +99,7 @@ use super::*;
 const EXP: u32 = 0x7F80_0000;
 
 /// What the lowering knows of float values it made ([`Mac::fast_math`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Known {
     /// Float casts of integer constants, by their bits.
     pub consts: Map<V, u32>,

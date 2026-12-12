@@ -180,6 +180,7 @@ pub(crate) mod flags {
     pub const ATOMIC64_HEAP: u64 = 1 << 32;
 }
 
+#[derive(Clone)]
 pub(crate) struct Types {
     pub void: Ty,
     pub i1: Ty,
@@ -202,6 +203,7 @@ pub(crate) struct Mesh {
     pub topology: u8,
 }
 
+#[derive(Clone)]
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,

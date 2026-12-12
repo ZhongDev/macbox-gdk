@@ -591,6 +591,17 @@ pub mod host_slot {
     }
 }
 
+/// Whether a lowering that starts over for a phi with no DXIL form resumes
+/// at the phi's block from a copy of what it lowered before it (`lower`'s
+/// `Prefix`), rather than at the first block: on unless
+/// `MACBOX_SHADER_RESUME=0`. Either gives the same translation, a resumed
+/// one in less time; the shader cache keys on it all the same (`gdk-gpu`'s
+/// does), so that turning it off translates every program again.
+pub fn resume_retries() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_SHADER_RESUME").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 

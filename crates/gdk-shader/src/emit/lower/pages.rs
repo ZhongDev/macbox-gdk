@@ -28,7 +28,7 @@
 use super::*;
 
 /// What this module keeps of a translation ([`Lower::pages`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Pages {
     /// Reads of title memory that may cross onto the next page, by the
     /// handle [`Lower::memory`] gave for them.
@@ -53,6 +53,7 @@ struct Split {
 
 /// A read that may cross: each dword past its first as the lanes that
 /// cross read it (a phi; undefined in the others).
+#[derive(Clone)]
 struct Read {
     split: Split,
     words: Vec<V>,

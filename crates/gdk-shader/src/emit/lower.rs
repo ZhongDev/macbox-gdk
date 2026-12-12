@@ -267,6 +267,12 @@ thread_local! {
     /// Tests: [`lower_pruned`] makes a fresh [`exchange::Kept`] for each
     /// retry, as each did before they were kept.
     pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: every retry of [`lower_with`] starts from the first block, as
+    /// before they resumed ([`Prefix`]).
+    pub(crate) static FRESH_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the retries [`lower_with`] resumed from a [`Prefix`] on this
+    /// thread.
+    pub(crate) static RESUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: the retries [`lower_pruned`] made on this thread.
     pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests (mac, the marks census with `MARKS_CENSUS_SHOW`): indices of
@@ -287,15 +293,42 @@ pub(crate) fn lower_with(
     let mut bad = HashMap::new();
     // What every retry would work out again from the program alone.
     let kept = exchange::Kept::default();
+    // Tests: fresh analyses or a fresh start for each retry, as before.
+    #[cfg(test)]
+    let resume = super::resume_retries() && !FRESH_START.get() && !FRESH_KEPT.get();
+    #[cfg(not(test))]
+    let resume = super::resume_retries();
+    // Where retries resume ([`Prefix`]), the latest last; the reverse
+    // postorder index of the block of each phi, once a retry asks.
+    let mut prefixes: Vec<Prefix> = Vec::new();
+    let mut phi_rpo: Option<Map<Value, usize>> = None;
+    let mut capture = None;
     loop {
-        // Tests: a fresh one for each retry, as before it was kept.
+        // Tests: a fresh one for each retry, as before it was kept (leaked,
+        // as a prefix would borrow it past the retry).
         #[cfg(test)]
-        let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
-        #[cfg(test)]
-        let kept = fresh.as_ref().unwrap_or(&kept);
+        let kept: &exchange::Kept = if FRESH_KEPT.get() {
+            Box::leak(Box::default())
+        } else {
+            &kept
+        };
         #[cfg(not(test))]
         let kept = &kept;
-        match Lower::new(parts, &bad, keep, kept, lockstep).run() {
+        let (mut lower, from) = match prefixes.last() {
+            Some(prefix) => {
+                #[cfg(test)]
+                RESUMES.set(RESUMES.get() + 1);
+                (prefix.lower.clone(), prefix.at)
+            }
+            None => (Lower::new(parts, keep, kept, lockstep), 0),
+        };
+        let lowered = (if from == 0 { lower.prepare() } else { Ok(()) })
+            .and_then(|()| lower.blocks(from, &bad, capture.filter(|&at| at > from)))
+            .and_then(|prefix| {
+                prefixes.extend(prefix);
+                lower.finish()
+            });
+        match lowered {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 #[cfg(test)]
@@ -306,10 +339,55 @@ pub(crate) fn lower_with(
                         what: "a phi that does not settle",
                     });
                 }
+                if !resume {
+                    continue;
+                }
+                let at = phi_rpo.get_or_insert_with(|| phi_order(parts.p)).get(&v).copied();
+                // A prefix past the phi's block lowered it with the phi as
+                // it was; resumed from, the next retry makes one there.
+                prefixes.retain(|prefix| at.is_some_and(|at| prefix.at <= at));
+                if prefixes.len() > PREFIXES {
+                    prefixes.remove(0);
+                }
+                capture = at;
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
     }
+}
+
+/// What a lowering was before the `at`th IR block in reverse postorder,
+/// for a retry to resume from (`MACBOX_SHADER_RESUME`,
+/// [`super::resume_retries`]).
+///
+/// A retry makes a phi missing ([`Stop::Retry`], raised by
+/// [`Lower::fill_phis`] once every block is lowered), and only the phi's own
+/// block reads that ([`Lower::blocks`], where it makes the block's phis);
+/// the blocks before it in reverse postorder, none of which the phi's block
+/// dominates, lower as they did. So a retry whose phi is in the `at`th block
+/// or a later one lowers on from a copy of this, not from the first block,
+/// to the same module. After each retry the next lowering takes one at the
+/// phi's block; a retry whose phi comes before a prefix drops it. What the
+/// blocks before note for the log (code-table loads, size queries) is then
+/// noted once, not once per retry.
+struct Prefix<'a> {
+    at: usize,
+    lower: Lower<'a>,
+}
+
+/// The [`Prefix`]es a lowering keeps at most (each a copy of a lowering).
+const PREFIXES: usize = 4;
+
+/// Per phi, the reverse postorder index of its block.
+fn phi_order(p: &Program) -> Map<Value, usize> {
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut at = Map::default();
+    for (n, &b) in order.iter().enumerate() {
+        for phi in &p.blocks[b].phis {
+            at.insert(phi.value, n);
+        }
+    }
+    at
 }
 
 /// Per value, the block writing it (the last such block, a phi's counting),
@@ -416,6 +494,7 @@ type EntryAddress = (usize, u32);
 
 type HandleKey = (usize, Site, u8, bool, (u32, u32));
 
+#[derive(Clone)]
 struct Lower<'a> {
     s: Shader,
     /// A linked pair's plan (`mesh::plan_merge`), for the registers at the end.
@@ -423,7 +502,6 @@ struct Lower<'a> {
     /// Group-lockstep lowering plan for single-wave loops (`emit::lockstep`).
     lockstep: Option<&'a super::lockstep::Plan>,
     x: &'a Parts<'a>,
-    bad: &'a HashMap<Value, Why>,
     /// What the exchanges ask of `x` alone, kept across retries.
     kept: &'a exchange::Kept,
     lane_fail: Map<Value, Why>,
@@ -486,6 +564,8 @@ struct Lower<'a> {
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
     rpo: Vec<usize>,
+    /// The IR blocks in reverse postorder, the order they are lowered in.
+    order: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
@@ -878,7 +958,6 @@ fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Addre
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
-        bad: &'a HashMap<Value, Why>,
         keep: Option<&'a KeptOutputs>,
         kept: &'a exchange::Kept,
         lockstep: Option<&'a super::lockstep::Plan>,
@@ -1136,7 +1215,6 @@ impl<'a> Lower<'a> {
             keep,
             lockstep,
             x,
-            bad,
             kept,
             lane_fail: Map::default(),
             vals: Map::default(),
@@ -1177,6 +1255,7 @@ impl<'a> Lower<'a> {
             edges: Map::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
+            order: Vec::new(),
             tail: vec![None; p.blocks.len()],
             writes_uavs,
             device_sync,
@@ -1507,10 +1586,13 @@ impl<'a> Lower<'a> {
         Ok(if float { self.as_int(r) } else { r })
     }
 
-    fn run(mut self) -> Result<Lowered, Stop> {
+    /// What comes before the blocks: their DXIL blocks and loop counters,
+    /// the inputs, a mesh program's prologue.
+    fn prepare(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         self.soft_clip();
-        let order = crate::ir::reverse_postorder(&p.blocks);
+        self.order = crate::ir::reverse_postorder(&p.blocks);
+        let order = self.order.clone();
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
@@ -1549,7 +1631,27 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
-        for &b in &order {
+        Ok(())
+    }
+
+    /// Lowers the blocks from the `from`th in reverse postorder on, with
+    /// the phis of `bad` missing. With `capture`, what the lowering was
+    /// before the `capture`th block, to resume from ([`Prefix`]).
+    fn blocks(
+        &mut self,
+        from: usize,
+        bad: &HashMap<Value, Why>,
+        capture: Option<usize>,
+    ) -> Result<Option<Prefix<'a>>, Stop> {
+        let p = self.x.p;
+        let order = std::mem::take(&mut self.order);
+        let mut prefix = None;
+        for (n, &b) in order.iter().enumerate().skip(from) {
+            if capture == Some(n) {
+                let mut lower = self.clone();
+                lower.order.clone_from(&order);
+                prefix = Some(Prefix { at: n, lower });
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -1562,7 +1664,7 @@ impl<'a> Lower<'a> {
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
-                    _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
+                    _ if bad.contains_key(&phi.value) => Val::Missing(bad[&phi.value]),
                     Reg::Scc => {
                         let v = self.s.m.phi(self.cur, self.s.t.i1);
                         self.data_phis.push((v, b, i));
@@ -1614,6 +1716,13 @@ impl<'a> Lower<'a> {
             self.level = self.cur;
             self.exit(b)?;
         }
+        self.order = order;
+        Ok(prefix)
+    }
+
+    /// What comes after the blocks: the phis' incoming values, then the
+    /// module and what the host binds.
+    fn finish(mut self) -> Result<Lowered, Stop> {
         self.fill_phis()?;
         self.early_depth_flag();
         let user_data = self.user_reads.values().copied().collect();

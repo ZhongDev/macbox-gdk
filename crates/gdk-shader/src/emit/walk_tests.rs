@@ -381,6 +381,73 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
     }
 }
 
+/// [`many_retries`] in a loop whose header reads a value that a later
+/// retry makes missing: the next retry's phi (the header's) comes before
+/// where the last one's was, so the lowering drops what it kept from there
+/// and starts over (`lower::Prefix`).
+fn a_retry_back_to_a_loop_header() -> Vec<u32> {
+    let mut w = under_a_group_branch();
+    assert_eq!(w.pop(), Some(S_ENDPGM));
+    w.extend(std::iter::repeat_n(0x4A02_0281, 8)); // v_add_nc_u32 v1, 1, v1
+    w.extend([
+        sop1(21, 0x03, 128), // s_mov_b32 s21, 0
+        sop1(22, 0x03, 128), // s_mov_b32 s22, 0
+        0x8017_8115,         // s_add_u32 s23, s21, 1 (the header reads s21)
+        0xBF06_8000,         // s_cmp_eq_u32 s0, 0
+        scc1(1),
+        0x9614_8100,    // s_absdiff_i32 s20, s0, 1
+        0x8515_8081,    // s_cselect_b32 s21, 1, 0
+        0x8016_8116,    // s_add_u32 s22, s22, 1
+        0xBF0A_8416,    // s_cmp_lt_u32 s22, 4
+        0xBF85_FFF8,    // s_cbranch_scc1 back to the s_add of s23
+        vop1(5, 1, 23), // v_mov_b32 v5, s23
+    ]);
+    w.extend(many_retries(4, 3).split_off(under_a_group_branch().len() - 1));
+    w
+}
+
+/// A lowering that starts over resumes at the block of the phi that made
+/// it (`lower::Prefix`, `MACBOX_SHADER_RESUME`): retries at later and later
+/// blocks, and one back to a loop's header before them, translate to the
+/// same DXIL, with as many retries, as starting each from the first block,
+/// in halves with the walk and with whole waves and on a 64-lane host.
+#[test]
+fn resumed_retries_lower_as_from_the_start() {
+    let whole = Mac {
+        whole_wave: true,
+        ..walking()
+    };
+    let mut resumed = 0;
+    for (what, words) in [
+        ("one", with_a_retry()),
+        ("forward", many_retries(8, 3)),
+        ("back", a_retry_back_to_a_loop_header()),
+    ] {
+        for (host_wave32, mac) in [(true, walking()), (true, whole), (false, Mac::default())] {
+            let lowered = |fresh| {
+                lower::FRESH_START.set(fresh);
+                lower::RETRIES.set(0);
+                lower::RESUMES.set(0);
+                let l = translated(&words, 64, host_wave32, false, mac);
+                lower::FRESH_START.set(false);
+                (
+                    l.map(|l| l.dxil).map_err(|e| e.to_string()),
+                    lower::RETRIES.get(),
+                )
+            };
+            let (start, from_start) = (lowered(false), lower::RESUMES.get());
+            let fresh = lowered(true);
+            assert_eq!(lower::RESUMES.get(), 0, "{what}");
+            assert!(start.1 > 0, "{what}, {mac:?}: no retry");
+            assert!(start.0.is_ok(), "{what}, {mac:?}: {:?}", start.0);
+            assert_eq!(start, fresh, "{what}, {host_wave32}, {mac:?}");
+            resumed += from_start;
+        }
+    }
+    // `MACBOX_SHADER_RESUME=0` turns it off.
+    assert!(resumed > 0 || !super::resume_retries(), "nothing resumed");
+}
+
 /// The walk without the exchange changes nothing: there is nothing to walk
 /// to.
 #[test]
@@ -1194,6 +1261,7 @@ fn bench_translation() {
         ("scalar chain of 500", a_long_scalar_chain(500)),
         ("scalar chain of 2000", a_long_scalar_chain(2000)),
         ("scalar chain of 5000", a_long_scalar_chain(5000)),
+        ("1 retry", many_retries(1, 400)),
         ("40 retries", many_retries(40, 20)),
         ("120 retries", many_retries(120, 20)),
         ("48 narrowed masks", narrowed(48, 8)),
