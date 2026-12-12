@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::lock;
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
@@ -441,6 +441,9 @@ static POOL: Pool = Pool {
     ready: Condvar::new(),
 };
 
+/// Pool workers started, for the timer's report.
+static POOL_WORKERS: AtomicU64 = AtomicU64::new(0);
+
 impl Pool {
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
         let mut state = lock(&self.state);
@@ -449,6 +452,7 @@ impl Pool {
         }
         state.0.push_back(task);
         if state.0.len() > state.1 {
+            POOL_WORKERS.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || self.work());
         } else {
             self.ready.notify_one();
@@ -473,6 +477,151 @@ impl Pool {
             if let Some(task) = task {
                 let canceled = task.is_canceled();
                 task.run(canceled);
+            }
+            state = lock(&self.state);
+        }
+    }
+}
+
+/// Waits out the delays of every queue's delayed callbacks on one thread,
+/// and hands each callback that falls due to the thread pool, which
+/// delivers it to its port as the thread that slept out its delay used to:
+/// one thread for all delays instead of a thread started (and, under Wine,
+/// attached to every title image, and detached again) per callback. The
+/// timer runs no title code, so a callback that blocks holds up no other
+/// callback's delay.
+///
+/// An entry holds its queue, so a callback still runs when the title closes
+/// its last handle during the delay. The queue's `delayed` map stays what
+/// decides whether the callback runs: a terminate cancels it there, without
+/// the timer's lock, and the entry then finds nothing when it falls due.
+struct Timer {
+    /// Entries, and whether the thread runs.
+    state: Mutex<(TimerEntries, bool)>,
+    ready: Condvar,
+}
+
+/// Each delayed callback's queue and port, by deadline and callback id.
+type TimerEntries = BTreeMap<(Instant, u64), (Arc<Queue>, u32)>;
+
+static TIMER: Timer = Timer {
+    state: Mutex::new((BTreeMap::new(), false)),
+    ready: Condvar::new(),
+};
+
+/// Delayed callbacks submitted, for the timer's report.
+static DELAYED: AtomicU64 = AtomicU64::new(0);
+
+/// A delayed callback that fell due, on its way through the thread pool.
+struct Due {
+    queue: Arc<Queue>,
+    port: u32,
+    id: u64,
+}
+
+/// What the deliveries the timer hands to the pool are counted under: no
+/// queue's, so no terminate drains or cancels them (the callback itself is
+/// in its queue's `delayed` map until it is delivered).
+fn timer_accounting() -> &'static Arc<Accounting> {
+    static ACCOUNTING: LazyLock<Arc<Accounting>> = LazyLock::new(Accounting::new);
+    &ACCOUNTING
+}
+
+/// Whether delayed callbacks wait on the shared timer thread
+/// (`MACBOX_XTASKQUEUE_TIMER=0`: a thread of its own each, as before).
+fn timer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_XTASKQUEUE_TIMER").is_none_or(|v| v != "0"))
+}
+
+/// Delivers delayed callback `id` of `queue`, whose delay is over, unless
+/// a terminate canceled it meanwhile.
+fn deliver_delayed(queue: &Arc<Queue>, port: u32, id: u64) {
+    let task = lock(&queue.delayed).remove(&id);
+    if let Some(task) = task
+        && let Err(task) = queue.deliver(port, task)
+    {
+        // Terminated as its delay ended.
+        note_late("canceled");
+        task.run(true);
+    }
+}
+
+extern "system" fn deliver_due(context: *mut c_void, _: bool) {
+    // SAFETY: boxed by `Timer::run` for this call alone.
+    let Due { queue, port, id } = *unsafe { Box::from_raw(context.cast::<Due>()) };
+    deliver_delayed(&queue, port, id);
+}
+
+impl Timer {
+    /// Has callback `id` of `queue` delivered to `port` at `due`; false if
+    /// the timer's thread could not start.
+    fn after(&'static self, due: Instant, id: u64, queue: Arc<Queue>, port: u32) -> bool {
+        let mut state = lock(&self.state);
+        if !state.1 {
+            let started = std::thread::Builder::new()
+                .name("XTaskQueue timer".into())
+                .spawn(move || self.run());
+            if started.is_err() {
+                return false;
+            }
+            state.1 = true;
+        }
+        let earliest = state.0.keys().next().is_none_or(|&(at, _)| due < at);
+        state.0.insert((due, id), (queue, port));
+        drop(state);
+        if earliest {
+            self.ready.notify_one();
+        }
+        true
+    }
+
+    fn run(&self) {
+        let mut reported = Instant::now();
+        let mut state = lock(&self.state);
+        loop {
+            // The time is read again after every wait: a wait can end late
+            // or early, and an entry may have come in meanwhile.
+            let now = Instant::now();
+            let mut due = Vec::new();
+            while let Some(entry) = state.0.first_entry() {
+                if entry.key().0 > now {
+                    break;
+                }
+                let ((_, id), (queue, port)) = entry.remove_entry();
+                due.push(Due { queue, port, id });
+            }
+            if due.is_empty() {
+                state = match state.0.keys().next() {
+                    None => self.ready.wait(state).unwrap_or_else(|e| e.into_inner()),
+                    Some(&(at, _)) => {
+                        let waited = self.ready.wait_timeout(state, at - now);
+                        waited.unwrap_or_else(|e| e.into_inner()).0
+                    }
+                };
+                continue;
+            }
+            drop(state);
+            for due in due {
+                let context = Box::into_raw(Box::new(due)).cast::<c_void>();
+                let work = timer_accounting()
+                    .try_acquire()
+                    .expect("the timer's accounting is never terminated");
+                let task = ScheduledTask {
+                    task: Task::new(context, deliver_due),
+                    work,
+                };
+                if let Err(task) = POOL.submit(task) {
+                    task.run(false);
+                }
+            }
+            if reported.elapsed() >= Duration::from_secs(60) {
+                reported = Instant::now();
+                tracing::info!(
+                    delayed = DELAYED.swap(0, Ordering::Relaxed),
+                    pool_workers = POOL_WORKERS.load(Ordering::Relaxed),
+                    "XTaskQueue: delayed callbacks in the last minute, pool workers started"
+                );
             }
             state = lock(&self.state);
         }
@@ -533,6 +682,10 @@ impl Queue {
             };
         }
         let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let due = now
+            .checked_add(Duration::from_millis(delay_ms.into()))
+            .unwrap_or(now + Duration::from_secs(u32::MAX.into()));
         {
             // Checked again under the lock termination drains: the callback
             // is either canceled with the others or refused.
@@ -543,19 +696,14 @@ impl Queue {
             }
             delayed.insert(id, task);
         }
-        let queue = self.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(delay_ms.into()));
-            // Gone if the queue was terminated meanwhile, which canceled it.
-            let task = lock(&queue.delayed).remove(&id);
-            if let Some(task) = task
-                && let Err(task) = queue.deliver(port, task)
-            {
-                // Terminated as its delay ended.
-                note_late("canceled");
-                task.run(true);
-            }
-        });
+        DELAYED.fetch_add(1, Ordering::Relaxed);
+        if !timer_on() || !TIMER.after(due, id, self.clone(), port) {
+            let queue = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                deliver_delayed(&queue, port, id);
+            });
+        }
         S_OK
     }
 
@@ -4143,5 +4291,144 @@ mod terminate_tests {
         assert_eq!(counts.ran.load(Ordering::SeqCst), 2);
         eventually(&counts.terminated, 2, "both called back once both returned");
         XTaskQueueCloseHandle(queue);
+    }
+
+    /// A delayed callback on an immediate port runs on the thread that
+    /// delivers it.
+    fn immediate_queue() -> Arc<Queue> {
+        Queue::new([Port::new(Mode::Immediate), Port::new(Mode::Immediate)])
+    }
+
+    /// Records the thread a callback runs on and how many ran, in its
+    /// context.
+    #[derive(Default)]
+    struct Threads {
+        ids: Mutex<Vec<std::thread::ThreadId>>,
+        ran: AtomicUsize,
+    }
+
+    extern "system" fn note_thread(context: *mut c_void, canceled: bool) {
+        assert!(!canceled);
+        // SAFETY: a leaked `Threads` the test passed.
+        let threads = unsafe { &*context.cast::<Threads>() };
+        lock(&threads.ids).push(std::thread::current().id());
+        threads.ran.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Delayed callbacks due one after another are delivered by threads
+    /// that are reused, not by a thread started for each (`ThreadId`s are
+    /// never reused: one thread each makes 20). The pool's workers are
+    /// shared with the other tests, so how many are reused varies.
+    #[test]
+    fn delayed_callbacks_reuse_threads() {
+        let q = immediate_queue();
+        let threads: &'static Threads = Box::leak(Box::default());
+        for k in 0..20 {
+            let task = Task::new(ctx(threads), note_thread);
+            assert_eq!(q.submit(WORK, 10 + 10 * k, task), S_OK);
+        }
+        eventually(&threads.ran, 20, "every delayed callback ran");
+        let mut ids = lock(&threads.ids).clone();
+        ids.sort_unstable_by_key(|id| format!("{id:?}"));
+        ids.dedup();
+        assert!(ids.len() < 20, "a thread for each of 20 callbacks");
+    }
+
+    /// A delayed callback that blocks holds up no other delayed callback.
+    #[test]
+    fn a_blocked_delayed_callback_holds_up_no_other() {
+        static RELEASED: AtomicBool = AtomicBool::new(false);
+        extern "system" fn blocks(context: *mut c_void, _: bool) {
+            let deadline = Instant::now() + LONG;
+            while !RELEASED.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            note_thread(context, false);
+        }
+        extern "system" fn releases(context: *mut c_void, _: bool) {
+            RELEASED.store(true, Ordering::SeqCst);
+            note_thread(context, false);
+        }
+        let q = immediate_queue();
+        let threads: &'static Threads = Box::leak(Box::default());
+        assert_eq!(q.submit(WORK, 5, Task::new(ctx(threads), blocks)), S_OK);
+        assert_eq!(q.submit(WORK, 30, Task::new(ctx(threads), releases)), S_OK);
+        eventually(&threads.ran, 2, "the second released the first");
+    }
+
+    /// Delayed callbacks reach a manual port in the order of their
+    /// deadlines, not of their submits; one submitted after the timer has
+    /// been idle a while is not late.
+    #[test]
+    fn delayed_callbacks_arrive_in_deadline_order() {
+        static ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        extern "system" fn record(context: *mut c_void, _: bool) {
+            lock(&ORDER).push(context as usize);
+        }
+        let queue = manual_queue();
+        for (delay, n) in [(60, 3), (20, 1), (40, 2)] {
+            let hr =
+                XTaskQueueSubmitDelayedCallback(queue, WORK, delay, n as *mut c_void, Some(record));
+            assert_eq!(hr, S_OK);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        while XTaskQueueDispatch(queue, WORK, 0) {}
+        assert_eq!(*lock(&ORDER), [1, 2, 3]);
+        // Idle a while, then one more: due on time, give or take.
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        let hr = XTaskQueueSubmitDelayedCallback(queue, WORK, 20, 4 as *mut c_void, Some(record));
+        assert_eq!(hr, S_OK);
+        assert!(XTaskQueueDispatch(queue, WORK, INFINITE));
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(20), "{waited:?}");
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+        assert_eq!(*lock(&ORDER), [1, 2, 3, 4]);
+        XTaskQueueCloseHandle(queue);
+    }
+
+    /// A delayed callback still runs once the title has closed the last
+    /// handle to its queue during the delay, and the queue is then freed.
+    #[test]
+    fn a_delayed_callback_outlives_its_queues_handle() {
+        let queue = immediate_queue();
+        let weak = Arc::downgrade(&queue);
+        let handle = Arc::into_raw(queue);
+        let threads: &'static Threads = Box::leak(Box::default());
+        let hr = XTaskQueueSubmitDelayedCallback(handle, WORK, 20, ctx(threads), Some(note_thread));
+        assert_eq!(hr, S_OK);
+        XTaskQueueCloseHandle(handle);
+        eventually(&threads.ran, 1, "ran after the handle closed");
+        let deadline = Instant::now() + LONG;
+        while weak.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "queue leaked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wall time per delayed callback, 2000 of them due over about a
+    /// second (`MACBOX_XTASKQUEUE_TIMER=0` for a thread each): run with
+    /// `--ignored --nocapture`, under Wine for its thread costs.
+    #[test]
+    #[ignore]
+    fn delayed_callback_cost() {
+        let q = immediate_queue();
+        let threads: &'static Threads = Box::leak(Box::default());
+        let start = Instant::now();
+        for k in 0..2000 {
+            let task = Task::new(ctx(threads), note_thread);
+            assert_eq!(q.submit(WORK, 1 + k / 2, task), S_OK);
+        }
+        let submitted = start.elapsed();
+        eventually(&threads.ran, 2000, "every delayed callback ran");
+        let mut ids = lock(&threads.ids).clone();
+        ids.sort_unstable_by_key(|id| format!("{id:?}"));
+        ids.dedup();
+        println!(
+            "submit {:.1} us each; all ran after {:?}; {} threads",
+            submitted.as_secs_f64() * 1e6 / 2000.0,
+            start.elapsed(),
+            ids.len()
+        );
     }
 }
