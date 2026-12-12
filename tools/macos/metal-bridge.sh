@@ -3989,7 +3989,7 @@ static NTSTATUS submit(void *p)
                             tlab_used += (o[12] + 15) & ~15ull;
                             if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
                             else [compute setBufferOffset:toff atIndex:2];
-                        } else {
+                        } else if (o[12]) {
                             [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                             cur_ctlab = 0;
                         }
@@ -4096,7 +4096,7 @@ static NTSTATUS submit(void *p)
                         tlab_used += (o[12] + 15) & ~15ull;
                         if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
                         else [compute setBufferOffset:toff atIndex:2];
-                    } else {
+                    } else if (o[12]) {
                         [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                         cur_ctlab = 0;
                     }
@@ -4178,7 +4178,7 @@ static NTSTATUS submit(void *p)
                     tlab_used += (o[4] + 15) & ~15ull;
                     if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
                     else [compute setBufferOffset:toff atIndex:2];
-                } else {
+                } else if (o[4]) {
                     [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
                     cur_ctlab = 0;
                 }
@@ -4564,6 +4564,8 @@ static NTSTATUS submit(void *p)
                     memcpy(tlab_ptr + toff, bytes, o[2]);
                     tlab_used += (o[2] + 15) & ~15ull;
                 }
+                // A stage with no root bytes binds nothing at 2 (Metal's API
+                // validation rejects setBytes of length 0); so do dispatches.
                 switch (o[0]) {
                 case 0:
                     if (o[3] && cur_rh[0][0] != o[3]) { [render setVertexBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[0][0] = o[3]; }
@@ -4571,7 +4573,7 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[0]) { [render setVertexBuffer:tlab offset:toff atIndex:2]; cur_rtlab[0] = 1; }
                         else [render setVertexBufferOffset:toff atIndex:2];
-                    } else { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
+                    } else if (o[2]) { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
                     break;
                 case 1:
                     if (o[3] && cur_rh[1][0] != o[3]) { [render setFragmentBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[1][0] = o[3]; }
@@ -4579,7 +4581,7 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[1]) { [render setFragmentBuffer:tlab offset:toff atIndex:2]; cur_rtlab[1] = 1; }
                         else [render setFragmentBufferOffset:toff atIndex:2];
-                    } else { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
+                    } else if (o[2]) { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
                     break;
                 case 2:
                     if (o[3] && cur_rh[2][0] != o[3]) { [render setMeshBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[2][0] = o[3]; }
@@ -4587,7 +4589,7 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:toff atIndex:2]; cur_rtlab[2] = 1; }
                         else [render setMeshBufferOffset:toff atIndex:2];
-                    } else { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
+                    } else if (o[2]) { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
                     break;
                 case 3:
                     if (o[3] && cur_rh[3][0] != o[3]) { [render setObjectBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[3][0] = o[3]; }
@@ -4595,7 +4597,7 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[3]) { [render setObjectBuffer:tlab offset:toff atIndex:2]; cur_rtlab[3] = 1; }
                         else [render setObjectBufferOffset:toff atIndex:2];
-                    } else { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
+                    } else if (o[2]) { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
                     break;
                 default:
                     ok = 0;

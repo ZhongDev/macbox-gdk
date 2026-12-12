@@ -495,6 +495,12 @@ fn new_recording() -> Recording {
     }
 }
 
+/// A new list's recording, with the pipeline `CreateCommandList` set (as
+/// `Reset` sets its own): D3D12 makes it current from the start.
+pub(super) fn recording_with_pipeline(pipeline: This) -> Recording {
+    Recording { pipeline: pipeline as usize, ..new_recording() }
+}
+
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
 /// `memory::translate`, so skips `collecting_into` and timing overhead).
 #[inline]
@@ -2386,6 +2392,39 @@ fn clear_words(view_format: u64, type_off: u64, colour: [f32; 4]) -> [u32; 4] {
     }
 }
 
+/// The floats a `ClearUnorderedAccessViewUint` of a view of non-integer
+/// `view_format` writes for `values`. D3D12 copies the low bits of each
+/// value into its channel, with no conversion: a normalized channel of n
+/// bits holds the value's low n bits (sign-extended for SNORM) as a
+/// normalized number, and a 32-bit float channel holds the value's bits.
+/// Other float formats take the value as a number.
+fn uint_clear_floats(view_format: u64, values: [u32; 4]) -> [u32; 4] {
+    use format::mtl;
+    let (bits, signed) = match view_format {
+        mtl::R8_UNORM | mtl::RG8_UNORM | mtl::RGBA8_UNORM | mtl::RGBA8_UNORM_SRGB | mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB => {
+            ([8; 4], false)
+        }
+        mtl::R16_UNORM | mtl::RG16_UNORM | mtl::RGBA16_UNORM => ([16; 4], false),
+        mtl::RGB10A2_UNORM => ([10, 10, 10, 2], false),
+        mtl::R8_SNORM | mtl::RG8_SNORM | mtl::RGBA8_SNORM => ([8; 4], true),
+        mtl::R16_SNORM | mtl::RG16_SNORM | mtl::RGBA16_SNORM => ([16; 4], true),
+        mtl::R32_FLOAT | mtl::RG32_FLOAT | mtl::RGBA32_FLOAT => return values,
+        _ => return values.map(|u| (u as f32).to_bits()),
+    };
+    std::array::from_fn(|i| {
+        let (n, v) = (bits[i], values[i]);
+        let low = v & ((1u32 << n) - 1);
+        let f = if signed {
+            // Sign-extend the low n bits; both -2^(n-1) and -(2^(n-1) - 1) are -1.0.
+            let s = ((low << (32 - n)) as i32) >> (32 - n);
+            (s as f32 / ((1u32 << (n - 1)) - 1) as f32).max(-1.0)
+        } else {
+            low as f32 / ((1u32 << n) - 1) as f32
+        };
+        f.to_bits()
+    })
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -3195,6 +3234,11 @@ impl Recording {
         self.flush_clears_for(dst);
         self.end_pass();
         self.fresh(&from);
+        if is_depth {
+            // The resolve reads the source's depth and writes the destination's.
+            self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
+            self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
+        }
         to.gpu_wrote();
         self.note_texback(dst);
         let s = &mut self.current.stream;
@@ -3451,22 +3495,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(true) => 2,
         };
         let clear_vals = if !float && int_kind.is_none() {
-            let norm = match view_format {
-                format::mtl::R8_UNORM | format::mtl::RG8_UNORM | format::mtl::RGBA8_UNORM
-                | format::mtl::RGBA8_UNORM_SRGB | format::mtl::BGRA8_UNORM | format::mtl::BGRA8_UNORM_SRGB => Some((255.0f32, false)),
-                format::mtl::R8_SNORM | format::mtl::RG8_SNORM | format::mtl::RGBA8_SNORM => Some((127.0f32, true)),
-                format::mtl::R16_UNORM | format::mtl::RG16_UNORM | format::mtl::RGBA16_UNORM => Some((65535.0f32, false)),
-                format::mtl::R16_SNORM | format::mtl::RG16_SNORM | format::mtl::RGBA16_SNORM => Some((32767.0f32, true)),
-                format::mtl::RGB10A2_UNORM => Some((1023.0f32, false)),
-                _ => None,
-            };
-            match norm {
-                Some((den, signed)) => vals.map(|u| {
-                    let f = if signed { ((u as i32) as f32 / den).clamp(-1.0, 1.0) } else { (u as f32 / den).clamp(0.0, 1.0) };
-                    f.to_bits()
-                }),
-                None => vals.map(|u| (u as f32).to_bits()),
-            }
+            uint_clear_floats(view_format, vals)
         } else {
             vals
         };
@@ -3530,7 +3559,9 @@ extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, fla
 fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
     with_state(this, |r| {
-        if !r.current.stream.is_empty() || !r.current.after.is_empty() {
+        // A clear recorded before the wait runs before it: one still
+        // pending would otherwise be flushed into the segment the wait holds.
+        if !r.current.stream.is_empty() || !r.current.after.is_empty() || !r.pending_clears.is_empty() {
             r.close_with(uploads);
         }
         r.current.waits.push(wait);
@@ -3778,6 +3809,177 @@ mod tests {
         release(list);
         release(allocator);
         crate::metal::memory::unwrap(memory as usize, 0);
+    }
+
+    #[test]
+    fn uint_clears_of_normalized_views_take_the_low_bits_of_each_value() {
+        use crate::metal::format::mtl;
+        let f = |format: u64, values: [u32; 4]| uint_clear_floats(format, values).map(f32::from_bits);
+        assert_eq!(f(mtl::RGB10A2_UNORM, [1023, 0, 512, 3]), [1.0, 0.0, 512.0 / 1023.0, 1.0]);
+        assert_eq!(f(mtl::RGB10A2_UNORM, [0x400, 0x401, 0, 1]), [0.0, 1.0 / 1023.0, 0.0, 1.0 / 3.0]);
+        assert_eq!(f(mtl::RGBA8_UNORM, [0x1ff, 0x80, 0x100, 0x37]), [1.0, 128.0 / 255.0, 0.0, 55.0 / 255.0]);
+        assert_eq!(f(mtl::R16_UNORM, [0x1_ffff, 0, 0, 0])[0], 1.0);
+        // SNORM: the low bits are a two's complement number; -128 is -1.0 too.
+        assert_eq!(f(mtl::RGBA8_SNORM, [0xff, 0x7f, 0x80, 0x105]), [-1.0 / 127.0, 1.0, -1.0, 5.0 / 127.0]);
+        assert_eq!(f(mtl::RG16_SNORM, [0x8001, 0x1_0001, 0, 0])[..2], [-1.0, 1.0 / 32767.0]);
+        // 32-bit float channels keep the bits; other float formats the number.
+        assert_eq!(uint_clear_floats(mtl::R32_FLOAT, [0x3f80_0000, 7, 0, u32::MAX]), [0x3f80_0000, 7, 0, u32::MAX]);
+        assert_eq!(f(mtl::RGBA16_FLOAT, [2, 0, 0, 0])[0], 2.0);
+    }
+
+    /// The floats `uint_clear_floats` gives, written by `K_CLEAR_UAV` into
+    /// normalized textures on the GPU: each texel holds each value's low bits.
+    #[test]
+    fn uint_clears_of_normalized_views_store_the_low_bits_on_the_gpu() {
+        use crate::metal::format::mtl;
+        let name = "uint_clears_of_normalized_views_store_the_low_bits_on_the_gpu";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let cases: [(u64, [u32; 4], [u8; 4]); 3] = [
+            (mtl::RGB10A2_UNORM, [1023, 0x400 | 5, 512, 7], (1023u32 | 5 << 10 | 512 << 20 | 3 << 30).to_le_bytes()),
+            (mtl::RGBA8_UNORM, [0x1ff, 0x80, 0x100, 0x37], [0xff, 0x80, 0, 0x37]),
+            (mtl::RGBA8_SNORM, [0xff, 0x7f, 0x81, 0x105], [0xff, 0x7f, 0x81, 0x05]),
+        ];
+        for (format, values, want) in cases {
+            let args = crate::metal::TextureArgs { kind: 2, format, width: 4, height: 4, usage: 1 | 2, ..Default::default() };
+            let texture = m.texture(args).expect("texture");
+            let mut s = Stream::default();
+            // Mode 1: a 2D view written as floats.
+            s.clear_uav(1, texture.handle, 0, 4 | (4 << 32), 1, uint_clear_floats(format, values));
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut texels = [0u8; 64];
+            m.texture_region(texture.handle, false, (4, 4), texels.as_mut_ptr(), 16);
+            for (i, t) in texels.chunks(4).enumerate() {
+                assert_eq!(t, want, "format {format}, texel {i}");
+            }
+            m.release(texture.handle);
+        }
+    }
+
+    /// D3D12 makes the pipeline `CreateCommandList` names current, as
+    /// `Reset` does: a list made with one records with it before any
+    /// `SetPipelineState`.
+    #[test]
+    fn lists_made_with_a_pipeline_record_with_it() {
+        use crate::pipeline::{ComputeHead, create_compute};
+        let name = "lists_made_with_a_pipeline_record_with_it";
+        if !super::super::metal_lists() {
+            println!("SKIPPED {name}: lists do not record for Metal (MACBOX_GPU=metal)");
+            return;
+        }
+        #[repr(C)]
+        struct ComputeDesc {
+            root: This,
+            code: *const u8,
+            size: usize,
+        }
+        let null = std::ptr::null();
+        let bytes = [0xa5u8, 0xb6, 0xc7];
+        let desc = ComputeDesc { root: null, code: bytes.as_ptr(), size: bytes.len() };
+        let mut pipeline = null;
+        let made = create_compute(null, std::ptr::from_ref(&desc).cast::<ComputeHead>(), &crate::resource::PAGEABLE_IIDS[0], &mut pipeline);
+        assert_eq!(made, crate::object::S_OK);
+        let mut allocator = null;
+        assert_eq!(super::super::create_allocator(null, 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), crate::object::S_OK);
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for (initial, want) in [(pipeline, pipeline as usize), (null, 0)] {
+            let mut list = null;
+            assert_eq!(super::super::create_list(null, 0, 0, allocator, initial, &super::super::LIST_IIDS[1], &mut list), crate::object::S_OK);
+            // SAFETY: the list made above.
+            let l = unsafe { &*list.cast::<List>() };
+            let recorded = l.metal.lock().unwrap().as_ref().map_or(0, |r| r.pipeline);
+            assert_eq!(recorded, want, "initial pipeline {initial:?}");
+            release(list);
+        }
+        release(allocator);
+        release(pipeline);
+    }
+
+    /// A render target clear recorded before a wait for a value runs before
+    /// the wait: it closes the segment, so the clear is not held behind it.
+    #[test]
+    fn a_clear_recorded_before_a_wait_runs_before_it() {
+        use crate::metal::stream::Kind;
+        let name = "a_clear_recorded_before_a_wait_runs_before_it";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::super::create_allocator(null, 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), crate::object::S_OK);
+        let mut list = null;
+        assert_eq!(super::super::create_list(null, 0, 0, allocator, null, &super::super::LIST_IIDS[1], &mut list), crate::object::S_OK);
+        let target = test_texture(16, 16, 28, 1);
+        let tex = crate::metal::texture::texture(target).expect("texture");
+        let a = Attachment { texture: tex.handle, ..Default::default() };
+        with_state(list, |r| {
+            r.pending_clears.push(PendingClear {
+                resource: target,
+                a,
+                tex,
+                size: (16, 16),
+                slice_count: 1,
+                view_format: crate::metal::format::mtl::RGBA8_UNORM,
+                depth: false,
+                flags: 0,
+                color: [1.0; 4],
+                dval: 1.0,
+                sval: 0,
+            });
+        });
+        let flag = 0u32;
+        wait32(list, std::ptr::from_ref(&flag) as u64, 0, 1, u32::MAX, 0);
+        with_state(list, |r| r.close());
+        // SAFETY: the list made above.
+        let l = unsafe { &*list.cast::<List>() };
+        {
+            let r = l.metal.lock().unwrap();
+            let r = r.as_ref().expect("recording");
+            let has_pass = |seg: &Segment| seg.stream.words().iter().any(|&w| w & 0xffff == Kind::Pass as u64);
+            assert_eq!(r.done.len(), 2, "the wait starts a segment of its own");
+            assert!(r.done[0].waits.is_empty() && has_pass(&r.done[0]), "the clear runs first, waiting for nothing");
+            assert_eq!(r.done[1].waits.len(), 1);
+            assert!(!has_pass(&r.done[1]), "nothing is cleared after the wait");
+        }
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        release(list);
+        release(allocator);
+    }
+
+    /// A depth resolve reads the source's depth and writes the
+    /// destination's: a twin written before it is synced to the depth
+    /// first, and a twin read after it is synced from the resolved depth.
+    #[test]
+    fn a_depth_resolve_keeps_the_depth_twins_in_step() {
+        use crate::metal::stream::Kind;
+        use crate::metal::texture::{DEPTH, TWIN};
+        let name = "a_depth_resolve_keeps_the_depth_twins_in_step";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        // DXGI_FORMAT_D16_UNORM.
+        let [src, dst] = [(); 2].map(|_| test_texture(16, 16, 55, 1));
+        let to = crate::metal::texture::texture(dst).expect("destination");
+        assert!(to.depth_twin().is_some(), "a depth twin");
+        let syncs = |words: &[u64]| words.iter().filter(|&&w| w & 0xffff == Kind::SyncDepth as u64).count();
+        let mut r = Recording::default();
+        r.use_depth_twin(&to, TWIN, true);
+        assert!(r.resolve_subresource(dst, 0, src, 0, 0));
+        let words = r.current.stream.words();
+        let resolve = words.iter().position(|&w| w & 0xffff == Kind::Resolve as u64).expect("a resolve");
+        assert_eq!(syncs(&words[..resolve]), 1, "the written twin is synced to the depth before the resolve");
+        assert_eq!(r.twin_uses[&(Arc::as_ptr(&to) as usize)].last, Some(DEPTH));
+        let from = crate::metal::texture::texture(src).expect("source");
+        assert_eq!(r.twin_uses[&(Arc::as_ptr(&from) as usize)].first, DEPTH);
+        let before = r.current.stream.words().len();
+        r.use_depth_twin(&to, TWIN, false);
+        assert_eq!(syncs(&r.current.stream.words()[before..]), 1, "the twin is synced from the resolved depth");
     }
 
     /// Texture copies as the recorder records them, run on the GPU (under
