@@ -14,7 +14,10 @@
 //! ([`Table`]) naming them. Which wrap holds each page changes as wraps
 //! come and go ([`added`], [`unmap`], under the wraps' lock), and every
 //! table is written in place then: a page's entry changes only where memory
-//! was committed or released, which no GPU work in flight reads.
+//! was committed or released, which no GPU work in flight reads. A pair
+//! outlives its wrap until its id is freed ([`free_ids`], once no work in
+//! flight may index it): work already committed bakes pair indices into
+//! its root views, and keeps reading the memory it was recorded against.
 //!
 //! A page is named only where a title buffer draws and dispatches use
 //! covers it (one with a view in a heap, a root view, a root address read
@@ -474,9 +477,10 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
 
 /// Wrap `id` (`len` bytes at `va`) is gone: the pages it held go to the
 /// wrap `best` finds holding most of each (page start and end, from the
-/// wraps left: its id and the bytes of the page it holds), else to none,
-/// and its pair is cleared. Returns `(was_live, was_exposed)`: `was_live`
-/// means the caller must return `id` via [`free_ids`]; `was_exposed` means
+/// wraps left: its id and the bytes of the page it holds), else to none.
+/// Its pair stays until [`free_ids`] clears it. Returns `(was_live,
+/// was_exposed)`: `was_live` means the caller must return `id` via
+/// [`free_ids`]; `was_exposed` means
 /// at least one page of this wrap was named in a page table so in-flight
 /// GPU shaders may have indexed it.
 pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Option<(u32, u32)>) -> (bool, bool) {
@@ -493,9 +497,6 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
         }
     }
     o.ids[id as usize] = None;
-    for t in o.live() {
-        t.pair(id, 0, 0);
-    }
     (true, was.exposed)
 }
 
@@ -519,27 +520,32 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
     Some(id)
 }
 
-/// Clears a pair slot allocated by [`add_pair`]; returns `true` when the
-/// caller must return `id` via [`free_ids`] once in-flight GPU work finishes.
+/// Retires a pair slot allocated by [`add_pair`] (its pair stays until
+/// [`free_ids`] clears it); returns `true` when the caller must return `id`
+/// via [`free_ids`] once in-flight GPU work finishes.
 pub(crate) fn unmap_pair(id: u32) -> bool {
     let mut o = owners();
     if o.ids.get(id as usize).copied().flatten().is_none() {
         return false;
     }
     o.ids[id as usize] = None;
-    for t in o.live() {
-        t.pair(id, 0, 0);
-    }
     true
 }
 
 /// Returns unmapped wrap ids to the free pool once no in-flight GPU work
-/// may still index their pairs.
+/// may still index their pairs, clearing the pairs first: until now work
+/// recorded against the wraps still read them (their memory stays until
+/// then too).
 pub(crate) fn free_ids(ids: &[u32]) {
     if ids.is_empty() {
         return;
     }
     let mut o = owners();
+    for t in o.live() {
+        for &id in ids {
+            t.pair(id, 0, 0);
+        }
+    }
     o.free.extend(ids.iter().copied());
 }
 
@@ -743,6 +749,43 @@ mod tests {
         assert!(!named(0x77_5002_0000));
         buffer_released(0x77_5000_8000, 0x1_0000);
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
+    }
+
+    /// A wrap's pair outlives the wrap until its id is freed: work committed
+    /// before the unmap indexes the pair by number, and reads the memory it
+    /// was recorded against until no such work is left ([`free_ids`]); only
+    /// then is the pair null. The same for a span's pair ([`add_pair`]).
+    #[test]
+    fn a_pair_is_cleared_when_its_id_is_freed_not_when_it_is_unmapped() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_pair_is_cleared_when_its_id_is_freed_not_when_it_is_unmapped: no Metal bridge");
+            return;
+        }
+        let mut entries = vec![Entry::default(); PAIR_ENTRIES as usize];
+        let base = entries.as_mut_ptr();
+        let t = table(base, 0).expect("a table");
+        // SAFETY: the table's entries, alive until after `forget`.
+        let pair = |id: u32| unsafe {
+            let e = base.add(2 * id as usize).read_volatile();
+            (e.gpu, e.metadata)
+        };
+        // Title addresses no other test uses: the page state is the process's.
+        let (va, len, gpu) = (0x7a_0000_0000u64, 0x2_0000u64, 0x1_2345_0000u64);
+        let id = added(va, len, gpu).expect("an id");
+        assert_eq!(pair(id), (gpu, len));
+        assert!(unmap(id, va, len, |_, _| None).0);
+        assert_eq!(pair(id), (gpu, len), "kept for work in flight");
+        free_ids(&[id]);
+        assert_eq!(pair(id), (0, 0), "null once freed");
+        let span = add_pair(gpu + len, 4 * len).expect("a span's id");
+        assert_eq!(pair(span), (gpu + len, 4 * len));
+        assert!(unmap_pair(span));
+        assert_eq!(pair(span), (gpu + len, 4 * len), "kept for work in flight");
+        free_ids(&[span]);
+        assert_eq!(pair(span), (0, 0), "null once freed");
+        forget(&t);
+        drop(t);
+        drop(entries);
     }
 
     #[test]

@@ -1778,8 +1778,9 @@ fn collect(handle: super::Handle, wrap_id: u64) {
 static PRESENTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Page-table ids removed from unmapped wraps whose GPU work has not yet
-/// completed: freed once their submission token has finished on the GPU so no
-/// in-flight shader can read a reused pair slot.
+/// completed: freed (their pairs cleared, `super::pages::free_ids`) once their
+/// submission token has finished on the GPU, so no in-flight shader reads a
+/// cleared or reused pair slot.
 static DEFERRED_IDS: Mutex<VecDeque<(u64, Vec<u32>)>> = Mutex::new(VecDeque::new());
 
 /// Page-table pair ids from subsumed spans whose GPU work has not yet finished:
