@@ -302,6 +302,8 @@ pub mod host;
 #[cfg(all(test, windows))]
 mod image_store_tests;
 #[cfg(test)]
+mod lds_float_tests;
+#[cfg(test)]
 mod lds_order_tests;
 #[cfg(test)]
 mod lds_rounds_tests;

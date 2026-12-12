@@ -35,6 +35,7 @@ mod first_lane;
 mod halves;
 mod host16;
 mod known;
+mod lds_float;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
@@ -4352,8 +4353,8 @@ impl<'a> Lower<'a> {
             "min_u32" => Some(Rmw::UMin),
             "max_u32" => Some(Rmw::UMax),
             "wrxchg_b32" => Some(Rmw::Xchg),
-            "cmpst_b32" => None,
-            _ => return Err("an LDS operation"),
+            "cmpst_b32" | "max_f32" | "min_f32" => None,
+            _ => return Err(name),
         };
         let v0 = self.vgprs(inst, data.first().ok_or("an LDS atomic")?, 1)?[0];
         let v1 = match data.get(1) {
@@ -4377,6 +4378,8 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(Some(g));
         let r = match rmw {
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
+            // A compare-exchange loop (`lds_float`).
+            None if op != "cmpst_b32" => self.lds_float_min_max(p, v0, op == "max_f32"),
             // Compare with data0, store data1.
             None => self
                 .s
