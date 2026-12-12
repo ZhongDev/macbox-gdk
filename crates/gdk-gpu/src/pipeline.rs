@@ -831,6 +831,14 @@ pub(crate) fn take_compute_skips() -> u64 {
     make::take_compute_skips()
 }
 
+/// Compute pipelines started at their creation (`MACBOX_PREWARM_COMPUTE`)
+/// so far, and of those first dispatched since the last call, made by then
+/// and not.
+#[cfg(windows)]
+pub(crate) fn take_prewarms() -> [u64; 3] {
+    make::take_prewarms()
+}
+
 /// Compute pipelines waited for past the frame's budget since the last call:
 /// made in the wait, not made, and the ms the waits took.
 #[cfg(windows)]

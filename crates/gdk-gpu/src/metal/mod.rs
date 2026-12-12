@@ -648,6 +648,7 @@ impl Metal {
                 skipped = crate::pipeline::take_pending_skips(),
                 skipped_compute = crate::pipeline::take_compute_skips(),
                 lasting_waits = ?crate::pipeline::take_lasting_waits(),
+                prewarm = ?crate::pipeline::take_prewarms(),
                 gpu_errors = self.errors(),
                 drains_given_up,
                 long_drains_after_error,

@@ -10,6 +10,14 @@
 //! Full-screen passes can opt into separate workers and a longer wait (see
 //! [`screen`], from upstream 18e57db).
 //!
+//! On Metal a compute pipeline of one shader is started at the title's
+//! creation too, whether or not an earlier run used it
+//! (`MACBOX_PREWARM_COMPUTE`, [`prewarms`]): it is made from its shader and
+//! root layout alone, so the pipeline made then is the one a dispatch
+//! would make, and its translation and Metal compile move into loading.
+//! Such starts wait behind every pipeline a draw or dispatch waits for, and
+//! do not count as the queue a burst budget is judged by.
+//!
 //! A compute pipeline that misses the budget in the frame it is first
 //! waited for (and on its next request, if that wait ran out too) waits on
 //! from an allowance of its own (see [`lasting`]), since what a dispatch
@@ -62,6 +70,10 @@ pub(crate) struct Pending {
     /// Uses skipped while it was being made, and the frame of the first.
     skips: AtomicU64,
     first_skip_frame: AtomicU64,
+    /// Started at creation by [`prewarms`], and whether it still counts in
+    /// [`PREWARM_WAITING`] (queued, not made, no use waiting for it).
+    prewarmed: AtomicBool,
+    prewarm_waiting: AtomicBool,
     /// How long making it takes in tests, in ms (0: as it does).
     #[cfg(test)]
     make_delay_ms: AtomicU64,
@@ -107,6 +119,8 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             skips: AtomicU64::new(0),
             first_skip_frame: AtomicU64::new(u64::MAX),
+            prewarmed: AtomicBool::new(false),
+            prewarm_waiting: AtomicBool::new(false),
             #[cfg(test)]
             make_delay_ms: AtomicU64::new(0),
         }
@@ -346,6 +360,15 @@ fn live_budget(
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Of [`WAITING`], those started at creation by [`prewarms`] that no use
+/// waits for yet: left out of the queue a burst budget is judged by, so a
+/// loading backlog of them does not cut every first use to the burst budget.
+static PREWARM_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// Compute pipelines started at creation by [`prewarms`]; of those first
+/// used since the last frame summary, made by then and not.
+static PREWARMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Uses skipped because the pipeline was still compiling when the frame's wait
 /// budget ran out (not refused or explicitly skipped via `MACBOX_SKIP_PIPELINES`).
 static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
@@ -372,6 +395,17 @@ pub(crate) fn take_compute_skips() -> u64 {
     COMPUTE_SKIPS.swap(0, Ordering::Relaxed)
 }
 
+/// Compute pipelines started at creation (all so far), and of those first
+/// used since the last call, made by their first use and not (for the frame
+/// summary).
+pub(crate) fn take_prewarms() -> [u64; 3] {
+    [
+        PREWARMS[0].load(Ordering::Relaxed),
+        PREWARMS[1].swap(0, Ordering::Relaxed),
+        PREWARMS[2].swap(0, Ordering::Relaxed),
+    ]
+}
+
 /// Waits past the budget since the last call: made, ran out, and their ms
 /// (for the frame summary).
 pub(crate) fn take_lasting() -> [u64; 3] {
@@ -394,8 +428,13 @@ fn ready_in(p: &Arc<Pending>, frame: u64, lasting_cap: Option<Duration>) -> Opti
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);
+        if p.prewarmed.load(Ordering::Relaxed) {
+            PREWARMS[if p.made.get().is_some() { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        }
     }
     if p.made.get().is_none() {
+        // A use waits for it now: it counts as the queue's again.
+        leave_prewarm(p);
         start(p, true);
         let first_frame = wait(p, frame);
         if p.made.get().is_none()
@@ -459,13 +498,73 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// run drew with it (during loading, so the world's first frames find it),
+/// else if it is a compute pipeline [`prewarms`] starts.
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made.get().is_some() || p.shaders.is_empty() || p.queued.load(Ordering::Relaxed) {
+        return;
+    }
+    if super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);
+    } else if prewarms(
+        crate::metal::on(),
+        prewarm_compute(),
+        p.graphics.is_some(),
+        p.shaders.len(),
+        p.skipped_shader.is_some(),
+    ) {
+        prewarm(p);
     }
+}
+
+/// Starts `p` at its creation ([`prewarms`]).
+fn prewarm(p: &Arc<Pending>) {
+    PREWARMS[0].fetch_add(1, Ordering::Relaxed);
+    p.prewarmed.store(true, Ordering::Relaxed);
+    p.prewarm_waiting.store(true, Ordering::Relaxed);
+    PREWARM_WAITING.fetch_add(1, Ordering::Relaxed);
+    start(p, false);
+}
+
+/// Whether a pipeline no earlier run used is started at its creation: on
+/// Metal (`metal`), with the switch on (`switch`), a compute pipeline
+/// (no `graphics` state) of one shader that is not skipped. Graphics
+/// pipelines are left to first use: their state can come in many forms.
+fn prewarms(metal: bool, switch: bool, graphics: bool, shaders: usize, skipped: bool) -> bool {
+    metal && switch && !graphics && shaders == 1 && !skipped
+}
+
+/// `MACBOX_PREWARM_COMPUTE`: on unless `0`.
+fn prewarm_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_PREWARM_COMPUTE").ok().as_deref() != Some("0");
+        if !on {
+            tracing::info!("MACBOX_PREWARM_COMPUTE=0: compute pipelines no earlier run used wait for their first dispatch");
+        }
+        on
+    })
+}
+
+/// Takes `p` out of [`PREWARM_WAITING`] (made, or a use waits for it).
+fn leave_prewarm(p: &Pending) {
+    if p.prewarm_waiting.swap(false, Ordering::Relaxed) {
+        PREWARM_WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The queue a burst budget is judged by: [`WAITING`] without the
+/// pipelines started at creation that no use waits for yet.
+fn waited_queue() -> u64 {
+    queue_waited(WAITING.load(Ordering::Relaxed), PREWARM_WAITING.load(Ordering::Relaxed))
+}
+
+/// [`waited_queue`]'s rule: `waiting` pipelines queued, `prewarm` of them
+/// started at creation that no use waits for.
+fn queue_waited(waiting: u64, prewarm: u64) -> u64 {
+    waiting.saturating_sub(prewarm)
 }
 
 /// Waits for `p` while frame `frame` has budget left; whether `frame` is the
@@ -490,7 +589,7 @@ fn wait(p: &Pending, frame: u64) -> bool {
     };
     let graphics = p.graphics.is_some();
     let override_ms = if graphics { graphics_budget_override() } else { compute_budget_override() };
-    let budget = live_budget(graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms);
+    let budget = live_budget(graphics, frame, first_frame, waited_queue(), override_ms);
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
         return first_frame;
@@ -639,6 +738,7 @@ fn queue(p: Arc<Pending>, now: bool) {
         // No worker: made here instead.
         if !p.taken.swap(true, Ordering::Relaxed) {
             p.make();
+            leave_prewarm(&p);
             WAITING.fetch_sub(1, Ordering::Relaxed);
             if p.screen {
                 screen::made();
@@ -688,6 +788,7 @@ fn work(kind: usize) {
             continue; // its other queue entry
         }
         p.make();
+        leave_prewarm(&p);
         if p.screen {
             screen::made();
         }
@@ -711,6 +812,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            started_at_creation = PREWARMS[0].load(Ordering::Relaxed),
             screen_passes = screen::total(),
             "host pipelines all made"
         );
@@ -942,6 +1044,70 @@ mod tests {
         assert_eq!(lost.skips.load(Ordering::Relaxed), 3);
         assert!(lost.made.get().is_none());
         made_at_last(&lost);
+    }
+
+    /// Only on Metal, with the switch on, a compute pipeline of one shader
+    /// that is not skipped starts at its creation.
+    #[test]
+    fn compute_pipelines_of_one_shader_start_at_creation_on_metal() {
+        assert!(prewarms(true, true, false, 1, false));
+        assert!(!prewarms(false, true, false, 1, false), "not on D3D12");
+        assert!(!prewarms(true, false, false, 1, false), "the switch at 0");
+        assert!(!prewarms(true, true, true, 1, false), "not graphics");
+        assert!(!prewarms(true, true, true, 2, false), "not graphics");
+        assert!(!prewarms(true, true, false, 0, false), "no shader");
+        assert!(!prewarms(true, true, false, 1, true), "skipped");
+    }
+
+    /// A backlog of pipelines started at creation does not cut a first use
+    /// to the burst budget: twelve queued, all of them started at creation,
+    /// leave the quiet budget; the same twelve waited for do not.
+    #[test]
+    fn pipelines_started_at_creation_do_not_make_a_burst() {
+        let waiting = BURST_QUEUE + 4;
+        assert_eq!(
+            live_budget(false, 500, true, queue_waited(waiting, waiting), None),
+            Duration::from_millis(COMPUTE_QUIET_MS)
+        );
+        assert_eq!(
+            live_budget(true, 500, true, queue_waited(waiting + 1, waiting), None),
+            Duration::from_millis(GRAPHICS_QUIET_MS)
+        );
+        assert_eq!(
+            live_budget(false, 500, true, queue_waited(waiting, 0), None),
+            Duration::from_millis(COMPUTE_BURST_MS)
+        );
+    }
+
+    /// A pipeline started at creation counts as one no use waits for until
+    /// a use waits for it (which counts whether it was made by then) or it
+    /// is made; one made before its first use counts as made by then.
+    #[test]
+    fn pipelines_started_at_creation_leave_the_prewarm_count_once() {
+        let frame = 1 << 41;
+        let before = PREWARMS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let waited = slow("compute", 300);
+        prewarm(&waited);
+        assert!(waited.queued.load(Ordering::Relaxed));
+        assert!(waited.prewarm_waiting.load(Ordering::Relaxed));
+        // Used while still being made: no longer a prewarm-only entry.
+        ready_in(&waited, frame, None);
+        assert!(!waited.prewarm_waiting.load(Ordering::Relaxed));
+        made_at_last(&waited);
+
+        let ahead = slow("compute", 1);
+        prewarm(&ahead);
+        made_at_last(&ahead);
+        let started = Instant::now();
+        while ahead.prewarm_waiting.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        assert!(!ahead.prewarm_waiting.load(Ordering::Relaxed), "made: no longer counted");
+        ready_in(&ahead, frame + 1, None);
+        let after = PREWARMS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(after[0] - before[0], 2, "two started at creation");
+        assert_eq!(after[1] - before[1], 1, "one made by its first use");
+        assert_eq!(after[2] - before[2], 1, "one still being made at its first use");
     }
 
     #[test]
