@@ -31,6 +31,7 @@ mod exchange;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
+mod first_lane;
 mod halves;
 mod host16;
 mod known;
@@ -7879,6 +7880,11 @@ impl<'a> Lower<'a> {
                     self.same_half(halves::FIRST_ACROSS)?;
                 }
                 let a = s(self, 0)?;
+                // Lanes outside EXEC here: EXEC's lowest lane (`first_lane`).
+                if let Some(r) = self.exec_first_lane(inst, a) {
+                    let r = self.helper_reads_own(a, r);
+                    return int(self, r);
+                }
                 // shortcut: without console lanes, the first lane of the host
                 // wave (whose waves are the driver's choice): the console's
                 // where the value is the same in every lane, what the compiler

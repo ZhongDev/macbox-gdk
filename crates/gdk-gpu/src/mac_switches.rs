@@ -712,6 +712,24 @@ pub(crate) fn no_page_split() -> bool {
     })
 }
 
+/// Whether a branch on a lane mask that is EXEC under a compare of scalars
+/// (or SCC) is taken by each lane's own bit, and a first-lane read where
+/// lanes outside EXEC run it reads the host's first lane, as before
+/// (`gdk_shader::emit::Options::per_lane_branches`): `MACBOX_WAVE_BRANCHES=0`.
+/// By default every lane, in EXEC or not, goes the way the console's wave
+/// goes, and such a read takes EXEC's lowest lane; the switch is for an
+/// A/B of a regression.
+pub(crate) fn per_lane_branches() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !setting(std::env::var("MACBOX_WAVE_BRANCHES").ok().as_deref().map(str::trim), true);
+        if on {
+            tracing::info!("MACBOX_WAVE_BRANCHES=0: branches on compares of scalars are taken per lane, and first-lane reads take the host's first lane, as before");
+        }
+        on
+    })
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdk_shader::emit::Options::wide_loads`): bit 64 of
 /// `MACBOX_SHADER_OPT`, as in 64bitMango 759c4d6b and

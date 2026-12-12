@@ -54,6 +54,13 @@ pub struct Program {
     /// lane mask of its own, the threads the dispatch launches, not every
     /// lane. The translator sets it and structures the program again.
     pub thread_counts: bool,
+    /// A branch on a lane mask that is EXEC under a compare of scalars (or
+    /// SCC) is taken by each lane's own bit, and `v_readfirstlane_b32`
+    /// reads the host's first lane, as before
+    /// ([`Options::per_lane_branches`](crate::emit::Options)): lanes outside
+    /// EXEC then go their own way instead of the wave's. The translator
+    /// sets it and structures the program again.
+    pub per_lane_branches: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +338,7 @@ pub fn build_bounded(
         blocks,
         inputs,
         thread_counts: false,
+        per_lane_branches: false,
     })
 }
 

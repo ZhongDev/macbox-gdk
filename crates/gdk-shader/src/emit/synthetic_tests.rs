@@ -904,7 +904,7 @@ fn ordered_pixel_sections_use_rasterizer_ordered_views() {
 }
 
 #[test]
-fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
+fn pops_wait_loop_is_skipped_by_inactive_lanes_with_the_wave() {
     use super::container::SigElement;
     use super::host::Draw;
     use crate::native::{Usage, VsInput};
@@ -1004,11 +1004,12 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
 
     // Pixel shader with narrowed EXEC before the title's wrap-around POPS
     // wait loop: lanes with SV_Position.x >= 2.0 have EXEC cleared at
-    // s_cbranch_vccnz so they fall into the wait loop, then restore EXEC and
-    // export the loop iteration count in s12. If the collision id has
-    // wave_id == collision_id (0 == 0), wave_id + ~collision_id is 0xffff_ffff
-    // so `s_cmp_lt_u32 s5, s0` never holds and the loop runs to LOOP_LIMIT
-    // (1 << 20) instead of exiting after one pass.
+    // s_cbranch_vccnz, whose VCC is EXEC under two uniform selects; then
+    // EXEC is restored and every lane exports the loop iteration count in
+    // s12. If the collision id has wave_id == collision_id (0 == 0),
+    // wave_id + ~collision_id is 0xffff_ffff so `s_cmp_lt_u32 s5, s0` never
+    // holds and a lane in the loop runs to LOOP_LIMIT (1 << 20) instead of
+    // exiting after one pass.
     let ps_code: [u32; 28] = [
         0xBE8C_0380, // s_mov_b32 s12, 0
         0xBE94_047E, // s_mov_b64 s[20:21], exec
@@ -1084,8 +1085,11 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             },
         )
         .expect("draw");
-    // Active pixels (x < 2.0) skip the wait loop (0 iterations); inactive
-    // pixels (x >= 2.0) fall through once and exit immediately (1 iteration),
-    // never spinning to LOOP_LIMIT (1 << 20).
-    assert_eq!(pixels, vec![[0.0; 4], [0.0; 4], [1.0; 4], [1.0; 4]]);
+    // The wave skips the wait loop (its selects hold, and VCC has the
+    // active pixels, x < 2.0), and so does every lane: the inactive pixels
+    // (x >= 2.0) go the wave's way (`structure::Lanes::alike_branch`), as
+    // on the console, and export the wave's s12 (0 iterations). Taken per
+    // lane (`Options::per_lane_branches`), they fell through into the loop
+    // once and exported 1.
+    assert_eq!(pixels, vec![[0.0; 4]; 4]);
 }

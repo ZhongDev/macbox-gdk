@@ -6,7 +6,10 @@
 //! a mask (`s_cbranch_execz`, `vccz`, SCC of a mask operation) becomes a
 //! branch on the lane's own bit: compiled code only skips work that lanes
 //! outside the mask would not change, or tests a value that is the same in
-//! every lane, so either way each lane can decide alone. A path-sensitive
+//! every lane, so either way each lane can decide alone. Where the mask is
+//! EXEC under such a value (a compare of scalars, SCC), a lane outside EXEC
+//! decides by the value alone, as the console's wave does
+//! ([`Lanes::alike_branch`]), not by its clear bit. A path-sensitive
 //! pass then proves, for each vector instruction, that EXEC holds in every
 //! lane that reaches it; what it cannot prove stays as the instruction's
 //! guard, a per-lane `if` around it.
@@ -418,6 +421,32 @@ impl Bools {
         r
     }
 
+    /// `b` with the variables of `gone` existentially quantified: what it
+    /// says of the others alone.
+    fn exists(&mut self, b: Bool, gone: &Set<u32>, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let lo = self.exists(lo, gone, memo);
+        let hi = self.exists(hi, gone, memo);
+        let r = if gone.contains(&v) {
+            self.or(lo, hi)
+        } else {
+            self.mk(v, lo, hi)
+        };
+        if !self.overflow {
+            memo.insert(b, r);
+        }
+        r
+    }
+
     /// `b` with every variable in `values` (sorted by variable) replaced by
     /// its value. Nothing below a node testing a later variable than the
     /// last of them changes.
@@ -612,6 +641,10 @@ struct Lanes<'a> {
     /// For branches: SCC of a mask operation ("some lane is set") as the
     /// lane's own bit.
     scc_lane: Map<Value, Bool>,
+    /// SCC values of `scc_lane` written by `s_cmp_eq/lg` of masks: the
+    /// console's is about every lane at once, which no lane's own bit
+    /// under EXEC says ([`Lanes::alike_branch`] leaves them alone).
+    scc_compares: Set<Value>,
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// Per block: what a lane knows on entry, over forward edges only.
@@ -712,6 +745,7 @@ impl<'a> Lanes<'a> {
             masks: Map::default(),
             other: Map::default(),
             scc_lane: Map::default(),
+            scc_compares: Set::default(),
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
@@ -793,6 +827,7 @@ impl<'a> Lanes<'a> {
         self.masks.clear();
         self.other.clear();
         self.scc_lane.clear();
+        self.scc_compares.clear();
         self.joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
@@ -885,6 +920,18 @@ impl<'a> Lanes<'a> {
                 && let Some(last) = p.blocks[b].insts.last()
             {
                 let mut w = self.branch(last);
+                // A test of wave-uniform data through a lane mask: every
+                // lane goes the wave's way ([`Lanes::alike_branch`]), on a
+                // branch forward only.
+                if !p.per_lane_branches
+                    && self.index[taken] > self.index[b]
+                    && self.index[not_taken] > self.index[b]
+                    && !self.lockstep_branches.get(b).copied().unwrap_or(false)
+                    && let Some(exec) = now
+                    && let Some(wave) = self.alike_branch(last, exec)
+                {
+                    w = wave;
+                }
                 // A discard's "no lane is left" exit: no lane takes it (the
                 // live mask keeps every lane, see `kills`).
                 if let Some(live) = self.discards(last)
@@ -1495,6 +1542,7 @@ impl<'a> Lanes<'a> {
                         ne
                     };
                     self.scc_lane.insert(scc, m);
+                    self.scc_compares.insert(scc);
                 }
             }
             Fields::Valu(v) => {
@@ -1653,6 +1701,115 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// The branch `inst` closing a block on a lane mask that is EXEC (`exec`
+    /// where the branch stands) under a condition every lane holds alike:
+    /// a compare of scalars and constants, or SCC. RDNA2's scalar unit has
+    /// no float compares, so the compiler tests wave-uniform data so
+    /// (`v_cmp_* vcc, sN, k` then `s_cbranch_vccz`), and the console's
+    /// wave goes by that condition. Taken per lane ([`Lanes::branch`]), a
+    /// lane outside EXEC has a clear bit and goes the other way alone: into
+    /// a loop only running lanes move along (its test reads, through
+    /// `v_readfirstlane_b32`, a register only they write), which it leaves
+    /// at the loop limit, or past a barrier, or out with scalars the wave
+    /// never computed. Here every lane, running or not, goes by the
+    /// condition. `None` for any other branch, and for a mask that is EXEC
+    /// alone (SCC of `s_andn2_wrexec` closing a waterfall asks whether any
+    /// lane still runs, which no lane answers by itself), SCC of
+    /// `s_cmp_eq/lg` of masks, and a condition that is constant. Only for
+    /// a branch forward (the caller's part): on a loop's back edge a lane
+    /// outside EXEC leaves the loop as before.
+    ///
+    /// Not exact for a wave with no lane in EXEC (an EXEC narrowed without
+    /// an execz skip, a dispatch's lanes past its thread count): its VCC is
+    /// 0, so the console's wave takes the "empty" side, and here its lanes
+    /// go by the condition.
+    fn alike_branch(&mut self, inst: &Inst, exec: Bool) -> Option<Bool> {
+        let (m, set) = match inst.name() {
+            n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let k = self.key(|r| inst.read(r), VCC)?;
+                (self.mask(k).0, n.ends_with("nz"))
+            }
+            n @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                let scc = inst.read(Reg::Scc)?;
+                if self.scc_compares.contains(&scc) {
+                    return None;
+                }
+                (*self.scc_lane.get(&scc)?, n == "s_cbranch_scc1")
+            }
+            _ => return None,
+        };
+        let vars = self.b.vars(m);
+        let gone: Set<u32> = vars
+            .into_iter()
+            .filter(|&v| !self.alike(self.b.atoms[v as usize]))
+            .collect();
+        if gone.is_empty() {
+            return None;
+        }
+        let was = self.b.overflow;
+        let alike = self.b.exists(m, &gone, &mut Map::default());
+        let fits = self.b.and(exec, alike) == m;
+        if self.b.overflow && !was {
+            // Too large to tell: as if never asked.
+            self.b.overflow = false;
+            return None;
+        }
+        if self.b.overflow || alike == Bool::TRUE || alike == Bool::FALSE || !fits {
+            return None;
+        }
+        Some(if set { alike } else { self.b.not(alike) })
+    }
+
+    /// Whether every lane holds `a` alike, running or not: SCC, or the
+    /// result of a compare of scalars and constants ([`scalar_compare`])
+    /// none of which a first-lane read made.
+    fn alike(&self, a: Atom) -> bool {
+        match a {
+            Atom::Uniform(_) => true,
+            Atom::Lane(v) => self.defs.get(&v).is_some_and(|&(b, i)| {
+                let inst = &self.p.blocks[b].insts[i];
+                scalar_compare(inst)
+                    && !inst
+                        .reads
+                        .iter()
+                        .any(|&(r, x)| data(r) && self.first_lane_made(x, &mut Set::default()))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether scalar value `v` may derive from a `v_readfirstlane_b32`
+    /// result, through scalar operations, loads and joins. A waterfall
+    /// loop's first-lane reads are each lane's own value here
+    /// (`resource::Waterfall`), and in halves a first-lane read can be the
+    /// half's own: neither is the same in every lane of the host wave.
+    /// `seen`: the values walked (a loop's join meets itself again, and
+    /// what it takes elsewhere decides); past [`MAX_FIRST_LANE`] of them,
+    /// yes.
+    fn first_lane_made(&self, v: Value, seen: &mut Set<Value>) -> bool {
+        if !seen.insert(v) {
+            return false;
+        }
+        if seen.len() > MAX_FIRST_LANE {
+            return true;
+        }
+        if let Some(&(b, i)) = self.phis.get(&v) {
+            let args = &self.p.blocks[b].phis[i].args;
+            return args.iter().any(|&a| self.first_lane_made(a, seen));
+        }
+        let Some(&(b, i)) = self.defs.get(&v) else {
+            return false;
+        };
+        let inst = &self.p.blocks[b].insts[i];
+        match inst.fields {
+            Fields::Valu(_) => inst.name() == "v_readfirstlane_b32",
+            _ => inst
+                .reads
+                .iter()
+                .any(|&(r, x)| (data(r) || r == Reg::Scc) && self.first_lane_made(x, seen)),
+        }
+    }
+
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
@@ -1691,6 +1848,35 @@ impl<'a> Lanes<'a> {
             reason: "lane conditions do not settle",
         })
     }
+}
+
+/// Whether `r` is a scalar register read as data: not EXEC, which no
+/// first-lane read writes.
+fn data(r: Reg) -> bool {
+    matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1)
+}
+
+/// How many values [`Lanes::first_lane_made`] walks back from one operand.
+const MAX_FIRST_LANE: usize = 64;
+
+/// A compare of scalars and constants: every lane compares the same
+/// values. Not of a lane mask read as a number (EXEC, VCC), nor of what a
+/// lane reads by its own place (VGPRs, `lds_direct`, attributes, the
+/// VCCZ/EXECZ/SCC sources), nor a `v_cmpx` (it writes EXEC).
+fn scalar_compare(inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    let mask = |c: u8| matches!(c, VCC | EXEC) || c == VCC + 1 || c == EXEC + 1;
+    inst.name().starts_with("v_cmp_")
+        && v.dpp.is_none()
+        && v.sdwa.is_none()
+        && v.src.iter().all(|op| match *op {
+            Operand::Scalar { code, dwords } => (0..dwords).all(|i| !mask(code.wrapping_add(i))),
+            Operand::Const(c) => !(251..=254).contains(&c),
+            Operand::Literal(_) => true,
+            Operand::Vector { .. } | Operand::Attr { .. } => false,
+        })
 }
 
 const TOO_LARGE: ShaderError = ShaderError::Isa {
@@ -1738,6 +1924,207 @@ mod tests {
 
     fn guarded(s: &Structured) -> usize {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
+    }
+
+    /// The program of `words` (wave64) structured with the old per-lane
+    /// rule for branches on compares of scalars.
+    fn per_lane(words: &[u32]) -> Structured {
+        let mut p = build(words, true);
+        p.per_lane_branches = true;
+        structure(&p).unwrap()
+    }
+
+    /// A branch on EXEC under a compare of scalars: every lane, outside
+    /// EXEC too, goes the wave's way (the compare's own bit); with
+    /// `per_lane_branches` the lane's bit under EXEC, as before.
+    #[test]
+    fn a_branch_on_a_compare_of_scalars_goes_with_the_wave() {
+        let words = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xD4C2_006A, // v_cmp_eq_u32 vcc, s0, 0
+            0x0001_0000,
+            0xBF87_0001, // s_cbranch_vccnz -> 20
+            0x7E02_0280, // v_mov_b32 v1, 0
+            S_ENDPGM,    // 20
+        ];
+        let p = build(&words, true);
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch {
+            when,
+            taken: 2,
+            not_taken: 1,
+        } = s.exits[0]
+        else {
+            panic!("{:?}", s.exits)
+        };
+        let cmp = p.blocks[0].insts[1].write(Reg::S(VCC)).unwrap();
+        assert_eq!(
+            s.bools.node(when),
+            Some((Atom::Lane(cmp), Bool::FALSE, Bool::TRUE))
+        );
+        assert!(s.guards[1][0].is_some(), "lanes outside EXEC get there too");
+        let old = per_lane(&words);
+        let LaneExit::Branch { when, .. } = old.exits[0] else {
+            panic!("{:?}", old.exits)
+        };
+        assert_eq!(
+            old.bools.support(when).len(),
+            2,
+            "the lane's bit under EXEC"
+        );
+    }
+
+    #[test]
+    fn a_branch_on_a_compare_of_lanes_stays_the_lanes() {
+        let p = build(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x7D84_0280, // v_cmp_eq_u32 vcc, 0, v1
+                0xBF87_0001, // s_cbranch_vccnz -> 16
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,    // 16
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits)
+        };
+        assert_eq!(s.bools.support(when).len(), 2, "the lane's bit under EXEC");
+    }
+
+    /// A compare of what a first-lane read gave is no compare of scalars
+    /// here: a waterfall loop's first-lane reads are each lane's own.
+    #[test]
+    fn a_branch_on_a_compare_of_a_first_lane_read_stays_the_lanes() {
+        let p = build(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x7E04_0501, // v_readfirstlane_b32 s2, v1
+                0xD4C2_006A, // v_cmp_eq_u32 vcc, s2, 0
+                0x0001_0002,
+                0xBF87_0001, // s_cbranch_vccnz -> 24
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,    // 24
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits)
+        };
+        assert_eq!(s.bools.support(when).len(), 2, "the lane's bit under EXEC");
+    }
+
+    #[test]
+    fn a_loop_closing_on_a_compare_of_scalars_lets_lanes_outside_exec_out() {
+        let p = build(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x8000_8100, // 4: s_add_u32 s0, s0, 1
+                0xD4C1_006A, // v_cmp_lt_u32 vcc, s0, s1
+                0x0000_0200,
+                0xBF87_FFFC, // s_cbranch_vccnz -> 4
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch {
+            when,
+            taken: 1,
+            not_taken: 2,
+        } = s.exits[1]
+        else {
+            panic!("{:?}", s.exits)
+        };
+        assert_eq!(s.bools.support(when).len(), 2, "the lane's bit under EXEC");
+    }
+
+    #[test]
+    fn a_branch_on_exec_alone_stays_the_lanes() {
+        // SCC of a mask operation on EXEC asks whether any lane runs: no
+        // lane's own condition, so a lane outside EXEC still goes its own way.
+        let p = build(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x8780_7E7E, // s_and_b64 s[0:1], exec, exec
+                0xBF84_0001, // s_cbranch_scc0 -> 16
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,    // 16
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch {
+            when,
+            taken: 2,
+            not_taken: 1,
+        } = s.exits[0]
+        else {
+            panic!("{:?}", s.exits)
+        };
+        assert_eq!(s.bools.support(when).len(), 1, "the lane's EXEC bit");
+    }
+
+    /// A pixel program's wait loop entry (`emit::synthetic_tests`, the
+    /// POPS test): VCC is EXEC under two uniform selects, and the branch
+    /// around the loop is the selects' alone, so lanes outside EXEC skip
+    /// the loop with the wave.
+    #[test]
+    fn a_branch_on_exec_under_uniform_selects_goes_with_the_wave() {
+        let words = [
+            0xBE8C_0380, // s_mov_b32 s12, 0
+            0xBE94_047E, // s_mov_b64 s[20:21], exec
+            0x7C28_00F4, // v_cmpx_gt_f32 exec, 2.0, v0
+            0x9382_FF09,
+            0x000A_0000, // s_bfe_u32 s2, s9, lit(0x000a0000)
+            0x9385_FF09,
+            0x000A_0010, // s_bfe_u32 s5, s9, lit(0x000a0010)
+            0xBE84_0702, // s_not_b32 s4, s2
+            0x9000_9F09, // s_lshr_b32 s0, s9, 31
+            0x8105_0405, // s_add_i32 s5, s5, s4
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0x8580_807E, // s_cselect_b64 s[0:1], exec, 0
+            0x8102_04EF, // s_add_i32 s2, src_pops_exiting_wave_id, s4
+            0xBF08_0502, // s_cmp_gt_u32 s2, s5
+            0x8582_807E, // s_cselect_b64 s[2:3], exec, 0
+            0x8880_0200, // s_or_b64 s[0:1], s[0:1], s[2:3]
+            0x87EA_007E, // s_and_b64 vcc, exec, s[0:1]
+            0xBF87_0005, // s_cbranch_vccnz +5
+            0xBF8E_FFFF, // s_sleep 0xffff
+            0x810C_810C, // s_add_i32 s12, s12, 1
+            0x8100_04EF, // s_add_i32 s0, src_pops_exiting_wave_id, s4
+            0xBF0A_0005, // s_cmp_lt_u32 s5, s0
+            0xBF84_FFFB, // s_cbranch_scc0 -5
+            0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+            0x7E08_0C0C, // v_cvt_f32_u32 v4, s12
+            S_ENDPGM,
+        ];
+        let p = build(&words, true);
+        let entry = p
+            .blocks
+            .iter()
+            .position(|b| {
+                b.insts
+                    .last()
+                    .is_some_and(|i| i.name() == "s_cbranch_vccnz")
+            })
+            .unwrap();
+        let when = |s: &Structured| match s.exits[entry] {
+            LaneExit::Branch { when, .. } => s.bools.support(when),
+            ref e => panic!("{e:?}"),
+        };
+        let s = structure(&p).unwrap();
+        let atoms = when(&s);
+        assert!(!atoms.is_empty());
+        assert!(
+            atoms.iter().all(|a| matches!(a, Atom::Uniform(_))),
+            "{atoms:?}"
+        );
+        let old = when(&per_lane(&words));
+        assert!(old.iter().any(|a| matches!(a, Atom::Lane(_))), "{old:?}");
     }
 
     /// `exp null done vm`: a pixel program's end with no color output.

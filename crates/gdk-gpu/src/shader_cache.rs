@@ -502,6 +502,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And branches on compares of scalars taken per lane, with the host's
+    // first lane read, as before (`MACBOX_WAVE_BRANCHES=0`); with the wave
+    // (the default), nothing.
+    let key = if options.per_lane_branches {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"per lane branches");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // A frame-time substitution depends on the selected constant-buffer offset.
     let key = if let Some(byte) = options.frame_seconds_at {
         let mut h = blake3::Hasher::new();
@@ -688,6 +699,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
         no_page_split: crate::mac_switches::no_page_split(),
+        per_lane_branches: crate::mac_switches::per_lane_branches(),
         frame_seconds_at: None,
         // The pipeline selects its counted variant when a command counts threads.
         thread_counts: false,
@@ -1310,6 +1322,26 @@ mod tests {
         let whole = gdk_shader::emit::Options { no_page_split: true, ..split };
         assert_ne!(translation_build(split), translation_build(whole));
         assert_eq!(translation_build(split), translation_build(gdk_shader::emit::Options { no_page_split: false, ..split }));
+    }
+
+    /// Branches on compares of scalars taken per lane, as before
+    /// (`Options::per_lane_branches`), change the translation, so the cache
+    /// keys on them; with the wave (the default), nothing changes.
+    #[test]
+    fn the_cache_keys_on_per_lane_branches() {
+        let wave = gdk_shader::emit::Options::default();
+        let lanes = gdk_shader::emit::Options {
+            per_lane_branches: true,
+            ..wave
+        };
+        assert_ne!(translation_build(wave), translation_build(lanes));
+        assert_eq!(
+            translation_build(wave),
+            translation_build(gdk_shader::emit::Options {
+                per_lane_branches: false,
+                ..wave
+            })
+        );
     }
 
     /// The frame time in place of a constant dword

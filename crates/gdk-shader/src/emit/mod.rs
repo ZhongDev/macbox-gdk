@@ -347,6 +347,8 @@ pub mod validator;
 mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
+#[cfg(all(test, windows))]
+mod wave_branch_tests;
 mod walk;
 #[cfg(test)]
 mod walk_tests;
@@ -1046,6 +1048,16 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Branches on a lane mask that is EXEC under a compare of scalars and
+    /// constants or SCC (`v_cmp_* vcc, sN, k` then `s_cbranch_vccz`, the
+    /// compiler's test of wave-uniform data) are taken by each lane's own
+    /// bit, and `v_readfirstlane_b32` where lanes outside EXEC run it reads
+    /// the host wave's first lane, as before (`ir::Program::per_lane_branches`).
+    /// Without it (the default) every lane, in EXEC or not, goes the way
+    /// the console's wave goes (`structure::Lanes::alike_branch`), and
+    /// such a first-lane read takes the lowest lane of EXEC. For an A/B of
+    /// a regression; the shader cache keys on it. Mac.
+    pub per_lane_branches: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1172,14 +1184,19 @@ struct Prepared<'a> {
     res: resource::Resources,
 }
 
-fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
-    prepare_for(container, false)
+fn prepare(container: &[u8], options: Options) -> Result<Prepared<'_>, ShaderError> {
+    prepare_for(container, false, options.per_lane_branches)
 }
 
 /// [`prepare`]; `thread_counts`: a compute program is structured with EXEC
 /// on entry the lanes a dispatch counted in threads launches
-/// ([`Options::thread_counts`]).
-fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, ShaderError> {
+/// ([`Options::thread_counts`]); `per_lane_branches`: as
+/// [`Options::per_lane_branches`].
+fn prepare_for(
+    container: &[u8],
+    thread_counts: bool,
+    per_lane_branches: bool,
+) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -1200,8 +1217,10 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    if thread_counts && native.stage == HwStage::Cs {
-        p.thread_counts = true;
+    let counted = thread_counts && native.stage == HwStage::Cs;
+    if counted || per_lane_branches {
+        p.thread_counts = counted;
+        p.per_lane_branches = per_lane_branches;
         st = structure::structure(&p);
     }
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
@@ -1260,7 +1279,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts)?;
+    let prep = prepare_for(container, options.thread_counts, options.per_lane_branches)?;
     emit_pruned(
         &EmitInput {
             c: &prep.c,
@@ -1298,7 +1317,7 @@ pub fn translate_linked(
     options: Options,
     merge: u8,
 ) -> Result<(HostShader, Option<HostShader>), ShaderError> {
-    let mp = prepare(mesh)?;
+    let mp = prepare(mesh, options)?;
     let ms_in = EmitInput {
         c: &mp.c,
         native: &mp.native,
@@ -1325,7 +1344,7 @@ pub fn translate_linked(
     let Some(ps_bytes) = pixel else {
         return Ok((emit_mesh(&lower::KeptOutputs::new())?, None));
     };
-    let pp = prepare(ps_bytes)?;
+    let pp = prepare(ps_bytes, options)?;
     if pp.native.stage != HwStage::Ps {
         return Err(ShaderError::Malformed(
             "mesh output consumer is not a pixel shader",
