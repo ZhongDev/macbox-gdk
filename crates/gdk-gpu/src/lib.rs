@@ -181,6 +181,11 @@ mod copy_twins;
 // its tests run everywhere.
 #[cfg(any(windows, test))]
 mod frame_times;
+// mac: which deferred clears share a render pass
+// (`MACBOX_METAL_MERGE_CLEARS`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod clear_merge;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod texback;

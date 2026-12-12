@@ -3154,6 +3154,18 @@ pub(crate) fn test_texture_mips(width: u64, height: u32, format: u32, layout: u3
 /// [`test_texture`] of `layers` array slices and `mips` levels.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture_shape(width: u64, height: u32, format: u32, layout: u32, layers: u16, mips: u16) -> This {
+    test_texture_flagged(width, height, format, layout, layers, mips, 0)
+}
+
+/// [`test_texture`] made to be rendered into: resource `flags` 1 (render
+/// target) or 2 (depth stencil).
+#[cfg(all(test, windows))]
+pub(crate) fn test_target(width: u64, height: u32, format: u32, flags: u32) -> This {
+    test_texture_flagged(width, height, format, 1, 1, 1, flags)
+}
+
+#[cfg(all(test, windows))]
+fn test_texture_flagged(width: u64, height: u32, format: u32, layout: u32, layers: u16, mips: u16, flags: u32) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3172,7 +3184,7 @@ pub(crate) fn test_texture_shape(width: u64, height: u32, format: u32, layout: u
         sample_count: 1,
         sample_quality: 0,
         layout,
-        flags: 0,
+        flags,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(

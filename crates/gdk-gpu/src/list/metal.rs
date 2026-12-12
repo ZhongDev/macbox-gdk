@@ -725,15 +725,62 @@ impl Recording {
         self.current.keep.push(c.tex);
     }
 
+    /// Emits deferred clears in order, consecutive ones that can share a
+    /// render pass in one (`crate::clear_merge`), the rest as [`Self::emit_clear`].
+    fn emit_clears(&mut self, pending: Vec<PendingClear>) {
+        if pending.len() < 2 || !crate::clear_merge::on() {
+            for c in pending {
+                self.emit_clear(c);
+            }
+            return;
+        }
+        let shapes: Vec<crate::clear_merge::Shape> = pending
+            .iter()
+            .map(|c| crate::clear_merge::Shape {
+                mergeable: c.slice_count == 1 && c.tex.kind != crate::metal::texture::kind::THREE && c.tex.samples <= 1,
+                size: c.size,
+                texture: c.tex.handle,
+                depth: c.depth,
+                bytes: if c.depth { 0 } else { crate::clear_merge::color_bytes(c.tex.format) },
+            })
+            .collect();
+        let mut pending = pending.into_iter();
+        for len in crate::clear_merge::runs(&shapes) {
+            if len == 1 {
+                if let Some(c) = pending.next() {
+                    self.emit_clear(c);
+                }
+                continue;
+            }
+            let mut colors: Vec<(Attachment, [f32; 4])> = Vec::with_capacity(len);
+            let mut depth = None;
+            let mut stencil = None;
+            let mut size = (0, 0);
+            for c in pending.by_ref().take(len) {
+                size = c.size;
+                if c.depth {
+                    depth = Some((Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..c.a }, c.dval));
+                    if format::has_stencil(c.tex.format) {
+                        stencil = Some((Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..c.a }, c.sval));
+                    }
+                } else {
+                    colors.push((Attachment { load: 1, ..c.a }, c.color));
+                }
+                self.current.keep.push(c.tex);
+            }
+            self.current.stream.pass(&colors, depth, stencil, size, 1, 1);
+            self.current.stream.end_pass();
+            crate::clear_merge::note_merged(len);
+        }
+    }
+
     fn flush_pending_clears(&mut self) {
         if self.pending_clears.is_empty() {
             return;
         }
         self.end_pass();
         let pending = std::mem::take(&mut self.pending_clears);
-        for c in pending {
-            self.emit_clear(c);
-        }
+        self.emit_clears(pending);
     }
 
     fn flush_clears_for(&mut self, resource: This) {
@@ -1414,9 +1461,7 @@ impl Recording {
         // Flush any remaining unmatched pending clears before starting this pass.
         if !self.pending_clears.is_empty() {
             let rest = std::mem::take(&mut self.pending_clears);
-            for c in rest {
-                self.emit_clear(c);
-            }
+            self.emit_clears(rest);
         }
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
             if no_target_size == (0, 0) {
@@ -3953,6 +3998,121 @@ mod tests {
             }
             m.release(texture.handle);
         }
+    }
+
+    /// Deferred clears flushed together share one render pass
+    /// (`crate::clear_merge`): three colour targets in other formats and a
+    /// depth-stencil target cleared depth-only make one pass, not four. On
+    /// the GPU (under Wine with the bridge; else SKIPPED) each colour target
+    /// holds its own clear value (the integer one the closest value to an
+    /// out-of-range float), the depth its value, and the stencil what it
+    /// held before. With `MACBOX_METAL_MERGE_CLEARS=0`, four passes.
+    #[test]
+    fn deferred_clears_of_one_size_share_one_render_pass() {
+        use crate::metal::stream::Kind;
+        use crate::resource::test_target;
+        let name = "deferred_clears_of_one_size_share_one_render_pass";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        // DXGI R8G8B8A8_UNORM, R16G16B16A16_FLOAT, R8G8B8A8_UINT.
+        let colours: [(u32, [f32; 4]); 3] = [
+            (28, [0.0, 1.0, 51.0 / 255.0, 153.0 / 255.0]),
+            (10, [1.5, -2.0, 0.5, 0.0]),
+            (30, [300.0, 1.5, 0.5, 254.5]),
+        ];
+        let mut r = Recording::default();
+        let mut targets = Vec::new();
+        for (dxgi, color) in colours {
+            let res = test_target(8, 8, dxgi, 1);
+            let tex = crate::metal::texture::texture(res).expect("colour target");
+            assert_ne!(tex.usage & 4, 0, "made to be rendered into");
+            let a = Attachment { texture: tex.handle, ..Default::default() };
+            r.pending_clears.push(PendingClear {
+                resource: res,
+                a,
+                tex: tex.clone(),
+                size: (8, 8),
+                slice_count: 1,
+                view_format: tex.format,
+                depth: false,
+                flags: 0,
+                color,
+                dval: 1.0,
+                sval: 0,
+            });
+            targets.push(tex);
+        }
+        // DXGI D32_FLOAT_S8X24_UINT: depth 0.25 and stencil 0x5a first,
+        // through its twin.
+        let ds = test_target(8, 8, 20, 2);
+        let dt = crate::metal::texture::texture(ds).expect("depth target");
+        let twin = dt.depth_twin().expect("depth twin");
+        let plane_view = |i: usize| {
+            let p = &twin.planes[i];
+            p.view((p.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("plane view").handle
+        };
+        let mut s = Stream::default();
+        s.clear_uav(2, plane_view(0), 0, 8 | (8 << 32), 1, [0.25f32.to_bits(), 0, 0, 0]);
+        s.clear_uav(2, plane_view(1), 0, 8 | (8 << 32), 1, [0x5a, 0, 0, 0]);
+        s.barrier();
+        assert!(dt.record_twin_sync(true, &mut s));
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        let a = Attachment { texture: dt.handle, ..Default::default() };
+        r.pending_clears.push(PendingClear {
+            resource: ds,
+            a,
+            tex: dt.clone(),
+            size: (8, 8),
+            slice_count: 1,
+            view_format: dt.format,
+            depth: true,
+            flags: 1,
+            color: [0.0; 4],
+            dval: 0.75,
+            sval: 0,
+        });
+
+        r.flush_pending_clears();
+        let words = r.current.stream.words();
+        let (mut passes, mut i) = (0, 0);
+        while i < words.len() {
+            passes += usize::from(words[i] & 0xffff == Kind::Pass as u64);
+            i += (words[i] >> 16).max(1) as usize;
+        }
+        assert_eq!(passes, if crate::clear_merge::on() { 1 } else { 4 }, "render passes for four clears");
+        run(m, r);
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+
+        assert_eq!(read_level(m, &targets[0], 0)[..4], [0, 255, 51, 153]);
+        let half: Vec<u16> = read_level(m, &targets[1], 0)[..8].chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(half, [0x3e00, 0xc000, 0x3800, 0]);
+        assert_eq!(read_level(m, &targets[2], 0)[..4], [255, 2, 0, 254]);
+
+        let (depth_out, stencil_out) = (m.new_buffer(65536).expect("depth"), m.new_buffer(65536).expect("stencil"));
+        let mut s = Stream::default();
+        assert!(dt.record_twin_sync(false, &mut s));
+        s.barrier();
+        s.download(twin.planes[0].handle, 0, 0, [0; 3], [8, 8, 1], depth_out.handle, 0, 256, 256 * 8);
+        s.download(twin.planes[1].handle, 0, 0, [0; 3], [8, 8, 1], stencil_out.handle, 0, 256, 256 * 8);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        // SAFETY: the GPU is done; each buffer holds 8 rows of 256 bytes.
+        let (depth, stencil) = unsafe {
+            (
+                std::slice::from_raw_parts(depth_out.cpu as *const u8, 256 * 8).to_vec(),
+                std::slice::from_raw_parts(stencil_out.cpu as *const u8, 256 * 8).to_vec(),
+            )
+        };
+        for row in [0usize, 7] {
+            let d = f32::from_le_bytes(depth[row * 256..row * 256 + 4].try_into().unwrap());
+            assert_eq!(d, 0.75, "depth, row {row}");
+            assert_eq!(stencil[row * 256], 0x5a, "stencil kept, row {row}");
+        }
+        m.release(depth_out.handle);
+        m.release(stencil_out.handle);
     }
 
     /// D3D12 makes the pipeline `CreateCommandList` names current, as
