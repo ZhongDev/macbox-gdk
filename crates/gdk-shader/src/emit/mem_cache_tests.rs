@@ -275,7 +275,7 @@ fn lowered(words: &[u32], mac: lower::Mac) -> Lowered {
 }
 
 /// The settings tried: the reuse on and off, the split on and off, and
-/// the reuse with every write marked.
+/// the reuse with every write marked or with read misses unmarked.
 #[cfg(windows)]
 fn macs() -> Vec<(String, lower::Mac)> {
     let mut macs: Vec<_> = [(false, false), (true, false), (false, true), (true, true)]
@@ -294,6 +294,11 @@ fn macs() -> Vec<(String, lower::Mac)> {
         ..Default::default()
     };
     macs.push(("reuse, every write marked".into(), every));
+    let unmarked = lower::Mac {
+        drop_read_miss_marks: true,
+        ..Default::default()
+    };
+    macs.push(("reuse, read misses unmarked".into(), unmarked));
     macs
 }
 
@@ -325,32 +330,36 @@ fn census(l: &Lowered) -> [usize; 6] {
 /// The census is printed: what the reuse saves in these programs.
 #[test]
 fn reuse_leaves_one_walk_per_page_key() {
-    let mac = |no_mem_cache, no_write_mark_elision| lower::Mac {
+    let mac = |no_mem_cache, no_write_mark_elision, drop_read_miss_marks| lower::Mac {
         no_mem_cache,
         no_write_mark_elision,
+        drop_read_miss_marks,
         ..Default::default()
     };
     for (name, program, table_loads, atomics) in [
-        ("reads", reads(), [29, 11, 11], [14, 5, 5]),
-        ("writes", writes(), [25, 13, 13], [15, 9, 7]),
+        ("reads", reads(), [29, 11, 11, 11], [14, 5, 5, 0]),
+        ("writes", writes(), [25, 13, 13, 13], [15, 9, 7, 6]),
     ] {
-        let [before, kept, on] = [mac(true, false), mac(false, true), mac(false, false)]
-            .map(|m| census(&lowered(&program, m)));
+        let settings = [
+            mac(true, false, false),
+            mac(false, true, false),
+            mac(false, false, false),
+            mac(false, false, true),
+        ];
+        let [before, kept, on, metal] = settings.map(|m| census(&lowered(&program, m)));
         eprintln!(
             "{name}: page-table loads, heap handles, atomics, branches, instructions, \
              DXIL bytes: reuse {on:?}, reuse with every write marked {kept:?}, \
-             as before {before:?}"
+             reuse with read misses unmarked {metal:?}, as before {before:?}"
         );
-        assert_eq!(
-            [before[0], kept[0], on[0]],
-            table_loads,
-            "{name}: table loads"
-        );
-        assert_eq!([before[2], kept[2], on[2]], atomics, "{name}: atomics");
+        let loads = [before[0], kept[0], on[0], metal[0]];
+        assert_eq!(loads, table_loads, "{name}: table loads");
+        let marks = [before[2], kept[2], on[2], metal[2]];
+        assert_eq!(marks, atomics, "{name}: atomics");
         for k in 1..6 {
             assert!(
-                on[k] <= kept[k] && kept[k] <= before[k],
-                "{name}: census {k}: {on:?} {kept:?} {before:?}"
+                metal[k] <= on[k] && on[k] <= kept[k] && kept[k] <= before[k],
+                "{name}: census {k}: {metal:?} {on:?} {kept:?} {before:?}"
             );
         }
     }
@@ -597,8 +606,9 @@ mod gpu {
     /// Each lane reads its record's fields from the copy holding them (lane
     /// 16's second half and its four dwords across the page from both),
     /// zeros from the missing page, the guarded fields in the guarded
-    /// lanes; only the missing page is marked. The same with the reuse on
-    /// and off (and every write marked), the split on and off (without it, lane 16's dwords past the
+    /// lanes; only the missing page is marked, and nothing with read
+    /// misses unmarked. The same with the reuse on and off (and every write
+    /// marked), the split on and off (without it, lane 16's dwords past the
     /// first page lie past the first copy's end: 0).
     #[test]
     fn reads_reach_each_lanes_page_with_and_without_reuse() {
@@ -624,11 +634,12 @@ mod gpu {
                     let at = 32 * lane as usize;
                     assert_eq!(out[0][at..at + 18], want, "{label}: lane {lane}");
                 }
-                assert_eq!(
-                    marked(&out[3]),
-                    [4096 + page() + 3],
-                    "{label}: pages marked"
-                );
+                let missed = if mac.drop_read_miss_marks {
+                    vec![]
+                } else {
+                    vec![4096 + page() + 3]
+                };
+                assert_eq!(marked(&out[3]), missed, "{label}: pages marked");
                 ran += 1;
             }
         }

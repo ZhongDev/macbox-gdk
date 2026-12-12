@@ -771,6 +771,28 @@ pub(crate) fn no_write_mark_elision() -> bool {
     })
 }
 
+/// Whether, with title-memory lookups reused, reads leave pages no copy
+/// holds unmarked (`gdk_shader::emit::Options::drop_read_miss_marks`):
+/// macOS port, on the Metal backend unless `MACBOX_READ_MISS_MARKS=1`.
+/// That backend's only reader of the written-pages bitmap
+/// (`metal::pages::drain_bitmap`) refreshes every marked page as written,
+/// so a read miss's mark only refreshed a page nothing wrote. Never on the
+/// D3D12 backend, which counts read misses to withhold a submission's
+/// writes.
+pub(crate) fn drop_read_miss_marks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) || !metal_default() {
+            return false;
+        }
+        let keep = setting(std::env::var("MACBOX_READ_MISS_MARKS").ok().as_deref().map(str::trim), false);
+        if keep {
+            tracing::info!("MACBOX_READ_MISS_MARKS=1: title-memory reads mark pages no copy holds");
+        }
+        !keep
+    })
+}
+
 /// Whether a branch on a lane mask that is EXEC under a compare of scalars
 /// (or SCC) is taken by each lane's own bit, and a first-lane read where
 /// lanes outside EXEC run it reads the host's first lane, as before

@@ -1325,7 +1325,11 @@ impl<'a> Lower<'a> {
             code_table: None,
             memory_null: None,
             pages: Default::default(),
-            mem_cache: mem_cache::MemCache::new(!x.mac.no_mem_cache, !x.mac.no_write_mark_elision),
+            mem_cache: mem_cache::MemCache::new(
+                !x.mac.no_mem_cache,
+                !x.mac.no_write_mark_elision,
+                x.mac.drop_read_miss_marks,
+            ),
             counters: HashMap::new(),
             abort: None,
             round16: round16(p),

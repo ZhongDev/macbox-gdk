@@ -76,6 +76,8 @@ pub(super) struct MemCache {
     /// And a write to a page a kept lookup's write marked in the same
     /// lanes marks it no more (`Mac::no_write_mark_elision` off).
     write_marks: bool,
+    /// And no read marks a page no copy holds (`Mac::drop_read_miss_marks`).
+    pub(super) drop_read_misses: bool,
     /// Each reachable IR block's immediate dominator.
     idom: Vec<usize>,
     /// Lookups made outside guarded code, by page key.
@@ -90,11 +92,12 @@ pub(super) struct MemCache {
 
 impl MemCache {
     /// Kept and reused with `on`; write marks elided with `write_marks`
-    /// too.
-    pub(super) fn new(on: bool, write_marks: bool) -> Self {
+    /// too, read misses left unmarked with `drop_read_misses`.
+    pub(super) fn new(on: bool, write_marks: bool, drop_read_misses: bool) -> Self {
         MemCache {
             on,
             write_marks: on && write_marks,
+            drop_read_misses: on && drop_read_misses,
             ..Default::default()
         }
     }

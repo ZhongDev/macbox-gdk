@@ -230,8 +230,9 @@ impl<'a> Lower<'a> {
             (self.memory_entry(lo, hi, write, coherent), false)
         };
         // Writes mark (written or missed pages), reads only misses; once a
-        // kept lookup's lanes are marked, not again.
-        if !marked {
+        // kept lookup's lanes are marked, not again; reads not at all where
+        // nothing reads their marks (`Mac::drop_read_miss_marks`).
+        if !marked && (write || !self.mem_cache.drop_read_misses) {
             let c = self.cur;
             let marks = match (write, active) {
                 (true, Some(a)) => Some(a),

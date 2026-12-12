@@ -552,6 +552,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And read misses left unmarked (the Metal backend's default, not
+    // `MACBOX_READ_MISS_MARKS=1`); marked (D3D12), nothing.
+    let key = if options.drop_read_miss_marks {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"drop read miss marks");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And branches on compares of scalars taken per lane, with the host's
     // first lane read, as before (`MACBOX_WAVE_BRANCHES=0`); with the wave
     // (the default), nothing.
@@ -797,6 +807,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_page_split: crate::mac_switches::no_page_split(),
         no_mem_cache: crate::mac_switches::no_mem_cache(),
         no_write_mark_elision: crate::mac_switches::no_write_mark_elision(),
+        drop_read_miss_marks: crate::mac_switches::drop_read_miss_marks(),
         per_lane_branches: crate::mac_switches::per_lane_branches(),
         no_cube_arrays: crate::mac_switches::no_cube_arrays(),
         no_g16: crate::mac_switches::no_g16(),
@@ -1446,6 +1457,18 @@ mod tests {
         assert_ne!(translation_build(elided), translation_build(every));
         let same = gdk_shader::emit::Options { no_write_mark_elision: false, ..elided };
         assert_eq!(translation_build(elided), translation_build(same));
+    }
+
+    /// Read misses left unmarked (`Options::drop_read_miss_marks`) change
+    /// the translation, so the cache keys on them; marked (the D3D12
+    /// backend's), nothing changes.
+    #[test]
+    fn the_cache_keys_on_drop_read_miss_marks() {
+        let marked = gdk_shader::emit::Options::default();
+        let dropped = gdk_shader::emit::Options { drop_read_miss_marks: true, ..marked };
+        assert_ne!(translation_build(marked), translation_build(dropped));
+        let same = gdk_shader::emit::Options { drop_read_miss_marks: false, ..marked };
+        assert_eq!(translation_build(marked), translation_build(same));
     }
 
     /// Branches on compares of scalars taken per lane, as before

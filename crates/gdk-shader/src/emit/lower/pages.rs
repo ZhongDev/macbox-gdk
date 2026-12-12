@@ -243,7 +243,7 @@ impl Lower<'_> {
         if write {
             // Written, or missed: the same bit.
             self.mark_memory_bit(bitmap, marked);
-        } else {
+        } else if !self.mem_cache.drop_read_misses {
             let t = self.s.m.bool(true);
             let missed = self.s.m.bin(c, Bin::Xor, held, t);
             let missed = self.s.m.bin(c, Bin::And, miss, missed);

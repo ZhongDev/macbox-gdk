@@ -243,6 +243,10 @@ pub(crate) struct Mac {
     /// through the same kept lookup marked it in the same lanes, as before
     /// (`emit::Options::no_write_mark_elision`; macOS port).
     pub no_write_mark_elision: bool,
+    /// With lookups kept, no read of title memory marks a page no copy
+    /// holds in the written-pages bitmap (`emit::Options::
+    /// drop_read_miss_marks`; macOS port).
+    pub drop_read_miss_marks: bool,
     /// Cube image operations declare a cube, not a cube array, and leave
     /// the face operand's slice unread (`emit::Options::no_cube_arrays`).
     pub no_cube_arrays: bool,

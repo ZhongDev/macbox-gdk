@@ -1014,6 +1014,15 @@ pub struct Options {
     /// between a write finding its bit set and its data landing). The
     /// shader cache keys on it. Mac.
     pub no_write_mark_elision: bool,
+    /// With lookups reused (not [`Options::no_mem_cache`]), no read of
+    /// title memory marks a page no copy holds in the written-pages
+    /// bitmap; writes still mark. For hosts that learn nothing from read
+    /// misses: the Metal backend's only reader of the bitmap turns every
+    /// bit into a refresh of the page, so a read miss's mark only refreshed
+    /// a page nothing wrote. Never for the D3D12 backend, which withholds a
+    /// submission's writes when its programs read memory no copy holds.
+    /// The shader cache keys on it. Mac.
+    pub drop_read_miss_marks: bool,
     /// Image operations of dimension cube (`dim:3`) declare a cube
     /// (`TextureCube`), as before: the face operand's slice (8 × the slice
     /// plus the face) is not read, so every slice past the first samples
@@ -1699,6 +1708,7 @@ fn emit_form_with(
             no_page_split: options.no_page_split,
             no_mem_cache: options.no_mem_cache,
             no_write_mark_elision: options.no_write_mark_elision,
+            drop_read_miss_marks: options.drop_read_miss_marks,
             no_cube_arrays: options.no_cube_arrays,
             no_g16: options.no_g16,
             frame_seconds_at: options.frame_seconds_at,
