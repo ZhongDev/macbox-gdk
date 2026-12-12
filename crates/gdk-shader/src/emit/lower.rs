@@ -10606,8 +10606,9 @@ impl<'a> Lower<'a> {
     /// `image_gather4_l(_o)`: DXIL gathers only from a view's first level,
     /// so the four texels are loaded from the level. Only what the title's
     /// culling shaders use: an immediate sampler without bias whose border
-    /// is transparent black (a texel outside reads as a load outside: 0),
-    /// and a level of detail proven whole (which level a fraction picks is
+    /// is transparent black (a texel outside reads 0: it is not loaded, as
+    /// Metal leaves a load outside undefined and the bridge's default drops
+    /// the converter's bounds checks), and a level of detail proven whole (which level a fraction picks is
     /// not known; a whole one is that level, clamped to the sampler's and
     /// the view's).
     fn gather_at_level(
@@ -10696,6 +10697,7 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
+        let size = [self.s.m.extract(c, d, 0), self.s.m.extract(c, d, 1)];
         for (k, (x, y)) in [
             (first[0], next[1]),
             (next[0], next[1]),
@@ -10705,6 +10707,13 @@ impl<'a> Lower<'a> {
         .into_iter()
         .enumerate()
         {
+            // Inside the level (unsigned: negative is outside), or texel
+            // (0, 0) loaded and 0 taken.
+            let in_x = self.s.m.cmp(c, pred::IULT, x, size[0]);
+            let in_y = self.s.m.cmp(c, pred::IULT, y, size[1]);
+            let inside = self.s.m.bin(c, Bin::And, in_x, in_y);
+            let x = self.s.m.select(c, inside, x, zero);
+            let y = self.s.m.select(c, inside, y, zero);
             let args = [h, level, x, y, iu, iu, iu, iu];
             let r = self.s.op(
                 c,
@@ -10716,6 +10725,7 @@ impl<'a> Lower<'a> {
             );
             let v = self.s.m.extract(c, r, dmask.trailing_zeros());
             let v = self.as_int(v);
+            let v = self.s.m.select(c, inside, v, zero);
             self.write(inst, Reg::V(reg + k as u8), v, guard);
         }
         Ok(())

@@ -2098,6 +2098,131 @@ fn f16_host_packed_fma_matches_software_within_ulp_bound() {
     }
 }
 
+/// `image_gather4_l`, which DXIL lacks, is lowered to four texel loads;
+/// through the console's culling sampler (a transparent black border) a
+/// texel of the footprint outside the level reads 0. Metal does not define
+/// a read outside a texture, and the bridge's default drops the
+/// converter's bounds checks, so the translation checks the bounds itself.
+/// Over a 4x4 texture whose texel (x, y) holds 1 + x + 4y, lane i gathers
+/// at ((i - 8) / 16, (24 - i) / 16), footprints from 3 texels outside on
+/// one side to past the other.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_gather_at_a_level_reads_0_outside_the_level() {
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "a_gather_at_a_level_reads_0_outside_the_level";
+    let Some(m) = bridge(name) else { return };
+    let words: [u32; 28] = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF40C_0302,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+        0xF408_0502,
+        0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        // The culling sampler: a transparent black border, no mip filter.
+        0xB008_01B6, // s_movk_i32 s8, 0x1b6
+        0xBE89_03FF,
+        0x00C0_0000, // s_mov_b32 s9, 0xc00000
+        0xBE8A_03FF,
+        0x1050_0000, // s_mov_b32 s10, 0x10500000
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0x4A02_00C8, // v_add_nc_u32 v1, -8, v0
+        0x7E02_0B01, // v_cvt_f32_i32 v1, v1
+        0x1002_02FF,
+        0x3D80_0000, // v_mul_f32 v1, 1/16, v1
+        0x4C04_0098, // v_sub_nc_u32 v2, 24, v0
+        0x7E04_0B02, // v_cvt_f32_i32 v2, v2
+        0x1004_04FF,
+        0x3D80_0000, // v_mul_f32 v2, 1/16, v2
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x3428_0084, // v_lshlrev_b32 v20, 4, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF110_0108,
+        0x0043_0401, // image_gather4_l v[4:7], v[1:3], s[12:19], s[8:11]
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE078_1000,
+        0x8005_0414, // buffer_store_dwordx4 v[4:7], v20, s[20:23], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 24,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0u8; 16]);
+    for w in [1u32, 32, 0] {
+        empty.extend(w.to_le_bytes());
+    }
+    let container = Container::parse(&empty).expect("an empty container");
+    let ir = gdk_shader::ir::build(&native.code, false, 24).expect("ir");
+    let st = gdk_shader::structure::structure(&ir).expect("structure");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("resources");
+    let io = gdk_shader::io::raise(&ir, &native).expect("io");
+    let sh = emit::emit_with(&container, &native, &ir, &st, &io, &res, Options::default()).expect("emit");
+    let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+    let program = with_root_signature(&sh.dxil, &built.root.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&program, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    const RGBA32_FLOAT: u64 = 125;
+    let texture = m
+        .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 4, height: 4, usage: 1, storage: 0, ..Default::default() })
+        .expect("texture");
+    let texel = |x: i32, y: i32| if (0..4).contains(&x) && (0..4).contains(&y) { (1 + x + 4 * y) as f32 } else { 0.0 };
+    let mut texels: Vec<f32> = (0..16).flat_map(|i| [texel(i % 4, i / 4), 0.0, 0.0, 1.0]).collect();
+    m.texture_region(texture.handle, true, (4, 4), texels.as_mut_ptr().cast(), 64);
+    const BYTES: usize = 32 * 16;
+    let out = m.new_buffer(BYTES).expect("out");
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    // SAFETY: `heap` holds well over 2 entries; `out` is ours, BYTES long.
+    let got = unsafe {
+        let e = heap.at.cast::<Entry>();
+        e.add(0).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
+        e.add(1).write(Entry { gpu: out.gpu, view: 0, metadata: BYTES as u64 });
+        std::ptr::write_bytes(out.cpu as *mut u8, 0xEE, BYTES);
+        std::slice::from_raw_parts(out.cpu as *const f32, 32 * 4)
+    };
+    let mut s = Stream::default();
+    s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, 0), &[0u8; 64], [1, 1, 1]);
+    s.barrier();
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    let mut outside = 0;
+    for i in 0..32i32 {
+        // floor(u × 4 − 0.5), exact for sixteenths.
+        let first = |c: i32| (c * 4 - 8).div_euclid(16);
+        let (x, y) = (first(i - 8), first(24 - i));
+        let want = [texel(x, y + 1), texel(x + 1, y + 1), texel(x + 1, y), texel(x, y)];
+        outside += want.iter().filter(|&&t| t == 0.0).count();
+        assert_eq!(got[4 * i as usize..][..4], want, "lane {i}");
+    }
+    assert!(outside > 32, "{outside} texels outside");
+    for h in [pipeline.handle, texture.handle, out.handle, wh.handle] {
+        m.release(h);
+    }
+}
+
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn msaa_resolve_resolves_4x_color_target_direct_and_non_rt_fallback() {
