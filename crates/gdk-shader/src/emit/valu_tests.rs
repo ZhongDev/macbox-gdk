@@ -554,11 +554,11 @@ fn normalized_buffer_formats_load_their_ends_exactly() {
     }
 }
 
-/// Codes of the normalized formats sampled below: every 8-bit code; for
-/// 16 bits a stride, the RX 6700 XT's division misses (257, 261, ...) and
-/// the ends.
+/// Codes of the normalized formats sampled below: every code up to 11
+/// bits; for 16 bits a stride, the RX 6700 XT's division misses (257, 261,
+/// ...) and the ends (every 16-bit code: the Metal tests' `valu_lanes`).
 fn normalized_codes(bits: u32) -> Vec<u32> {
-    if bits <= 10 {
+    if bits <= 11 {
         return (0..1 << bits).collect();
     }
     let edges = [1, 2, 3, 255, 256, 257, 261, 265, 269, 511, 512, 1000, 0x7FFF, 0x8000, 0x8001, 0xFFFE];
@@ -569,14 +569,19 @@ fn normalized_codes(bits: u32) -> Vec<u32> {
 /// as the console's buffer unit converts it, not as the host divides (the
 /// RX 6700 XT gave 125 of the 8-bit codes one ulp high and 16-bit codes
 /// such as 257 one ulp low): unsigned and signed, 8, 10 (the x channel of
-/// 2_10_10_10) and 16 bits, the signed formats' two lowest codes -1.0.
+/// 2_10_10_10), 11 (the x channel of 10_11_11) and 16 bits, the signed
+/// formats' two lowest codes -1.0; converted without division (the
+/// default) and in integers (`Mac::no_float_norm`).
 #[test]
 fn normalized_buffer_formats_load_correctly_rounded_quotients() {
     let x = 0;
     // (format, bits, signed): 8_UNORM, 16_UNORM, 8_SNORM, 16_SNORM,
-    // 2_10_10_10_UNORM and _SNORM.
-    for (format, bits, signed) in [(1u8, 8u32, false), (7, 16, false), (2, 8, true), (8, 16, true), (50, 10, false), (51, 10, true)] {
-        let shader = tbuffer_load_of_v1(x, format);
+    // 2_10_10_10_UNORM and _SNORM, 10_11_11_UNORM and _SNORM.
+    let formats = [(1u8, 8u32, false), (7, 16, false), (2, 8, true), (8, 16, true), (50, 10, false), (51, 10, true), (30, 11, false), (31, 11, true)];
+    for ((format, bits, signed), no_float_norm) in formats.into_iter().flat_map(|f| [(f, false), (f, true)]) {
+        let mut body = buffer_store_dword(1, 8, 0).to_vec();
+        body.extend(mtbuf(x, 0, 8, format));
+        let shader = try_build_valu_cs_with(&body, lower::Mac { no_float_norm, ..Default::default() }).expect("build");
         let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
         run_cases(&shader, &cases, |backend, _, [a, ..], got| {
             let want = if signed {
@@ -587,7 +592,7 @@ fn normalized_buffer_formats_load_correctly_rounded_quotients() {
                 (a as f32 / ((1u32 << bits) - 1) as f32).to_bits()
             };
             let sign = if signed { "signed" } else { "unsigned" };
-            assert_eq!(got, want, "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}");
+            assert_eq!(got, want, "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x} (in integers: {no_float_norm})");
         });
     }
 }

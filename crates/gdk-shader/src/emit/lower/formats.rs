@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// The two scales of [`Lower::norm_quotient`] for width `w`: `2^-w`, and
+/// `2^-w / (2^w - 1)` rounded to f32, so that `a / (2^w - 1) = a * 2^-w +
+/// a * 2^-w / (2^w - 1)`.
+pub(crate) fn norm_scales(w: u32) -> (f32, f32) {
+    let hi = (-(w as f64)).exp2();
+    (hi as f32, (hi / ((1u64 << w) - 1) as f64) as f32)
+}
+
 impl<'a> Lower<'a> {
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
     /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
@@ -11,6 +19,47 @@ impl<'a> Lower<'a> {
     /// vertex colour's alpha), which a quotient one ulp low turns into the
     /// code below.
     ///
+    /// Without division (after larp-amd 3f600e3): `1 / d = 2^-w + 2^-w / d`,
+    /// so with `x` the code as a float (exact) the quotient is `x * 2^-w +
+    /// x * lo`, `lo` the second of [`norm_scales`]. The first term is exact
+    /// and the sum rounds once, to the nearest float for every code of every
+    /// width 2 to 16 (`lower::tests`, and on the GPU `valu_tests` and the
+    /// Metal tests' `valu_lanes`), computed apart or with either
+    /// product fused into the add. It must not become `x * (2^-w + lo)`,
+    /// which misses about half the codes: a host compiler allowed to
+    /// reassociate (the converter's geometry emulation carries fast math)
+    /// could do that to two products of `x`, so the first term is `x`'s
+    /// exponent less `w` in integers, which it cannot factor. Width 1 (the
+    /// 2-bit SNORM's magnitude) has no code below `d`: 0. With
+    /// `Mac::no_float_norm`, as before ([`Self::norm_quotient_integer`]).
+    pub(super) fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        if self.x.mac.no_float_norm {
+            return self.norm_quotient_integer(a, w);
+        }
+        if w == 1 {
+            return self.s.m.i32(0);
+        }
+        let c = self.cur;
+        let x = self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32);
+        // x * 2^-w: the exponent less w, but 0 for 0.
+        let bits = self.as_int(x);
+        let ew = self.s.m.i32(w << 23);
+        let hi = self.s.m.bin(c, Bin::Sub, bits, ew);
+        let zero = self.s.m.i32(0);
+        // dx.op.binary.i32 IMax.
+        let i32t = self.s.t.i32;
+        let hi = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[hi, zero]);
+        let hi = self.as_float(hi);
+        let lo = self.s.m.f32(norm_scales(w).1.to_bits());
+        let t = self.s.m.bin(c, Bin::Mul, x, lo);
+        let f = self.s.m.bin(c, Bin::Add, hi, t);
+        self.as_int(f)
+    }
+
+    /// [`Self::norm_quotient`] as before, in integers but for the last
+    /// scale by a power of two:
     /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
     /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
     /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
@@ -22,7 +71,7 @@ impl<'a> Lower<'a> {
     /// 11 and 12 (checked for all codes of widths 2 to 16), which take
     /// [`Self::exact_norm`]. The host's conversion of a larger integer is
     /// not relied on: WARP rounds those above 2^31 otherwise.
-    pub(super) fn norm_quotient(&mut self, a: V, w: u32) -> V {
+    fn norm_quotient_integer(&mut self, a: V, w: u32) -> V {
         if matches!(w, 11 | 12) {
             return self.exact_norm(a, w);
         }
@@ -68,7 +117,7 @@ impl<'a> Lower<'a> {
         self.as_int(f)
     }
 
-    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
+    /// [`Self::norm_quotient_integer`] in integers only, for any width up to 16: `Q`
     /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
     /// formats near 0), then rounded to 24 bits to nearest even with the
     /// remainder as sticky bit, and assembled as float bits.

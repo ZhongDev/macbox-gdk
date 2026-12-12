@@ -33,6 +33,7 @@ const ORDER: Mac = Mac {
     quad_swap: false,
     bvh_miss: false,
     no_bvh_node_guard: false,
+    no_float_norm: false,
     lds_rounds: false,
     descriptor_as_data: false,
     whole_wave: false,

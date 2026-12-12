@@ -1350,6 +1350,132 @@ fn buffer_formats_by_number() {
     assert_eq!(buffer_format(78), None);
 }
 
+/// The float `norm_quotient` gives for code `a` of width `w`, as it
+/// computes it: `x * 2^-w` from the exponent (0 for 0), plus `x * lo`;
+/// with `fused`, the add and the second product as one fused
+/// multiply-add, as a host compiler may contract them.
+fn float_norm(a: u32, w: u32, fused: bool) -> f32 {
+    let x = a as f32;
+    let hi = f32::from_bits((x.to_bits() as i32 - (w << 23) as i32).max(0) as u32);
+    let lo = super::formats::norm_scales(w).1;
+    if fused { x.mul_add(lo, hi) } else { hi + x * lo }
+}
+
+/// Every code `a < 2^w - 1` of every width 2 to 16 (the UNORM channels and
+/// SNORM magnitudes of the buffer formats) converts to the float nearest
+/// `a / (2^w - 1)` without division (`Lower::norm_quotient`): the sum
+/// apart, with the second product fused into it, and with the first fused
+/// (`x * 2^-w` is exact, so that is the sum apart). The first term from
+/// the exponent is `x * 2^-w`. Folding the two products into one, `x *
+/// (2^-w + lo)`, which the lowering's integer first term keeps a compiler
+/// from doing, misses codes of most widths.
+#[test]
+fn normalized_quotients_without_division_are_the_nearest_floats() {
+    let mut folded_misses = 0;
+    for w in 2..=16u32 {
+        let d = (1u32 << w) - 1;
+        let (hi, lo) = super::formats::norm_scales(w);
+        assert_eq!(hi, (-(w as f32)).exp2());
+        for a in 0..d {
+            // Both exact: the division rounds once, to the nearest.
+            let want = (a as f32 / d as f32).to_bits();
+            let x = a as f32;
+            assert_eq!(float_norm(a, w, false).to_bits(), want, "{w}-bit code {a}");
+            assert_eq!(float_norm(a, w, true).to_bits(), want, "{w}-bit code {a}, fused");
+            assert_eq!(x.mul_add(hi, x * lo).to_bits(), want, "{w}-bit code {a}, first fused");
+            let first = (x.to_bits() as i32 - (w << 23) as i32).max(0) as u32;
+            assert_eq!(first, (x * hi).to_bits(), "{w}-bit code {a}: the first term");
+            folded_misses += usize::from((x * (hi + lo)).to_bits() != want);
+        }
+    }
+    assert!(folded_misses > 0);
+    println!("x * (2^-w + lo) misses {folded_misses} codes of widths 2 to 16");
+}
+
+/// Signed codes of widths 2 to 17 (the magnitude's width one less, the
+/// 2-bit SNORM's 1 a constant 0 below its ends) as `format_load` signs
+/// [`float_norm`]'s quotient: the nearest float to `s / top` for every
+/// code above the two lowest (-1.0, as `s = top` is 1.0, by selects).
+#[test]
+fn signed_normalized_quotients_without_division_are_the_nearest_floats() {
+    for bits in 2..=17u32 {
+        let top = (1i32 << (bits - 1)) - 1;
+        for s in -top + 1..top {
+            let m = s.unsigned_abs();
+            let q = if bits == 2 { 0.0f32 } else { float_norm(m, bits - 1, false) };
+            let got = q.to_bits() | if s < 0 { 0x8000_0000 } else { 0 };
+            assert_eq!(got, (s as f32 / top as f32).to_bits(), "{bits}-bit code {s}");
+        }
+    }
+}
+
+/// `tbuffer_load_format_xyzw` of buffer format `format` from the buffer in
+/// s[8:11], stored back to it, lowered with `mac`.
+fn typed_load(format: u8, mac: super::Mac) -> Lowered {
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+        // tbuffer_load_format_xyzw v[0:3], off, s[8:11], 0 format:format
+        0x3A << 26 | u32::from(format) << 19 | 3 << 16,
+        0x80 << 24 | 2 << 16,
+        0xE078_0000, // buffer_store_dwordx4 v[0:3], off, s[8:11], 0
+        0x8002_0000,
+        S_ENDPGM,
+    ];
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    lower_mac(&words, vec![constants, root(RootType::Table, 4, 1)], vec![buffer], false, mac).expect("lower")
+}
+
+/// A typed load of normalized channels converts them in fewer
+/// instructions without division than in integers
+/// (`Mac::no_float_norm`), and only those formats change: 8_8_8_8 and
+/// 16_16_16_16 UNORM and SNORM, 2_10_10_10 and 10_10_10_2 (2-bit
+/// channels: SNORM's magnitude is width 1), 10_11_11 and 11_11_10.
+#[test]
+fn normalized_typed_loads_take_fewer_instructions_without_division() {
+    for (format, name) in [
+        (56u8, "8_8_8_8_UNORM"),
+        (57, "8_8_8_8_SNORM"),
+        (65, "16_16_16_16_UNORM"),
+        (66, "16_16_16_16_SNORM"),
+        (50, "2_10_10_10_UNORM"),
+        (51, "2_10_10_10_SNORM"),
+        (44, "10_10_10_2_UNORM"),
+        (45, "10_10_10_2_SNORM"),
+        (30, "10_11_11_UNORM"),
+        (31, "10_11_11_SNORM"),
+        (37, "11_11_10_UNORM"),
+        (38, "11_11_10_SNORM"),
+        (60, "8_8_8_8_UINT"),
+        (77, "32_32_32_32_FLOAT"),
+    ] {
+        let (_, numeric) = buffer_format(format).expect("a format");
+        let float = typed_load(format, super::Mac::default());
+        let before = typed_load(format, super::Mac { no_float_norm: true, ..Default::default() });
+        let (old, new) = (before.shape.instructions, float.shape.instructions);
+        println!("{name}: DXIL instructions {old} -> {new}");
+        if matches!(numeric, Numeric::Unorm | Numeric::Snorm) {
+            assert!(new < old, "{name}: {old} -> {new}");
+        } else {
+            assert_eq!(float.dxil, before.dxil, "{name}");
+        }
+    }
+}
+
 #[test]
 fn packed_buffer_formats_by_number() {
     // LLVM's `UfmtGFX10`: 10_11_11 is 30-36, 11_11_10 37-43,

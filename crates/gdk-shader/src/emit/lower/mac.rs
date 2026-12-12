@@ -216,6 +216,10 @@ pub(crate) struct Mac {
     /// (`lower::bvh`, `emit::Options::no_bvh_node_guard`,
     /// `MACBOX_BVH_NODE_GUARD=0`).
     pub no_bvh_node_guard: bool,
+    /// Normalized codes of typed buffer loads convert in integers, as
+    /// before (`Lower::norm_quotient`, `emit::Options::no_float_norm`,
+    /// `MACBOX_FLOAT_NORM=0`).
+    pub no_float_norm: bool,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
     /// (`emit::Options::descriptor_as_data`, [`Lower::view_addresses`],

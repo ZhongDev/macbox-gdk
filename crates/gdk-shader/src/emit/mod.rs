@@ -911,6 +911,13 @@ pub struct Options {
     /// its own; the results are the same (`lower::bvh`; after the
     /// srt54558 fork's 3bbaf35). The shader cache keys on it. Mac.
     pub no_bvh_node_guard: bool,
+    /// UNORM and SNORM codes of typed buffer and vertex loads
+    /// (`tbuffer_load_format_*`) convert in integers with a division by a
+    /// constant, as before (`MACBOX_FLOAT_NORM=0`). Without it (the
+    /// default) in two float products and an add, with the same bits
+    /// (`lower::formats`, `norm_quotient`; after larp-amd 3f600e3). The
+    /// shader cache keys on it. Mac.
+    pub no_float_norm: bool,
     /// A descriptor's dwords the program only reads as numbers come from
     /// the descriptor's source instead of stopping it at the first dword
     /// the source cannot answer (`lower::mac`, "Descriptor dwords read as
@@ -1655,6 +1662,7 @@ fn emit_form_with(
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             no_bvh_node_guard: options.no_bvh_node_guard,
+            no_float_norm: options.no_float_norm,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             no_page_split: options.no_page_split,

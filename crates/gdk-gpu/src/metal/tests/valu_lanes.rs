@@ -1,5 +1,6 @@
-//! Float lowerings that hold on Apple GPUs only, checked on the GPU this
-//! runs on through the bridge and the converter, as a title's programs run.
+//! Float lowerings checked bit for bit on the GPU this runs on (some hold
+//! on Apple GPUs only), through the bridge and the converter, as a title's
+//! programs run.
 //! Each program is a synthetic RDNA2 compute program of 32-lane groups in
 //! which lane `i` loads four dwords at byte `16 i` of a raw buffer into
 //! `v1..v4`, runs a body that leaves its result in `v0`, and stores `v0` at
@@ -424,4 +425,95 @@ fn apple_gpus_read_denormals_as_zeros_and_flush_float_results() {
             }
         }
     }
+}
+
+/// MTBUF `tbuffer_load_format_<x|xy|xyz|xyzw>` (`op` 0-3) `v<vdata>,
+/// v<vaddr>, s[srsrc:srsrc+3], 0 offen format:<format>`.
+const fn mtbuf(op: u32, format: u32, vaddr: u8, vdata: u8, srsrc: u8) -> [u32; 2] {
+    [
+        0x3A << 26 | (format & 0x7F) << 19 | (op & 7) << 16 | 1 << 12,
+        vaddr as u32 | (vdata as u32) << 8 | (srsrc as u32 >> 2) << 16 | 128 << 24,
+    ]
+}
+
+/// Every code of every normalized channel of the typed buffer formats
+/// (8 and 16 bits, the 10_11_11, 11_11_10, 2_10_10_10 and 10_10_10_2
+/// packings), UNORM and SNORM, loads (`tbuffer_load_format_*`) as the
+/// float nearest its quotient, `a / (2^w - 1)` or `s / (2^(w-1) - 1)` (the
+/// two lowest signed codes -1.0): without division (`lower::formats`,
+/// `norm_quotient`, the default) as in integers (`no_float_norm`), bit
+/// for bit, on the GPU this runs on.
+#[test]
+fn normalized_typed_loads_give_the_nearest_float_for_every_code() {
+    let name = "normalized_typed_loads_give_the_nearest_float_for_every_code";
+    let Some(m) = bridge(name) else { return };
+    // (format, its name, channel widths from the lowest bits, signed).
+    let formats: [(u32, &str, &[u32], bool); 12] = [
+        (1, "8_UNORM", &[8], false),
+        (2, "8_SNORM", &[8], true),
+        (7, "16_UNORM", &[16], false),
+        (8, "16_SNORM", &[16], true),
+        (30, "10_11_11_UNORM", &[11, 11, 10], false),
+        (31, "10_11_11_SNORM", &[11, 11, 10], true),
+        (37, "11_11_10_UNORM", &[10, 11, 11], false),
+        (38, "11_11_10_SNORM", &[10, 11, 11], true),
+        (44, "10_10_10_2_UNORM", &[2, 10, 10, 10], false),
+        (45, "10_10_10_2_SNORM", &[2, 10, 10, 10], true),
+        (50, "2_10_10_10_UNORM", &[10, 10, 10, 2], false),
+        (51, "2_10_10_10_SNORM", &[10, 10, 10, 2], true),
+    ];
+    let mut checked = 0;
+    for (format, label, widths, signed) in formats {
+        let mut at = 0;
+        let mut seen = Vec::new();
+        for (k, &w) in widths.iter().enumerate() {
+            let shift = at;
+            at += w;
+            // Each width once per format: the others are the same code.
+            if seen.contains(&w) {
+                continue;
+            }
+            seen.push(w);
+            // Load channels 0..=k into v10.., keep channel k.
+            let mut body = mtbuf(k as u32, format, 7, 10, 8).to_vec();
+            body.push(0x7E00_0200 | (256 + 10 + k as u32)); // v_mov_b32 v0, v(10 + k)
+            let codes: Vec<u32> = (0..1u32 << w).collect();
+            let cases: Vec<[u32; 4]> = codes.iter().map(|&a| [a << shift, 0, 0, 0]).collect();
+            let want: Vec<u32> = codes
+                .iter()
+                .map(|&a| {
+                    if signed {
+                        let top = (1i32 << (w - 1)) - 1;
+                        let s = ((a << (32 - w)) as i32) >> (32 - w);
+                        (s.max(-top) as f32 / top as f32).to_bits()
+                    } else {
+                        (a as f32 / ((1u32 << w) - 1) as f32).to_bits()
+                    }
+                })
+                .collect();
+            let mut sizes = Vec::new();
+            for (form, no_float_norm) in [("in integers", true), ("without division", false)] {
+                let options = Options {
+                    no_float_norm,
+                    ..Options::default()
+                };
+                let Some((got, bytes)) = run(m, name, &body, &cases, options) else {
+                    return;
+                };
+                sizes.push(bytes);
+                for (&a, (&g, &w_)) in codes.iter().zip(got.iter().zip(&want)) {
+                    assert_eq!(
+                        g, w_,
+                        "{label} channel {k} ({w} bits), {form}: code {a:#x} loads as {g:#010x}, want {w_:#010x}"
+                    );
+                }
+                checked += codes.len();
+            }
+            println!(
+                "{label} channel {k} ({w} bits): every code exact; DXIL {} -> {} bytes",
+                sizes[0], sizes[1]
+            );
+        }
+    }
+    println!("{checked} loads checked");
 }

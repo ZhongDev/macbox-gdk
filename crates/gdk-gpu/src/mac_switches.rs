@@ -850,6 +850,22 @@ pub(crate) fn no_bvh_node_guard() -> bool {
     })
 }
 
+/// Whether normalized codes of typed buffer and vertex loads convert in
+/// integers, as before (`gdk_shader::emit::Options::no_float_norm`):
+/// `MACBOX_FLOAT_NORM=0`. By default two float products and an add give
+/// the same bits.
+pub(crate) fn no_float_norm() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let value = std::env::var("MACBOX_FLOAT_NORM").ok();
+        let off = !setting(value.as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_FLOAT_NORM=0: normalized codes convert in integers, as before");
+        }
+        off
+    })
+}
+
 /// `MACBOX_SHADER_OPT`'s bit 64; off when unset or unreadable.
 fn shader_opt_wide(value: Option<&str>) -> bool {
     let bits = value.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
