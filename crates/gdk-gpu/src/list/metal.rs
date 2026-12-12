@@ -3355,9 +3355,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             None => (None, Some((*res as This, *desc))),
         },
         crate::descriptor::View::Placed(_, res, desc) if res[0] == 1 => {
-            let len = u64::from(res[4]) | (u64::from(res[5]) << 32);
             let at = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
             let words: Option<[u32; 10]> = desc[..10].try_into().ok();
+            let len = words.as_ref().map_or(0, |d| crate::descriptor::metal::placed_len(res, d, true));
             (Some((at, len, words)), None)
         }
         crate::descriptor::View::Placed(..) => match crate::descriptor::host::placed_texture(&view) {

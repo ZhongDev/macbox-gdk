@@ -108,7 +108,7 @@ fn placed_buf_meta_from_shape(shape: super::inline::Shape) -> Option<PlacedBufMe
     if is_typed {
         return None;
     }
-    let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    let len = placed_len(&resource, &desc10, unordered);
     let (buf_offset, buf_size) = buffer_range(&desc10, unordered, len);
     let mut desc16 = [0u32; 16];
     desc16[..10].copy_from_slice(&desc10);
@@ -1929,11 +1929,21 @@ impl Drop for MetalHeap {
 /// bytes, given the buffer's size. SRV and UAV descriptions differ in where
 /// the buffer fields are.
 pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64, u64) {
+    let Some((offset, size)) = view_bytes(desc, unordered) else {
+        return (0, len);
+    };
+    let offset = offset.min(len);
+    (offset, size.min(len - offset))
+}
+
+/// A buffer view's own range from its description words, unclamped
+/// (saturating): (offset, size) in bytes; `None` if it is no buffer view.
+fn view_bytes(desc: &[u32; 10], unordered: bool) -> Option<(u64, u64)> {
     let (format, dimension) = (desc[0], desc[1]);
     const BUFFER: u32 = 1;
     const RAW: u32 = 1;
     if dimension != BUFFER {
-        return (0, len);
+        return None;
     }
     // SRV: union at word 4; UAV: at word 2 (no component mapping).
     let at = if unordered { 2 } else { 4 };
@@ -1948,8 +1958,48 @@ pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64,
     } else {
         crate::resource::element(format).map_or(4, |(bytes, _)| bytes)
     };
-    let offset = (first * size).min(len);
-    (offset, (elements * size).min(len - offset))
+    Some((first.saturating_mul(size), elements.saturating_mul(size)))
+}
+
+/// The bytes a placed buffer view's ranges are clamped to: its resource
+/// description's Width (resource words 4 and 5) or, when the title leaves
+/// that 0, the end of the view's own range. The console makes a buffer
+/// descriptor from the view's address, first element and element count
+/// and never needs the width, so a title may leave it 0; clamped to 0 such
+/// a view was empty on Metal (raw and structured views of no length, typed
+/// ones the shared stand-in, clears dropped) where the console's reads and
+/// writes reach the view's range. `MACBOX_PLACED_BY_VIEW=0`: the width as
+/// given, as before (`crate::mac_switches::placed_by_view`).
+pub(crate) fn placed_len(resource: &[u32; 14], desc: &[u32; 10], unordered: bool) -> u64 {
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    if width != 0 {
+        return width;
+    }
+    let len = view_bytes(desc, unordered).map_or(0, |(offset, size)| offset.saturating_add(size));
+    note_zero_width(unordered, desc, len);
+    if crate::mac_switches::placed_by_view() { len } else { 0 }
+}
+
+/// Placed buffer views seen with a zero width: with no elements, with some.
+static ZERO_WIDTH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a zero-width placed buffer view ([`placed_len`]), logged at
+/// powers of two.
+fn note_zero_width(unordered: bool, desc: &[u32; 10], len: u64) {
+    let seen = ZERO_WIDTH[usize::from(len != 0)].fetch_add(1, Ordering::Relaxed) + 1;
+    if seen.is_power_of_two() {
+        let words = if unordered { 2 } else { 4 };
+        let typed = desc[0] != 0 && desc[8] & 1 == 0 && desc[words + 3] == 0;
+        tracing::info!(
+            unordered,
+            typed,
+            len,
+            without_elements = ZERO_WIDTH[0].load(Ordering::Relaxed),
+            with_elements = ZERO_WIDTH[1].load(Ordering::Relaxed),
+            by_view = crate::mac_switches::placed_by_view(),
+            "metal: placed buffer views whose resource has width 0 take their range from the view (MACBOX_PLACED_BY_VIEW)"
+        );
+    }
 }
 
 fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
@@ -1989,8 +2039,8 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         View::Placed(unordered, resource, desc) => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             if resource[0] == 1 {
-                let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 let words: Option<[u32; 10]> = desc[..10].try_into().ok();
+                let len = words.as_ref().map_or(0, |d| placed_len(resource, d, *unordered));
                 buffer_view(address, len, words.as_ref(), *unordered, meta)
             } else if address == 0 {
                 meta.cache_sampler = true;
@@ -3170,6 +3220,43 @@ mod tests {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// A placed buffer whose description leaves Width 0 (`placed_len`):
+    /// its views take their range from the view, raw and typed alike, where
+    /// they were empty (a raw view of no length, a typed one the shared
+    /// stand-in).
+    #[test]
+    fn a_placed_buffer_view_of_no_width_is_the_range_of_the_view() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED a_placed_buffer_view_of_no_width_is_the_range_of_the_view: no Metal bridge");
+            return;
+        }
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let base = crate::metal::memory::translate(at, 1).expect("wrapped").gpu;
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        // A raw SRV of 0x20 elements from element 0x10.
+        let mut raw = [0u32; 16];
+        (raw[0], raw[1], raw[4], raw[6], raw[8]) = (39, 1, 0x10, 0x20, 1);
+        (raw[10], raw[11]) = (at as u32, (at >> 32) as u32);
+        let e = entry(&View::Placed(false, resource, raw), false, &mut SlotMeta::default());
+        assert_eq!((e.gpu, e.metadata), (base + 0x40, 0x80));
+        // A typed UAV of RGBA32_UINT (16 bytes an element): 100 elements
+        // from element 4.
+        const RGBA32_UINT: u32 = 2;
+        let mut typed = [0u32; 16];
+        (typed[0], typed[1], typed[2], typed[4]) = (RGBA32_UINT, 1, 4, 100);
+        (typed[10], typed[11]) = (at as u32, (at >> 32) as u32);
+        let e = entry(&View::Placed(true, resource, typed), false, &mut SlotMeta::default());
+        assert_eq!((e.gpu, e.metadata), (base + 64, 1600));
+        assert_ne!(e.view, 0, "a texture buffer");
+        assert_ne!(Some(e.view), stand_in(RGBA32_UINT), "the view's own texture buffer, not the stand-in");
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
     #[cfg(macbox_dxc_metal)]
     const BOUNDS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-bounds.dxil"));
 
@@ -3639,6 +3726,35 @@ mod tests {
         // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
         let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
         assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
+        // A garbage first element saturates instead of overflowing.
+        let far = [0, 1, u32::MAX, u32::MAX, 10, 48, 0, 0, 0, 0];
+        assert_eq!(buffer_range(&far, true, 4096), (4096, 0));
+    }
+
+    /// A placed buffer's views are clamped to its Width, or, when the
+    /// title leaves the Width 0, to the end of the view's own range.
+    #[test]
+    fn placed_buffers_of_no_width_take_their_length_from_the_view() {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        // A typed UAV of RGBA32_UINT (16 bytes an element): 100 elements
+        // from element 4 end at byte 64 + 1600.
+        let typed = [2, 1, 4, 0, 100, 0, 0, 0, 0, 0];
+        assert_eq!(placed_len(&resource, &typed, true), 1664);
+        // A raw SRV: 64 elements of 4 bytes from element 16.
+        let raw = [39, 1, 0x1688, 0, 16, 0, 64, 0, 1, 0];
+        assert_eq!(placed_len(&resource, &raw, false), 320);
+        // A structured UAV: 10 elements of 48 bytes from element 2.
+        let structured = [0, 1, 2, 0, 10, 48, 0, 0, 0, 0];
+        assert_eq!(placed_len(&resource, &structured, true), 576);
+        // A garbage first element saturates instead of overflowing.
+        let far = [0, 1, u32::MAX, u32::MAX, 10, 48, 0, 0, 0, 0];
+        assert_eq!(placed_len(&resource, &far, true), u64::MAX);
+        // A Width is taken as given.
+        resource[4] = 1024;
+        assert_eq!(placed_len(&resource, &typed, true), 1024);
+        resource[5] = 1;
+        assert_eq!(placed_len(&resource, &typed, true), 1024 | 1 << 32);
     }
 
     #[test]
@@ -3700,6 +3816,14 @@ mod tests {
                     super::super::host::view_stride(&full_view) | super::super::host::view_kind(&full_view);
                 assert_eq!(pm.stride_val, expected_stride);
                 assert_eq!((pm.buf_offset, pm.buf_size), buffer_range(&desc10, unordered, 65536));
+            }
+            // With the Width left 0 (`placed_len`) the view's own range.
+            let mut no_width = resource;
+            no_width[4] = 0;
+            if let Some(pm) = placed_buf_meta_from_shape((unordered, no_width, rest)) {
+                let (offset, size) = view_bytes(&desc10, unordered).unwrap();
+                assert_eq!((pm.buf_offset, pm.buf_size), (offset, size));
+                assert_ne!(size, 0);
             }
         }
     }

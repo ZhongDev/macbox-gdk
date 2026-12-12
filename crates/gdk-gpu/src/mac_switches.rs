@@ -1128,6 +1128,27 @@ fn spans_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
+/// mac: whether a placed buffer view whose resource description has
+/// Width 0 takes its range from the view (first element and element
+/// count) on the Metal path (`crate::descriptor::metal::placed_len`), as
+/// the console's descriptor does, instead of coming out empty. On unless
+/// `MACBOX_PLACED_BY_VIEW=0`, read once.
+pub(crate) fn placed_by_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = by_view_rule(std::env::var("MACBOX_PLACED_BY_VIEW").ok().as_deref());
+        if !on {
+            tracing::info!("MACBOX_PLACED_BY_VIEW=0: placed buffer views of zero-width resources stay empty");
+        }
+        on
+    })
+}
+
+/// `MACBOX_PLACED_BY_VIEW`'s rule: on unless `0`.
+fn by_view_rule(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
 /// Whether descriptor heap syncs (`crate::descriptor::sync_heaps`,
 /// `crate::descriptor::host::sync_fast`) scan dirty pages in parallel with
 /// verified-block fast skips, copy staged CPU descriptors via
@@ -1925,7 +1946,7 @@ pub(crate) fn key(
 pub(crate) mod tests {
     use super::{
         AliasPhysical, WithheldCopies, alias_physical_rule, withheld_copies_rule, copy_order, epoch, heap_locks, copy_back_spans_rule, heap_sync_fast_rule, heap_sync_pause,
-        heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
+        by_view_rule, heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
 
@@ -2134,6 +2155,15 @@ pub(crate) mod tests {
         for off in [None, Some(""), Some("0"), Some("2"), Some("yes")] {
             assert!(!overlapping_rule(off), "{off:?}");
         }
+    }
+
+    #[test]
+    fn placed_by_view_is_on_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some("yes")] {
+            assert!(by_view_rule(on), "{on:?}");
+        }
+        assert!(!by_view_rule(Some("0")));
+        assert!(!by_view_rule(Some(" 0 ")));
     }
 
     #[test]
