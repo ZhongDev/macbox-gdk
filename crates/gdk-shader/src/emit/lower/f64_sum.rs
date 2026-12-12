@@ -9,14 +9,18 @@
 //! sum by it). That sum is the number of lanes in the mask, exactly: every
 //! partial sum is a whole number of at most 64, so no addition rounds and
 //! their order does not matter. The count is taken as the 32-bit sums of
-//! [`Lower::shape`] are (`waveActiveOp.i32` over the host's active lanes,
-//! with the same refusals), and written as a 64-bit float with integer
-//! operations ([`count_f64_high`]). Any other summand is refused: adding
-//! doubles in general needs the arithmetic the host lacks.
+//! [`Lower::shape`] are: `waveActiveOp.i32` over the host's active lanes,
+//! and in halves the two halves' counts added as theirs are
+//! ([`Lower::reduction_mode`]: by the exchange or the hand-over across the
+//! halves, else refused, or with half-local reads the host wave's own
+//! half). So a count and a 32-bit sum in one block are taken alike, and a
+//! wave sum is never divided by one half's count. The count is then
+//! written as a 64-bit float with integer operations ([`count_f64_high`]).
+//! Any other summand is refused: adding doubles in general needs the
+//! arithmetic the host lacks.
 //!
 //! No setting turns this off: without it the programs are refused, and
-//! with it the sum is exact wherever a 32-bit wave sum is (in halves with
-//! half-local reads it counts the host wave's own half, as those do).
+//! with it the sum is exact wherever a 32-bit wave sum is.
 //!
 //! [`Shape::ActiveF64`]: super::super::wave::Shape::ActiveF64
 
@@ -63,7 +67,6 @@ impl Lower<'_> {
         if self.mask_data == MaskData::None {
             return Err("a wave reduction in a mesh shader");
         }
-        self.same_half("a wave reduction over both 32-lane halves (wave64 on a 32-lane host)")?;
         let (lo, hi) = (self.i32_of(lo)?, self.i32_of(hi)?);
         if self.s.m.int_value(lo) != Some(0) || self.s.m.int_value(hi) != Some(ONE_HIGH.into()) {
             return Err("a whole-wave sum of 64-bit floats other than of the constant 1.0");
@@ -79,6 +82,7 @@ impl Lower<'_> {
             // A count of at most 64 has no bit in the low dword.
             return Ok(self.s.m.i32(0));
         }
+        let mode = self.reduction_mode()?;
         let on = self.boolean(m, c)?;
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         let x = self.s.m.select(c, on, one, zero);
@@ -93,6 +97,15 @@ impl Lower<'_> {
             119,
             &[x, sum, unsigned],
         );
+        // The halves' counts added before either is made a float.
+        use super::super::wave::Op;
+        let n = match mode {
+            halves::Reduction::Host => n,
+            halves::Reduction::Exchange => self
+                .exchanged_reduction(Op::AddU, n, None, 0)
+                .ok_or("a wave reduction's operation")?,
+            halves::Reduction::Across => self.reduce_across(Op::AddU, n, n, false, 0)?,
+        };
         Ok(count_f64_high(&mut self.s.m, c, n))
     }
 }

@@ -985,7 +985,7 @@ fn without_the_walk_the_count_is_a_halfs_or_the_barrier_never_opens() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use super::super::host::{Dispatch, Host, Root, Stride, View};
     use super::*;
     use crate::native::HwStage;
@@ -995,6 +995,16 @@ mod gpu {
     /// lane whose dword is not `want`'s.
     fn differences(what: &str, words: &[u32], threads: u32, want: &[u32]) -> Vec<String> {
         let l = translated(words, threads, true, false, walking()).expect("handed over");
+        run(what, l, threads, want)
+    }
+
+    /// [`differences`] for a program lowered as the caller chose.
+    pub(in super::super) fn run(
+        what: &str,
+        l: lower::Lowered,
+        threads: u32,
+        want: &[u32],
+    ) -> Vec<String> {
         let shader = super::super::HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,

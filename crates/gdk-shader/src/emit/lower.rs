@@ -1587,7 +1587,7 @@ impl<'a> Lower<'a> {
     /// expanded gives on that wave.
     fn shape(&mut self, shape: super::wave::Shape) -> Result<V, Why> {
         use super::wave::{Op, Shape};
-        const ACROSS: Why = "a wave reduction over both 32-lane halves (wave64 on a 32-lane host)";
+        const ACROSS: Why = halves::REDUCE_ACROSS;
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
@@ -1689,16 +1689,9 @@ impl<'a> Lower<'a> {
         // line's exchange where it is asked for (`exchange`, integer
         // operations), or by the Mac port's (`halves`) where that comes
         // first or nothing else answers ([`Lower::across_first`]); else the
-        // reduction is refused, or with half-local reads it is the half's own.
-        let exact = !self.one_host_wave() && self.exchange_halves_in(self.cur_ir);
-        let across = !exact
-            && self.halves
-            && !self.one_host_wave()
-            && self.across_first()
-            && self.across_here();
-        if !exact && !across && self.halves && !self.one_host_wave() {
-            self.same_half(ACROSS)?;
-        }
+        // reduction is refused, or with half-local reads it is the half's own
+        // ([`Lower::reduction_mode`]).
+        let mode = self.reduction_mode()?;
         let c = self.cur;
         let &m = self
             .x
@@ -1762,7 +1755,7 @@ impl<'a> Lower<'a> {
                 )
             }
         };
-        if exact {
+        if mode == halves::Reduction::Exchange {
             // A prefix sum also needs the lower half's total.
             let total = prefix.map(|_| {
                 let (k, u) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
@@ -1781,7 +1774,7 @@ impl<'a> Lower<'a> {
                 .exchanged_reduction(op, r, total, ident)
                 .ok_or("a wave reduction's operation");
         }
-        let r = if across {
+        let r = if mode == halves::Reduction::Across {
             // A prefix's half total: the sum of the half's lanes.
             let total = match prefix {
                 None => r,

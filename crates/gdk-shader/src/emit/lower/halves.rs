@@ -388,6 +388,26 @@ impl Lower<'_> {
         self.halves && (x.mac.across || !x.halves_local.reads && !x.mac.walk)
     }
 
+    /// How a whole-wave reduction in the block being lowered gets the
+    /// console wave's result: from one host wave holding it all, by this
+    /// line's exchange ([`Lower::exchange_halves_in`], which takes its
+    /// group-shared slots), or by the halves' hand-over where that comes
+    /// first ([`Lower::across_first`]); else refused ([`REDUCE_ACROSS`]), or
+    /// with half-local reads the host wave's own.
+    pub(super) fn reduction_mode(&mut self) -> Result<Reduction, Why> {
+        if !self.halves || self.one_host_wave() {
+            return Ok(Reduction::Host);
+        }
+        if self.exchange_halves_in(self.cur_ir) {
+            return Ok(Reduction::Exchange);
+        }
+        if self.across_first() && self.across_here() {
+            return Ok(Reduction::Across);
+        }
+        self.same_half(REDUCE_ACROSS)?;
+        Ok(Reduction::Host)
+    }
+
     /// Refuses a read into the other half of the console wave in halves,
     /// unless such reads are answered from the reader's own half
     /// ([`Local::reads`]).
@@ -449,6 +469,22 @@ fn ballot_bit(lane: u32, halves: bool) -> (u32, u32, u32) {
 /// lanes of the group may not all be, as often, so no group barrier can pass
 /// it between the halves.
 pub(super) const MASK_ACROSS: Why = "a lane mask read as data (wave64 on a 32-lane host)";
+
+/// A whole-wave reduction over both halves, refused.
+pub(super) const REDUCE_ACROSS: Why =
+    "a wave reduction over both 32-lane halves (wave64 on a 32-lane host)";
+
+/// How a whole-wave reduction is answered ([`Lower::reduction_mode`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reduction {
+    /// By the host wave's own lanes: all the console wave's, or with
+    /// half-local reads its half.
+    Host,
+    /// By this line's exchange between the halves.
+    Exchange,
+    /// By the halves' hand-over ([`Lower::reduce_across`]).
+    Across,
+}
 
 /// The group-shared dwords a D3D12 compute program may declare, at most
 /// (32 KiB).

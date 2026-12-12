@@ -13,7 +13,9 @@
 //! [`Module::constant_call_args`]: super::bitcode::Module
 
 use super::bitcode::Module;
-use super::lower;
+use super::halves_local_tests::wave_sum;
+use super::lower::{self, Mac};
+use super::walk_tests::translated;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -530,8 +532,10 @@ fn the_count_of_lanes_is_the_expansion_its_comments_say() {
 }
 
 /// The count translates, as a wave operation and not from constants; on a
-/// host of 32-lane waves as the 32-bit wave sums do: refused across the
-/// halves, in waves of 32 with half-local reads.
+/// host of 32-lane waves as the 32-bit wave sums do: the halves' counts
+/// added by the Mac port's hand-over or this line's exchange, refused where
+/// neither answers (the walk on, no exchange), in waves of 32 with
+/// half-local reads.
 #[test]
 fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     let words = count_of_lanes(0x3FF0_0000);
@@ -539,16 +543,204 @@ fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     assert!(whole.wave_ops);
     assert_eq!(whole.wave_size, Some(64));
     assert_eq!(whole.stored_constants, [None]);
-    let refused = lowered_wave64(&words, true, false).map(drop).unwrap_err();
+    let halves = |reads, mac| translated(&words, 64, true, reads, mac);
+    let across = halves(false, Mac::default()).expect("handed over");
+    assert!(across.port_exchange && across.exchanges == 0);
+    assert_eq!(across.wave_size, Some(32));
+    let exchanged = halves(false, exchange()).expect("exchanged");
+    assert!(!exchanged.port_exchange && exchanged.exchanges == 1);
+    let walk = Mac {
+        walk: true,
+        ..Mac::default()
+    };
+    let refused = halves(false, walk).map(drop).unwrap_err();
     assert!(
         refused
             .to_string()
             .contains("a wave reduction over both 32-lane halves"),
         "{refused}"
     );
-    let halves = lowered_wave64(&words, true, true).expect("in halves");
-    assert!(halves.wave_ops);
-    assert_eq!(halves.wave_size, Some(32));
+    let local = halves(true, Mac::default()).expect("in halves");
+    assert!(local.wave_ops && local.exchanges == 0 && !local.port_exchange);
+    assert_eq!(local.wave_size, Some(32));
+    assert!(exchanged.barriers > local.barriers);
+    // A group one host wave holds needs neither.
+    let one = translated(&words, 32, true, false, Mac::default()).expect("one host wave");
+    assert!(one.exchanges == 0 && !one.port_exchange);
+}
+
+fn exchange() -> Mac {
+    Mac {
+        exchange: true,
+        ..Mac::default()
+    }
+}
+
+/// A 32-bit wave sum (the thread ids, stored at `+0`) and then the count
+/// (stored at `+4`), both where every lane runs.
+fn sum_and_count() -> Vec<u32> {
+    let mut w = wave_sum();
+    assert_eq!(w.pop(), Some(S_ENDPGM));
+    let count = count_of_lanes(0x3FF0_0000);
+    // After the count's prologue; its store at `+4`.
+    let at = count.iter().position(|&x| x == 0x7D82_009D).unwrap();
+    w.extend(
+        count[at..]
+            .iter()
+            .map(|&x| if x == 0xE070_1000 { 0xE070_1004 } else { x }),
+    );
+    w
+}
+
+/// A count and a 32-bit sum in one block are taken alike: both exchanged,
+/// both handed over, or both their half's own, never a wave's sum over a
+/// half's count.
+#[test]
+fn a_count_and_a_32_bit_sum_are_taken_across_the_halves_alike() {
+    let words = sum_and_count();
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let all: Vec<String> = gfx10::decode(&code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.text(true))
+        .collect();
+    let stores: Vec<&String> = all
+        .iter()
+        .filter(|t| t.starts_with("buffer_store"))
+        .collect();
+    assert_eq!(
+        stores,
+        [
+            "buffer_store_dword v3, v16, s[40:43], 0 offen",
+            "buffer_store_dword v1, v16, s[40:43], 0 offen offset:4"
+        ],
+        "{all:#?}"
+    );
+    let halves = |reads, mac| translated(&words, 64, true, reads, mac);
+    let exchanged = halves(false, exchange()).expect("exchanged");
+    assert!(!exchanged.port_exchange && exchanged.exchanges == 2);
+    assert_eq!(
+        halves(true, exchange()).expect("exchanged").dxil,
+        exchanged.dxil
+    );
+    let across = halves(false, Mac::default()).expect("handed over");
+    assert!(across.port_exchange && across.exchanges == 0);
+    let local = halves(true, Mac::default()).expect("half-local");
+    assert!(!local.port_exchange && local.exchanges == 0);
+}
+
+/// The count inside an `if` over the lanes from 30 on, whose whole-wave
+/// code runs in every lane (`s_or_saveexec_b64 s, -1`); its summand's
+/// dwords set before the `if`. Each lane inside stores 34.0, the others
+/// nothing. No block every lane runs holds the count.
+fn count_in_an_if() -> Vec<u32> {
+    let count = count_of_lanes(0x3FF0_0000);
+    // `v_cmp_lt_u32 vcc, 29, v0`, then v19 and v20 (the summand).
+    let at = count.iter().position(|&x| x == 0x7D82_009D).unwrap();
+    let mut w = count[..at].to_vec();
+    w.extend(&count[at + 1..at + 4]);
+    let mut body = vec![count[at]];
+    body.extend(&count[at + 4..count.len() - 1]);
+    w.extend([
+        0xBE82_047E,                     // s_mov_b64 s[2:3], exec
+        0x7DA2_009D,                     // v_cmpx_lt_u32 exec, 29, v0
+        0xBF88_0000 | body.len() as u32, // s_cbranch_execz over the body
+    ]);
+    w.extend(body);
+    w.extend([0xBEFE_0402, S_ENDPGM]); // s_mov_b64 exec, s[2:3]
+    w
+}
+
+/// No block every lane runs holds the count in an `if`, so without the walk
+/// it is refused, or each half's own; the walk opens the `if` (its
+/// whole-wave code run in every lane, `Mac::whole_wave`) and the count is
+/// exchanged there.
+#[test]
+fn a_count_in_an_if_is_exchanged_where_the_walk_opens_it() {
+    let words = count_in_an_if();
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let all: Vec<String> = gfx10::decode(&code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.text(true))
+        .collect();
+    let skip = all
+        .iter()
+        .position(|t| t.starts_with("s_cbranch_execz"))
+        .unwrap();
+    assert_eq!(all[skip - 1], "v_cmpx_lt_u32 exec, 29, v0");
+    assert_eq!(all[skip - 3], "v_mov_b32 v20, lit(0x3ff00000)");
+    assert_eq!(all[skip + 1], "v_cmp_lt_u32 vcc, 29, v0");
+    let end = all
+        .iter()
+        .position(|t| t == "s_mov_b64 exec, s[2:3]")
+        .unwrap();
+    assert_eq!(
+        all[end - 1],
+        "buffer_store_dword v1, v16, s[40:43], 0 offen"
+    );
+    assert!(
+        all[skip].ends_with(&format!("{:04X}", 4 * (words.len() - 2))),
+        "{all:#?}"
+    );
+    let halves = |reads, mac| translated(&words, 64, true, reads, mac);
+    let walking = |whole_wave| Mac {
+        walk: true,
+        whole_wave,
+        ..exchange()
+    };
+    let walked = halves(false, walking(true)).expect("walked");
+    assert_eq!(walked.exchanges, 1);
+    assert_eq!(
+        halves(true, walking(true)).expect("walked").dxil,
+        walked.dxil
+    );
+    assert!(halves(false, walking(false)).is_err());
+    let local = halves(true, walking(false)).expect("half-local");
+    assert!(local.exchanges == 0 && !local.port_exchange);
+}
+
+#[cfg(windows)]
+mod gpu {
+    use super::super::walk_tests::gpu::run;
+    use super::*;
+
+    /// 34.0, 64.0, 2.0 and 32.0 as 32-bit floats.
+    const K34: u32 = 0x4208_0000;
+    const K64: u32 = 0x4280_0000;
+    const K2: u32 = 0x4000_0000;
+    const K32: u32 = 0x4200_0000;
+
+    /// The count is the console's in both halves on every hardware
+    /// adapter: 34 lanes above 29 in the first wave and 64 in a second,
+    /// stored by every lane; by this line's exchange and by the Mac port's
+    /// hand-over. With half-local reads alone (the control) each half
+    /// counts its own: 2 and 32. In an `if` the walk opens, the lanes
+    /// inside store 34.0 and the others nothing.
+    #[test]
+    fn the_count_is_the_consoles_in_both_halves_on_every_gpu() {
+        let words = count_of_lanes(0x3FF0_0000);
+        let two: Vec<u32> = [[K34; 64], [K64; 64]].concat();
+        let mut failed = Vec::new();
+        for (what, mac) in [("exchange", exchange()), ("hand-over", Mac::default())] {
+            for (threads, want) in [(64, &[K34; 64][..]), (128, &two[..])] {
+                let l = translated(&words, threads, true, false, mac).expect(what);
+                failed.extend(run(&format!("{what}, {threads}"), l, threads, want));
+            }
+        }
+        let local = translated(&words, 64, true, true, Mac::default()).expect("half-local");
+        let own: Vec<u32> = [[K2; 32], [K32; 32]].concat();
+        failed.extend(run("half-local", local, 64, &own));
+        let walking = Mac {
+            walk: true,
+            whole_wave: true,
+            ..exchange()
+        };
+        let walked = translated(&count_in_an_if(), 64, true, false, walking).expect("walked");
+        let inside: Vec<u32> = (0..64).map(|l| if l < 30 { 0 } else { K34 }).collect();
+        failed.extend(run("if", walked, 64, &inside));
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
 }
 
 /// Any other summand would need 64-bit float additions, which the host

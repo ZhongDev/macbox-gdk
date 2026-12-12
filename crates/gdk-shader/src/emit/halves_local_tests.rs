@@ -133,7 +133,7 @@ fn section_start() -> Vec<u32> {
 /// (2,016 on the console), as the console compiler expands it: within
 /// quads, rows of 16 and the two rows of a half by DPP and
 /// `v_permlanex16_b32`, then one lane of each half added.
-fn wave_sum() -> Vec<u32> {
+pub(super) fn wave_sum() -> Vec<u32> {
     let mut w = section_start();
     // quad_perm:[1,0,3,2], quad_perm:[2,3,0,1], row_xmask:4, row_xmask:8
     for ctrl in [0x00B1u16, 0x004E, 0x0164, 0x0168] {
