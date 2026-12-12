@@ -36,7 +36,7 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// Bits of a placed view's address in its record: placed memory is title
 /// memory, which lies below 1 TiB. The 22 bits above them number its shape.
 const PLACED_ADDRESS_BITS: u32 = 40;
-const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
+pub(super) const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
@@ -193,6 +193,8 @@ fn shape_number(shape: Shape) -> Option<u32> {
                 at
             } else {
                 if shapes.list.len() >= SHAPES {
+                    drop(shapes);
+                    super::shapes_full();
                     return None;
                 }
                 let at = shapes.list.len() as u32;

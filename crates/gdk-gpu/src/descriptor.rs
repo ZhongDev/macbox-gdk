@@ -248,14 +248,27 @@ fn heap_at(heaps: &[Registration], handle: u64) -> Option<usize> {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
+///
+/// mac: `remade`, the title's create of a placed view ([`record_placed`]):
+/// on Metal its slot is made again even from the record it was made from,
+/// and outside a shader-visible heap (a record the title copies into one
+/// as bytes, where the heap sync skips a slot whose record is unchanged)
+/// the upload of the texture it views, if made, is queued as the slot's
+/// write would queue it.
 #[cfg(windows)]
-fn mirror(handle: u64) {
+fn mirror(handle: u64, remade: Option<&View>) {
     #[cfg(feature = "diagnostics")]
     let waited = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MirrorWaitUs);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     drop(waited);
     let Some(at) = heap_at(&heaps, handle) else {
+        drop(heaps);
+        if let Some(View::Placed(_, resource, desc)) = remade
+            && crate::metal::on()
+        {
+            metal::queue_placed_upload(resource, desc);
+        }
         return;
     };
     // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
@@ -271,7 +284,7 @@ fn mirror(handle: u64) {
             Some(twin) => {
                 drop(pending);
                 if let Some(twin) = twin {
-                    twin.mirror(index, handle);
+                    twin.mirror(index, handle, remade.is_some());
                 }
             }
         }
@@ -1201,9 +1214,9 @@ pub(crate) enum View {
 /// generation, so descriptors (and host slots made from them) naming the
 /// old one go stale instead of naming whatever is made at the same address
 /// next.
-/// shortcut: views without a resource object (constant buffers, memory
-/// views, samplers) are kept for the run; they are bounded by the title's
-/// memory and sampler states.
+/// Views without a resource object (constant buffers, memory views,
+/// samplers) are kept for the run, but for those of constant buffers and
+/// placed memory past [`ownerless_cap`] ([`Views::entry`]).
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -1211,6 +1224,14 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// mac: entries of constant buffer and placed memory views (no resource
+    /// object frees them), oldest first, with their generations
+    /// ([`Views::entry`]).
+    ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// mac: a bit an entry: asked for again (written by the title, or read
+    /// for a heap slot) since it was queued in [`Views::ownerless`] or last
+    /// passed over there. Set under the shared lock.
+    asked_again: Vec<std::sync::atomic::AtomicU64>,
 }
 
 /// Read by every view written and every slot a draw binds, on the
@@ -1222,6 +1243,8 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1328,13 +1351,20 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    record_as(handle, view, crate::mac_switches::view_inline());
+    record_made(handle, view, crate::mac_switches::view_inline(), false);
 }
 
 /// [`record`] under `inline`: with `MACBOX_VIEW_INLINE`, a constant buffer
 /// view (and with `all` a view of placed memory) is named whole in its
 /// record where it fits: no table entry and no table lock (`inline`).
+#[cfg(test)]
 fn record_as(handle: u64, view: View, inline: crate::mac_switches::ViewInline) {
+    record_made(handle, view, inline, false);
+}
+
+/// [`record_as`]; with `remake`, the heap slot at `handle` is made again
+/// even if it was made from the same record ([`mirror`]).
+fn record_made(handle: u64, view: View, inline: crate::mac_switches::ViewInline, remake: bool) {
     if inline != crate::mac_switches::ViewInline::Off
         && let Some([i, generation]) = inline::words(&view, inline == crate::mac_switches::ViewInline::All)
     {
@@ -1342,22 +1372,27 @@ fn record_as(handle: u64, view: View, inline: crate::mac_switches::ViewInline) {
         unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
         meter(NAMED_WHOLE, 1);
         #[cfg(windows)]
-        mirror(handle);
+        mirror(handle, remake.then_some(&view));
         return;
     }
-    record_entry(handle, view);
+    record_entry(handle, view, remake);
 }
 
 /// The record of `view` at `handle` as a table entry (the record before
 /// `MACBOX_VIEW_INLINE`).
-fn record_entry(handle: u64, view: View) {
+fn record_entry(handle: u64, view: View, remake: bool) {
     meter(AS_ENTRIES, 1);
+    #[cfg(windows)]
+    let made = remake.then(|| view.clone());
+    #[cfg(not(windows))]
+    let _ = remake;
     // A view seen before, as most are: its entry is found under the shared
     // lock, which keeps `forget` from making it stale while it is written.
     let known = {
         let views = views_read();
         let found = views.index.get(&view).map(|&i| (i, views.list[i as usize].1));
         if let Some((i, generation)) = found {
+            views.asked(i);
             // SAFETY: the handle is a descriptor slot, at least 16 bytes.
             unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
         }
@@ -1365,37 +1400,224 @@ fn record_entry(handle: u64, view: View) {
     };
     if known {
         #[cfg(windows)]
-        mirror(handle);
+        mirror(handle, made.as_ref());
         return;
     }
     let mut views = views_write();
-    let i = match views.index.get(&view) {
-        Some(&i) => i,
-        None => {
-            meter(NEW_ENTRIES, 1);
-            let i = match views.free.pop() {
-                Some(i) => {
-                    views.list[i as usize].0 = view.clone();
-                    i
-                }
-                None => {
-                    views.list.push((view.clone(), 1));
-                    views.list.len() as u32 - 1
-                }
-            };
-            for r in view.resources().into_iter().filter(|&r| r != 0) {
-                views.by_resource.entry(r).or_default().push(i);
-            }
-            views.index.insert(view, i);
-            i
-        }
-    };
-    let generation = views.list[i as usize].1;
+    let [i, generation] = views.entry(view, ownerless_cap());
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     drop(views);
     #[cfg(windows)]
-    mirror(handle);
+    mirror(handle, made.as_ref());
+}
+
+/// mac: how many table entries of constant buffer and placed memory views
+/// are kept ([`Views::entry`]). Nothing else frees them: without
+/// `MACBOX_VIEW_INLINE`, or once the shapes of placed views are full,
+/// every new one is an entry for the run (a sibling project measured
+/// 15,000 a second, 16.7 GB after 70 minutes, and the frame time doubled).
+/// `MACBOX_OWNERLESS_VIEWS=<n>` keeps `n` (0: all, as before); 1,048,576 by
+/// default.
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = cap_rule(std::env::var("MACBOX_OWNERLESS_VIEWS").ok().as_deref());
+        tracing::info!(cap, "MACBOX_OWNERLESS_VIEWS: table entries of views without a resource kept (0: all)");
+        cap
+    })
+}
+
+/// [`ownerless_cap`]'s rule: a number, else 2^20.
+fn cap_rule(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(1 << 20)
+}
+
+impl Views {
+    /// The entry and generation of `view`, a new (or freed) entry if it is
+    /// not there yet. A new entry of a constant buffer or placed memory
+    /// view, which no release frees, is queued in [`Views::ownerless`]; past
+    /// `cap` of them (0: no cap) the oldest goes, unless its view was asked
+    /// for again since it was queued: that one is queued again (a second
+    /// chance) and the next oldest looked at. A record naming an entry that
+    /// went reads as no view, but a heap slot made from it keeps what it
+    /// shows until the title writes it again.
+    fn entry(&mut self, view: View, cap: usize) -> [u32; 2] {
+        if let Some(&i) = self.index.get(&view) {
+            self.asked(i);
+            return [i, self.list[i as usize].1];
+        }
+        meter(NEW_ENTRIES, 1);
+        let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.list[i as usize].0 = view.clone();
+                i
+            }
+            None => {
+                self.list.push((view.clone(), 1));
+                self.list.len() as u32 - 1
+            }
+        };
+        for r in view.resources().into_iter().filter(|&r| r != 0) {
+            self.by_resource.entry(r).or_default().push(i);
+        }
+        self.index.insert(view, i);
+        let generation = self.list[i as usize].1;
+        let word = i as usize / 64;
+        if self.asked_again.len() <= word {
+            self.asked_again.resize_with(word + 1, Default::default);
+        }
+        if !ownerless {
+            return [i, generation];
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        self.asked_again[word].fetch_and(!(1 << (i % 64)), Relaxed);
+        // Room is made before the new entry is queued, so it is never the
+        // one passed over to.
+        while cap != 0 && self.ownerless.len() >= cap {
+            tell_once(1, || format!("view table: entries without a resource reached their cap ({cap}, MACBOX_OWNERLESS_VIEWS)"));
+            let (old, old_generation) = self.ownerless.pop_front().expect("as long as the cap");
+            let (word, bit) = (old as usize / 64, 1u64 << (old % 64));
+            let current = self.list.get(old as usize).is_some_and(|&(_, g)| g == old_generation);
+            if current && self.asked_again[word].load(Relaxed) & bit != 0 {
+                self.asked_again[word].fetch_and(!bit, Relaxed);
+                self.ownerless.push_back((old, old_generation));
+            } else {
+                self.free_ownerless(old, old_generation);
+            }
+        }
+        self.ownerless.push_back((i, generation));
+        FILL[1].store(self.ownerless.len() as u64, Relaxed);
+        [i, generation]
+    }
+
+    /// Marks entry `i` asked for again ([`Views::entry`]).
+    fn asked(&self, i: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(word) = self.asked_again.get(i as usize / 64) {
+            let bit = 1u64 << (i % 64);
+            if word.load(Relaxed) & bit == 0 {
+                word.fetch_or(bit, Relaxed);
+            }
+        }
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation`
+    /// (it may have been freed and made again for another view since).
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = (generation.wrapping_add(1) & inline::GENERATIONS).max(1);
+        self.free.push(i);
+    }
+}
+
+/// mac: how full the view table is, for [`fill_line`]: the table's
+/// entries, those of views without a resource kept ([`Views::entry`]), and
+/// placed views since the last line that found the shapes full
+/// (`inline`).
+static FILL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Whether the shapes have been full, and the entries without a resource at
+/// their cap, yet: each is told once.
+static FILL_TOLD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Tells once that `FILL_TOLD[which]` has happened.
+fn tell_once(which: usize, text: impl FnOnce() -> String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !FILL_TOLD[which].load(Relaxed) && !FILL_TOLD[which].swap(true, Relaxed) {
+        tracing::warn!("{}", text());
+    }
+}
+
+/// A placed view found the shapes full (`inline`): it becomes a table
+/// entry.
+fn shapes_full() {
+    FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tell_once(0, || {
+        format!("view table: the shapes of placed views are full ({}); new ones become table entries", inline::SHAPES)
+    });
+}
+
+/// The text of [`fill_line`].
+#[cfg(any(windows, test))]
+fn fill_text(shapes: u64, entries: u64, ownerless: u64, cap: usize, full: u64) -> String {
+    let cap = if cap == 0 { "no cap".to_owned() } else { format!("cap {cap}") };
+    format!(
+        "view table: placed views' shapes {shapes} of {} ({:.1}%); {entries} entries, {ownerless} without a resource \
+         ({cap}); placed views that found the shapes full since the last line: {full}",
+        inline::SHAPES,
+        shapes as f64 * 100.0 / inline::SHAPES as f64,
+    )
+}
+
+/// mac: one line every five minutes on how full the view table is (both
+/// backends' frame lines call it): a long session slows as the shapes of
+/// placed views fill and new placed views become table entries.
+#[cfg(windows)]
+pub(crate) fn fill_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    {
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        if next.is_some_and(|at| now < at) {
+            return;
+        }
+        *next = Some(now + std::time::Duration::from_secs(300));
+    }
+    let entries = views_read().list.len() as u64;
+    let text = fill_text(inline::shapes() as u64, entries, FILL[1].load(Relaxed), ownerless_cap(), FILL[2].swap(0, Relaxed));
+    tracing::info!("{text}");
+}
+
+/// mac: a placed view's description words in a canonical form
+/// (`MACBOX_VIEW_SHAPE_PADDING`, on by default): the title's records carry
+/// stack bytes in the words no field takes, so equal views had records
+/// (and `MACBOX_VIEW_INLINE` shapes, appended for the run) of their own.
+/// Zeroed: the resource description's padding (words 1 and 13), the shader
+/// resource view's padding before its union (word 3), the view words past
+/// the fields of its dimension, and the console's words 12 to 15, which
+/// nothing reads. The address (words 10 and 11) stays, and every word a
+/// reader takes (`metal::buffer_range`, `metal::texture_entry`'s levels,
+/// slices, planes and minimum LOD, `host::image_words`). An unknown
+/// dimension keeps words 0 to 9.
+pub(crate) fn canonical_placed(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) {
+    (resource[1], resource[13]) = (0, 0);
+    let used = if unordered {
+        match desc[1] {
+            1 => 9, // buffer: first element (2), count, stride, counter offset (2), flags
+            2 => 3, // 1D: mip
+            3 => 5, // 1D array: mip, first slice, slices
+            4 => 4, // 2D: mip, plane
+            5 => 6, // 2D array: mip, first slice, slices, plane
+            8 => 5, // 3D: mip, first depth, depth
+            _ => 10,
+        }
+    } else {
+        desc[3] = 0;
+        match desc[1] {
+            1 => 9,   // buffer: first element (2), count, stride, flags
+            2 => 7,   // 1D: top mip, mips, min LOD
+            3 => 9,   // 1D array: top mip, mips, first slice, slices, min LOD
+            4 => 8,   // 2D: top mip, mips, plane, min LOD
+            5 => 10,  // 2D array: top mip, mips, first slice, slices, plane, min LOD
+            6 => 4,   // 2D multisampled: nothing
+            7 => 6,   // 2D multisampled array: first slice, slices
+            8 => 7,   // 3D: top mip, mips, min LOD
+            9 => 7,   // cube: top mip, mips, min LOD
+            10 => 9,  // cube array: top mip, mips, first face, cubes, min LOD
+            11 => 6,  // acceleration structure: its address
+            _ => 10,
+        }
+    };
+    desc[used..10].fill(0);
+    desc[12..].fill(0);
 }
 
 /// Bumped whenever [`forget`] invalidates a recorded view while holding `VIEWS`.
@@ -1510,6 +1732,7 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
     if *current != generation {
         return None;
     }
+    views.asked(i);
     let view = view.clone();
     let mut held = [0usize; 2];
     let mut all = true;
@@ -1678,7 +1901,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(false, resource, desc));
+        record_placed(handle, false, resource, desc);
     }
 }
 
@@ -1689,8 +1912,25 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(true, resource, desc));
+        record_placed(handle, true, resource, desc);
     }
+}
+
+/// The title's placed view at `handle`: in its canonical form
+/// ([`canonical_placed`]), and its heap slot made again even if the record
+/// is the same, as the title's create did when the padding made each
+/// record new: a texture placed again where one of the same shape was
+/// (pool memory) has that view's record, and the slot's write is what
+/// queues its upload before the next submission.
+fn record_placed(handle: u64, unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) {
+    if handle == 0 {
+        return;
+    }
+    let canonical = crate::mac_switches::view_shape_padding();
+    if canonical {
+        canonical_placed(unordered, &mut resource, &mut desc);
+    }
+    record_made(handle, View::Placed(unordered, resource, desc), crate::mac_switches::view_inline(), canonical);
 }
 
 /// Device method.
@@ -1718,7 +1958,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror(dst + i * step, None);
         }
     }
 }
@@ -2028,6 +2268,213 @@ pub(crate) mod tests {
         assert_eq!(heap_at(&heaps, 20), Some(2));
         assert_eq!(heap_at(&heaps, 30), None);
         assert_eq!(heap_at(&[(10, 30, 1), (20, 40, 2)], 25), None);
+    }
+
+    /// The view words each dimension's fields take (`canonical_placed`),
+    /// SRV and UAV; an unknown dimension keeps words 0 to 9.
+    pub(crate) const PLACED_USED: &[(bool, u32, usize)] = &[
+        (false, 1, 9),
+        (false, 2, 7),
+        (false, 3, 9),
+        (false, 4, 8),
+        (false, 5, 10),
+        (false, 6, 4),
+        (false, 7, 6),
+        (false, 8, 7),
+        (false, 9, 7),
+        (false, 10, 9),
+        (false, 11, 6),
+        (false, 12, 10),
+        (true, 1, 9),
+        (true, 2, 3),
+        (true, 3, 5),
+        (true, 4, 4),
+        (true, 5, 6),
+        (true, 6, 10),
+        (true, 7, 10),
+        (true, 8, 5),
+        (true, 9, 10),
+    ];
+
+    /// A placed view of `dimension` with every field word set (and its
+    /// address), garbage from `noise` in every word no field takes.
+    pub(crate) fn placed_with_noise(unordered: bool, dimension: u32, used: usize, noise: &mut u64) -> ([u32; 14], [u32; 16]) {
+        let mut next = || {
+            *noise ^= *noise << 13;
+            *noise ^= *noise >> 7;
+            *noise ^= *noise << 17;
+            *noise as u32
+        };
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee3_0000 + k as u32);
+        (resource[1], resource[13]) = (next(), next());
+        let mut desc = [0u32; 16];
+        for (k, w) in desc.iter_mut().enumerate() {
+            *w = if k < used { 0x7a73_0000 + k as u32 } else { next() };
+        }
+        (desc[0], desc[1]) = (28, dimension);
+        if !unordered {
+            desc[3] = next();
+        }
+        (desc[10], desc[11]) = (0x4950_0000, 0xd);
+        (resource, desc)
+    }
+
+    /// mac: `MACBOX_VIEW_SHAPE_PADDING`: placed views that differ only in
+    /// the words no field takes (the stack bytes of the title's records)
+    /// have one record, and so one shape; any word a field takes (the
+    /// minimum LOD clamp of a 1D array view among them) still tells them
+    /// apart; the address and the fields read back as written.
+    #[test]
+    fn placed_views_differing_only_in_padding_have_one_record() {
+        use crate::mac_switches::ViewInline;
+        let slots = [0u64; 2 * 4];
+        let at = |k: u64| slots.as_ptr() as u64 + k * 32;
+        // SAFETY: the slots above, 32 bytes each.
+        let words = |handle: u64| unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let mut noise = 0x9e37_79b9_7f4a_7c15u64;
+        for &(unordered, dimension, used) in PLACED_USED {
+            let canonical = |(mut r, mut d): ([u32; 14], [u32; 16])| {
+                canonical_placed(unordered, &mut r, &mut d);
+                (r, d)
+            };
+            let (resource, desc) = canonical(placed_with_noise(unordered, dimension, used, &mut noise));
+            record_made(at(0), View::Placed(unordered, resource, desc), ViewInline::All, false);
+            let first = words(at(0));
+            assert_eq!(view(at(0)).as_deref(), Some(&View::Placed(unordered, resource, desc)));
+            assert_eq!((desc[10], desc[11]), (0x4950_0000, 0xd), "the address stays");
+            assert!(desc[..used].iter().enumerate().all(|(k, &w)| k == 3 && !unordered || k < 2 || w == 0x7a73_0000 + k as u32));
+            for _ in 0..100 {
+                let (r, d) = canonical(placed_with_noise(unordered, dimension, used, &mut noise));
+                record_made(at(1), View::Placed(unordered, r, d), ViewInline::All, false);
+                assert_eq!(words(at(1)), first, "uav {unordered}, dimension {dimension}");
+            }
+            for k in (2..used).filter(|&k| unordered || k != 3) {
+                let (mut r, mut d) = placed_with_noise(unordered, dimension, used, &mut noise);
+                d[k] ^= 1;
+                canonical_placed(unordered, &mut r, &mut d);
+                record_made(at(1), View::Placed(unordered, r, d), ViewInline::All, false);
+                assert_ne!(words(at(1)), first, "uav {unordered}, dimension {dimension}: word {k} is a field");
+            }
+        }
+        // The minimum LOD clamp the Metal path reads (`metal::texture_entry`)
+        // is a field of every SRV dimension that has one.
+        for (dimension, word) in [(2, 6), (3, 8), (4, 7), (5, 9), (8, 6), (9, 6), (10, 8)] {
+            let used = PLACED_USED.iter().find(|u| !u.0 && u.1 == dimension).unwrap().2;
+            assert!(word < used, "dimension {dimension}");
+        }
+    }
+
+    /// mac: the title's create of a placed view records its canonical form
+    /// (`record_placed`): two creates of one view with other padding write
+    /// the same record.
+    #[test]
+    fn the_titles_placed_views_are_recorded_canonical() {
+        let slots = [0u64; 2 * 4];
+        let at = |k: u64| slots.as_ptr() as u64 + k * 32;
+        // SAFETY: the slots above, 32 bytes each.
+        let words = |handle: u64| unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let mut noise = 0x2545_f491_4f6c_dd1du64;
+        let (resource, desc) = placed_with_noise(false, 4, 8, &mut noise);
+        record_placed(at(0), false, resource, desc);
+        let (resource, desc) = placed_with_noise(false, 4, 8, &mut noise);
+        record_placed(at(1), false, resource, desc);
+        assert_eq!(words(at(0)), words(at(1)));
+        let (mut resource, mut desc) = (resource, desc);
+        canonical_placed(false, &mut resource, &mut desc);
+        assert_eq!(view(at(1)).as_deref(), Some(&View::Placed(false, resource, desc)));
+    }
+
+    fn views() -> Views {
+        Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            asked_again: Vec::new(),
+        }
+    }
+
+    /// A view with no resource, told apart by `n`.
+    fn ownerless(n: u64) -> View {
+        View::Constant(0x1_0000 + n * 256, 256)
+    }
+
+    fn kept(views: &Views, n: u64) -> bool {
+        views.index.contains_key(&ownerless(n))
+    }
+
+    /// mac: `MACBOX_OWNERLESS_VIEWS`: past the cap the oldest entry without
+    /// a resource goes, unless its view was asked for again (written by the
+    /// title, or read for a heap slot) since it was queued; a record of the
+    /// one gone reads as no view.
+    #[test]
+    fn past_the_cap_the_oldest_view_not_asked_for_again_goes() {
+        let mut v = views();
+        let words: Vec<[u32; 2]> = (0..4).map(|n| v.entry(ownerless(n), 4)).collect();
+        // View 0 is written again; view 2 read for a slot.
+        v.entry(ownerless(0), 4);
+        v.asked(words[2][0]);
+        v.entry(ownerless(4), 4);
+        assert!(kept(&v, 0) && kept(&v, 2), "views asked for again keep their entries");
+        assert!(!kept(&v, 1));
+        assert!(kept(&v, 3) && kept(&v, 4));
+        assert_eq!(v.ownerless.len(), 4);
+        let [i, generation] = words[1];
+        assert_ne!(v.list[i as usize].1, generation, "a record of view 1 is stale");
+        // Its entry is made again for the next new view.
+        let [again, _] = v.entry(ownerless(5), 4);
+        assert_eq!(again, i);
+        assert!(!kept(&v, 3), "view 3, the oldest not asked for again, went for it");
+    }
+
+    /// mac: a second chance is used up unless the view is asked for again;
+    /// with every view asked for again the cap still holds; views with a
+    /// resource and a cap of 0 keep all.
+    #[test]
+    fn a_second_chance_is_used_up_and_the_cap_holds() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry(ownerless(n), 4);
+        }
+        v.entry(ownerless(0), 4);
+        for n in 4..8 {
+            v.entry(ownerless(n), 4);
+        }
+        assert!(!kept(&v, 0));
+        assert!((4..8).all(|n| kept(&v, n)));
+        for n in 4..8 {
+            v.entry(ownerless(n), 4);
+        }
+        v.entry(ownerless(8), 4);
+        assert_eq!(v.ownerless.len(), 4);
+        assert_eq!((4..9).filter(|&n| kept(&v, n)).count(), 4);
+        let mut all = views();
+        for n in 0..16 {
+            all.entry(ownerless(n), 0);
+            all.entry(View::Sampler([n as u32; 13]), 4);
+        }
+        assert!((0..16).all(|n| kept(&all, n)));
+        assert_eq!(all.list.len(), 32);
+    }
+
+    #[test]
+    fn the_ownerless_cap_is_a_million_unless_set() {
+        assert_eq!(cap_rule(None), 1 << 20);
+        assert_eq!(cap_rule(Some("many")), 1 << 20);
+        assert_eq!(cap_rule(Some(" 0 ")), 0);
+        assert_eq!(cap_rule(Some("4096")), 4096);
+    }
+
+    #[test]
+    fn the_fill_line_names_its_counts_and_cap() {
+        let shapes = inline::SHAPES as u64;
+        let full = fill_text(shapes, 3, 1 << 20, 1 << 20, 42);
+        assert!(full.contains(&format!("shapes {shapes} of {shapes} (100.0%)")), "{full}");
+        assert!(full.contains("3 entries, 1048576 without a resource (cap 1048576)"), "{full}");
+        assert!(full.ends_with("since the last line: 42"), "{full}");
+        let empty = fill_text(0, 0, 0, 0, 0);
+        assert!(empty.contains("(0.0%)") && empty.contains("(no cap)"), "{empty}");
     }
 
     #[test]

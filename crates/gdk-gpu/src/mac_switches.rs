@@ -1136,7 +1136,7 @@ fn spans_rule(value: Option<&str>) -> bool {
 pub(crate) fn placed_by_view() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = by_view_rule(std::env::var("MACBOX_PLACED_BY_VIEW").ok().as_deref());
+        let on = on_unless_zero(std::env::var("MACBOX_PLACED_BY_VIEW").ok().as_deref());
         if !on {
             tracing::info!("MACBOX_PLACED_BY_VIEW=0: placed buffer views of zero-width resources stay empty");
         }
@@ -1144,9 +1144,27 @@ pub(crate) fn placed_by_view() -> bool {
     })
 }
 
-/// `MACBOX_PLACED_BY_VIEW`'s rule: on unless `0`.
-fn by_view_rule(value: Option<&str>) -> bool {
+/// The rule of switches on by default (`MACBOX_PLACED_BY_VIEW`, `MACBOX_VIEW_SHAPE_PADDING`): on unless `0`.
+fn on_unless_zero(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
+}
+
+/// mac: whether the title's placed views are recorded in a canonical form
+/// (`crate::descriptor::canonical_placed`): the padding words of their
+/// resource and view descriptions, the view words past their dimension's
+/// fields and the console's words 12 to 15 zeroed, so that equal views have
+/// equal records and shapes (`MACBOX_VIEW_INLINE`), and the title's create
+/// of one always makes its heap slot again. On unless
+/// `MACBOX_VIEW_SHAPE_PADDING=0` (the title's words as written), read once.
+pub(crate) fn view_shape_padding() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on_unless_zero(std::env::var("MACBOX_VIEW_SHAPE_PADDING").ok().as_deref());
+        if !on {
+            tracing::info!("MACBOX_VIEW_SHAPE_PADDING=0: placed views are recorded with the title's padding words");
+        }
+        on
+    })
 }
 
 /// Whether descriptor heap syncs (`crate::descriptor::sync_heaps`,
@@ -1946,7 +1964,7 @@ pub(crate) fn key(
 pub(crate) mod tests {
     use super::{
         AliasPhysical, WithheldCopies, alias_physical_rule, withheld_copies_rule, copy_order, epoch, heap_locks, copy_back_spans_rule, heap_sync_fast_rule, heap_sync_pause,
-        by_view_rule, heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
+        on_unless_zero, heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
 
@@ -2160,10 +2178,10 @@ pub(crate) mod tests {
     #[test]
     fn placed_by_view_is_on_unless_turned_off() {
         for on in [None, Some(""), Some("1"), Some("yes")] {
-            assert!(by_view_rule(on), "{on:?}");
+            assert!(on_unless_zero(on), "{on:?}");
         }
-        assert!(!by_view_rule(Some("0")));
-        assert!(!by_view_rule(Some(" 0 ")));
+        assert!(!on_unless_zero(Some("0")));
+        assert!(!on_unless_zero(Some(" 0 ")));
     }
 
     #[test]

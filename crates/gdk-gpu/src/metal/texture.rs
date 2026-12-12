@@ -1383,6 +1383,20 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     texture_of(memory as usize, &desc)
 }
 
+/// The Metal texture for title texture `resource` if it is made, without
+/// making it or marking it used.
+pub(crate) fn existing(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let memory = memory as usize;
+    let class = match pixel(&desc) {
+        f if format::compressed(f) => format::view_class(f),
+        _ => 0,
+    };
+    let key = (crate::resource::memory_key(memory as u64, &desc)?, class);
+    let map = texture_shard(memory).read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|m| m.get(&key)).cloned()
+}
+
 /// The Metal texture of title texture `resource` read in DXGI format
 /// `dxgi`: its own where Metal views it so, else one of its memory in that
 /// format (block formats of another class), made on first use.

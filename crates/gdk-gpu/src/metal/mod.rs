@@ -604,6 +604,7 @@ impl Metal {
             let (freed_inner, stale_wraps) = memory::take_freed_counts();
             let (drains_given_up, long_drains_after_error) = memory::take_drain_counts();
             crate::descriptor::reports::log(frames);
+            crate::descriptor::fill_line();
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);

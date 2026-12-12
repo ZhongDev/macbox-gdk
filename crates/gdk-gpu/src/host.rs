@@ -6300,6 +6300,7 @@ impl Meter {
             crate::placed_read::log(report_frames);
             // mac: the view table and its lock (`MACBOX_VIEW_INLINE`), always.
             crate::descriptor::log_views(report_frames);
+            crate::descriptor::fill_line();
             // mac: `MACBOX_TABLE_MEMO` (macOS port), with it only.
             crate::draw::table_memo::log(report_frames);
             crate::bindless::log_held(report_frames);

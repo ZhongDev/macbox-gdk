@@ -335,6 +335,23 @@ fn insert_view_cache_batch(entries: &mut Vec<(u32, CachedMetalView)>, forgot_bef
     }
 }
 
+/// The title made a placed texture view outside a shader-visible heap
+/// (`super::mirror`): the upload of the Metal texture it views, if that is
+/// made, is queued for before the next submission, as a heap slot's write
+/// of the view queues it. The record is copied into a heap as bytes, where
+/// the heap sync skips a slot whose record is unchanged, as that of a
+/// texture placed again where one of the same shape was is
+/// (`super::canonical_placed`).
+pub(crate) fn queue_placed_upload(resource: &[u32; 14], desc: &[u32; 16]) {
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if resource[0] == 1 || address == 0 {
+        return;
+    }
+    if let Some(t) = crate::resource::placed_existing(address, resource).and_then(crate::metal::texture::existing) {
+        crate::metal::texture::queue_upload(&t);
+    }
+}
+
 /// Clears cached Metal descriptor entries for view indices retired by `descriptor::forget`.
 pub(crate) fn forget_cached_views(indices: &[u32]) {
     if indices.is_empty() {
@@ -594,7 +611,7 @@ impl MetalHeap {
                 reg_ok = ok;
             }
             if reg_ok {
-                self.mirror(i, at);
+                self.mirror(i, at, false);
             }
         }
     }
@@ -1471,8 +1488,13 @@ impl MetalHeap {
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Makes slot `index`'s entry from the title's record at `handle`.
-    pub(crate) fn mirror(&self, index: u32, handle: u64) {
+    /// Makes slot `index`'s entry from the title's record at `handle`. With
+    /// `remake` (the title's create of a placed view,
+    /// `super::record_placed`) also when the slot was made from that record:
+    /// the view is resolved again, past the cached entries, as when each
+    /// create's padding made its record new (a texture placed again where
+    /// one of the same shape was has that one's record).
+    pub(crate) fn mirror(&self, index: u32, handle: u64, remake: bool) {
         if index >= self.count {
             return;
         }
@@ -1481,7 +1503,7 @@ impl MetalHeap {
         let key = u64::from(generation) << 32 | u64::from(i);
         let slot = &self.keys[index as usize];
         let cur = slot.load(Ordering::Acquire);
-        if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+        if !remake && ((tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0)) {
             return;
         }
         let frame = crate::frame::current();
@@ -1497,15 +1519,19 @@ impl MetalHeap {
             let mut placed_insert = Vec::new();
             let mut forgot_before = 0u64;
             let kind = super::inline::kind(generation);
-            let (drop_item, noted) = if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+            let (drop_item, noted) = if !remake
+                && ((tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0))
+            {
                 (None, None)
             } else if tag != VIEW_TAG || key == 0 {
                 (self.clear_in_stripe(&mut stripe, index, unwritten(self.sampler)), None)
             } else if kind == 0
+                && !remake
                 && let Some(hit) = lookup_view_cache(i, generation, self.sampler, frame)
             {
                 (self.write_cached_in_stripe(&mut stripe, index, key, hit), None)
             } else if kind == super::inline::PLACED
+                && !remake
                 && !self.sampler
                 && let Some(hit) = lookup_placed_tex_cache(key, self.sampler, frame)
             {
@@ -3224,6 +3250,101 @@ mod tests {
     /// its views take their range from the view, raw and typed alike, where
     /// they were empty (a raw view of no length, a typed one the shared
     /// stand-in).
+    /// mac: `MACBOX_VIEW_SHAPE_PADDING`: every reader of a placed view's
+    /// words finds in its canonical form (`super::canonical_placed`) what
+    /// it found in the title's words, for every dimension: the Metal range
+    /// and length of a buffer view, and the view addresses, strides and
+    /// kinds shaders read (texture views: their size and levels).
+    #[test]
+    fn readers_find_the_same_in_a_placed_views_canonical_form() {
+        let mut noise = 0x6a09_e667_f3bc_c909u64;
+        for &(unordered, dimension, used) in super::super::tests::PLACED_USED {
+            for buffer in [false, true] {
+                if buffer != (dimension == 1) {
+                    continue;
+                }
+                let (mut resource, mut desc) = super::super::tests::placed_with_noise(unordered, dimension, used, &mut noise);
+                resource[0] = if buffer { 1 } else { 3 };
+                (resource[4], resource[5], resource[6], resource[7]) = (256, 0, 128, 1 | 8 << 16);
+                if buffer {
+                    // A small first element and count; raw, structured or
+                    // typed (flags, stride and format).
+                    let at = if unordered { 2 } else { 4 };
+                    desc[at..at + 3].copy_from_slice(&[3, 0, 20]);
+                    desc[8] = (noise as u32) & 1;
+                    desc[if unordered { 5 } else { 7 }] = [0, 48][(noise >> 8) as usize & 1];
+                    desc[0] = [2, 28, 39][(noise >> 16) as usize % 3];
+                } else {
+                    // Small levels and slices, so the readers' numbers mean something.
+                    for w in &mut desc[2..used] {
+                        *w &= 3;
+                    }
+                }
+                let (mut r, mut d) = (resource, desc);
+                super::super::canonical_placed(unordered, &mut r, &mut d);
+                let (raw, canonical) = (View::Placed(unordered, resource, desc), View::Placed(unordered, r, d));
+                let d10 = |d: &[u32; 16]| -> [u32; 10] { d[..10].try_into().unwrap() };
+                let at = format!("uav {unordered}, dimension {dimension}");
+                assert_eq!(buffer_range(&d10(&desc), unordered, 4096), buffer_range(&d10(&d), unordered, 4096), "{at}");
+                assert_eq!(placed_len(&resource, &d10(&desc), unordered), placed_len(&r, &d10(&d), unordered), "{at}");
+                assert_eq!(super::super::host::buffer_range(&raw), super::super::host::buffer_range(&canonical), "{at}");
+                assert_eq!(super::super::host::view_stride(&raw), super::super::host::view_stride(&canonical), "{at}");
+                assert_eq!(super::super::host::view_kind(&raw), super::super::host::view_kind(&canonical), "{at}");
+                for records in [false, true] {
+                    assert_eq!(
+                        super::super::host::address_words(Some(&raw), records),
+                        super::super::host::address_words(Some(&canonical), records),
+                        "{at}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// mac: the title's create of a placed view makes its heap slot again
+    /// even from the record the slot was made from
+    /// (`super::record_placed`): with canonical records a view placed again
+    /// where one of the same shape was has that one's record, and the
+    /// slot's write is what queues its texture's upload. A heap sync of an
+    /// unchanged record still leaves the slot as it is.
+    #[test]
+    fn a_placed_views_create_makes_its_slot_again() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED a_placed_views_create_makes_its_slot_again: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let base = crate::metal::memory::translate(at, 1).expect("wrapped").gpu;
+        // A raw SRV of 0x20 elements from element 0x10 of a 64 KiB buffer.
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (1, 1 << 16);
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[4], desc[6], desc[8]) = (39, 1, 0x10, 0x20, 1);
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let slot = [0u64; 4];
+        let handle = slot.as_ptr() as u64;
+        super::super::record_made(handle, View::Placed(false, resource, desc), crate::mac_switches::ViewInline::All, false);
+        let entry = || {
+            // SAFETY: inside the entries.
+            let e = unsafe { h.entries.add(3).read() };
+            (e.gpu, e.metadata)
+        };
+        h.mirror(3, handle, false);
+        assert_eq!(entry(), (base + 0x40, 0x80));
+        // The slot's entry is lost (as a stale one would be); the record is not.
+        // SAFETY: inside the entries.
+        unsafe { h.entries.add(3).write(Entry::default()) };
+        h.mirror(3, handle, false);
+        assert_eq!(entry(), (0, 0), "a heap sync of the same record leaves the slot");
+        h.mirror(3, handle, true);
+        assert_eq!(entry(), (base + 0x40, 0x80), "the title's create makes it again");
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn a_placed_buffer_view_of_no_width_is_the_range_of_the_view() {
         if crate::metal::metal().is_none() {

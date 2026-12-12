@@ -2839,6 +2839,17 @@ pub(crate) fn placed_made(address: u64, desc: &[u32; 14]) -> bool {
     map.get(&(address, desc)).is_some_and(|&r| current(r as This) && made(resource(r as This)).is_some())
 }
 
+/// mac: the resource [`texture_at`] has made for `address` and `desc`,
+/// if it has and it is current, without making one (nor looking at a
+/// written twin, `MACBOX_PLACED_TWIN`).
+#[cfg(windows)]
+pub(crate) fn placed_existing(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut desc = *desc;
+    (desc[1], desc[13]) = (0, 0);
+    let map = placed_shard(address).read().unwrap_or_else(|e| e.into_inner());
+    map.get(&(address, desc)).map(|&r| r as This).filter(|&r| current(r))
+}
+
 /// mac: width, height, mip levels and format of a resource description
 /// as words (`MACBOX_FLICKER_WATCH`).
 #[cfg(windows)]
