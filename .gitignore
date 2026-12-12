@@ -68,6 +68,9 @@
 *.7z
 *.rar
 
+# Disk images (toolchain or SDK downloads kept next to the checkout)
+*.dmg
+
 # Editor / OS noise
 .vs/
 .idea/
