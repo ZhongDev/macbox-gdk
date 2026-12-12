@@ -404,6 +404,24 @@ impl Metal {
         a
     }
 
+    /// The shader converter's flags for GPU `family` (1007 is Apple 7) at
+    /// `MACBOX_METAL_FAST_IR` level `fast` with `MACBOX_METAL_IR_FLAGS` set
+    /// to `whole`; and the device's family and the flags this process
+    /// converts with.
+    #[cfg(test)]
+    pub(crate) fn ir_flags(&self, family: u32, fast: i32, whole: Option<&str>) -> bridge::IrFlagsArgs {
+        let text = whole.map(|w| std::ffi::CString::new(w).expect("no NUL"));
+        let mut a = bridge::IrFlagsArgs {
+            family: u64::from(family),
+            fast: i64::from(fast) as u64,
+            whole: text.as_ref().map_or(0, |t| t.as_ptr() as u64),
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; `text` outlives the call.
+        unsafe { self.bridge.call(Call::IrFlags, &mut a) };
+        a
+    }
+
     /// Copies a 2D region of level 0, slice 0 of a shared texture from
     /// (`upload`) or into `memory`, rows `row_bytes` apart, on the CPU.
     #[cfg(test)]

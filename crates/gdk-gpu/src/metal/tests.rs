@@ -116,6 +116,50 @@ fn the_completion_word_moves_with_no_wait() {
     m.release(w.handle);
 }
 
+/// The converter's compatibility flags by GPU family and
+/// `MACBOX_METAL_FAST_IR` level, and `MACBOX_METAL_IR_FLAGS`, a whole mask
+/// that replaces them when it is a number (so bounds checks, bit 1, can be
+/// turned on alone), and is ignored otherwise.
+#[test]
+fn converter_flags_follow_the_family_and_level_unless_a_whole_mask_is_set() {
+    let Some(m) = bridge("converter_flags_follow_the_family_and_level_unless_a_whole_mask_is_set") else { return };
+    let flags = |family, fast, whole| m.ir_flags(family, fast, whole).flags;
+    // Bounds checks 1 and loop yield go at level 1; at level 2, positions
+    // inf to NaN 2, position invariance 16 and 0x100 too. LOD bias 8 and
+    // sample NaN to zero 32 below Apple 10, 0x100 below Apple 8.
+    let expected = [
+        (1010, [0x697, 0x696, 0x684]),
+        (1009, [0x6bf, 0x69e, 0x68c]),
+        (1008, [0x6bf, 0x69e, 0x68c]),
+        (1007, [0x7bf, 0x79e, 0x68c]),
+    ];
+    for (family, masks) in expected {
+        for (fast, mask) in masks.into_iter().enumerate() {
+            assert_eq!(flags(family, fast as i32, None), mask, "Apple {} at level {fast}", family - 1000);
+            assert_eq!(flags(family, fast as i32, Some("")), mask, "empty is unset");
+        }
+        // The whole mask, at any level, in any base strtoull reads.
+        for fast in 0..3 {
+            assert_eq!(flags(family, fast, Some("0x697")), 0x697);
+            assert_eq!(flags(family, fast, Some("1687")), 0x697);
+            assert_eq!(flags(family, fast, Some("0")), 0);
+        }
+        for junk in ["bounds", "-1", "0x69z", " 0x697", "0x697 ", "99999999999999999999999"] {
+            assert_eq!(flags(family, 1, Some(junk)), masks[1], "{junk:?} is not a mask");
+        }
+    }
+    // This process converts with what its environment gives.
+    let a = m.ir_flags(0, 0, None);
+    assert!((1001..=1010).contains(&a.device_family), "family {}", a.device_family);
+    let whole = std::env::var("MACBOX_METAL_IR_FLAGS").ok();
+    let fast = std::env::var("MACBOX_METAL_FAST_IR").ok().filter(|v| !v.is_empty()).map_or(1, |v| {
+        // atoi: leading digits, else 0.
+        let digits: String = v.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().unwrap_or(0)
+    });
+    assert_eq!(a.live, flags(a.device_family as u32, fast, whole.as_deref()), "this process's flags");
+}
+
 /// binding-test.hlsl: MacBox's host binding contract (user data at b0,
 /// root views in space 1, the space-2 tables, a static sampler, both heaps
 /// directly indexed), compiled by the build script's DXC.

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +45,8 @@ pub(crate) enum Call {
     NewBuffer = 16,
     #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
+    #[cfg(test)]
+    IrFlags = 18,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -326,6 +328,22 @@ pub(crate) struct ArchiveStatsArgs {
     pub(crate) add_failures: u64,
     pub(crate) save_failures: u64,
     pub(crate) rename_failures: u64,
+}
+
+/// The shader converter's compatibility flags (`ir_flags`): for `family`
+/// at `MACBOX_METAL_FAST_IR` level `fast` with `MACBOX_METAL_IR_FLAGS`
+/// `whole` (NUL-terminated text, or 0 for unset); and the device's family
+/// and the flags this process converts with.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct IrFlagsArgs {
+    pub(crate) family: u64,
+    pub(crate) fast: u64,
+    pub(crate) whole: u64,
+    pub(crate) flags: u64,
+    pub(crate) device_family: u64,
+    pub(crate) live: u64,
 }
 
 #[cfg(test)]

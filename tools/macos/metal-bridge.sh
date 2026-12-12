@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2199,10 +2199,27 @@ static int fast_ir_mode(void)
     return mode;
 }
 
-static uint64_t ir_compat_flags(void)
+// `text` read in full as a number (decimal, 0x hex or 0 octal) into `out`.
+static int whole_mask(const char *text, uint64_t *out)
 {
-    int family = gpu_family;
-    int fast = fast_ir_mode();
+    if (!text || text[0] < '0' || text[0] > '9') return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(text, &end, 0);
+    if (errno || !end || *end) return 0;
+    *out = (uint64_t)v;
+    return 1;
+}
+
+// The converter's compatibility flags for GPU family `family` (1007 is
+// Apple 7) at MACBOX_METAL_FAST_IR level `fast`, or `whole` instead when it
+// is a number (MACBOX_METAL_IR_FLAGS, e.g. 0x697). The whole mask lets one
+// bit be compared alone; the level still chooses loop yield, globally
+// coherent views and FP64 emulation.
+static uint64_t compat_flags_for(int family, int fast, const char *whole)
+{
+    uint64_t mask;
+    if (whole_mask(whole, &mask)) return mask;
     // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 8 only), and 0x600.
@@ -2213,6 +2230,24 @@ static uint64_t ir_compat_flags(void)
     if (family < 1008) flags |= 0x100;
     if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
     if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    return flags;
+}
+
+// The flags this process converts with; says once what MACBOX_METAL_IR_FLAGS
+// gave. The mask names the cache folder and is in every IR cache key, so a
+// mask converts and caches its own pipelines.
+static uint64_t ir_compat_flags(void)
+{
+    const char *whole = getenv("MACBOX_METAL_IR_FLAGS");
+    uint64_t flags = compat_flags_for(gpu_family, fast_ir_mode(), whole);
+    static atomic_int said;
+    if (whole && whole[0] && !atomic_exchange(&said, 1)) {
+        uint64_t mask;
+        if (whole_mask(whole, &mask))
+            fprintf(stderr, "macbox_metal: converter flags 0x%llx (MACBOX_METAL_IR_FLAGS)\n", (unsigned long long)flags);
+        else
+            fprintf(stderr, "macbox_metal: MACBOX_METAL_IR_FLAGS=%s is not a number; converter flags 0x%llx\n", whole, (unsigned long long)flags);
+    }
     return flags;
 }
 
@@ -6093,6 +6128,20 @@ static NTSTATUS archive_stats(void *p)
     return 0;
 }
 
+// 18: the converter flags for `family` at MACBOX_METAL_FAST_IR level `fast`
+// with MACBOX_METAL_IR_FLAGS `whole` (the address of NUL-terminated text, or
+// 0 for unset); and the device's family and the flags this process converts
+// with.
+struct ir_flags_args { u64 family, fast, whole, flags, device_family, live; };
+static NTSTATUS ir_flags(void *p)
+{
+    struct ir_flags_args *a = p;
+    a->flags = compat_flags_for((int)a->family, (int)(int64_t)a->fast, (const char *)(uintptr_t)a->whole);
+    a->device_family = (u64)gpu_family;
+    a->live = ir_compat_flags();
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6112,6 +6161,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer_view,
     make_buffer,
     archive_stats,
+    ir_flags,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null
