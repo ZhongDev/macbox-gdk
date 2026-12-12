@@ -1108,6 +1108,8 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
+    // The first destination whose range failed, for the log.
+    let mut failed_at = None;
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
             continue;
@@ -1119,21 +1121,37 @@ extern "system" fn copy_page_mappings(
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
+            let done = match r.kind {
                 0 if inside(r.count) => map(at, source, len),
                 1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
                 2 => map(at, 0, len),
                 3 => true,
                 _ => false,
             };
+            if !done && ok {
+                failed_at = Some((at, r.kind, r.start, r.count));
+            }
+            ok &= done;
             at += len;
         }
     }
     if !ok {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
-        });
+        // The first few in full, then every 256th with the count, so a log
+        // shows how often copies fail and where.
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(256) {
+            let (at, kind, start, pages) = failed_at.unwrap_or_default();
+            tracing::warn!(
+                pool = format_args!("{pool:#x}"),
+                destination = format_args!("{at:#x}"),
+                kind,
+                start,
+                pages,
+                calls = n,
+                "a page mapping failed"
+            );
+        }
     }
     S_OK
 }

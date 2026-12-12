@@ -1132,7 +1132,8 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 }
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
-/// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+/// `pages` unmaps. Returns `address`, or null if a page or the host fails:
+/// with an unknown page number nothing changes.
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -1176,63 +1177,59 @@ pub extern "system" fn XMemMapPhysicalPages(
         }
         break physical;
     };
+    // Every page is looked up before the destination is touched, under the
+    // lock held to the end: a call that names a page number we do not know
+    // (one the title freed, or garbage) fails and changes nothing. Unmapping
+    // first left the range unmapped, which on a direct Metal reservation
+    // reads as zeros, not a fault.
+    let slices: Option<Vec<Slice>> = if pages.is_null() {
+        None
+    } else {
+        // SAFETY: the title passes `n` page numbers.
+        let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+        let mut slices = Vec::with_capacity(n);
+        for (i, page) in pages.iter().enumerate() {
+            let Some(slice) = physical.pages.get(page) else {
+                unknown_page(base, i, *page);
+                return std::ptr::null_mut();
+            };
+            slices.push(slice.clone());
+        }
+        Some(slices)
+    };
     // mac: what the call changes, read before it does (added once it has).
     let tally = counting.then(|| {
-        if pages.is_null() {
+        let Some(slices) = &slices else {
             return [
                 0,
                 0,
                 gdk_gpu::physical_mapped_in(&physical.views, base, n),
                 0,
             ];
-        }
-        // SAFETY: the title passes `n` page numbers.
-        let pages = unsafe { std::slice::from_raw_parts(pages, n) };
-        let to = |k: usize| physical.pages.get(&pages[k]).map(|s| s.key(0));
+        };
+        let to = |k: usize| Some(slices[k].key(0));
         gdk_gpu::physical_tally_call(&physical.views, Slice::key, base, n, to)
     });
-    let direct_overwrite = if !pages.is_null() && in_direct_reservation(base, n * PAGE) {
-        // SAFETY: the title passes `n` page numbers (`pages` was just checked non-null).
-        unsafe { std::slice::from_raw_parts(pages, n) }
-            .iter()
-            .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()))
-    } else {
-        false
-    };
+    let direct_overwrite = slices.as_ref().is_some_and(|slices| {
+        in_direct_reservation(base, n * PAGE) && slices.iter().all(|s| s.section.metal.is_some())
+    });
     unmap(&mut physical, base, n * PAGE, !direct_overwrite, !direct_overwrite);
-    if pages.is_null() {
+    let Some(slices) = slices else {
         if let Some(tally) = tally {
             gdk_gpu::physical_pages_changed(tally);
         }
         return address;
-    }
-    // SAFETY: the title passes `n` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    };
     let mut batched_aliased: Option<Vec<(usize, Vec<usize>)>> = direct_overwrite.then(Vec::new);
     let mut i = 0;
     while i < n {
-        let Some(first) = physical.pages.get(&pages[i]).cloned() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            if direct_overwrite {
-                // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
-                unsafe { gdk_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
-                gdk_gpu::title_memory_remapped(base, n * PAGE);
-                if let Some(aliased) = batched_aliased.as_deref()
-                    && !aliased.is_empty()
-                {
-                    gdk_gpu::title_memory_aliased_many(aliased);
-                }
-            }
-            return std::ptr::null_mut();
-        };
+        let first = slices[i].clone();
         // One view per run of consecutive slices of one section.
-        let run = 1 + pages[i + 1..]
+        let run = 1 + slices[i + 1..]
             .iter()
             .zip(1..)
-            .take_while(|&(page, k)| {
-                physical.pages.get(page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
+            .take_while(|&(s, k)| {
+                Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
             })
             .count();
         if !map_with_batch(
@@ -1266,6 +1263,29 @@ pub extern "system" fn XMemMapPhysicalPages(
         gdk_gpu::physical_pages_changed(tally);
     }
     address
+}
+
+/// Logs an `XMemMapPhysicalPages` call that named page number `page`
+/// (the `index`th, for `base`) that is not the title's: the first ten
+/// calls, and the first in `crashes.log` too, since a title that ignores
+/// the null goes on to read the old pages as the new.
+fn unknown_page(base: usize, index: usize, page: usize) {
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n < 10 {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            index,
+            page = format_args!("{page:#x}"),
+            "XMemMapPhysicalPages: unknown page, nothing changed"
+        );
+    }
+    if n == 0 {
+        gdk_loader::log_crash(&format!(
+            "MacBox: XMemMapPhysicalPages at {base:#x} named page number {page:#x} (index {index}), which is \
+             not a live physical page; the call failed and left the range as it was."
+        ));
+    }
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -2612,6 +2632,62 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
         }
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A remap naming a page number that is not the title's (one it freed,
+    /// or garbage) fails and changes nothing: the range goes on showing its
+    /// pages, readable, with their bytes. A page-mapping copy of a range
+    /// onto itself, shifted, keeps the source's pages.
+    #[test]
+    fn a_remap_that_cannot_be_served_changes_nothing() {
+        let pages = allocate(3);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        // SAFETY: both pages are mapped read-write.
+        unsafe {
+            a.cast::<u8>().write(11);
+            at(a, 1).cast::<u8>().write(22);
+        }
+        let mut shown = shown_at(&pages[..2]);
+        shown.sort_unstable();
+        // The second number is unknown: null, and `a` shows what it showed.
+        let bad = [pages[2], 0x7ff_fff0];
+        assert!(XMemMapPhysicalPages(a, 2, bad.as_ptr()).is_null());
+        assert!(physical().views.contains_key(&(a as usize)));
+        assert_eq!(query(a).host.State, MEM_COMMIT);
+        assert_eq!(query(at(a, 1)).host.State, MEM_COMMIT);
+        // SAFETY: still mapped, as before the call.
+        let bytes = unsafe { (a.cast::<u8>().read(), at(a, 1).cast::<u8>().read()) };
+        assert_eq!(bytes, (11, 22));
+        let mut after = shown_at(&pages[..2]);
+        after.sort_unstable();
+        assert_eq!(after, shown);
+        assert!(
+            shown_at(&pages[2..]).is_empty(),
+            "the known page was not mapped either"
+        );
+        // A copy onto itself, two pages shifted by one: the source's second
+        // page lies in the destination and survives its unmapping.
+        assert!(map_alias(at(a, 1) as u64, a as u64, 2 * PAGE as u64));
+        // SAFETY: all three pages are mapped read-write.
+        let bytes = unsafe {
+            (
+                a.cast::<u8>().read(),
+                at(a, 1).cast::<u8>().read(),
+                at(a, 2).cast::<u8>().read(),
+            )
+        };
+        assert_eq!(bytes, (11, 11, 22));
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     #[test]
