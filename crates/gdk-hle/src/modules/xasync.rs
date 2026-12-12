@@ -530,9 +530,89 @@ struct Call {
     /// runtime does: once the status is out the block may be freed or
     /// reused, and what it names then is not this call's.
     routine: Option<CompletionRoutine>,
+    /// Provider operations under way, and whether the call was released.
+    busy: Mutex<Busy>,
 }
 
+#[derive(Default)]
+struct Busy {
+    ops: usize,
+    released: bool,
+    /// For a cleanup put off until the operations under way return: the
+    /// block as it was at release, which the provider gets in place of the
+    /// title's (by then the title may have freed or reused it). The public
+    /// runtime hands providers its own copy of the block throughout.
+    block: Option<BlockCopy>,
+}
+
+struct BlockCopy(AsyncBlock);
+
+// SAFETY: plain addresses copied from the title's block, never followed by
+// us; only the provider's cleanup reads them.
+unsafe impl Send for BlockCopy {}
+
 impl Call {
+    /// Runs provider operation `op`, unless the call was released (`None`).
+    /// A provider frees its context in cleanup, and a cancel, completion or
+    /// result on another thread (or inside the operation itself) may
+    /// release the call while `Begin`, `DoWork`, `Cancel` or `GetResult`
+    /// runs: the cleanup then waits for the last of them to return, and no
+    /// operation starts after it.
+    fn run(
+        &self,
+        op: u32,
+        block: *mut AsyncBlock,
+        size: usize,
+        buffer: *mut c_void,
+    ) -> Option<HRESULT> {
+        {
+            let mut busy = lock(&self.busy);
+            if busy.released {
+                return None;
+            }
+            busy.ops += 1;
+        }
+        let hr = self.provider(op, block, size, buffer);
+        let deferred = {
+            let mut busy = lock(&self.busy);
+            busy.ops -= 1;
+            if busy.ops == 0 && busy.released {
+                busy.block.take()
+            } else {
+                None
+            }
+        };
+        if let Some(BlockCopy(mut copy)) = deferred {
+            note_deferred_cleanup(op, self.identity);
+            self.provider(OP_CLEANUP, &mut copy, 0, std::ptr::null_mut());
+        }
+        Some(hr)
+    }
+
+    /// The provider's cleanup, now, or when the operations under way have
+    /// returned. Once only: the caller took the call out of `CALLS`.
+    fn cleanup(&self, block: *mut AsyncBlock) {
+        let now = {
+            let mut busy = lock(&self.busy);
+            busy.released = true;
+            if busy.ops > 0 {
+                // SAFETY: the title's block, still valid at release.
+                busy.block = Some(BlockCopy(unsafe {
+                    AsyncBlock {
+                        queue: (*block).queue,
+                        context: (*block).context,
+                        callback: (*block).callback,
+                        internal: [0; 4],
+                    }
+                }));
+            }
+            busy.ops == 0
+        };
+        if now {
+            self.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        }
+    }
+
     fn provider(
         &self,
         op: u32,
@@ -588,7 +668,29 @@ fn release(block: *mut AsyncBlock) {
     // Unlocked before the provider runs: it may call back into us.
     let removed = lock(&CALLS).remove(&(block as usize));
     if let Some(call) = removed {
-        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        call.cleanup(block);
+    }
+}
+
+/// Counts cleanups put off until a provider operation returned, and says
+/// so the first time for each kind of operation: each is a cleanup that
+/// would have freed a provider's context while that operation used it.
+/// (A provider that completes its call inside its own `Begin` does this as
+/// a matter of course, so those are counted but not reported.)
+fn note_deferred_cleanup(op: u32, identity: usize) {
+    static DEFERRED: AtomicU64 = AtomicU64::new(0);
+    static NOTED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+    let count = DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+    let first = NOTED
+        .get(op as usize)
+        .is_some_and(|noted| !noted.swap(true, Ordering::Relaxed));
+    if first && op != OP_BEGIN {
+        tracing::info!(
+            op,
+            identity = format_args!("{identity:#x}"),
+            count,
+            "XAsync: cleanup put off until a provider operation returned"
+        );
     }
 }
 
@@ -618,6 +720,7 @@ pub fn XAsyncBegin(
         finished: Condvar::new(),
         queue: Mutex::new(queue),
         routine,
+        busy: Mutex::default(),
     });
     let left = {
         // Checked and filed under one lock, so two begins on one block
@@ -645,11 +748,11 @@ pub fn XAsyncBegin(
     };
     if let Some(left) = left {
         // Unlocked first: the provider may call back into us.
-        left.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        left.cleanup(block);
     }
     // A failed begin fails the call, so the completion routine still runs.
-    let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
-    if hr < 0 {
+    let hr = call.run(OP_BEGIN, block, 0, std::ptr::null_mut());
+    if let Some(hr) = hr.filter(|hr| *hr < 0) {
         complete_call(&call, block, hr, 0);
     }
     S_OK
@@ -666,13 +769,18 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     extern "system" fn work(context: *mut c_void, canceled: bool) {
         // SAFETY: boxed in `XAsyncSchedule`; a task runs once.
         let Work { call, block } = *unsafe { Box::from_raw(context.cast::<Work>()) };
-        if !is_current(&call, block) {
+        // A call already completed (its result not yet taken) has no work
+        // left either.
+        if !is_current(&call, block) || call.claimed.load(Ordering::Acquire) {
             return;
         }
         let hr = if canceled {
             E_ABORT
         } else {
-            call.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
+            match call.run(OP_DO_WORK, block, 0, std::ptr::null_mut()) {
+                Some(hr) => hr,
+                None => return,
+            }
         };
         complete_call(&call, block, hr, 0);
     }
@@ -774,8 +882,9 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
             drop(call.finished.wait_while(done, |d| !*d));
         } else {
             // A failing call leaves the table before its status is published
-            // (its cleanup must run while the block is still the title's), so
-            // a pending status here means it is completing right now.
+            // (its cleanup runs then, while the block is still the title's,
+            // unless a provider operation is under way), so a pending
+            // status here means it is completing right now.
             let published = lock(&PUBLISHED.0);
             drop(
                 PUBLISHED
@@ -814,7 +923,7 @@ pub fn XAsyncCancel(block: *mut AsyncBlock) {
         if call.claimed.load(Ordering::Acquire) {
             return;
         }
-        call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
+        call.run(OP_CANCEL, block, 0, std::ptr::null_mut());
         complete_call(&call, block, E_ABORT, 0);
     }
 }
@@ -858,12 +967,14 @@ pub fn XAsyncGetResult(
     let Some(call) = call else {
         return E_ILLEGAL_METHOD_CALL;
     };
-    let hr = call.provider(OP_GET_RESULT, block, buffer_size, buffer);
+    let Some(hr) = call.run(OP_GET_RESULT, block, buffer_size, buffer) else {
+        return E_ILLEGAL_METHOD_CALL;
+    };
     if !used.is_null() {
         // SAFETY: checked non-null.
         unsafe { used.write(size) };
     }
-    call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    call.cleanup(block);
     hr
 }
 
@@ -1787,8 +1898,9 @@ mod tests {
     }
 
     /// A failing call leaves the call table before its status is published
-    /// (cleanup must run while the block is still the title's). A waiter
-    /// that looks in between must still wait, not report `E_PENDING`.
+    /// (with no provider operation under way, its cleanup runs then, while
+    /// the block is still the title's). A waiter that looks in between must
+    /// still wait, not report `E_PENDING`.
     #[test]
     fn waiting_on_a_failing_call_never_reports_pending() {
         use std::sync::mpsc::{Sender, channel};
@@ -2255,5 +2367,324 @@ mod tests {
             XAsyncComplete(address as *mut AsyncBlock, E_ABORT, 0);
             assert!(call(address as *mut AsyncBlock).is_none());
         }
+    }
+
+    /// What a test provider for put-off cleanups saw, through its context.
+    #[derive(Default)]
+    struct Ops {
+        /// `DoWork` is under way.
+        working: AtomicBool,
+        /// `DoWork` wrote through its context after completing the call.
+        wrote: AtomicBool,
+        cleanups: AtomicU32,
+        /// Cleanups that ran while `DoWork` was under way, or before its
+        /// write.
+        early: AtomicU32,
+        works: AtomicU32,
+        /// The queue named by the block the last cleanup got.
+        cleanup_queue: AtomicUsize,
+    }
+
+    impl Ops {
+        fn of(data: *const ProviderData) -> &'static Ops {
+            // SAFETY: the tests' providers get a leaked `Ops` as context.
+            unsafe { &*(*data).context.cast::<Ops>() }
+        }
+
+        fn leaked() -> (&'static Ops, *mut c_void) {
+            let ops: &'static Ops = Box::leak(Box::default());
+            (ops, std::ptr::from_ref(ops).cast_mut().cast())
+        }
+
+        fn cleanup(&self, data: *const ProviderData, expect_write: bool) {
+            // SAFETY: the runtime passes valid provider data and a block.
+            let queue = unsafe { (*(*data).block).queue };
+            self.cleanup_queue.store(queue as usize, Ordering::SeqCst);
+            if self.working.load(Ordering::SeqCst)
+                || (expect_write && !self.wrote.load(Ordering::SeqCst))
+            {
+                self.early.fetch_add(1, Ordering::SeqCst);
+            }
+            self.cleanups.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A cancel on another thread while the provider's `DoWork` runs: the
+    /// call ends at once, but its cleanup (which frees the provider's
+    /// context) waits for `DoWork` to return.
+    #[test]
+    fn cleanup_waits_for_work_under_way() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        static GATE: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            let ops = Ops::of(data);
+            match op {
+                // SAFETY: the runtime passes valid provider data.
+                OP_BEGIN => return XAsyncSchedule(unsafe { (*data).block }, 0),
+                OP_DO_WORK => {
+                    ops.working.store(true, Ordering::SeqCst);
+                    let gate = lock(&GATE).take();
+                    if let Some((entered, go)) = gate {
+                        let _ = entered.send(());
+                        let _ = go.recv_timeout(Duration::from_secs(10));
+                    }
+                    ops.working.store(false, Ordering::SeqCst);
+                }
+                OP_CLEANUP => ops.cleanup(data, false),
+                _ => {}
+            }
+            S_OK
+        }
+        let (entered, entered_rx) = channel();
+        let (go, go_rx) = channel();
+        *lock(&GATE) = Some((entered, go_rx));
+        let (ops, context) = Ops::leaked();
+        let (q, _) = watched_queue(Mode::ThreadPool, Mode::ThreadPool);
+        let block = Box::leak(Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }));
+        assert_eq!(begin(block, context, provider), S_OK);
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        XAsyncCancel(block);
+        assert_eq!(XAsyncGetStatus(block, false), E_ABORT);
+        assert_eq!(
+            ops.cleanups.load(Ordering::SeqCst),
+            0,
+            "cleaned up under DoWork"
+        );
+        go.send(()).unwrap();
+        assert!(eventually(|| ops.cleanups.load(Ordering::SeqCst) == 1));
+        assert_eq!(ops.early.load(Ordering::SeqCst), 0);
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A provider that fails its call inside its own `DoWork`, then still
+    /// uses its context before returning: the cleanup waits for that, and
+    /// gets the block as it was when the call ended, whatever the title
+    /// has done with its own since.
+    #[test]
+    fn a_call_failed_inside_its_work_is_cleaned_up_after_it() {
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            let ops = Ops::of(data);
+            // SAFETY: the runtime passes valid provider data.
+            let block = unsafe { (*data).block };
+            match op {
+                OP_BEGIN => return XAsyncSchedule(block, 0),
+                OP_DO_WORK => {
+                    ops.working.store(true, Ordering::SeqCst);
+                    XAsyncComplete(block, E_FAIL, 0);
+                    // The title, having seen the status, reuses its block.
+                    // SAFETY: the test's block.
+                    unsafe { (*block).queue = std::ptr::null() };
+                    ops.wrote.store(true, Ordering::SeqCst);
+                    ops.working.store(false, Ordering::SeqCst);
+                }
+                OP_CLEANUP => ops.cleanup(data, true),
+                _ => {}
+            }
+            S_OK
+        }
+        let (ops, context) = Ops::leaked();
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(begin(&mut block, context, provider), S_OK);
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_FAIL);
+        assert_eq!(ops.cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ops.early.load(Ordering::SeqCst),
+            0,
+            "cleaned up under DoWork"
+        );
+        assert_eq!(ops.cleanup_queue.load(Ordering::SeqCst), q as usize);
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A completion routine that runs inside `DoWork` (an immediate
+    /// completion port) and takes the result there: the cleanup that comes
+    /// with the result waits for `DoWork` to return.
+    #[test]
+    fn a_result_taken_inside_the_work_is_cleaned_up_after_it() {
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            let ops = Ops::of(data);
+            // SAFETY: the runtime passes valid provider data.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => return XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => {
+                    ops.working.store(true, Ordering::SeqCst);
+                    XAsyncComplete(data.block, S_OK, 4);
+                    ops.wrote.store(true, Ordering::SeqCst);
+                    ops.working.store(false, Ordering::SeqCst);
+                }
+                // SAFETY: the runtime checked four bytes.
+                OP_GET_RESULT => unsafe { data.buffer.cast::<u32>().write(0x600d) },
+                OP_CLEANUP => ops.cleanup(data, true),
+                _ => {}
+            }
+            S_OK
+        }
+        static TAKEN: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn take(block: *mut AsyncBlock) {
+            let mut value = 0u32;
+            let hr = result(block, std::ptr::null(), &mut value);
+            if hr == S_OK {
+                TAKEN.store(value, Ordering::SeqCst);
+            }
+        }
+        let (ops, context) = Ops::leaked();
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 3, &mut q), S_OK);
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: Some(take),
+            internal: [0; 4],
+        };
+        assert_eq!(begin(&mut block, context, provider), S_OK);
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(TAKEN.load(Ordering::SeqCst), 0x600d);
+        assert_eq!(ops.cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ops.early.load(Ordering::SeqCst),
+            0,
+            "cleaned up under DoWork"
+        );
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A call completed (with a result to take) before its queued `DoWork`
+    /// was dispatched has no work left: `DoWork` never runs, and the call
+    /// is cleaned up once, with its result.
+    #[test]
+    fn a_call_completed_before_its_work_runs_skips_the_work() {
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            let ops = Ops::of(data);
+            match op {
+                // SAFETY: the runtime passes valid provider data.
+                OP_BEGIN => return XAsyncSchedule(unsafe { (*data).block }, 0),
+                OP_DO_WORK => drop(ops.works.fetch_add(1, Ordering::SeqCst)),
+                // SAFETY: the runtime checked four bytes.
+                OP_GET_RESULT => unsafe { (*data).buffer.cast::<u32>().write(7) },
+                OP_CLEANUP => ops.cleanup(data, false),
+                _ => {}
+            }
+            S_OK
+        }
+        let (ops, context) = Ops::leaked();
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut b = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let block: *mut AsyncBlock = &mut b;
+        assert_eq!(begin(block, context, provider), S_OK);
+        let address = block as usize;
+        std::thread::spawn(move || XAsyncComplete(address as *mut AsyncBlock, S_OK, 4))
+            .join()
+            .unwrap();
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(
+            ops.works.load(Ordering::SeqCst),
+            0,
+            "work ran for a completed call"
+        );
+        let mut value = 0u32;
+        assert_eq!(result(block, std::ptr::null(), &mut value), S_OK);
+        assert_eq!(value, 7);
+        assert_eq!(ops.cleanups.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// Many threads begin calls whose `DoWork` takes a while, and cancel
+    /// them at odd moments, reusing their blocks: no provider operation
+    /// ever runs after its call's cleanup, and every call is cleaned up
+    /// exactly once.
+    #[test]
+    fn cancels_racing_work_never_clean_up_under_it() {
+        /// Per-call state, leaked: `done` is set by the cleanup.
+        #[derive(Default)]
+        struct Probe {
+            done: AtomicBool,
+            delay: AtomicU32,
+        }
+        static VIOLATIONS: AtomicU32 = AtomicU32::new(0);
+        static CLEANUPS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data; the context
+            // is the call's leaked `Probe`.
+            let (data, probe) = unsafe { (&*data, &*(*data).context.cast::<Probe>()) };
+            if probe.done.load(Ordering::SeqCst) {
+                VIOLATIONS.fetch_add(1, Ordering::SeqCst);
+            }
+            match op {
+                OP_BEGIN => return XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => {
+                    let delay = probe.delay.load(Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_micros(delay.into()));
+                    if probe.done.load(Ordering::SeqCst) {
+                        VIOLATIONS.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                OP_CLEANUP => {
+                    probe.done.store(true, Ordering::SeqCst);
+                    CLEANUPS.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            S_OK
+        }
+        const THREADS: u32 = 8;
+        const CALLS_EACH: u32 = 40;
+        let (q, _) = watched_queue(Mode::ThreadPool, Mode::ThreadPool);
+        let queue = q as usize;
+        std::thread::scope(|scope| {
+            for seed in 1..=THREADS {
+                scope.spawn(move || {
+                    let mut state = seed.wrapping_mul(0x9e37_79b9);
+                    let mut next = move || {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        state % 2000
+                    };
+                    let mut b = AsyncBlock {
+                        queue: queue as *const Queue,
+                        context: std::ptr::null_mut(),
+                        callback: None,
+                        internal: [0; 4],
+                    };
+                    let block: *mut AsyncBlock = &mut b;
+                    for _ in 0..CALLS_EACH {
+                        let probe: &'static Probe = Box::leak(Box::default());
+                        probe.delay.store(next(), Ordering::SeqCst);
+                        let context = std::ptr::from_ref(probe).cast_mut().cast();
+                        assert_eq!(begin(block, context, provider), S_OK);
+                        std::thread::sleep(Duration::from_micros(next().into()));
+                        XAsyncCancel(block);
+                        let hr = XAsyncGetStatus(block, true);
+                        assert!(hr == S_OK || hr == E_ABORT, "status {hr:#x}");
+                    }
+                });
+            }
+        });
+        let all = THREADS * CALLS_EACH;
+        assert!(eventually(|| CLEANUPS.load(Ordering::SeqCst) >= all));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(CLEANUPS.load(Ordering::SeqCst), all);
+        assert_eq!(VIOLATIONS.load(Ordering::SeqCst), 0);
+        XTaskQueueCloseHandle(q);
     }
 }
