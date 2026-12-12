@@ -634,6 +634,10 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
 ///    for at least 4 frames (owned) or 30 frames (virtual).
 /// 2. Cold owned spans unused for at least `min_age` frames when total
 ///    remaining owned spans exceed `owned_bytes_limit` or `owned_count_limit`.
+///
+/// `is_pinned` names spans a live descriptor still uses. They are never
+/// picked, so they cannot spend `max_evict` on calls that cannot evict them.
+/// They still count as live owned bytes and entries.
 fn select_evictable_spans(
     entries: &[(usize, usize, bool, u64)],
     frame: u64,
@@ -641,6 +645,7 @@ fn select_evictable_spans(
     owned_bytes_limit: u64,
     owned_count_limit: usize,
     max_evict: usize,
+    is_pinned: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Vec<(usize, usize)> {
     if entries.is_empty() || max_evict == 0 {
         return Vec::new();
@@ -654,12 +659,11 @@ fn select_evictable_spans(
     for &(s, l, owned, last_used) in &sorted {
         let end = s.saturating_add(l);
         let age = frame.saturating_sub(last_used);
-        if end <= max_end && age >= if owned { 4 } else { 30 } {
-            if out.len() < max_evict {
-                out.push((s, l));
-                continue;
-            }
-        } else if end > max_end {
+        if end <= max_end && age >= if owned { 4 } else { 30 } && out.len() < max_evict && !is_pinned(s, l) {
+            out.push((s, l));
+            continue;
+        }
+        if end > max_end {
             max_end = end;
         }
         if owned {
@@ -674,7 +678,7 @@ fn select_evictable_spans(
             if out.len() >= max_evict || (owned_bytes <= owned_bytes_limit && rem_count <= owned_count_limit) {
                 break;
             }
-            if frame.saturating_sub(lu) >= min_age {
+            if frame.saturating_sub(lu) >= min_age && !is_pinned(s, l) {
                 out.push((s, l));
                 owned_bytes = owned_bytes.saturating_sub(l as u64);
                 rem_count -= 1;
@@ -702,7 +706,11 @@ fn evict_cold_spans(frame: u64) {
             .collect();
         let owned_cnt = snap.iter().filter(|x| x.2).count();
         let min_age = if owned_cnt > 256 { 90 } else { 180 };
-        select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT)
+        // Same lock order as the removal pass below: SPANS before
+        // descriptor::metal. A snapshot: the removal pass asks again under
+        // BUILDING.write, and asking changes nothing (`has_live_uses`).
+        let mut is_pinned = |s: usize, l: usize| spans.get(&(s, l)).is_some_and(|w| crate::descriptor::metal::has_live_uses(w.wrap_id));
+        select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT, &mut is_pinned)
     };
     if candidates.is_empty() {
         return;
@@ -739,8 +747,11 @@ fn evict_cold_spans(frame: u64) {
             let new_max = spans.keys().map(|&(_, l)| l as u64).max().unwrap_or(0);
             SPAN_MAX.store(new_max, Ordering::Relaxed);
         }
+        // Under BUILDING.write, as the unwrap paths do: a pump holding
+        // BUILDING.read across segment_valid and its enqueue cannot reuse a
+        // segment that pinned a span removed here before the epoch moves.
+        note_removed_wraps(&removed_wrap_ids);
     }
-    note_removed_wraps(&removed_wrap_ids);
     drop(views);
     for w in &retired {
         bury_wrap(w);
@@ -2844,8 +2855,24 @@ mod tests {
             (0x20_0000, 0x2000, true, 15),
             (0x30_0000, 0x2000, true, 195), // fresh (< min_age 180) -> keep
         ];
-        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64);
+        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64, &mut |_, _| false);
         assert_eq!(picked, vec![(0x1000, 0x2000), (0x3000, 0x1000), (0x10_0000, 0x2000), (0x20_0000, 0x2000)]);
+    }
+
+    #[test]
+    fn select_evictable_spans_pinned_spans_do_not_use_the_eviction_quota() {
+        // Enclosing fresh owned span, so the 300 spans below are subsumed by it.
+        let mut entries = vec![(0x1000, 0x100_0000, true, 199)];
+        // 300 old subsumed owned spans, all named by a live descriptor.
+        let pinned_range = 0x1100..=0x1000 + 300 * 0x100;
+        for i in 1..=300 {
+            entries.push((0x1000 + i * 0x100, 0x100, true, 10));
+        }
+        // One old standalone owned span; owned bytes exceed the limit only because of it.
+        entries.push((0x2000_0000, 0x2000, true, 10));
+        // Quota 64: the 300 pinned spans used to fill it, and the cold span was never picked.
+        let picked = select_evictable_spans(&entries, 200, 180, 0x1000, 0, 64, &mut |s, _| pinned_range.contains(&s));
+        assert_eq!(picked, vec![(0x2000_0000, 0x2000)]);
     }
 
     #[test]
