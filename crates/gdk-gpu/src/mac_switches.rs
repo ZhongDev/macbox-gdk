@@ -833,6 +833,23 @@ pub(crate) fn no_wide_memory() -> bool {
     })
 }
 
+/// Whether a BVH node test reads the node in every lane and runs the box
+/// and triangle tests each under a guard, as before
+/// (`gdk_shader::emit::Options::no_bvh_node_guard`): `MACBOX_BVH_NODE_GUARD=0`.
+/// By default only lanes at a triangle or box node read it, and each runs
+/// its one test; the results are the same.
+pub(crate) fn no_bvh_node_guard() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let value = std::env::var("MACBOX_BVH_NODE_GUARD").ok();
+        let off = !setting(value.as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_BVH_NODE_GUARD=0: BVH node tests read every node, as before");
+        }
+        off
+    })
+}
+
 /// `MACBOX_SHADER_OPT`'s bit 64; off when unset or unreadable.
 fn shader_opt_wide(value: Option<&str>) -> bool {
     let bits = value.map(str::trim).and_then(|v| match v.strip_prefix("0x") {

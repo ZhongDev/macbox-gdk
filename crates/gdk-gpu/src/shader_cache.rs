@@ -452,6 +452,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And BVH node tests that read every node, as before
+    // (`MACBOX_BVH_NODE_GUARD=0`); the guard (the default), nothing.
+    let key = if options.no_bvh_node_guard {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no bvh node guard");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the LDS order across loop rounds (`MACBOX_HALVES_LDS_ROUNDS=1`);
     // off, it adds nothing.
     let key = if options.lds_rounds {
@@ -734,6 +744,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
+        no_bvh_node_guard: crate::mac_switches::no_bvh_node_guard(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
@@ -1548,6 +1559,17 @@ mod tests {
         let fast = gdk_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(gdk_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    /// BVH node tests as before (`Options::no_bvh_node_guard`) change
+    /// translations, so the cache keys on it; the default keeps the key
+    /// without it.
+    #[test]
+    fn the_cache_keys_on_no_bvh_node_guard() {
+        let guard = gdk_shader::emit::Options::default();
+        let before = gdk_shader::emit::Options { no_bvh_node_guard: true, ..guard };
+        assert_ne!(translation_build(guard), translation_build(before));
+        assert_eq!(translation_build(guard), translation_build(gdk_shader::emit::Options { no_bvh_node_guard: false, ..guard }));
     }
 
     /// Title-memory loads a dword a call (`Options::no_wide_memory`) change

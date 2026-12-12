@@ -2112,6 +2112,11 @@ const fn global(op: u32, vdst: u8, vaddr: u8, saddr: u8, offset: u32) -> [u32; 2
 /// root constants s[0:1] (and s2, s3), the raw UAV of table entry 0 (s4) in
 /// s[8:11], around `body`.
 fn lower_memory(body: &[u32]) -> Lowered {
+    lower_memory_mac(body, Default::default())
+}
+
+/// [`lower_memory`] with the Mac line's switches `mac`.
+fn lower_memory_mac(body: &[u32], mac: super::Mac) -> Lowered {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -2133,10 +2138,12 @@ fn lower_memory(body: &[u32]) -> Lowered {
         user_data: 4,
         slot: 1,
     };
-    let l = lower_with(
+    let l = lower_mac(
         &words,
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
+        false,
+        mac,
     )
     .expect("lower");
     assert!(l.memory);
@@ -2167,14 +2174,10 @@ fn the_null_pair_is_read_once_in_the_entry_block() {
     assert_eq!(loads.iter().filter(|&&b| b == 0).count(), 1, "{loads:?}");
 }
 
-/// A box32 node's last 48 bytes are read through its first 64 bytes'
-/// page-table lookup, and looked up again only in lanes whose node starts
-/// in the last 64 bytes of a page (`raw_load_past`): the head's lookup and
-/// the null pair's view in the entry block, then the head's 16 dwords and
-/// the tail's 12 through that lookup, and the second lookup in a block of
-/// its own.
-#[test]
-fn a_box32_nodes_tail_reuses_its_heads_lookup() {
+/// `image_bvh_intersect_ray` of the pointer and ray in s2 and s3 through
+/// a descriptor based at the pointer in s[0:1], its result stored; lowered
+/// with `mac`.
+fn bvh_node_test(mac: super::Mac) -> Lowered {
     // The descriptor in s[12:15], based at the pointer.
     let mut w = vec![
         0x908C_8800, // s_lshr_b64 s[12:13], s[0:1], 8
@@ -2190,16 +2193,69 @@ fn a_box32_nodes_tail_reuses_its_heads_lookup() {
     w.extend([0xF198_9F01, 20 << 8 | (12 >> 2) << 16 | 2]);
     // buffer_store_dwordx4 v[20:23], off, s[8:11], 0
     w.extend([0xE078_0000, 0x8002_1400]);
-    let l = lower_memory(&w);
-    let [loads, table] = &l.raw_loads;
-    let at = |b: usize| loads.iter().filter(|&&x| x == b).count();
-    assert_eq!(table.len(), 1 + 2 + 2, "{table:?}");
-    assert_eq!(loads.len(), 1 + (2 + 4) + 3 + (2 + 3), "{loads:?}");
-    assert_eq!(table[..3], [0; 3], "{table:?}");
-    let again = table[3];
-    assert!(table[4] == again && at(again) == 2, "{loads:?} {table:?}");
-    let through_head = loads.iter().filter(|&&b| b != 0 && b < again);
-    assert_eq!(through_head.count(), 4 + 3, "{loads:?} {table:?}");
+    lower_memory_mac(&w, mac)
+}
+
+/// A BVH node test reads the node (its page-table lookup and its loads) in
+/// a block only lanes at a triangle or box node run, never in the entry
+/// block where every lane would; with `Mac::no_bvh_node_guard`, as before,
+/// it reads it there. The same loads either way, and the guard adds one
+/// branch of its own: box and triangle are one exclusive branch instead
+/// of two guards.
+#[test]
+fn a_bvh_node_is_read_only_for_a_triangle_or_a_box() {
+    let guarded = bvh_node_test(super::Mac::default());
+    let before = bvh_node_test(super::Mac {
+        no_bvh_node_guard: true,
+        ..Default::default()
+    });
+    let [loads, table] = &guarded.raw_loads;
+    let [old_loads, old_table] = &before.raw_loads;
+    assert_eq!(loads.len(), old_loads.len(), "{loads:?} {old_loads:?}");
+    assert_eq!(table.len(), old_table.len(), "{table:?} {old_table:?}");
+    // The null pair's view, read once in the entry block either way.
+    assert_eq!(old_table[..3], [0; 3], "{old_table:?}");
+    assert_eq!(table[0], 0, "{table:?}");
+    assert!(table[1..].iter().all(|&b| b != 0), "{table:?}");
+    assert_eq!(loads.iter().filter(|&&b| b == 0).count(), 1, "{loads:?}");
+    println!(
+        "BVH node test: DXIL instructions {} -> {}, blocks {} -> {}, branches {} -> {}",
+        before.shape.instructions,
+        guarded.shape.instructions,
+        before.shape.blocks,
+        guarded.shape.blocks,
+        before.shape.branches,
+        guarded.shape.branches
+    );
+    assert!(guarded.shape.branches <= before.shape.branches + 1);
+}
+
+/// A box32 node's last 48 bytes are read through its first 64 bytes'
+/// page-table lookup, and looked up again only in lanes whose node starts
+/// in the last 64 bytes of a page (`raw_load_past`): the head's lookup
+/// (in the entry block with `Mac::no_bvh_node_guard`, else in the block
+/// of lanes at a triangle or box node) and the null pair's view in the
+/// entry block, then the head's 16 dwords and the tail's 12 through that
+/// lookup, and the second lookup in a block of its own.
+#[test]
+fn a_box32_nodes_tail_reuses_its_heads_lookup() {
+    for no_bvh_node_guard in [true, false] {
+        let l = bvh_node_test(super::Mac {
+            no_bvh_node_guard,
+            ..Default::default()
+        });
+        let [loads, table] = &l.raw_loads;
+        let at = |b: usize| loads.iter().filter(|&&x| x == b).count();
+        assert_eq!(table.len(), 1 + 2 + 2, "{table:?}");
+        assert_eq!(loads.len(), 1 + (2 + 4) + 3 + (2 + 3), "{loads:?}");
+        let head = if no_bvh_node_guard { 0 } else { table[1] };
+        assert_eq!(table[0], 0, "{table:?}");
+        assert_eq!(table[1..3], [head; 2], "{table:?}");
+        let again = table[3];
+        assert!(table[4] == again && at(again) == 2, "{loads:?} {table:?}");
+        let through_head = loads.iter().filter(|&&b| b != 0 && b < again);
+        assert_eq!(through_head.count(), 4 + 3 + if head != 0 { 2 } else { 0 }, "{loads:?} {table:?}");
+    }
 }
 
 /// Mac: `s_buffer_load_dword<x4|x8|x16>` (by `count`) at byte `offset` (the

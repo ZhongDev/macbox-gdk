@@ -738,7 +738,13 @@ fn run_cases(wide: bool, batches: usize, memory: bool) {
 /// [`run_cases`]; with `miss`, the lowering of `lower::Mac::bvh_miss`,
 /// against every node's miss.
 fn run_cases_with(wide: bool, batches: usize, memory: bool, miss: bool) {
-    let shader = build_with(wide, memory, lower::Mac { bvh_miss: miss, ..Default::default() });
+    run_cases_mac(wide, batches, memory, lower::Mac { bvh_miss: miss, ..Default::default() });
+}
+
+/// [`run_cases`] with the Mac line's settings `mac`.
+fn run_cases_mac(wide: bool, batches: usize, memory: bool, mac: lower::Mac) {
+    let miss = mac.bvh_miss;
+    let shader = build_with(wide, memory, mac);
     // A program with the BVH instruction reads its root SRV as title
     // memory too.
     assert!(shader.memory);
@@ -852,6 +858,15 @@ fn intersections_on_the_gpu_equal_the_reference() {
 #[test]
 fn intersections_with_64_bit_pointers_on_the_gpu_equal_the_reference() {
     run_cases(true, 8, false);
+}
+
+/// With `Mac::no_bvh_node_guard` (`MACBOX_BVH_NODE_GUARD=0`) every lane
+/// reads its node, as before: the same results.
+#[test]
+fn intersections_reading_every_node_on_the_gpu_equal_the_reference() {
+    let mac = lower::Mac { no_bvh_node_guard: true, ..Default::default() };
+    run_cases_mac(false, 4, false, mac);
+    run_cases_mac(true, 4, true, mac);
 }
 
 /// The title address of the rays and nodes in the title-memory runs.

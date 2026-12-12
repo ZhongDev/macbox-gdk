@@ -211,6 +211,11 @@ pub(crate) struct Mac {
     /// structures are never built here (the builder held back): its walks
     /// then end at the root instead of in whatever lies in that memory.
     pub bvh_miss: bool,
+    /// Every lane reads its BVH node's first 64 bytes and the box and
+    /// triangle tests each run under a guard of their own, as before
+    /// (`lower::bvh`, `emit::Options::no_bvh_node_guard`,
+    /// `MACBOX_BVH_NODE_GUARD=0`).
+    pub no_bvh_node_guard: bool,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
     /// (`emit::Options::descriptor_as_data`, [`Lower::view_addresses`],

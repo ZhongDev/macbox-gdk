@@ -903,6 +903,14 @@ pub struct Options {
     /// 24a479d3, `MACBOX_BVH_MISS`). For hosts where the title's
     /// structures are never built. The shader cache keys on it. Mac.
     pub bvh_miss: bool,
+    /// A BVH node test reads the node in every lane, instance and
+    /// procedural nodes too, and runs the box and the triangle test each
+    /// under a guard of its own, as before (`MACBOX_BVH_NODE_GUARD=0`).
+    /// Without it (the default) only lanes whose node is a triangle or a
+    /// box (types 0-5) read it, and each runs its one test in a branch of
+    /// its own; the results are the same (`lower::bvh`; after the
+    /// srt54558 fork's 3bbaf35). The shader cache keys on it. Mac.
+    pub no_bvh_node_guard: bool,
     /// A descriptor's dwords the program only reads as numbers come from
     /// the descriptor's source instead of stopping it at the first dword
     /// the source cannot answer (`lower::mac`, "Descriptor dwords read as
@@ -1646,6 +1654,7 @@ fn emit_form_with(
             f16_host: options.f16_host,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
+            no_bvh_node_guard: options.no_bvh_node_guard,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             no_page_split: options.no_page_split,

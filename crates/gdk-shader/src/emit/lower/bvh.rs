@@ -47,7 +47,7 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Bin, Cast, V, pred};
+use crate::emit::bitcode::{Bin, Cast, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 use crate::resource::Source;
@@ -219,8 +219,86 @@ impl Lower<'_> {
         Ok(())
     }
 
-    /// The four result dwords of `ray` against the node `node` points to.
+    /// The four result dwords of `ray` against the node `node` points to:
+    /// only in lanes whose node is a triangle or a box (types 0-5) is the
+    /// node read, and each runs the one test of its kind, in a branch of
+    /// its own (a wave whose nodes are all instances, as at every step from
+    /// a top-level structure into a bottom one, skips both); the others
+    /// give four `0xffffffff`, as both tests' guards gave them before.
+    /// With `Mac::no_bvh_node_guard`, as before ([`Self::bvh_lanes_unguarded`]).
     fn bvh_lanes(&mut self, nodes: &Nodes, node: V, ray: &Ray) -> Result<[V; 4], Why> {
+        if self.x.mac.no_bvh_node_guard {
+            return self.bvh_lanes_unguarded(nodes, node, ray);
+        }
+        let c = self.cur;
+        let seven = self.s.m.i32(7);
+        let ty = self.s.m.bin(c, Bin::And, node, seven);
+        let six = self.s.m.i32(6);
+        let valid = self.s.m.cmp(c, pred::IULT, ty, six);
+        let at = self.begin_guarded(Some(valid));
+        let (w, head) = match self.node_dwords(nodes, 0, 16, None) {
+            Ok(r) => r,
+            Err(why) => {
+                self.end_guarded(at, &[]);
+                return Err(why);
+            }
+        };
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let is_box = self.s.m.cmp(c, pred::IUGE, ty, four);
+        let (box_at, tri_at, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(c, Term::CondBr(is_box, box_at, tri_at));
+        // A box: the rest of a box32 node, read only for one.
+        self.cur = box_at;
+        let five = self.s.m.i32(5);
+        let is32 = self.s.m.cmp(box_at, pred::EQ, ty, five);
+        let tail_at = self.begin_guarded(Some(is32));
+        let tail = match self.node_dwords(nodes, 16, 12, head) {
+            Ok((t, _)) => t,
+            Err(why) => {
+                self.end_guarded(tail_at, &[]);
+                self.s.m.terminate(self.cur, Term::Br(join));
+                self.s.m.terminate(tri_at, Term::Br(join));
+                self.cur = join;
+                self.end_guarded(at, &[]);
+                return Err(why);
+            }
+        };
+        let zero = self.s.m.i32(0);
+        let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
+        let tail = self.end_guarded(tail_at, &pairs);
+        let all: Vec<V> = w.iter().copied().chain(tail).collect();
+        let boxes = self.bvh_box(&all, ty, ray);
+        let box_end = self.cur;
+        self.s.m.terminate(box_end, Term::Br(join));
+        // A triangle.
+        self.cur = tri_at;
+        let tri = self.bvh_triangle(&w, ty, ray);
+        let tri_end = self.cur;
+        self.s.m.terminate(tri_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let joined: Vec<V> = (0..4)
+            .map(|k| {
+                let phi = self.s.m.phi(join, i32t);
+                let arms = vec![(boxes[k], box_end), (tri[k], tri_end)];
+                self.s.m.set_phi(phi, arms);
+                phi
+            })
+            .collect();
+        let none = self.s.m.i32(INVALID);
+        let r = self.end_guarded(at, &joined.iter().map(|&x| (x, none)).collect::<Vec<_>>());
+        Ok([r[0], r[1], r[2], r[3]])
+    }
+
+    /// [`Self::bvh_lanes`] as it was: the node's first 64 bytes read in
+    /// every lane, then the box test and the triangle test each under a
+    /// guard of its kind, and a select.
+    fn bvh_lanes_unguarded(&mut self, nodes: &Nodes, node: V, ray: &Ray) -> Result<[V; 4], Why> {
         let (w, head) = self.node_dwords(nodes, 0, 16, None)?;
         let c = self.cur;
         let seven = self.s.m.i32(7);
