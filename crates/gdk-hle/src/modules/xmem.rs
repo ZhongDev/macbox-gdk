@@ -214,8 +214,9 @@ pub extern "system" fn XMemVirtualAlloc(
         // copy; placeholders cannot be
         // watched (their physical-page views are copied whole). Nor is
         // anything under Rosetta, where Wine's watch faults on first writes
-        // Rosetta cannot resume (`gdk_gpu::fault_tracking`).
-        if !placeholder && kind & MEM_RESERVE_PLACEHOLDER == 0 && gdk_gpu::fault_tracking() {
+        // Rosetta cannot resume (`gdk_gpu::fault_tracking`), nor with
+        // `MACBOX_XMEM_WRITE_WATCH=0` (`gdk_gpu::pool_write_watch`).
+        if !placeholder && kind & MEM_RESERVE_PLACEHOLDER == 0 && gdk_gpu::pool_write_watch() {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -2790,8 +2791,9 @@ mod tests {
                 &mut granularity,
             )
         };
-        // Not under Rosetta (`gdk_gpu::fault_tracking`).
-        assert_eq!(watched == 0, gdk_gpu::fault_tracking());
+        // Not under Rosetta (`gdk_gpu::fault_tracking`), nor with
+        // `MACBOX_XMEM_WRITE_WATCH=0`.
+        assert_eq!(watched == 0, gdk_gpu::pool_write_watch());
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
         assert_eq!(query(p).flags, 0);

@@ -60,7 +60,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 /// `MACBOX_FAULT_TRACKING=1` asks for it. Without tracking, copies take
 /// their memory whole every time, as they do for memory that is not the
 /// runtime's (tens of GB per world frame). `0` turns tracking off
-/// anywhere. Tests keep it on: their stores do not cross pages.
+/// anywhere. Tests keep it on: their stores do not cross pages. With
+/// tracking on, [`pool_write_watch`] can still leave the pools unwatched.
 pub fn fault_tracking() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         decide(
@@ -69,6 +70,30 @@ pub fn fault_tracking() -> bool {
         )
     });
     *ON
+}
+
+/// Whether the runtime's pools (`XMemVirtualAlloc`'s reservations at an
+/// address of its choosing) are write-watched, which makes them the
+/// runtime's here: with [`fault_tracking`], unless
+/// `MACBOX_XMEM_WRITE_WATCH=0`. That leaves the watch, and with it every
+/// guard and tracker on pool memory, off while the guards on views,
+/// physical-page reservations and the store patching stay: a diagnostic
+/// that tells pool tracking apart from the rest. Slower (pool textures are
+/// checksummed, placed descriptor heaps in pools rescanned once a frame),
+/// and writes in a frame can show late.
+pub fn pool_write_watch() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        pool_watch_from(
+            fault_tracking(),
+            std::env::var("MACBOX_XMEM_WRITE_WATCH").ok().as_deref(),
+        )
+    });
+    *ON
+}
+
+/// [`pool_write_watch`] from [`fault_tracking`] and the variable's value.
+fn pool_watch_from(tracking: bool, var: Option<&str>) -> bool {
+    tracking && decide(var, true)
 }
 
 /// Whether tracking runs under Rosetta, so the stores Rosetta cannot resume
@@ -4226,6 +4251,22 @@ pub(crate) mod tests {
         assert!(!decide(Some("2"), false));
         // Stores are patched exactly when tracking runs under Rosetta.
         assert_eq!(stores_need_patching(), fault_tracking() && rosetta());
+    }
+
+    /// The pools are watched with tracking on unless the variable is `0`,
+    /// and never with tracking off.
+    #[test]
+    fn pool_watch_follows_tracking_and_its_variable() {
+        assert!(pool_watch_from(true, None));
+        assert!(pool_watch_from(true, Some("1")));
+        assert!(!pool_watch_from(true, Some("0")));
+        assert!(pool_watch_from(true, Some("off")), "only 0 turns it off");
+        assert!(!pool_watch_from(false, None));
+        assert!(!pool_watch_from(false, Some("1")));
+        assert_eq!(
+            pool_write_watch(),
+            fault_tracking() && std::env::var("MACBOX_XMEM_WRITE_WATCH").as_deref() != Ok("0")
+        );
     }
 
     /// A write-watched allocation of `pages` pages (as the runtime's pools),
