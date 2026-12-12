@@ -1,0 +1,70 @@
+dbghelp: bounds-check symbol names in dwarf2_get_cpp_name.
+
+dwarf2_get_cpp_name builds a qualified name backwards in a MAX_SYM_NAME
+(2000-byte) buffer from the compilation unit's pool: it copies the name to
+the buffer's end, then prepends each enclosing scope. The name was copied
+without a length check, so a name of 2000 bytes or more, common among
+monomorphized Rust symbols, was written in front of the buffer over other
+pool allocations, and the DWARF parser then faulted. MiniDumpWriteDump calls
+SymInitializeW with invade set, which loads every module's DWARF, so a
+crash handler that writes a minidump crashed in dbghelp instead.
+
+Names of MAX_SYM_NAME bytes or more are now returned unqualified, and the
+room left is checked before each scope is prepended rather than after the
+pointer has moved.
+
+From the macbox-gdk fork by srt54558 (pull request 6, commit e3552f8).
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/dbghelp/dwarf.c b/dlls/dbghelp/dwarf.c
+--- a/dlls/dbghelp/dwarf.c
++++ b/dlls/dbghelp/dwarf.c
+@@ -1303,6 +1303,7 @@
+ static const char* dwarf2_get_cpp_name(dwarf2_debug_info_t* di, const char* name)
+ {
+     char* last;
++    size_t len;
+     struct attribute diname;
+     struct attribute spec;
+ 
+@@ -1321,13 +1322,19 @@
+         }
+     }
+ 
++    len = strlen(name);
++    if (len >= MAX_SYM_NAME)
++    {
++        WARN("Too long C++ qualified identifier for %s... using unqualified identifier\n", debugstr_a(name));
++        return name;
++    }
+     if (!di->unit_ctx->cpp_name)
+     {
+         di->unit_ctx->cpp_name = pool_alloc(&di->unit_ctx->pool, MAX_SYM_NAME);
+         if (!di->unit_ctx->cpp_name) return name;
+     }
+-    last = di->unit_ctx->cpp_name + MAX_SYM_NAME - strlen(name) - 1;
+-    strcpy(last, name);
++    last = di->unit_ctx->cpp_name + MAX_SYM_NAME - len - 1;
++    memcpy(last, name, len + 1);
+ 
+     for (di = di->parent; di; di = di->parent)
+     {
+@@ -1340,13 +1347,13 @@
+         case DW_TAG_union_type:
+             if (dwarf2_find_attribute(di, DW_AT_name, &diname))
+             {
+-                size_t  len = strlen(diname.u.string);
+-                last -= 2 + len;
+-                if (last < di->unit_ctx->cpp_name)
++                len = strlen(diname.u.string);
++                if (2 + len > (size_t)(last - di->unit_ctx->cpp_name))
+                 {
+                     WARN("Too long C++ qualified identifier for %s... using unqualified identifier\n", debugstr_a(name));
+                     return name;
+                 }
++                last -= 2 + len;
+                 memcpy(last, diname.u.string, len);
+                 last[len] = last[len + 1] = ':';
+             }

@@ -63,12 +63,12 @@ say "building the x86_64 libraries Wine needs (about 10 minutes the first time)"
 tools/macos/build-deps.sh "$ALIAS/target/deps-x86"
 
 # 5. CrossOver Wine with the patches in tools/macos/patches and SDL2 for
-# controllers. Older installs get their server, ntdll, HID bus and CoreAudio
-# rebuilt.
+# controllers. Older installs get their server, ntdll, HID bus, CoreAudio and
+# dbghelp rebuilt.
 if [[ -x $WINE_DIR/bin/wine && "$(cat "$WINE_DIR/.macbox-patches" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
   say "Wine already built"
 elif [[ -x $WINE_DIR/bin/wine ]]; then
-  say "rebuilding Wine's server, ntdll, HID bus and CoreAudio (a few minutes)"
+  say "rebuilding Wine's server, ntdll, HID bus, CoreAudio and dbghelp (a few minutes)"
   DEPS="$ALIAS/target/deps-x86" tools/macos/build-crossover-wine.sh
 else
   say "building CrossOver Wine (about 30 minutes the first time)"
