@@ -97,7 +97,7 @@ use super::*;
 use crate::gfx10::Fields;
 use crate::ir::walk::Skip;
 use crate::ir::{EXEC, Reg};
-use crate::structure::{Atom, Bool, Map, Structured};
+use crate::structure::{Atom, Bool, Map, Set, Structured};
 
 /// How often a program is opened further before it is left as it was.
 const ROUNDS: usize = 4;
@@ -192,7 +192,7 @@ pub(super) fn open<T>(
             }
             let (p, skips) = ir::walk::walked(cur.0, &around)?;
             let st = structure::structure(&p).ok()?;
-            if !idle(&p, &st, &skips, whole_wave) {
+            if !idle(&p, &st, cur.0, cur.1, &skips, whole_wave) {
                 return None;
             }
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
@@ -207,9 +207,115 @@ pub(super) fn open<T>(
     None
 }
 
-/// Whether, in the program `p` that [`ir::walk::walked`] made, a lane
-/// outside the EXEC a left-out skip tested does nothing in the skip's
-/// region (the module notes, 2).
+/// A use of a VGPR value: by a phi (its value) or by an instruction (its
+/// block and index).
+#[derive(Clone, Copy)]
+enum VgprUse {
+    Phi(ir::Value),
+    Inst(usize, usize),
+}
+
+/// The uses of every VGPR value of `p`.
+fn vgpr_uses(p: &ir::Program) -> Map<ir::Value, Vec<VgprUse>> {
+    let mut uses: Map<ir::Value, Vec<VgprUse>> = Map::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in block.phis.iter().filter(|f| matches!(f.reg, Reg::V(_))) {
+            for &a in &phi.args {
+                uses.entry(a).or_default().push(VgprUse::Phi(phi.value));
+            }
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(reg, v) in &inst.reads {
+                if matches!(reg, Reg::V(_)) {
+                    uses.entry(v).or_default().push(VgprUse::Inst(b, i));
+                }
+            }
+        }
+    }
+    uses
+}
+
+/// Whether the VGPR value `w` a `v_writelane_b32` in the region of `s`
+/// writes only parks SGPRs: every use of it, through phis, is another
+/// `v_writelane_b32`'s VGPR (parking more) or a `v_readlane_b32` that reads
+/// a parked SGPR back (`Structured::restored`, which `lower` answers with
+/// the SGPR itself, never the lane). A read back after the region must
+/// have been one before the skip was left out too (`prev_p`, `prev_st`):
+/// else the lane it reads is one the region's write changed, which the
+/// console, gone round the region, did not.
+fn pure_spill_write(
+    (p, st): (&ir::Program, &Structured),
+    (prev_p, prev_st): (&ir::Program, &Structured),
+    s: &Skip,
+    uses: &Map<ir::Value, Vec<VgprUse>>,
+    w: ir::Value,
+) -> bool {
+    let restored = |inst: &ir::Inst, st: &Structured| {
+        inst.writes
+            .first()
+            .is_some_and(|w| st.restored.contains_key(&w.1))
+    };
+    let mut seen = Set::default();
+    let mut stack = vec![w];
+    seen.insert(w);
+    while let Some(cur) = stack.pop() {
+        for &u in uses.get(&cur).into_iter().flatten() {
+            let (b, i) = match u {
+                VgprUse::Phi(v) => {
+                    if seen.insert(v) {
+                        stack.push(v);
+                    }
+                    continue;
+                }
+                VgprUse::Inst(b, i) => (b, i),
+            };
+            let inst = &p.blocks[b].insts[i];
+            match inst.name() {
+                "v_writelane_b32" => {
+                    let Fields::Valu(v) = &inst.fields else {
+                        return false;
+                    };
+                    let Some(crate::gfx10::Operand::Vector { reg, .. }) = v.dst else {
+                        return false;
+                    };
+                    // `cur` only as the VGPR the lane is written into.
+                    if inst.read(Reg::V(reg)) != Some(cur)
+                        || inst
+                            .reads
+                            .iter()
+                            .any(|&(r, x)| x == cur && r != Reg::V(reg))
+                    {
+                        return false;
+                    }
+                    let Some(next) = inst.write(Reg::V(reg)) else {
+                        return false;
+                    };
+                    if seen.insert(next) {
+                        stack.push(next);
+                    }
+                }
+                "v_readlane_b32" => {
+                    if !restored(inst, st) {
+                        return false;
+                    }
+                    if !s.inside[b] {
+                        let before = prev_p.blocks.get(b).and_then(|x| x.insts.get(i));
+                        let same = before.filter(|x| x.machine.offset == inst.machine.offset);
+                        if !same.is_some_and(|x| restored(x, prev_st)) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Whether, in the program `p` that [`ir::walk::walked`] made from
+/// `prev_p`, a lane outside the EXEC a left-out skip tested does nothing in
+/// the skip's region (the module notes, 2).
 ///
 /// A loop in the region joins EXEC at its head, and the join is a mask of
 /// its own to the structure pass. Such joins are taken by induction over
@@ -220,11 +326,23 @@ pub(super) fn open<T>(
 /// "Whole-wave code") such a lane may also run vector arithmetic of the
 /// region, where nothing after the region reads what it leaves in its
 /// VGPRs ([`unread_after`]).
-pub(super) fn idle(p: &ir::Program, st: &Structured, skips: &[Skip], whole_wave: bool) -> bool {
+///
+/// `v_writelane_b32` writes its lane whatever EXEC is, on the console and
+/// in `lower`, so it is judged as running in every lane, unless it only
+/// parks SGPRs ([`pure_spill_write`]).
+pub(super) fn idle(
+    p: &ir::Program,
+    st: &Structured,
+    prev_p: &ir::Program,
+    prev_st: &Structured,
+    skips: &[Skip],
+    whole_wave: bool,
+) -> bool {
     let mask = |v| {
         let known = st.masks.get(&v).or_else(|| st.other.get(&v));
         known.or_else(|| st.joined.get(&v)).copied()
     };
+    let mut uses: Option<Map<ir::Value, Vec<VgprUse>>> = None;
     skips.iter().all(|s| {
         let Some(tested) = mask(s.exec) else {
             return false;
@@ -246,8 +364,28 @@ pub(super) fn idle(p: &ir::Program, st: &Structured, skips: &[Skip], whole_wave:
                 ) {
                     continue;
                 }
+                if inst.name() == "v_writelane_b32" {
+                    let vgprs = inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_)));
+                    let parks = vgprs.clone().all(|&(_, w)| {
+                        let u = uses.get_or_insert_with(|| vgpr_uses(p));
+                        pure_spill_write((p, st), (prev_p, prev_st), s, u, w)
+                    });
+                    if parks {
+                        continue;
+                    }
+                    if outside(x, Bool::TRUE) {
+                        if !whole_wave {
+                            return false;
+                        }
+                        for &(reg, _) in vgprs {
+                            if let Reg::V(v) = reg {
+                                written.insert(v);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if inst.read(Reg::S(EXEC)).is_none() {
-                    // (`v_writelane_b32` writes its lane whatever EXEC is)
                     if inst.writes.iter().any(|w| matches!(w.0, Reg::V(_))) {
                         return false;
                     }
@@ -342,7 +480,8 @@ impl Vgprs {
 /// is never seen. A VGPR is read where an instruction names it as an
 /// operand ([`ir::walk::operand_vgprs`]); a lane writes it where an
 /// instruction runs in every lane that reaches it (no guard). A guarded
-/// write keeps the old value in the lanes it skips, so it ends nothing.
+/// write keeps the old value in the lanes it skips, so it ends nothing; nor
+/// does `v_writelane_b32`, which writes one lane whatever its guard.
 /// Over every edge of the program and of its per-lane form, so over every
 /// way a lane can go.
 fn unread_after(p: &ir::Program, st: &Structured, join: usize, written: &Vgprs) -> bool {
@@ -369,6 +508,9 @@ fn unread_after(p: &ir::Program, st: &Structured, join: usize, written: &Vgprs) 
                 if !ends[b].contains(v) && (guard.is_none() || by.get(&v) != guard.as_ref()) {
                     uses[b].insert(v);
                 }
+            }
+            if inst.name() == "v_writelane_b32" {
+                continue;
             }
             for &(reg, _) in &inst.writes {
                 if let Reg::V(v) = reg {

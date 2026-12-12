@@ -447,6 +447,112 @@ fn every_lane_reaches_the_count_and_runs_nothing_there() {
     assert!(guarded("buffer_store_dword"));
 }
 
+/// `v_writelane_b32 v<v>, s<s>, <lane>` and `v_readlane_b32 s<s>, v<v>,
+/// <lane>`: an SGPR parked in a VGPR lane and read back.
+const fn writelane(v: u32, s: u32, lane: u32) -> [u32; 2] {
+    [0xD761_0000 | v, (128 + lane) << 9 | s]
+}
+const fn readlane(s: u32, v: u32, lane: u32) -> [u32; 2] {
+    [0xD760_0000 | s, (128 + lane) << 9 | (256 + v)]
+}
+
+/// An `if` around a count that moves the saved EXEC to other SGPRs and
+/// back, and parks an SGPR in a VGPR lane and reads it back, is walked:
+/// what the join merges is what it was before the `if`. Not walked: an
+/// `if` whose `v_writelane_b32` changes a lane read back after it (the
+/// console, gone round the `if`, reads the older SGPR there), or writes a
+/// VGPR that is stored after it (`v_writelane_b32` writes its lane whatever
+/// EXEC is, so a lane outside the `if` would store it).
+#[test]
+fn saved_and_parked_scalars_in_an_if_are_walked_and_lane_writes_judged() {
+    // s6 parked in v5 lane 0 inside the `if`, s7 in lane 1 before it and
+    // read back after it.
+    let mut parked = start();
+    parked.extend([sop1(6, 0x03, 129), sop1(7, 0x03, 130)]); // s6 = 1, s7 = 2
+    parked.extend(writelane(5, 7, 1));
+    parked.extend([
+        SAVE,
+        INSIDE,
+        execz(11),
+        sop1(8, 0x04, 2),   // s_mov_b64 s[8:9], s[2:3]
+        sop1(2, 0x04, 128), // s_mov_b64 s[2:3], 0
+        sop1(2, 0x04, 8),   // s_mov_b64 s[2:3], s[8:9]
+    ]);
+    parked.extend(writelane(5, 6, 0));
+    parked.push(sop1(6, 0x03, 128)); // s6 = 0
+    parked.extend(readlane(6, 5, 0));
+    parked.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    parked.extend(readlane(7, 5, 1));
+    parked.extend([0x4A02_0206, 0x4A02_0207]); // v_add_nc_u32 v1, s6 (s7), v1
+    parked.extend(store(1, 0));
+    parked.push(S_ENDPGM);
+    // The words are what the comments say, and each skip ends at RESTORE.
+    let says = |words: &[u32], wants: &[&str]| {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = gfx10::decode(&code).expect("decodes");
+        let text: Vec<String> = insts.iter().map(|i| i.text(true)).collect();
+        let skip = text
+            .iter()
+            .find(|t| t.starts_with("s_cbranch_execz"))
+            .unwrap();
+        let at = usize::from_str_radix(skip.split("label_").nth(1).unwrap(), 16).unwrap();
+        let end = insts.iter().position(|i| i.offset == at).unwrap();
+        assert_eq!(text[end], "s_mov_b64 exec, s[2:3]", "{text:#?}");
+        let all = text.join("\n");
+        for want in wants {
+            assert!(all.contains(want), "{want:?} not in:\n{all}");
+        }
+    };
+    says(
+        &parked,
+        &[
+            "v_writelane_b32 v5, s7, 1",
+            "s_mov_b64 s[8:9], s[2:3]\ns_mov_b64 s[2:3], 0\ns_mov_b64 s[2:3], s[8:9]",
+            "v_writelane_b32 v5, s6, 0\ns_mov_b32 s6, 0\nv_readlane_b32 s6, v5, 0",
+            "s_mov_b64 exec, s[2:3]\nv_readlane_b32 s7, v5, 1",
+            "v_add_nc_u32 v1, s6, v1\nv_add_nc_u32 v1, s7, v1",
+        ],
+    );
+    halves(&parked, false, walking()).expect("walked");
+
+    // s7 parked in v5 lane 0 before the `if`, which parks s6 there.
+    let mut changed = start();
+    changed.extend([sop1(6, 0x03, 129), sop1(7, 0x03, 130)]);
+    changed.extend(writelane(5, 7, 0));
+    changed.extend([SAVE, INSIDE, execz(5)]);
+    changed.extend(writelane(5, 6, 0));
+    changed.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    changed.extend(readlane(7, 5, 0));
+    changed.push(0x4A02_0207); // v_add_nc_u32 v1, s7, v1
+    changed.extend(store(1, 0));
+    changed.push(S_ENDPGM);
+    let refused = |words: &[u32]| match halves(words, false, walking()) {
+        Ok(_) => panic!("walked"),
+        Err(e) => assert!(e.to_string().contains(REFUSAL), "{e}"),
+    };
+    says(
+        &changed,
+        &[
+            "v_writelane_b32 v5, s7, 0\ns_mov_b64 s[2:3], exec",
+            "s_mov_b64 exec, s[2:3]\nv_readlane_b32 s7, v5, 0",
+        ],
+    );
+    refused(&changed);
+
+    // Lane 0 of v1, stored after the `if`.
+    let mut stored = start();
+    stored.extend([sop1(6, 0x03, 129), SAVE, INSIDE, execz(5)]);
+    stored.extend(writelane(1, 6, 0));
+    stored.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    stored.extend(store(1, 0));
+    stored.push(S_ENDPGM);
+    says(
+        &stored,
+        &["s_cbranch_execz label_0048\nv_writelane_b32 v1, s6, 0"],
+    );
+    refused(&stored);
+}
+
 // ---- Loops the group goes round together, and the thread that runs alone ----
 //
 // The shape of the title's tile-list programs (`a tile-classification count shader`,

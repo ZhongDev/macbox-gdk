@@ -108,6 +108,30 @@ const BELOW_38: u32 = 0x7D88_00A6;
 const ONLY_BELOW_38: u32 = sop1(4, 0x24, 106);
 const BACK: u32 = sop1(EXEC, 0x04, 4);
 
+/// `v_writelane_b32 v2, s6, 0`.
+const V2_LANE_0_IS_S6: [u32; 2] = [0xD761_0002, 128 << 9 | 6];
+
+/// [`whole_wave_value_read_after`] with lane 0 of v2 written before v2 is
+/// stored (under the stored EXEC where `guarded`, threads below 38): the
+/// other lanes still store what the whole-wave code left in v2, so the
+/// walk must not open the `if` either.
+fn one_lane_written_before_the_read(guarded: bool) -> Vec<u32> {
+    let mut w = start();
+    w.extend([SAVE, INSIDE, execz(BODY.len() as u32 - 1)]);
+    w.extend(BODY);
+    w.extend(store(1, 0));
+    if guarded {
+        w.extend([BELOW_38, ONLY_BELOW_38]);
+    }
+    w.extend(V2_LANE_0_IS_S6);
+    w.extend(store(2, 4));
+    if guarded {
+        w.push(BACK);
+    }
+    w.push(S_ENDPGM);
+    w
+}
+
 /// A DS instruction on the dword at `v<addr>`, data `v<data>`, result
 /// `v<dst>`.
 const fn ds(op: u32, addr: u8, data: u8, dst: u8) -> [u32; 2] {
@@ -218,7 +242,13 @@ fn the_test_programs_are_what_their_comments_say() {
     .join("\n");
     assert_eq!(body, want);
     let head = "s_mov_b64 s[2:3], exec\nv_cmpx_lt_u32 exec, 29, v0\ns_cbranch_execz";
-    for words in [in_an_if(), in_a_loop(), whole_wave_value_read_after()] {
+    for words in [
+        in_an_if(),
+        in_a_loop(),
+        whole_wave_value_read_after(),
+        one_lane_written_before_the_read(false),
+        one_lane_written_before_the_read(true),
+    ] {
         let all = text(&words);
         assert!(all.contains(head) && all.contains(&want), "{all}");
     }
@@ -231,6 +261,15 @@ fn the_test_programs_are_what_their_comments_say() {
     let looped = text(&in_a_loop());
     let tail = "s_add_u32 s20, s20, 1\ns_cmp_lt_u32 s20, 2\ns_cbranch_scc1";
     assert!(looped.contains("s_mov_b32 s20, 0") && looped.contains(tail), "{looped}");
+    for guarded in [false, true] {
+        let all = text(&one_lane_written_before_the_read(guarded));
+        let write = "v_writelane_b32 v2, s6, 0\nbuffer_store_dword v2";
+        let guard = "v_cmp_gt_u32 vcc, 38, v0\ns_and_saveexec_b64 s[4:5], vcc\nv_writelane";
+        assert!(
+            all.contains(write) && all.contains(guard) == guarded,
+            "{all}"
+        );
+    }
 }
 
 /// Without the switch the walk does not open the `if` (lanes outside it run
@@ -365,6 +404,21 @@ fn whole_wave_code_whose_vgpr_is_read_after_stays_as_it_was() {
     let on = halves(true, walking(true)).expect("half-local").dxil;
     let off = halves(true, walking(false)).expect("half-local").dxil;
     assert_eq!(on, off);
+}
+
+/// So also where `v_writelane_b32` writes v2 before it is read: it writes
+/// one lane, the others read what the whole-wave code left, under the
+/// guard of the write too.
+#[test]
+fn a_lane_write_before_the_read_leaves_the_rest_read() {
+    for guarded in [false, true] {
+        let words = one_lane_written_before_the_read(guarded);
+        let halves = |reads, mac| translated(&words, 64, true, reads, mac);
+        assert!(halves(false, walking(true)).is_err(), "guarded {guarded}");
+        let on = halves(true, walking(true)).expect("half-local").dxil;
+        let off = halves(true, walking(false)).expect("half-local").dxil;
+        assert_eq!(on, off, "guarded {guarded}");
+    }
 }
 
 /// Without the switch the LDS behind the early-out is refused (no block

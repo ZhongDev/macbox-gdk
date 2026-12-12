@@ -232,7 +232,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     // Structure the walked program treating every lockstep branch's edges as
     // carrying no per-lane narrowing, then verify `idle` and `one_console_wave`.
     let st = structure::structure_lockstep(&q, &lockstep_branch_flags).ok()?;
-    if !walk::idle(&q, &st, &skips, true) {
+    if !walk::idle(&q, &st, input.p, input.st, &skips, true) {
         return None;
     }
     for &s in &outer {
