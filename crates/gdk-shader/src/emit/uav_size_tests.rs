@@ -184,6 +184,65 @@ fn size_queries_on_writable_images_are_counted_where_the_size_is_used() {
     assert_eq!(lower::take_uav_size_queries(), [0, 1]);
 }
 
+/// A size query in a program that starts its lowering over (an SCC joined
+/// from a compare and from `s_absdiff_i32`'s, read into a value nothing
+/// stores) lowers as with fresh program-only analyses for each retry
+/// (`exchange::Kept`: the descriptor's uses and whether its dwords are read
+/// as numbers), and counts the same queries.
+#[test]
+fn a_size_query_lowers_alike_with_analyses_kept_across_retries() {
+    let words: Vec<u32> = size_queries(true, true)
+        .into_iter()
+        .filter(|&w| w != S_ENDPGM)
+        .chain([
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0001, // s_cbranch_scc1 over the next
+            0x9614_8100, // s_absdiff_i32 s20, s0, 1
+            0x8515_8081, // s_cselect_b32 s21, 1, 0
+            v_mov(5, 21),
+            S_ENDPGM,
+        ])
+        .collect();
+    let mut native = native(true, true);
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let _ = lower::take_uav_size_queries();
+    let lowered = |fresh| {
+        lower::FRESH_KEPT.set(fresh);
+        lower::RETRIES.set(0);
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            halves_local: Default::default(),
+            mac: Mac::default(),
+            host_wave32: false,
+        });
+        lower::FRESH_KEPT.set(false);
+        let l = l.expect("lowered");
+        (l.dxil, lower::RETRIES.get(), lower::take_uav_size_queries())
+    };
+    let (kept, retries, queries) = lowered(false);
+    assert!(retries > 0, "no retry");
+    assert_ne!(queries, [0, 0]);
+    assert_eq!(lowered(true), (kept, retries, queries));
+}
+
 #[cfg(windows)]
 mod gpu {
     use windows::Win32::Graphics::Dxgi::Common::*;

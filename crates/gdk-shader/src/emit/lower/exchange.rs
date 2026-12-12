@@ -175,12 +175,37 @@ pub(super) fn want_lds(p: &Program) {
 /// each: kept, it took 23 s instead of 70 natively on an M1 Pro (286 s in a
 /// run under Wine). A retry still notes in its own [`State`] when it first
 /// asks, so it lowers as it did on its own.
+///
+/// The rest of what a retry would work out again from the program alone is
+/// kept here too, for the same reason.
 #[derive(Default)]
 pub(super) struct Kept {
     once: std::cell::OnceCell<Vec<bool>>,
     together: std::cell::OnceCell<together::Together>,
     met: std::cell::OnceCell<Option<Vec<bool>>>,
+    /// [`in_step`] of the program ([`Lower::new`]).
+    pub(super) step: std::cell::OnceCell<Vec<bool>>,
+    /// [`halves::lane_uniform`] of the program ([`Lower::new`]).
+    pub(super) alike: std::cell::OnceCell<HashSet<Value>>,
+    /// [`uav_order::analyze`] of the program with the lowering's barriers,
+    /// which the program and the lockstep plan alone decide ([`Lower::new`]).
+    pub(super) uav_order: std::cell::OnceCell<Option<uav_order::Order>>,
+    /// [`Lower::dead_on_edge`] by block, predecessor and register.
+    pub(super) dead: std::cell::RefCell<Map<(usize, usize, Reg), bool>>,
+    /// Per scalar load, the first resource descriptor (in
+    /// [`Resources::descriptors`] order) one of whose leaves is a dword of
+    /// it, and that leaf's first dword ([`Lower::descriptor_data`]).
+    pub(super) loaded_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
+    /// The program's def sites ([`def_sites`]).
+    pub(super) defs: std::cell::OnceCell<(Map<Value, usize>, Map<Value, usize>)>,
+    /// The last [`Lower::live_edges`], with the phis read it was for (sorted).
+    pub(super) live: std::cell::RefCell<Option<LiveFor>>,
+    /// [`mac::read_as_numbers`] of the program by the values asked about.
+    pub(super) numbers: std::cell::RefCell<Map<Vec<Value>, bool>>,
 }
+
+/// The phis read, sorted, and the edges live for them ([`Kept::live`]).
+pub(super) type LiveFor = (Vec<Value>, Set<(Value, usize)>);
 
 /// The exchanges of one program.
 #[derive(Default)]

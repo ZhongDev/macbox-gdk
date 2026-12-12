@@ -41,7 +41,8 @@
 //! lowering made them). Added: no facts for the entry block (a branch back to
 //! it would otherwise be taken for its only way in).
 
-use std::collections::HashMap;
+// Fx-hashed: the keys are small numbers and nothing here iterates a map.
+use crate::structure::Map as HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
@@ -699,9 +700,9 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<Key, V> = HashMap::default();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: HashMap<Key, V> = HashMap::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -745,7 +746,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;

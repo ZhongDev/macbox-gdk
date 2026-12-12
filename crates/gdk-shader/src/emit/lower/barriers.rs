@@ -28,12 +28,15 @@ use super::*;
 /// `None`: a read in divergent code may see a write made in divergent code
 /// since the last barrier. A write in divergent code after a read or a
 /// write there gets no barrier, as before, in every mode.
+///
+/// `step`: the program's [`in_step`], which a lowering keeps across its
+/// retries.
 pub(crate) fn split_wave_barriers(
     p: &Program,
-    st: &Structured,
+    step: &[bool],
     mode: LdsBarriers,
 ) -> Option<Set<(usize, usize)>> {
-    split_wave_barriers_in(p, &in_step(p, st), false, mode)
+    split_wave_barriers_in(p, step, false, mode)
 }
 
 /// [`split_wave_barriers`] with the blocks barriers may go in given

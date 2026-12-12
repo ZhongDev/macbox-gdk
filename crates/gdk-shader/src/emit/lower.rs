@@ -312,6 +312,34 @@ pub(crate) fn lower_with(
     }
 }
 
+/// Per value, the block writing it (the last such block, a phi's counting),
+/// and the first instruction of that block writing it ([`Lower::def_site`]).
+fn def_sites(p: &Program) -> (Map<Value, usize>, Map<Value, usize>) {
+    let block: Map<Value, usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, block)| {
+            block
+                .insts
+                .iter()
+                .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+        })
+        .collect();
+    let mut index = Map::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for w in &inst.writes {
+                if block.get(&w.1) == Some(&b) {
+                    index.entry(w.1).or_insert(i);
+                }
+            }
+        }
+    }
+    (block, index)
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `dx.types.ResourceProperties`' second dword for a four-component typed
 /// handle: component type in byte 0 (`F32` = 9, `I32` = 4), component count in
@@ -536,7 +564,10 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: Set<Value>,
     /// Block writing each value.
-    def_block: Map<Value, usize>,
+    def_block: &'a Map<Value, usize>,
+    /// Per value, the first instruction of its [`Lower::def_block`] that
+    /// writes it (none for a phi).
+    def_index: &'a Map<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -965,7 +996,11 @@ impl<'a> Lower<'a> {
                                 if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                                     if !i.read(Reg::V(reg)).is_some_and(|val| {
                                         computed_alike
-                                            .get_or_insert_with(|| halves::lane_uniform(x))
+                                            .get_or_insert_with(|| {
+                                                kept.alike
+                                                    .get_or_init(|| halves::lane_uniform(x))
+                                                    .clone()
+                                            })
                                             .contains(&val)
                                     }))
                         )
@@ -978,7 +1013,8 @@ impl<'a> Lower<'a> {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
-                if let Some(b) = split_wave_barriers(p, x.st, x.mac.lds_barriers) {
+                let step = kept.step.get_or_init(|| in_step(p, x.st));
+                if let Some(b) = split_wave_barriers(p, step, x.mac.lds_barriers) {
                     split_barriers = b;
                     synced = true;
                 }
@@ -1019,7 +1055,13 @@ impl<'a> Lower<'a> {
             // across 32-lane host waves (`uav_order`; trustno1),
             // counted for the log, ordered with `halves_order`.
             let order = uav_order::applies(x)
-                .then(|| uav_order::analyze(p, x.st, x.native, x.res, &split_barriers))
+                .then(|| {
+                    kept.uav_order
+                        .get_or_init(|| {
+                            uav_order::analyze(p, x.st, x.native, x.res, &split_barriers)
+                        })
+                        .clone()
+                })
                 .flatten();
             uav_order::note(order.as_ref());
             // Ordered with group barriers that fence UAVs too (title memory
@@ -1032,6 +1074,7 @@ impl<'a> Lower<'a> {
                 writes_uavs = true;
             }
         }
+        let defs = kept.defs.get_or_init(|| def_sites(p));
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -1146,11 +1189,17 @@ impl<'a> Lower<'a> {
             halves_refused,
             relabelled: None,
             exchange: Default::default(),
-            step: if halves { in_step(p, x.st) } else { Vec::new() },
+            step: if halves {
+                kept.step.get_or_init(|| in_step(p, x.st)).clone()
+            } else {
+                Vec::new()
+            },
             half_words: None,
             level: 0,
             alike: if halves {
-                computed_alike.unwrap_or_else(|| halves::lane_uniform(x))
+                computed_alike.unwrap_or_else(|| {
+                    kept.alike.get_or_init(|| halves::lane_uniform(x)).clone()
+                })
             } else {
                 HashSet::new()
             },
@@ -1171,18 +1220,8 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             half_ballots: Map::default(),
             balloting: Set::default(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &defs.0,
+            def_index: &defs.1,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: Set::default(),

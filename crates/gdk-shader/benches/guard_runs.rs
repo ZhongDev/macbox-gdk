@@ -28,6 +28,7 @@ fn main() {
         ("unmasked", 0, 512),
         ("short runs", 8, 1),
         ("long runs", 8, 64),
+        ("many masks", 96, 2),
     ] {
         let p = program(masks, run);
         black_box(structure(&p).unwrap());

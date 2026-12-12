@@ -69,8 +69,15 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// Each node by its (variable, low, high): open addressing with linear
+    /// probing over [`unique_slot`]s (0: empty), at most half full.
+    unique: Vec<u32>,
+    /// `ite(f, g, h) = r` as `[f, g, h, r]` at [`memo_slot`] (`u32::MAX`:
+    /// empty), the later of two in one slot kept; grows 4x up to [`MEMO_MAX`]
+    /// when stores since it last grew pass an eighth of its slots.
+    memo: Vec<[u32; 4]>,
+    /// Stores into `memo` since it last grew.
+    memo_stored: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -150,9 +157,44 @@ const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
-/// Cap the `ite` memo table so complex shaders cannot trigger multi-tens-of-MB
-/// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
-const MAX_MEMO: usize = 1 << 18;
+/// Bits of a node number: a slot of the unique table holds one, with the
+/// top bits of its hash above.
+const NODE_BITS: u32 = MAX_NODES.trailing_zeros();
+const _: () = assert!(MAX_NODES.is_power_of_two() && NODE_BITS < 32);
+/// Slots of the unique table to start with; it doubles when half full.
+const UNIQUE_MIN: usize = 1 << 8;
+/// Slots of the `ite` memo to start with and at most (16 bytes each). The
+/// memo forgets what a later entry overwrites, which only makes `ite` work
+/// a node out again (finding the nodes it made the first time), so it is
+/// capped: complex shaders translate on several workers at once. 2^19 slots
+/// are 8 MiB, about what the map it replaced held at its cap of 2^18
+/// entries; it is dropped once the program is structured.
+const MEMO_MIN: usize = 1 << 8;
+const MEMO_MAX: usize = 1 << 19;
+
+/// The unique table's hash of a node.
+#[inline]
+fn unique_hash(v: u32, lo: Bool, hi: Bool) -> u64 {
+    let k = u64::from(lo.0) | u64::from(hi.0) << NODE_BITS | u64::from(v) << (2 * NODE_BITS);
+    let k = (k ^ (k >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    let k = (k ^ (k >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    k ^ (k >> 33)
+}
+
+/// A unique table slot: node `b` (never 0 or 1, so 0 is an empty slot)
+/// under the top bits of its hash `h`.
+#[inline]
+fn unique_slot(h: u64, b: Bool) -> u32 {
+    ((h >> (32 + NODE_BITS)) as u32) << NODE_BITS | b.0
+}
+
+/// The memo slot of `ite(f, g, h)` in a memo of `len` slots.
+#[inline]
+fn memo_slot(f: Bool, g: Bool, h: Bool, len: usize) -> usize {
+    let x = (u64::from(f.0) | u64::from(g.0) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(h.0).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((x ^ (x >> 29)) as usize) & (len - 1)
+}
 
 impl Bools {
     fn new() -> Self {
@@ -161,8 +203,9 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            unique: vec![0; UNIQUE_MIN],
+            memo: vec![[u32::MAX; 4]; MEMO_MIN],
+            memo_stored: 0,
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -212,12 +255,43 @@ impl Bools {
         self.mk(v, Bool::FALSE, Bool::TRUE)
     }
 
+    /// The node (v, lo, hi), if made ([`Bools::mk`] without making it).
+    fn find_unique(&self, v: u32, lo: Bool, hi: Bool) -> Option<Bool> {
+        let h = unique_hash(v, lo, hi);
+        let tag = unique_slot(h, Bool::FALSE);
+        let mask = self.unique.len() - 1;
+        let mut at = h as usize & mask;
+        loop {
+            let slot = self.unique[at];
+            if slot == 0 {
+                return None;
+            }
+            let b = Bool(slot & ((1 << NODE_BITS) - 1));
+            if (slot ^ b.0) == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
+                return Some(b);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        let h = unique_hash(v, lo, hi);
+        let tag = unique_slot(h, Bool::FALSE);
+        let mask = self.unique.len() - 1;
+        let mut at = h as usize & mask;
+        loop {
+            let slot = self.unique[at];
+            if slot == 0 {
+                break;
+            }
+            let b = Bool(slot & ((1 << NODE_BITS) - 1));
+            if (slot ^ b.0) == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
+                return b;
+            }
+            at = (at + 1) & mask;
         }
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
@@ -226,8 +300,33 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
+        if 2 * (self.nodes.len() - 2) > self.unique.len() {
+            self.remake_unique(2 * self.unique.len());
+        } else {
+            self.unique[at] = unique_slot(h, b);
+        }
         b
+    }
+
+    /// Empties the `ite` memo back to its first size.
+    fn forget_memo(&mut self) {
+        self.memo = vec![[u32::MAX; 4]; MEMO_MIN];
+        self.memo_stored = 0;
+    }
+
+    /// The unique table again, with `slots` slots, from the nodes.
+    fn remake_unique(&mut self, slots: usize) {
+        self.unique.clear();
+        self.unique.resize(slots, 0);
+        let mask = slots - 1;
+        for (b, &(v, lo, hi)) in self.nodes.iter().enumerate().skip(2) {
+            let h = unique_hash(v, lo, hi);
+            let mut at = h as usize & mask;
+            while self.unique[at] != 0 {
+                at = (at + 1) & mask;
+            }
+            self.unique[at] = unique_slot(h, Bool(b as u32));
+        }
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -251,8 +350,10 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        let slot = memo_slot(f, g, h, self.memo.len());
+        let e = self.memo[slot];
+        if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
+            return Bool(e[3]);
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
@@ -261,10 +362,18 @@ impl Bools {
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
         if !self.overflow {
-            if self.memo.len() >= MAX_MEMO {
-                self.memo.clear();
+            self.memo_stored += 1;
+            if self.memo_stored * 8 > self.memo.len() && self.memo.len() < MEMO_MAX {
+                let grown = (self.memo.len() * 4).min(MEMO_MAX);
+                let old = std::mem::replace(&mut self.memo, vec![[u32::MAX; 4]; grown]);
+                for e in old.into_iter().filter(|e| e[0] != u32::MAX) {
+                    let at = memo_slot(Bool(e[0]), Bool(e[1]), Bool(e[2]), self.memo.len());
+                    self.memo[at] = e;
+                }
+                self.memo_stored = 0;
             }
-            self.memo.insert((f, g, h), r);
+            let slot = memo_slot(f, g, h, self.memo.len());
+            self.memo[slot] = [f.0, g.0, h.0, r.0];
         }
         r
     }
@@ -291,45 +400,49 @@ impl Bools {
     /// too large to finish.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
         let mut budget = MAX_MEET;
-        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
+        let work = all
+            .iter()
+            .map(|&(b, holds)| b.0 << 1 | u32::from(holds))
+            .collect();
+        self.meet_in(work, &mut budget, &mut Set::default())
     }
 
     /// `refuted`: conditions no lane meets, so a split reaching them again
     /// stops at once (diagrams sharing most atoms reach the same ones often).
     fn meet_in(
         &self,
-        mut all: Vec<(Bool, bool)>,
+        mut all: Vec<u32>,
         budget: &mut usize,
-        refuted: &mut HashSet<Vec<(Bool, bool)>>,
+        refuted: &mut Set<Box<[u32]>>,
     ) -> bool {
-        let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
+        let fails = |&w: &u32| (w >> 1) == (w & 1) ^ 1;
         if all.iter().any(fails) {
             return false;
         }
-        all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
+        all.retain(|&w| (w >> 1) > 1);
         all.sort_unstable();
         all.dedup();
-        if refuted.contains(&all) {
+        if refuted.contains(all.as_slice()) {
             return false;
         }
         if all.is_empty() || *budget == 0 {
             return true;
         }
         *budget -= 1;
-        let top = |b: Bool| self.nodes[b.0 as usize].0;
-        let v = all.iter().map(|&(b, _)| top(b)).min().expect("not empty");
+        let top = |w: u32| self.nodes[(w >> 1) as usize].0;
+        let v = all.iter().map(|&w| top(w)).min().expect("not empty");
         let met = [false, true].into_iter().any(|value| {
             let next = all
                 .iter()
-                .map(|&(b, holds)| {
-                    let (lo, hi) = self.split(b, v);
-                    (if value { hi } else { lo }, holds)
+                .map(|&w| {
+                    let (lo, hi) = self.split(Bool(w >> 1), v);
+                    (if value { hi } else { lo }).0 << 1 | (w & 1)
                 })
                 .collect();
             self.meet_in(next, budget, refuted)
         });
         if !met {
-            refuted.insert(all);
+            refuted.insert(all.into_boxed_slice());
         }
         met
     }
@@ -337,9 +450,7 @@ impl Bools {
     /// The value `atom` has in every lane meeting `facts` (as [`Bools::meet`]
     /// takes them), if they decide it.
     pub fn decides(&self, facts: &[(Bool, bool)], atom: Atom) -> Option<bool> {
-        let x = *self
-            .unique
-            .get(&(*self.ids.get(&atom)?, Bool::FALSE, Bool::TRUE))?;
+        let x = self.find_unique(*self.ids.get(&atom)?, Bool::FALSE, Bool::TRUE)?;
         let can = |value| self.meet(&[facts, &[(x, value)]].concat());
         match (can(false), can(true)) {
             (false, true) => Some(true),
@@ -355,10 +466,10 @@ impl Bools {
         let Some(&a) = self.ids.get(&atom) else {
             return true;
         };
-        self.ignores_in(b, a, unless, &mut HashSet::new())
+        self.ignores_in(b, a, unless, &mut Set::default())
     }
 
-    fn ignores_in(&self, b: Bool, a: u32, g: Bool, seen: &mut HashSet<(Bool, Bool)>) -> bool {
+    fn ignores_in(&self, b: Bool, a: u32, g: Bool, seen: &mut Set<(Bool, Bool)>) -> bool {
         let top = |x: Bool| self.nodes[x.0 as usize].0;
         // Variables grow downwards: below `a`'s level `b` has no `a`.
         if g == Bool::TRUE || top(b) > a || !seen.insert((b, g)) {
@@ -366,7 +477,7 @@ impl Bools {
         }
         if top(b) == a && top(g) > a {
             let (lo, hi) = self.split(b, a);
-            return self.same_unless(lo, hi, g, &mut HashSet::new());
+            return self.same_unless(lo, hi, g, &mut Set::default());
         }
         let v = top(b).min(top(g));
         // `unless` itself turning on the atom: not followed.
@@ -378,7 +489,7 @@ impl Bools {
     }
 
     /// Whether `x` and `y` agree in every lane where `g` does not hold.
-    fn same_unless(&self, x: Bool, y: Bool, g: Bool, seen: &mut HashSet<(Bool, Bool, Bool)>) -> bool {
+    fn same_unless(&self, x: Bool, y: Bool, g: Bool, seen: &mut Set<(Bool, Bool, Bool)>) -> bool {
         if g == Bool::TRUE || x == y || !seen.insert((x, y, g)) {
             return true;
         }
@@ -1056,6 +1167,8 @@ impl<'a> Lanes<'a> {
         for lo in twice {
             other_highs.remove(&lo);
         }
+        // The diagrams are only read from here on.
+        self.b.forget_memo();
         Ok(Structured {
             other_highs,
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
@@ -2716,6 +2829,189 @@ mod tests {
                 _ => {
                     let (v, lo, hi) = b.nodes[f.0 as usize];
                     f = if bits >> v & 1 == 1 { hi } else { lo };
+                }
+            }
+        }
+    }
+
+    /// The diagrams made with hash maps for the unique table and the `ite`
+    /// memo, the memo wiped whole at `cap` entries, as [`Bools`] made them
+    /// before its packed tables: the numbering those must keep.
+    struct MapBools {
+        nodes: Vec<(u32, Bool, Bool)>,
+        unique: Map<(u32, Bool, Bool), Bool>,
+        memo: Map<(Bool, Bool, Bool), Bool>,
+        cap: usize,
+    }
+
+    impl MapBools {
+        fn new(atoms: u32, cap: usize) -> Self {
+            let mut m = MapBools {
+                nodes: vec![
+                    (TERMINAL, Bool::FALSE, Bool::FALSE),
+                    (TERMINAL, Bool::TRUE, Bool::TRUE),
+                ],
+                unique: Map::default(),
+                memo: Map::default(),
+                cap,
+            };
+            for v in 0..atoms {
+                m.mk(v, Bool::FALSE, Bool::TRUE);
+            }
+            m
+        }
+
+        fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+            if lo == hi {
+                return lo;
+            }
+            if let Some(&b) = self.unique.get(&(v, lo, hi)) {
+                return b;
+            }
+            let b = Bool(self.nodes.len() as u32);
+            self.nodes.push((v, lo, hi));
+            self.unique.insert((v, lo, hi), b);
+            b
+        }
+
+        fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+            if f == Bool::TRUE || g == h {
+                return g;
+            }
+            if f == Bool::FALSE {
+                return h;
+            }
+            if (g, h) == (Bool::TRUE, Bool::FALSE) {
+                return f;
+            }
+            if let Some(&r) = self.memo.get(&(f, g, h)) {
+                return r;
+            }
+            let top = |b: Bool| self.nodes[b.0 as usize].0;
+            let v = top(f).min(top(g)).min(top(h));
+            let split = |b: Bool| match self.nodes[b.0 as usize] {
+                (bv, lo, hi) if bv == v => (lo, hi),
+                _ => (b, b),
+            };
+            let ((f0, f1), (g0, g1), (h0, h1)) = (split(f), split(g), split(h));
+            let lo = self.ite(f0, g0, h0);
+            let hi = self.ite(f1, g1, h1);
+            let r = self.mk(v, lo, hi);
+            if self.memo.len() >= self.cap {
+                self.memo.clear();
+            }
+            self.memo.insert((f, g, h), r);
+            r
+        }
+    }
+
+    /// The same operations on [`Bools`] and on [`MapBools`]: the results
+    /// of a deterministic mix of ands, ors, nots and xors (a pool of
+    /// results feeding later ones), then `x[i] == y[i]` over `pairs`
+    /// pairs, which is exponential. `forget`: the memo is emptied every that
+    /// many operations.
+    fn both_ways(seed: u64, steps: usize, pairs: usize, cap: usize, forget: usize) {
+        let n = (2 * pairs).max(12) as u64;
+        let (mut b, xs) = atoms(n);
+        let mut m = MapBools::new(n as u32, cap);
+        let mut pool = xs.clone();
+        let mut s = seed;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (s >> 33) as usize
+        };
+        let mut ops = 0;
+        let mut both = |b: &mut Bools, m: &mut MapBools, f: Bool, g: Bool, h: Bool| {
+            ops += 1;
+            if forget != 0 && ops % forget == 0 {
+                b.forget_memo();
+            }
+            let r = b.ite(f, g, h);
+            assert_eq!(r, m.ite(f, g, h), "seed {seed}, operation {ops}");
+            r
+        };
+        for _ in 0..steps {
+            let (x, y) = (pool[next() % pool.len()], pool[next() % pool.len()]);
+            let r = match next() % 4 {
+                0 => both(&mut b, &mut m, x, y, Bool::FALSE),
+                1 => both(&mut b, &mut m, x, Bool::TRUE, y),
+                2 => both(&mut b, &mut m, x, Bool::FALSE, Bool::TRUE),
+                _ => {
+                    let ny = both(&mut b, &mut m, y, Bool::FALSE, Bool::TRUE);
+                    both(&mut b, &mut m, x, ny, y)
+                }
+            };
+            pool.push(r);
+        }
+        let mut f = Bool::TRUE;
+        for i in 0..pairs {
+            let ny = both(&mut b, &mut m, xs[pairs + i], Bool::FALSE, Bool::TRUE);
+            let ne = both(&mut b, &mut m, xs[i], ny, xs[pairs + i]);
+            let eq = both(&mut b, &mut m, ne, Bool::FALSE, Bool::TRUE);
+            f = both(&mut b, &mut m, f, eq, Bool::FALSE);
+        }
+        assert_eq!(b.nodes, m.nodes, "seed {seed}");
+        // Every node is in the unique table, as itself.
+        for (i, &(v, lo, hi)) in b.nodes.iter().enumerate().skip(2) {
+            assert_eq!(b.find_unique(v, lo, hi), Some(Bool(i as u32)));
+        }
+        // The answers are the functions' too.
+        if pairs != 0 {
+            for bits in [0, u64::MAX, 0x5555_5555, 0x0F0F_0F0F, 1 << pairs] {
+                let want = (0..pairs).all(|i| (bits >> i & 1) == (bits >> (pairs + i) & 1));
+                assert_eq!(value_at(&b, f, bits), want, "{bits:x}");
+            }
+        }
+    }
+
+    /// The packed unique table and lossy memo make the same nodes, numbered
+    /// alike, as the maps did: through the unique table's growth (12 pairs
+    /// make some 12,000 nodes), the memo's growth and its overwritten
+    /// slots, a memo emptied every few operations, and the old memo's wipe.
+    #[test]
+    fn packed_tables_number_nodes_as_the_maps_did() {
+        for seed in 0..8 {
+            both_ways(seed, 400, 0, 1 << 18, 0);
+            both_ways(seed, 200, 0, 64, 7);
+        }
+        both_ways(99, 50, 12, 1 << 18, 0);
+        both_ways(98, 50, 12, 1 << 10, 0);
+        both_ways(97, 50, 10, 1 << 18, 7);
+    }
+
+    /// [`Bools::meet`] and [`Bools::decides`] answer as every assignment of
+    /// the variables says.
+    #[test]
+    fn meet_and_decides_match_every_assignment() {
+        let (mut b, xs) = atoms(8);
+        let fs: Vec<Bool> = (0..24).map(|seed| mixed(&mut b, &xs, seed, 6)).collect();
+        let lanes = |facts: &[(Bool, bool)]| {
+            (0..1u64 << 8)
+                .filter(|&bits| {
+                    facts
+                        .iter()
+                        .all(|&(f, holds)| value_at(&b, f, bits) == holds)
+                })
+                .collect::<Vec<_>>()
+        };
+        for i in 0..fs.len() {
+            for j in i..fs.len() {
+                for holds in [[true, true], [true, false], [false, false]] {
+                    let facts = [(fs[i], holds[0]), (fs[j], holds[1])];
+                    let met = lanes(&facts);
+                    assert_eq!(b.meet(&facts), !met.is_empty(), "{i} {j} {holds:?}");
+                    for v in 0..8 {
+                        let can =
+                            |value: bool| met.iter().any(|&bits| (bits >> v & 1 == 1) == value);
+                        let want = match (can(false), can(true)) {
+                            (false, true) => Some(true),
+                            (true, false) => Some(false),
+                            _ => None,
+                        };
+                        assert_eq!(b.decides(&facts, Atom::Constant(v)), want, "{i} {j} {v}");
+                    }
                 }
             }
         }

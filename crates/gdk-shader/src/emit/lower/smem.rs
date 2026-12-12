@@ -258,19 +258,19 @@ impl<'a> Lower<'a> {
         // read only as data takes it from a load of the same descriptor that
         // the program uses (the compiler loads a descriptor again rather than
         // keep it, and queries sizes in loops of their own).
-        let use_of = |site: Site| {
-            self.x
-                .res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .find_map(|d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == site => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let (kept, res) = (self.kept, self.x.res);
+        let uses = kept.loaded_uses.get_or_init(|| {
+            let mut uses = Map::default();
+            for d in res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+                for l in d.source.leaves() {
+                    if let Source::Loaded { load, first } = *l {
+                        uses.entry(load).or_insert((d.site, first));
+                    }
+                }
+            }
+            uses
+        });
+        let use_of = |site: Site| uses.get(&site).copied();
         // The VGPR a waterfall loop reads the first lane of.
         let lane_source = |v: Value| {
             let i = self.def_inst(v)?;
@@ -364,7 +364,11 @@ impl<'a> Lower<'a> {
                 .filter(|k| matches!(k.wrapping_sub(u32::from(first)), 1 | 2 | 4))
                 .filter_map(|k| inst.write(Reg::S(code + k as u8)))
                 .collect();
-            if mac::read_as_numbers(self.x.p, &sizes) {
+            let p = self.x.p;
+            let numbers = *(self.kept.numbers.borrow_mut())
+                .entry(sizes)
+                .or_insert_with_key(|sizes| mac::read_as_numbers(p, sizes));
+            if numbers {
                 mac::note_uav_size_query(false);
             }
         }

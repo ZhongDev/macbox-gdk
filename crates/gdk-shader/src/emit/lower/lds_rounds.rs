@@ -150,40 +150,40 @@ pub(super) fn met_with(x: &Parts, ends: bool) -> Option<Vec<bool>> {
 fn round(p: &Program, succs: &[Vec<usize>]) -> Option<Vec<Vec<bool>>> {
     let n = p.blocks.len();
     let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let only = |b: usize| {
-        let mut v = vec![0; words];
-        v[b / 64] |= 1 << (b % 64);
-        v
-    };
-    let mut pdom: Vec<Vec<u64>> = (0..n)
-        .map(|b| {
-            if succs[b].is_empty() {
-                only(b)
-            } else {
-                full.clone()
-            }
-        })
-        .collect();
+    let mut pdom = vec![u64::MAX; n * words];
+    for b in 0..n {
+        if succs[b].is_empty() {
+            let row = &mut pdom[b * words..(b + 1) * words];
+            row.fill(0);
+            row[b / 64] = 1 << (b % 64);
+        }
+    }
+    let mut v = vec![0u64; words];
     let mut changed = true;
     while changed {
         changed = false;
         for b in (0..n).rev().filter(|&b| !succs[b].is_empty()) {
-            let mut v = full.clone();
+            v.fill(u64::MAX);
             for &t in &succs[b] {
-                for (w, q) in v.iter_mut().zip(&pdom[t]) {
+                let trow = &pdom[t * words..(t + 1) * words];
+                for (w, &q) in v.iter_mut().zip(trow) {
                     *w &= q;
                 }
             }
             v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
+            let brow = &mut pdom[b * words..(b + 1) * words];
+            if v.as_slice() != brow {
+                brow.copy_from_slice(&v);
                 changed = true;
             }
         }
     }
     // A block that cannot reach an end keeps the full set.
-    if pdom.contains(&full) {
+    if words > 0
+        && pdom
+            .chunks_exact(words)
+            .any(|row| row.iter().all(|&w| w == u64::MAX))
+    {
         return None;
     }
     Some(
@@ -194,8 +194,9 @@ fn round(p: &Program, succs: &[Vec<usize>]) -> Option<Vec<Vec<bool>>> {
                     return seen;
                 }
                 let mut stack = succs[d].clone();
+                let drow = &pdom[d * words..(d + 1) * words];
                 while let Some(b) = stack.pop() {
-                    let after = b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1;
+                    let after = b != d && drow[b / 64] >> (b % 64) & 1 == 1;
                     if !after && !std::mem::replace(&mut seen[b], true) {
                         stack.extend_from_slice(&succs[b]);
                     }

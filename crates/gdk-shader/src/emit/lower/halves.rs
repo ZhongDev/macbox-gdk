@@ -514,20 +514,17 @@ pub(super) fn branch_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>>
             LaneExit::Indirect => return None,
         }
     }
-    // Post-dominators, as bitsets (a virtual exit after every end).
+    // Post-dominators, as a flat bitset (a virtual exit after every end).
     let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n)
-        .map(|b| {
-            if succ[b].is_empty() {
-                let mut v = vec![0; words];
-                v[b / 64] |= 1 << (b % 64);
-                v
-            } else {
-                full.clone()
-            }
-        })
-        .collect();
+    let mut pdom = vec![u64::MAX; n * words];
+    for b in 0..n {
+        if succ[b].is_empty() {
+            let row = &mut pdom[b * words..(b + 1) * words];
+            row.fill(0);
+            row[b / 64] = 1 << (b % 64);
+        }
+    }
+    let mut v = vec![0u64; words];
     let mut changed = true;
     while changed {
         changed = false;
@@ -535,15 +532,17 @@ pub(super) fn branch_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>>
             if succ[b].is_empty() {
                 continue;
             }
-            let mut v = full.clone();
+            v.fill(u64::MAX);
             for &t in &succ[b] {
-                for (w, p) in v.iter_mut().zip(&pdom[t]) {
+                let trow = &pdom[t * words..(t + 1) * words];
+                for (w, &p) in v.iter_mut().zip(trow) {
                     *w &= p;
                 }
             }
             v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
+            let brow = &mut pdom[b * words..(b + 1) * words];
+            if v.as_slice() != brow {
+                brow.copy_from_slice(&v);
                 changed = true;
             }
         }
@@ -555,10 +554,11 @@ pub(super) fn branch_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>>
         }
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
+        let drow = &pdom[d * words..(d + 1) * words];
         while let Some(b) = stack.pop() {
             // The branch's own block is in its region if a cycle leads back
             // to it (a loop's latch): only the lanes going round run it.
-            if seen[b] || b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || b != d && drow[b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
             seen[b] = true;

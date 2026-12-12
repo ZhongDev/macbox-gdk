@@ -335,9 +335,10 @@ fn with_a_retry() -> Vec<u32> {
     w
 }
 
-/// The exchanges' program-only analyses are kept across a lowering's
-/// retries (`exchange::Kept`, macOS port): a program that hands a
-/// count over and starts over translates to the same DXIL as with fresh
+/// The exchanges' program-only analyses, and the lowering's (its steps,
+/// lanes alike, UAV order, def sites, dead and live edges), are kept across
+/// a lowering's retries (`exchange::Kept`, macOS port): a program that hands
+/// a count over and starts over translates to the same DXIL as with fresh
 /// ones for each retry, with the walk and with whole waves.
 #[test]
 fn kept_exchange_analyses_lower_as_fresh_ones() {
@@ -360,20 +361,23 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         whole_wave: true,
         ..walking()
     };
-    for mac in [walking(), whole] {
-        let lowered = |fresh| {
-            lower::FRESH_KEPT.set(fresh);
-            lower::RETRIES.set(0);
-            let l = halves(&words, false, mac);
-            lower::FRESH_KEPT.set(false);
-            (l.expect("translated"), lower::RETRIES.get())
-        };
-        let (kept, retries) = lowered(false);
-        let (fresh, fresh_retries) = lowered(true);
-        assert!(retries > 0, "{mac:?}: no retry");
-        assert_eq!(retries, fresh_retries, "{mac:?}");
-        assert_eq!((kept.wave_size, kept.exchanges), (Some(32), 1), "{mac:?}");
-        assert_eq!(kept.dxil, fresh.dxil, "{mac:?}");
+    // Also a program that starts over again and again, at later blocks.
+    for (words, starts) in [(words, 1), (many_retries(6, 3), 6)] {
+        for mac in [walking(), whole] {
+            let lowered = |fresh| {
+                lower::FRESH_KEPT.set(fresh);
+                lower::RETRIES.set(0);
+                let l = halves(&words, false, mac);
+                lower::FRESH_KEPT.set(false);
+                (l.expect("translated"), lower::RETRIES.get())
+            };
+            let (kept, retries) = lowered(false);
+            let (fresh, fresh_retries) = lowered(true);
+            assert!(retries >= starts, "{mac:?}: {retries} retries");
+            assert_eq!(retries, fresh_retries, "{mac:?}");
+            assert_eq!((kept.wave_size, kept.exchanges), (Some(32), 1), "{mac:?}");
+            assert_eq!(kept.dxil, fresh.dxil, "{mac:?}");
+        }
     }
 }
 
