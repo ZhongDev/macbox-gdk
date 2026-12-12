@@ -202,6 +202,22 @@ static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
+/// Held from taking finished entries off `COMPLETION.owed` until they are
+/// paid, so payments land in serial order: a later serial's fence value or
+/// write never lands before an earlier serial's downloads, copy-backs and
+/// writes. The submit worker only tries it ([`try_paying`]); it owes what it
+/// cannot pay now. Nothing `pay` calls may reach `complete` (not reentrant).
+static PAYING: Mutex<()> = Mutex::new(());
+
+/// [`PAYING`] if no other thread is paying (a poisoned lock counts as free:
+/// the payment that panicked is over).
+fn try_paying() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match PAYING.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
 static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
 /// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
@@ -323,6 +339,7 @@ pub(crate) fn flush_submits() {
 /// anything was finished.
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
+    let _paying = PAYING.lock().unwrap_or_else(|e| e.into_inner());
     advance_finished_tokens();
     let done = m.completed();
     let finished: Vec<Owed> = {
@@ -354,10 +371,13 @@ fn pay(owed: Owed) {
     for (address, what, bytes) in owed.writes {
         what.write(address as *mut u8, bytes);
     }
-    for (fence, value) in owed.signals {
+    for &(fence, value) in &owed.signals {
         crate::fence::set(fence as This, value);
     }
     finish_pending(&owed.pending_ids);
+    for (fence, _) in owed.signals {
+        crate::fence::let_go(fence as This);
+    }
 }
 
 /// Runs what may run, queueing ready batches to the async Metal submit worker:
@@ -678,8 +698,11 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     workers();
     complete();
     let mut s = state();
+    // The fence stays alive until its value is set: the title may release
+    // it right after Signal. Both paths hand this reference on (held item,
+    // submit job, owed entry), and whoever sets the value lets it go.
+    crate::fence::keep(fence);
     if s.held.holds_work(queue as usize) {
-        crate::fence::keep(fence);
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
         pump(&mut s);
     } else {
@@ -804,10 +827,11 @@ fn workers() {
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
                         if words.is_empty() {
+                            let paying = try_paying();
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
-                                let p = if can_pay_immediately(&c.owed, m.completed(), last) {
+                                let p = if can_pay_immediately(&paying, &c.owed, m.completed(), last) {
                                     Some(owed)
                                 } else {
                                     owe(&mut c.owed, last, owed);
@@ -819,6 +843,7 @@ fn workers() {
                             record_committed_token(seq, last);
                             if let Some(owed) = pay_now {
                                 pay(owed);
+                                drop(paying);
                                 let mut s = state();
                                 pump(&mut s);
                             }
@@ -874,9 +899,10 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Signal { fence, value, pending_id } => {
+                        let paying = try_paying();
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                            if can_pay_immediately(&c.owed, m.completed(), c.last) {
+                            if can_pay_immediately(&paying, &c.owed, m.completed(), c.last) {
                                 true
                             } else {
                                 let last = c.last;
@@ -896,6 +922,7 @@ fn workers() {
                         if immediate {
                             crate::fence::set(fence as This, value);
                             finish_pending(&[pending_id]);
+                            crate::fence::let_go(fence as This);
                         }
                     }
                     SubmitJob::Present { frame, size, texture, overlay } => {
@@ -964,9 +991,14 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
 
 /// Empty batches and fence signals may pay immediately only once both the GPU
 /// has reached `last` and no earlier serial's writes/signals are still queued
-/// in `owed` waiting for the completion thread to pay them.
-fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) -> bool {
-    owed.is_empty() && completed >= last
+/// or being applied by a thread that already drained the queue.
+fn can_pay_immediately(
+    paying: &Option<std::sync::MutexGuard<'_, ()>>,
+    owed: &VecDeque<(u64, Owed)>,
+    completed: u64,
+    last: u64,
+) -> bool {
+    paying.is_some() && owed.is_empty() && completed >= last
 }
 
 #[cfg(test)]
@@ -1001,16 +1033,28 @@ mod tests {
 
     #[test]
     fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
+        let gate = Mutex::new(());
         let mut owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 4, 5));
+        let ready = |queue: &VecDeque<(u64, Owed)>, done| can_pay_immediately(&gate.try_lock().ok(), queue, done, 5);
+        assert!(ready(&owed, 5));
+        assert!(!ready(&owed, 4));
 
-        // Even once GPU completed >= last, queued unpaid writes/signals must go first.
-        owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        assert!(!can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 99, 5));
+        let mut f = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), 0);
+        crate::fence::keep(f);
+        owe(&mut owed, 5, Owed { signals: vec![(f as usize, 10)], ..Default::default() });
+        assert!(!ready(&owed, 99));
 
-        owed.pop_front();
-        assert!(can_pay_immediately(&owed, 5, 5));
+        // Another thread has drained the FIFO but has yet to publish the signal.
+        let paying = gate.lock().unwrap();
+        let (_, entry) = owed.pop_front().unwrap();
+        assert!(!ready(&owed, 99));
+        assert_eq!(crate::fence::value(f), 0);
+        pay(entry);
+        drop(paying);
+        assert!(ready(&owed, 5));
+        assert_eq!(crate::fence::value(f), 10);
+        assert_eq!(crate::object::refs(f), 1);
+        crate::fence::let_go(f);
     }
 }

@@ -2160,6 +2160,49 @@ fn a_cpu_signal_runs_work_held_behind_its_fence_at_once() {
     assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
 }
 
+/// A queue Signal holds a reference to its fence until the value is set,
+/// then lets it go, whether it is paid at once (an idle GPU) or held behind
+/// a fence wait: the title may release the fence right after Signal, and
+/// a Signal held behind work no longer leaks its reference.
+#[test]
+fn a_queue_signal_keeps_its_fence_until_its_value_is_set() {
+    use crate::object::{HRESULT, S_OK, This, refs, slot};
+    let Some(_m) = bridge("a_queue_signal_keeps_its_fence_until_its_value_is_set") else { return };
+    let memory = Memory::new(1 << 16);
+    let done = memory.at as u64;
+    let make = || {
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        fence
+    };
+    let settled = |fence: This, value: u64| {
+        let start = Instant::now();
+        while crate::fence::value(fence) != value || refs(fence) != 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "value {} with {} references",
+                crate::fence::value(fence),
+                refs(fence)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let (fence, gate) = (make(), make());
+    let queue = memory.at as usize + 0x300;
+    queue::signal(queue as This, fence, 1);
+    settled(fence, 1);
+    queue::wait(queue as This, gate, 1);
+    queue::hold(queue, held_segment(Vec::new(), done, 9));
+    assert!(queue::holds(queue), "nothing held behind the fence wait");
+    queue::signal(queue as This, fence, 2);
+    assert_eq!(refs(fence), 2, "a held Signal keeps its fence");
+    assert_eq!(slot::<extern "system" fn(This, u64) -> HRESULT>(gate, 0x50)(gate, 1), S_OK);
+    wait_for_word(done, 9);
+    settled(fence, 2);
+    assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+    assert_eq!(slot::<extern "system" fn(This) -> u32>(gate, 0x10)(gate), 0);
+}
+
 #[test]
 fn work_held_behind_a_title_store_runs_soon_with_no_call() {
     let Some(_m) = bridge("work_held_behind_a_title_store_runs_soon_with_no_call") else { return };

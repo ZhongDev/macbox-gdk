@@ -582,8 +582,11 @@ struct Physical {
     /// every live number under this lock. `None` until then; from then on
     /// they hold [`Physical::next_page`]'s numbers too, so it gives none.
     free: Option<BTreeMap<usize, usize>>,
-    /// Metal serial that must complete before an unmapped physical slice
-    /// `(section_ptr, page_index)` is remapped or overwritten by DirectStorage.
+    /// Metal submission token that must complete before an unmapped
+    /// physical slice `(section_ptr, page_index)` is remapped or overwritten
+    /// by DirectStorage. An entry stays until a caller has waited past it
+    /// ([`Physical::pending_unmap`]): callers wait outside this lock, and
+    /// another caller reusing the slice meanwhile must wait too.
     unmapped_until: HashMap<(usize, usize), u64>,
 }
 
@@ -616,6 +619,44 @@ impl Physical {
             self.next_page = PAGE_LIMIT;
         }
         take_run(self.free.as_mut()?, len)
+    }
+
+    /// The token to wait for before slice `key` is reused: 0 when there is
+    /// none, or it is at most `completed` (a token this caller has waited
+    /// for already), which then goes. A pending one stays, for every caller
+    /// to wait for until one has waited past it.
+    fn pending_unmap(&mut self, key: (usize, usize), completed: u64) -> u64 {
+        use std::collections::hash_map::Entry;
+        match self.unmapped_until.entry(key) {
+            Entry::Occupied(entry) if *entry.get() <= completed => {
+                entry.remove();
+                0
+            }
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(_) => 0,
+        }
+    }
+
+    /// The slices of `pages` as runs (see [`runs`]), and the latest token a
+    /// write to them must wait for (0: none; `completed` as in
+    /// [`Physical::pending_unmap`]). `None` if a page is unknown, with every
+    /// token left in place.
+    fn write_runs(&mut self, pages: &[usize], completed: u64) -> Option<(Vec<(Slice, usize)>, u64)> {
+        let slices: Vec<Slice> = pages.iter().map(|page| self.pages.get(page).cloned()).collect::<Option<_>>()?;
+        let mut wait = 0;
+        let mut runs: Vec<(Slice, usize)> = Vec::new();
+        for slice in slices {
+            wait = wait.max(self.pending_unmap(slice.key(0), completed));
+            match runs.last_mut() {
+                Some((first, n))
+                    if Arc::ptr_eq(&first.section, &slice.section) && slice.index == first.index + *n =>
+                {
+                    *n += 1;
+                }
+                _ => runs.push((slice, 1)),
+            }
+        }
+        Some((runs, wait))
     }
 
     /// Forgets page `number`; once numbers are given again, it is free.
@@ -1007,31 +1048,18 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let mut wait_serial = 0u64;
-    let runs = {
-        let mut physical = physical();
-        let mut runs: Vec<(Slice, usize)> = Vec::new();
-        for page in pages {
-            let slice = physical.pages.get(page)?.clone();
-            if let Some(s) = physical.unmapped_until.remove(&slice.key(0)) {
-                wait_serial = wait_serial.max(s);
-            }
-            match runs.last_mut() {
-                Some((first, n))
-                    if Arc::ptr_eq(&first.section, &slice.section)
-                        && slice.index == first.index + *n =>
-                {
-                    *n += 1;
-                }
-                _ => runs.push((slice, 1)),
-            }
+    // Wait outside the lock, then look again: the tokens stay meanwhile for
+    // other writers and mappers of these pages, and a new unmap may have
+    // given one a later token.
+    let mut completed = 0;
+    loop {
+        let (runs, wait) = physical().write_runs(pages, completed)?;
+        if wait == 0 {
+            return Some(runs);
         }
-        runs
-    };
-    if wait_serial != 0 {
-        gdk_gpu::metal_wait_serial(wait_serial);
+        gdk_gpu::metal_wait_serial(wait);
+        completed = wait;
     }
-    Some(runs)
 }
 
 /// Copies `data` into physical pages, from `offset` bytes into the first,
@@ -1113,6 +1141,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
+    // The last token waited for: the ones up to it go on the next look.
+    let mut completed = 0;
     let mut physical = loop {
         let mut physical = physical();
         if !pages.is_null() {
@@ -1133,15 +1163,14 @@ pub extern "system" fn XMemMapPhysicalPages(
             // unmapped from an in-flight Metal submission.
             let mut wait_serial = 0u64;
             for page in pages {
-                if let Some(key) = physical.pages.get(page).map(|slice| slice.key(0))
-                    && let Some(s) = physical.unmapped_until.remove(&key)
-                {
-                    wait_serial = wait_serial.max(s);
+                if let Some(key) = physical.pages.get(page).map(|slice| slice.key(0)) {
+                    wait_serial = wait_serial.max(physical.pending_unmap(key, completed));
                 }
             }
             if wait_serial != 0 {
                 drop(physical);
                 gdk_gpu::metal_wait_serial(wait_serial);
+                completed = wait_serial;
                 continue;
             }
         }
@@ -1277,6 +1306,8 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
+    // As in `XMemMapPhysicalPages`.
+    let mut completed = 0;
     let mut physical = loop {
         let mut physical = physical();
         if from != 0
@@ -1294,15 +1325,14 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             // unmapped from an in-flight Metal submission.
             let mut wait_serial = 0u64;
             for k in (0..len).step_by(PAGE) {
-                if let Some(key) = key_at(&physical, from + k)
-                    && let Some(s) = physical.unmapped_until.remove(&key)
-                {
-                    wait_serial = wait_serial.max(s);
+                if let Some(key) = key_at(&physical, from + k) {
+                    wait_serial = wait_serial.max(physical.pending_unmap(key, completed));
                 }
             }
             if wait_serial != 0 {
                 drop(physical);
                 gdk_gpu::metal_wait_serial(wait_serial);
+                completed = wait_serial;
                 continue;
             }
         }
@@ -2217,6 +2247,31 @@ mod tests {
             section: Arc::clone(&NONE),
             index: 0,
         }
+    }
+
+    /// A slice's unmap token stays in the table until a caller has waited
+    /// past it: a second writer or mapper arriving while the first waits
+    /// sees it, a request naming an unknown page leaves it, and a newer
+    /// unmap's token is waited for in turn.
+    #[test]
+    fn unmap_tokens_stay_until_a_caller_has_waited_past_them() {
+        let mut table = Physical::default();
+        let page = FIRST_PAGE;
+        let slice = dummy_slice();
+        let key = slice.key(0);
+        table.pages.insert(page, slice);
+        table.unmapped_until.insert(key, 5);
+        assert!(table.write_runs(&[page, 0], 0).is_none(), "an unknown page");
+        assert_eq!(table.write_runs(&[page], 0).map(|(_, wait)| wait), Some(5), "the token stayed");
+        // A mapper or another writer during the first one's wait.
+        assert_eq!(table.pending_unmap(key, 0), 5);
+        assert_eq!(table.write_runs(&[page], 0).map(|(runs, wait)| (runs.len(), wait)), Some((1, 5)));
+        // A newer unmap while the first caller waited for 5.
+        table.unmapped_until.insert(key, 7);
+        assert_eq!(table.write_runs(&[page], 5).map(|(_, wait)| wait), Some(7));
+        assert_eq!(table.write_runs(&[page], 7).map(|(_, wait)| wait), Some(0));
+        assert!(!table.unmapped_until.contains_key(&key), "gone once waited past");
+        assert_eq!(table.pending_unmap(key, 0), 0);
     }
 
     fn query(address: *const c_void) -> BasicInformation {
