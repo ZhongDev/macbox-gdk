@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 21;
+pub(crate) const ABI: u64 = 22;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +49,8 @@ pub(crate) enum Call {
     IrFlags = 18,
     #[cfg(test)]
     FailSerials = 19,
+    #[cfg(test)]
+    ErrorInfo = 20,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -362,6 +364,20 @@ pub(crate) struct FailSerialsArgs {
     pub(crate) after_second: u64,
     pub(crate) woke: u64,
     pub(crate) counted: u64,
+}
+
+/// The `MACBOX_METAL_ERROR_INFO` level to set (`u64::MAX`: keep it), the
+/// one before, and the last GPU error report: `len` bytes of `report`
+/// (`error_info_entry`); with `made_up` (1), one made first for made-up
+/// encoders.
+#[cfg(test)]
+#[repr(C)]
+pub(crate) struct ErrorInfoArgs {
+    pub(crate) level: u64,
+    pub(crate) previous: u64,
+    pub(crate) made_up: u64,
+    pub(crate) len: u64,
+    pub(crate) report: [u8; 2048],
 }
 
 #[cfg(test)]

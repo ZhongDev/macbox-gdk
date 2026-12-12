@@ -433,6 +433,26 @@ impl Metal {
         a
     }
 
+    /// Sets the `MACBOX_METAL_ERROR_INFO` level for command buffers made
+    /// from now on (`None` keeps it); the level before, and the last GPU
+    /// error report the bridge printed since the last call; with `made_up`,
+    /// one it prints first for a failed command buffer of made-up encoders.
+    #[cfg(test)]
+    pub(crate) fn error_info(&self, level: Option<u64>, made_up: bool) -> (u64, String) {
+        let mut a = bridge::ErrorInfoArgs {
+            level: level.unwrap_or(u64::MAX),
+            previous: 0,
+            made_up: u64::from(made_up),
+            len: 0,
+            report: [0; 2048],
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::ErrorInfo, &mut a) };
+        let len = (a.len as usize).min(a.report.len());
+        let report = String::from_utf8_lossy(&a.report[..len]).into_owned();
+        (a.previous, report)
+    }
+
     /// Copies a 2D region of level 0, slice 0 of a shared texture from
     /// (`upload`) or into `memory`, rows `row_bytes` apart, on the CPU.
     #[cfg(test)]

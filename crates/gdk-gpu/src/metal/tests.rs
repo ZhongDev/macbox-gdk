@@ -1293,6 +1293,85 @@ fn an_indirect_draw_after_a_barrier_runs_in_the_reopened_pass() {
     m.release(pipeline.handle);
 }
 
+/// `MACBOX_METAL_ERROR_INFO`: the report of a failed command buffer, here
+/// of made-up encoders (one completed, one affected, then one faulted with
+/// 30 signposts), as the bridge prints and keeps it. At level 1 the faulted
+/// encoder comes first with its last 24 signposts, then the affected one;
+/// the completed one is left out. At 0, the default, only the command
+/// buffer's line.
+#[test]
+fn error_info_reports_the_faulted_encoder_first_with_its_last_signposts() {
+    let Some(m) = bridge("error_info_reports_the_faulted_encoder_first_with_its_last_signposts") else { return };
+    let (previous, _) = m.error_info(None, false);
+    let (_, one) = m.error_info(Some(1), true);
+    let (_, off) = m.error_info(Some(0), true);
+    m.error_info(Some(previous), false);
+    let lines: Vec<&str> = one.lines().collect();
+    assert_eq!(lines.len(), 3, "level 1:\n{one}");
+    assert!(lines[0].contains("command buffer 0 (made up) failed: code "), "{one}");
+    let last: Vec<String> = (6..30).map(|i| format!("disp:{i}")).collect();
+    let want = format!("encoder[2/3] state=faulted label=\"compute#3\" signposts(30)=[..., {}]", last.join(", "));
+    assert!(lines[1].ends_with(&want), "{one}");
+    assert!(lines[2].ends_with("encoder[1/3] state=affected label=\"render#2(64x64)\""), "{one}");
+    assert_eq!(off.lines().count(), 1, "level 0:\n{off}");
+}
+
+/// `MACBOX_METAL_ERROR_INFO` changes only how work is encoded: labels and
+/// signposts at 1, a compute encoder per pipeline and helper at 2. The same
+/// stream (a buffer UAV clear, a direct dispatch and two clamped indirect
+/// ones of count-test.hlsl, which counts the groups that ran) counts the
+/// same at 0, 1 and 2, with no command buffer failing.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn error_info_levels_run_the_same_work() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "error_info_levels_run_the_same_work";
+    let Some(m) = bridge(name) else { return };
+    let (previous, _) = m.error_info(Some(1), false);
+    // Made at level 1, so the bridge notes its DXIL for the signposts.
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            m.error_info(Some(previous), false);
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    memory.words()[0..3].copy_from_slice(&[2, 1, 1]);
+    memory.words()[4..7].copy_from_slice(&[4, 1, 1]);
+    let counter = (w.gpu + 0x200).to_le_bytes();
+    let groups = |level: u64| -> u32 {
+        m.error_info(Some(level), false);
+        memory.words()[0x200 / 4] = 99;
+        let mut s = Stream::default();
+        // Mode 0: one dword of the buffer at 0x200, one channel.
+        s.clear_uav(0, w.handle, 0x200, 1 | (1 << 32), 0, [0; 4]);
+        s.barrier();
+        s.dispatch(pipeline.handle, pipeline.threads, (0, 0), &counter, [3, 1, 1]);
+        s.barrier();
+        let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter };
+        s.indirect(what, (w.handle, 0), 16, 2, None, 1 << 20);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        memory.words()[0x200 / 4]
+    };
+    let counted = [0, 1, 2].map(groups);
+    m.error_info(Some(previous), false);
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    assert_eq!(counted, [3 + 2 + 4; 3], "groups counted at levels 0, 1 and 2");
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
 /// The title's GPU heaps are physical pages the runtime maps one 64 KiB
 /// view of a section at a time into a placeholder (`xmem::map`). Whether
 /// Metal takes one wrap over two such views side by side, and the GPU reads
