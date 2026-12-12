@@ -309,7 +309,9 @@ impl<S> Held<S> {
                         }
                         Decision::FenceWait { by_piece } => {
                             moved = true;
-                            items.pop_front();
+                            if let Some((Item::FenceWait(fence, _), ..)) = items.pop_front() {
+                                (w.passed)(fence);
+                            }
                             if by_piece {
                                 done.fences_by_piece += 1;
                                 fenced = true;
@@ -436,11 +438,13 @@ mod tests {
             f.fences.insert(fence, value);
             f.log.push(format!("signal {fence} {value}"));
         };
+        let mut passed = |fence: usize| fake.borrow_mut().log.push(format!("passed {fence}"));
         held.pump(&mut World {
             read: &read,
             fence: &fence,
             run: &mut run_one,
             signal: &mut signal,
+            passed: &mut passed,
             owed: &mut owed,
             ahead: false,
             met_ahead: &|_| false,
@@ -593,7 +597,9 @@ mod tests {
         held.push(2, Item::FenceWait(5, 3));
         held.push(2, Item::Segment("consumer", vec![]));
         let p = pump(&mut held, &fake, 64);
-        assert_eq!(fake.borrow().log, ["q*: work more |consumer", "signal 5 3"]);
+        // The Wait is passed (its fence handed back) once, while the Signal
+        // that met it still has the fence.
+        assert_eq!(fake.borrow().log, ["passed 5", "q*: work more |consumer", "signal 5 3"]);
         assert_eq!((p.pieces, p.fences_by_piece), (1, 1));
         // A Signal with nothing gathered goes at once.
         held.push(3, Item::Signal(6, 1));

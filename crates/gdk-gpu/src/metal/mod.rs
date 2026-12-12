@@ -609,6 +609,7 @@ impl Metal {
                 gpu_errors = self.errors(),
                 drains_given_up,
                 long_drains_after_error,
+                fences_outlived = crate::fence::take_outlived(),
                 completed = self.completed(),
                 "metal frame summary"
             );

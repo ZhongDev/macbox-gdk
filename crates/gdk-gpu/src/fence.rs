@@ -124,20 +124,25 @@ extern "system" fn signal(this: This, value: u64) -> HRESULT {
 }
 
 /// Moves a fence to `value` and wakes the events waiting for it (a queue's
-/// Signal, when the work before it has run).
+/// Signal, when the work before it has run). The events are set once the
+/// fence is no longer touched: a woken thread may release it.
 pub(crate) fn set(this: This, value: u64) -> HRESULT {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event, since)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            WAITED.0.fetch_add(1, Ordering::Relaxed);
-            WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
-        !reached
-    });
+    let mut reached = Vec::new();
+    {
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        fence.value.store(value, Ordering::Release);
+        waiters.retain(|&(wanted, event, since)| {
+            let now = wanted <= value;
+            if now {
+                reached.push(event);
+                WAITED.0.fetch_add(1, Ordering::Relaxed);
+                WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            !now
+        });
+    }
+    reached.into_iter().for_each(set_event);
     S_OK
 }
 
@@ -177,15 +182,30 @@ pub(crate) fn address(this: This) -> u64 {
     gpu_address(this)
 }
 
-/// Keeps a fence alive while a queue holds a Signal of it, until
-/// [`let_go`].
+/// Keeps a fence alive while a queue holds a Signal or a Wait of it,
+/// until [`let_go`].
 #[cfg(windows)]
 pub(crate) fn keep(this: This) {
     object::add_ref(this);
 }
+/// Lets go of what [`keep`] kept: the last reference frees the fence, and
+/// is counted (the title had released it with queue work still on it).
 #[cfg(windows)]
 pub(crate) fn let_go(this: This) {
-    release(this);
+    if release(this) == 0 {
+        OUTLIVED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Fences a queue's Signal or Wait outlived the title's last reference to.
+#[cfg(windows)]
+static OUTLIVED: AtomicU64 = AtomicU64::new(0);
+
+/// Fences freed by a queue since the last call, the title having released
+/// them first (the frame summary).
+#[cfg(windows)]
+pub(crate) fn take_outlived() -> u64 {
+    OUTLIVED.swap(0, Ordering::Relaxed)
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {
@@ -256,6 +276,33 @@ mod tests {
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A fence a queue keeps outlives the title's Release: its events still
+    /// fire when the queue sets it, and letting go frees it, counted.
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_fence_outlives_the_titles_release() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        keep(f);
+        // SAFETY: plain auto-reset event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        assert_eq!(wait(f, 7, event), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 1, "the queue's reference");
+        assert_eq!(set(f, 7), S_OK);
+        // SAFETY: a valid event.
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+        let_go(f);
+        // Other tests may let fences go too.
+        assert!(take_outlived() >= 1);
+        // SAFETY: ours.
+        unsafe { CloseHandle(event) };
     }
 
     #[test]

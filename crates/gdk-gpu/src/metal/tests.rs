@@ -2221,6 +2221,56 @@ fn a_queue_signal_keeps_its_fence_until_its_value_is_set() {
     assert_eq!(slot::<extern "system" fn(This) -> u32>(gate, 0x10)(gate), 0);
 }
 
+/// A queue's fence Wait keeps its fence until it is passed: the pump reads
+/// the fence until then, and the title may release it first. A fence the
+/// title released while a queue Signal and a queue Wait still had it is
+/// freed by the last of them, and counted.
+#[test]
+fn a_queue_wait_keeps_its_fence_until_it_is_passed() {
+    use crate::object::{HRESULT, S_OK, This, refs, slot};
+    let Some(_m) = bridge("a_queue_wait_keeps_its_fence_until_it_is_passed") else { return };
+    let memory = Memory::new(1 << 16);
+    let done = memory.at as u64;
+    let make = || {
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        fence
+    };
+    let cpu_signal = |fence: This, value: u64| {
+        slot::<extern "system" fn(This, u64) -> HRESULT>(fence, 0x50)(fence, value)
+    };
+    let release = |fence: This| slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
+    let (gate, target) = (make(), make());
+    let (a, b) = (memory.at as usize + 0x400, memory.at as usize + 0x500);
+    queue::wait(a as This, gate, 1);
+    queue::hold(a, held_segment(Vec::new(), done, 3));
+    assert_eq!(refs(gate), 2, "a held Wait keeps its fence");
+    assert_eq!(cpu_signal(gate, 1), S_OK);
+    assert!(!queue::holds(a), "the CPU Signal left the work held");
+    assert_eq!(refs(gate), 1, "the passed Wait let its fence go");
+    wait_for_word(done, 3);
+    // Queue b holds a Signal of `target` behind the gate; queue a waits
+    // for it; the title lets `target` go.
+    crate::fence::take_outlived();
+    queue::wait(b as This, gate, 2);
+    queue::signal(b as This, target, 1);
+    queue::wait(a as This, target, 1);
+    queue::hold(a, held_segment(Vec::new(), done, 4));
+    assert_eq!(refs(target), 3, "the held Signal and the held Wait keep it");
+    assert_eq!(release(target), 2, "the title's last Release");
+    assert_eq!(cpu_signal(gate, 2), S_OK);
+    wait_for_word(done, 4);
+    let start = Instant::now();
+    let mut outlived = 0;
+    while outlived == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "the queue never let go of the fence");
+        std::thread::sleep(Duration::from_millis(1));
+        outlived += crate::fence::take_outlived();
+    }
+    assert_eq!(outlived, 1);
+    assert_eq!(release(gate), 0);
+}
+
 #[test]
 fn work_held_behind_a_title_store_runs_soon_with_no_call() {
     let Some(_m) = bridge("work_held_behind_a_title_store_runs_soon_with_no_call") else { return };

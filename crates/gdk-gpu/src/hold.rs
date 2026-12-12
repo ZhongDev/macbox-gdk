@@ -84,7 +84,8 @@ pub(crate) enum Item<S> {
     Segment(S, Vec<ValueWait>),
     /// A fence Signal: the fence and its value.
     Signal(usize, u64),
-    /// A fence Wait: until the fence reaches the value.
+    /// A fence Wait: until the fence reaches the value. Its pusher keeps
+    /// the fence alive until the Wait is passed ([`World::passed`]).
     FenceWait(usize, u64),
 }
 
@@ -142,6 +143,9 @@ pub(crate) struct World<'a, S> {
     pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>),
     /// Signals a fence.
     pub(crate) signal: &'a mut dyn FnMut(usize, u64),
+    /// A fence Wait was passed and left its queue: nothing reads its fence
+    /// again, so the reference its pusher took may go.
+    pub(crate) passed: &'a mut dyn FnMut(usize),
     /// Finishes what `run` left unfinished (a piece given to the host GPU
     /// and not waited for still owes its bottom-of-pipe writes), which may
     /// be what a segment's waits are for: whether anything was finished
@@ -286,7 +290,8 @@ impl<S> Held<S> {
                             done.segments += 1;
                         }
                         Some(Item::Signal(fence, value)) => (w.signal)(fence, value),
-                        Some(Item::FenceWait(..)) | None => {}
+                        Some(Item::FenceWait(fence, _)) => (w.passed)(fence),
+                        None => {}
                     }
                 }
                 if !piece.is_empty() {
@@ -404,11 +409,13 @@ mod tests {
             f.fences.insert(fence, value);
             f.log.push(format!("signal {fence} {value}"));
         };
+        let mut passed = |fence: usize| fake.borrow_mut().log.push(format!("passed {fence}"));
         held.pump(&mut World {
             read: &read,
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
+            passed: &mut passed,
             owed: &mut owed,
             ahead: true,
             met_ahead: &|_| false,
@@ -618,6 +625,8 @@ mod tests {
         assert_eq!(fake.borrow().log, ["q2: work", "signal 5 3", "q2: after"]);
     }
 
+    /// A fence Wait holds its queue until the fence is reached, and is
+    /// passed (its fence handed back) once, only then.
     #[test]
     fn a_fence_wait_holds_its_queue() {
         let fake = RefCell::new(Fake::default());
@@ -625,10 +634,12 @@ mod tests {
         held.push(2, Item::FenceWait(5, 2));
         held.push(2, Item::Segment("after", vec![]));
         pump(&mut held, &fake);
-        assert!(fake.borrow().log.is_empty());
+        pump(&mut held, &fake);
+        assert!(fake.borrow().log.is_empty(), "passed while it did not hold");
         held.push(1, Item::Signal(5, 2));
         pump(&mut held, &fake);
-        assert_eq!(fake.borrow().log, ["signal 5 2", "q2: after"]);
+        pump(&mut held, &fake);
+        assert_eq!(fake.borrow().log, ["signal 5 2", "passed 5", "q2: after"]);
     }
 
     /// The frame ends with work held: it stays held (and is reported), and

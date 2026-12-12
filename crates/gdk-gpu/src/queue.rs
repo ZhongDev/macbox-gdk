@@ -298,6 +298,8 @@ fn pump(held: &mut Holding, why: Why) {
         crate::fence::set(f as This, value);
         crate::fence::let_go(f as This);
     };
+    // The reference `wait` took.
+    let mut passed = |f: usize| crate::fence::let_go(f as This);
     // A wait may be for a bottom-of-pipe write of a submission the host
     // GPU was left with: that one is finished before a head is held.
     let mut seen = unwaited::finished();
@@ -357,6 +359,7 @@ fn pump(held: &mut Holding, why: Why) {
         fence: &fence,
         run: &mut run,
         signal: &mut signal,
+        passed: &mut passed,
         owed: &mut owed,
         ahead: unwaited::prewarms(),
         // mac (`MACBOX_LANDER=2`): a value a flight's landing will leave
@@ -569,10 +572,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     S_OK
 }
-/// The queue's later work waits until the fence reaches `value`.
-///
-/// shortcut: the fence is not kept alive while the queue waits for it;
-/// a console title makes no queue wait for a fence.
+/// The queue's later work waits until the fence reaches `value`; the
+/// queue keeps the fence alive until then (the title may release it).
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -586,6 +587,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if crate::host::host().is_some() && crate::fence::value(fence) < value {
         let _inside = crate::flights::threads::Inside::enter();
         let mut held = held();
+        crate::fence::keep(fence);
         held.push(this as usize, Item::FenceWait(fence as usize, value));
         pump(&mut held, Why::Wait);
     }

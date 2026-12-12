@@ -516,6 +516,8 @@ fn pump(s: &mut State) -> u32 {
         let pending_id = record_pending(Vec::new(), vec![(f, value)]);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
     };
+    // The reference `wait` took.
+    let mut passed = |f: usize| crate::fence::let_go(f as This);
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
     let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
@@ -524,6 +526,7 @@ fn pump(s: &mut State) -> u32 {
         fence: &fence,
         run: &mut run,
         signal: &mut signal,
+        passed: &mut passed,
         owed: &mut finished,
         ahead: false,
         met_ahead: &|_| false,
@@ -718,6 +721,10 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     }
     complete();
     let mut s = state();
+    // The pump reads the fence until the Wait is passed, by its address
+    // (`pending_fence_value`): the title may release it meanwhile, and a
+    // new fence at that address must not inherit queued Signals' values.
+    crate::fence::keep(fence);
     s.held.push(queue as usize, Item::FenceWait(fence as usize, value));
     pump(&mut s);
 }
