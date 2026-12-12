@@ -2224,12 +2224,15 @@ static uint64_t compat_flags_for(int family, int fast, const char *whole)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 8 only), and 0x600.
     // Bit 0x100 is omitted on Apple 8/9 GPUs where it causes flat-colour panels
-    // and zeroed deferred lighting/sky HDR outputs.
+    // and zeroed deferred lighting/sky HDR outputs. Level 1 drops only the
+    // bounds checks, keeping bit 32 where the mask sets it: D3D12 gives 0
+    // for a sample at NaN coordinates, and a NaN there spreads through
+    // blurs and HDR passes. Level 2 drops the NaN and invariance fixes too.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) flags |= 8 | 32;
     if (family < 1008) flags |= 0x100;
-    if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
-    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    if (fast >= 1) flags &= ~(uint64_t)1;
+    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 32 | 0x100);
     return flags;
 }
 

@@ -124,14 +124,14 @@ fn the_completion_word_moves_with_no_wait() {
 fn converter_flags_follow_the_family_and_level_unless_a_whole_mask_is_set() {
     let Some(m) = bridge("converter_flags_follow_the_family_and_level_unless_a_whole_mask_is_set") else { return };
     let flags = |family, fast, whole| m.ir_flags(family, fast, whole).flags;
-    // Bounds checks 1 and loop yield go at level 1; at level 2, positions
-    // inf to NaN 2, position invariance 16 and 0x100 too. LOD bias 8 and
-    // sample NaN to zero 32 below Apple 10, 0x100 below Apple 8.
+    // Bounds checks 1 go at level 1; at level 2, positions inf to NaN 2,
+    // position invariance 16, sample NaN to zero 32 and 0x100 too. LOD
+    // bias 8 and sample NaN to zero below Apple 10, 0x100 below Apple 8.
     let expected = [
         (1010, [0x697, 0x696, 0x684]),
-        (1009, [0x6bf, 0x69e, 0x68c]),
-        (1008, [0x6bf, 0x69e, 0x68c]),
-        (1007, [0x7bf, 0x79e, 0x68c]),
+        (1009, [0x6bf, 0x6be, 0x68c]),
+        (1008, [0x6bf, 0x6be, 0x68c]),
+        (1007, [0x7bf, 0x7be, 0x68c]),
     ];
     for (family, masks) in expected {
         for (fast, mask) in masks.into_iter().enumerate() {
