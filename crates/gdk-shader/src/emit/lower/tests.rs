@@ -720,6 +720,47 @@ fn permlanex16_lowers_in_wave32_and_wave64() {
 }
 
 #[test]
+fn permlane16_lowers_in_wave32_and_wave64() {
+    let words = [
+        0xD777_0001,
+        0x0004_0100, // v_permlane16_b32 v1, v0, s0, s1
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let layout = vec![RootParam {
+        sgprs: 2,
+        ..root(RootType::Constants, 0, 0)
+    }];
+    for wave64 in [false, true] {
+        let result = lower_wave(&words, layout.clone(), vec![], wave64).unwrap();
+        assert!(result.wave_ops);
+    }
+}
+
+#[test]
+fn f16_to_16_bit_integer_conversions_take_abs_and_neg() {
+    // v_cvt_u16_f16 / v_cvt_i16_f16 v0, v1 in VOP3: abs and neg are the f16
+    // source's modifiers; clamp and the output modifier stay refused.
+    for op in [0x1D2u32, 0x1D3] {
+        let word0 = 0xD400_0000 | op << 16;
+        let plain = lower_valu(&[word0, 0x101]).unwrap().dxil;
+        let abs = lower_valu(&[word0 | 1 << 8, 0x101]).unwrap().dxil;
+        let neg = lower_valu(&[word0, 0x101 | 1 << 29]).unwrap().dxil;
+        assert_ne!(plain, abs, "op {op:#x}");
+        assert_ne!(plain, neg, "op {op:#x}");
+        assert!(
+            lowers_valu(&[word0 | 1 << 15, 0x101]).is_err(),
+            "clamp, op {op:#x}"
+        );
+        assert!(
+            lowers_valu(&[word0, 0x101 | 1 << 27]).is_err(),
+            "omod, op {op:#x}"
+        );
+    }
+}
+
+#[test]
 fn compute_spills_beside_a_descriptor_word_read_back() {
     // Dword 0 of a buffer descriptor (no host value) and a root constant
     // spilled to lanes 0 and 1 of v5 in a compute program; reading lane

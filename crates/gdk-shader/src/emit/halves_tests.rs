@@ -1372,13 +1372,16 @@ fn lds_in_a_loop_in_halves_matches_the_console_on_every_gpu() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// `v_permlanex16_b32 v1, v0, s8, s9` with the FI and BOUND_CTRL bits
-/// (`op_sel` bits 0 and 1, word bits 11 and 12): lane `l` takes the value
-/// of `v0` from the other row of 16 in its 32-lane half, the lane its
-/// nibble of `s8` (lanes 0 to 7 of a row) or `s9` (lanes 8 to 15) names.
-const fn permlanex16(fetch_inactive: bool, bound_ctrl: bool) -> [u32; 2] {
+/// `v_permlanex16_b32 v1, v0, s8, s9` (`v_permlane16_b32` unless `x16`)
+/// with the FI and BOUND_CTRL bits (`op_sel` bits 0 and 1, word bits 11
+/// and 12): lane `l` takes the value of `v0` from the other row of 16 in
+/// its 32-lane half (from its own row), the lane its nibble of `s8` (lanes
+/// 0 to 7 of a row) or `s9` (lanes 8 to 15) names.
+const fn permlane(x16: bool, fetch_inactive: bool, bound_ctrl: bool) -> [u32; 2] {
     [
-        0xD778_0001 | (fetch_inactive as u32) << 11 | (bound_ctrl as u32) << 12,
+        if x16 { 0xD778_0001 } else { 0xD777_0001 }
+            | (fetch_inactive as u32) << 11
+            | (bound_ctrl as u32) << 12,
         0x0024_1100,
     ]
 }
@@ -1394,7 +1397,7 @@ const PERM_OLD: u32 = 0xAAAA;
 /// for FI clear and BOUND_CTRL clear, FI clear and BOUND_CTRL set, FI set
 /// and BOUND_CTRL clear, and FI and BOUND_CTRL both set, each over a `v1`
 /// holding [`PERM_OLD`]. EXEC is whole again for every store.
-fn permlanex16_program(lanes: u32) -> Vec<u32> {
+fn permlane_program(x16: bool, lanes: u32) -> Vec<u32> {
     let wave64 = lanes == 64;
     let full = |w: &mut Vec<u32>| {
         w.push(if wave64 {
@@ -1422,7 +1425,7 @@ fn permlanex16_program(lanes: u32) -> Vec<u32> {
         0xBE8B_03FF,
         0x5555_5555, // s_mov_b32 s11, 0x55555555
     ]);
-    w.extend(permlanex16(false, false));
+    w.extend(permlane(x16, false, false));
     w.extend(store(1, 0));
     for (slot, (fi, bc)) in [(false, false), (false, true), (true, false), (true, true)]
         .into_iter()
@@ -1430,7 +1433,7 @@ fn permlanex16_program(lanes: u32) -> Vec<u32> {
     {
         w.extend([0x7E02_02FF, PERM_OLD]); // v_mov_b32 v1, PERM_OLD
         even(&mut w);
-        w.extend(permlanex16(fi, bc));
+        w.extend(permlane(x16, fi, bc));
         full(&mut w);
         w.extend(store(1, 4 * (slot as u32 + 1)));
     }
@@ -1438,11 +1441,12 @@ fn permlanex16_program(lanes: u32) -> Vec<u32> {
     w
 }
 
-/// What the console gives [`permlanex16_program`]'s lane `l`.
-fn permlanex16_console(l: u32) -> [u32; 5] {
+/// What the console gives [`permlane_program`]'s lane `l`.
+fn permlane_console(x16: bool, l: u32) -> [u32; 5] {
     let in_row = l & 15;
     let selectors = if in_row >= 8 { PERM_HIGH } else { PERM_LOW };
-    let source = (l & !15 ^ 16) | (selectors >> (4 * (in_row & 7)) & 15);
+    let row = if x16 { l & !15 ^ 16 } else { l & !15 };
+    let source = row | (selectors >> (4 * (in_row & 7)) & 15);
     let active = |lane: u32| lane.is_multiple_of(2);
     let with_exec = |inactive_source: u32, fetch_inactive: bool| {
         if !active(l) {
@@ -1464,9 +1468,14 @@ fn permlanex16_console(l: u32) -> [u32; 5] {
 
 /// The hand-encoded words are the instructions their comments name.
 #[test]
-fn the_permlanex16_program_is_what_its_comments_say() {
+fn the_permlane_programs_are_what_their_comments_say() {
     let mut names = Vec::new();
-    for words in [permlanex16(false, false), permlanex16(true, true)] {
+    for words in [
+        permlane(true, false, false),
+        permlane(true, true, true),
+        permlane(false, false, false),
+        permlane(false, true, true),
+    ] {
         let p = ir::build(
             &[words[0], words[1], S_ENDPGM]
                 .iter()
@@ -1486,6 +1495,8 @@ fn the_permlanex16_program_is_what_its_comments_say() {
     }
     assert_eq!(names[0][0], "v_permlanex16_b32");
     assert_eq!(names[1][0], "v_permlanex16_b32");
+    assert_eq!(names[2][0], "v_permlane16_b32");
+    assert_eq!(names[3][0], "v_permlane16_b32");
 }
 
 /// The lanes of each row read the other row of their 32-lane half through
@@ -1494,12 +1505,23 @@ fn the_permlanex16_program_is_what_its_comments_say() {
 /// adapter, in console waves of 32 and of 64 (in halves and whole).
 #[test]
 fn permlanex16_picks_lanes_as_the_console_does_on_every_gpu() {
+    permlane_picks_lanes_as_the_console_does(true);
+}
+
+/// [`permlanex16_picks_lanes_as_the_console_does_on_every_gpu`] for
+/// `v_permlane16_b32`, whose lanes read their own row of 16.
+#[test]
+fn permlane16_picks_lanes_as_the_console_does_on_every_gpu() {
+    permlane_picks_lanes_as_the_console_does(false);
+}
+
+fn permlane_picks_lanes_as_the_console_does(x16: bool) {
     let mut failed = Vec::new();
     for lanes in [32, 64] {
-        let want: Vec<u32> = (0..lanes).flat_map(permlanex16_console).collect();
+        let want: Vec<u32> = (0..lanes).flat_map(|l| permlane_console(x16, l)).collect();
         failed.extend(differences_in(
             lanes == 64,
-            &permlanex16_program(lanes),
+            &permlane_program(x16, lanes),
             lanes,
             5,
             &want,
@@ -1516,12 +1538,31 @@ fn permlanex16_picks_lanes_as_the_console_does_on_every_gpu() {
 /// inactive source gives.
 #[test]
 fn the_permlanex16_model_follows_the_instruction() {
-    assert_eq!(permlanex16_console(0), [31, 0xAAAA, 0, 31, 31]);
-    assert_eq!(permlanex16_console(8), [16, 16, 16, 16, 16]);
-    assert_eq!(permlanex16_console(1), [29, 0xAAAA, 0xAAAA, 0xAAAA, 0xAAAA]);
-    assert_eq!(permlanex16_console(16)[0], 15);
-    assert_eq!(permlanex16_console(32)[0], 63);
-    assert_eq!(permlanex16_console(48)[0], 47);
+    assert_eq!(permlane_console(true, 0), [31, 0xAAAA, 0, 31, 31]);
+    assert_eq!(permlane_console(true, 8), [16, 16, 16, 16, 16]);
+    assert_eq!(
+        permlane_console(true, 1),
+        [29, 0xAAAA, 0xAAAA, 0xAAAA, 0xAAAA]
+    );
+    assert_eq!(permlane_console(true, 16)[0], 15);
+    assert_eq!(permlane_console(true, 32)[0], 63);
+    assert_eq!(permlane_console(true, 48)[0], 47);
+}
+
+/// `v_permlane16_b32`'s model: the same nibbles name lanes of the lane's
+/// own row (lane 0 reads 15, lane 8 reads 0, lane 16 reads 31, lane 32
+/// reads 47).
+#[test]
+fn the_permlane16_model_follows_the_instruction() {
+    assert_eq!(permlane_console(false, 0), [15, 0xAAAA, 0, 15, 15]);
+    assert_eq!(permlane_console(false, 8), [0, 0, 0, 0, 0]);
+    assert_eq!(
+        permlane_console(false, 1),
+        [13, 0xAAAA, 0xAAAA, 0xAAAA, 0xAAAA]
+    );
+    assert_eq!(permlane_console(false, 16)[0], 31);
+    assert_eq!(permlane_console(false, 32)[0], 47);
+    assert_eq!(permlane_console(false, 48)[0], 63);
 }
 
 /// Which dword of a compare's lane mask `s[8:9]` stays a mask when a bit

@@ -1321,6 +1321,41 @@ fn v_cvt_u16_and_i16_f16_saturate() {
 }
 
 #[test]
+fn v_cvt_u16_and_i16_f16_take_abs_and_neg_in_vop3() {
+    // v_mov_b32 v0, 0; v_cvt_u16_f16 / v_cvt_i16_f16 v0, v1 in VOP3
+    // (0x1D2 / 0x1D3) with abs (word 0 bit 8) and neg (word 1 bit 29) on
+    // the f16 source.
+    let (abs, neg) = (1u32 << 8, 1u32 << 29);
+    let cases: &[(u16, u32, u32, u16, u16)] = &[
+        // (f16 input, word 0 bits, word 1 bits, u16 result, i16 result)
+        (0xBE00, abs, 0, 1, 1),         // |-1.5| -> 1
+        (0x3E00, 0, neg, 0, 0xFFFF),    // -(1.5) -> 0 / -1
+        (0x3E00, abs, neg, 0, 0xFFFF),  // -|1.5|
+        (0x7C00, 0, neg, 0, 0x8000),    // -(+inf)
+        (0xFBFF, abs, 0, 65504, 32767), // |-65504|
+        (0xFE00, abs, 0, 0, 0),         // |-NaN| is NaN
+        (0xFC00, abs, neg, 0, 0x8000),  // -|-inf|
+    ];
+    for (op, what, pick) in [
+        (0x1D2u16, "v_cvt_u16_f16", 0usize),
+        (0x1D3, "v_cvt_i16_f16", 1),
+    ] {
+        for &(input, w0, w1, u, i) in cases {
+            let [a, b] = vop3(op, 0, vgpr(1), 0, 0);
+            let shader = build_valu_cs(&[vop1(0x001, 0, 128), a | w0, b | w1]);
+            let input4 = [u32::from(input), 0, 0, 0];
+            let want = u32::from(if pick == 0 { u } else { i });
+            run_cases(&shader, &[input4], |backend, _, _, got| {
+                assert_eq!(
+                    got, want,
+                    "{backend}: {what}({input:#06x}) {w0:#x}/{w1:#x}: {got:#010x}, want {want:#06x}",
+                );
+            });
+        }
+    }
+}
+
+#[test]
 fn v_cvt_f16_u16_and_i16_widen_the_integer_first() {
     // v_mov_b32 v0, 0; v_cvt_f16_u16 / v_cvt_f16_i16 v0, v1 (VOP1 0x050 / 0x051).
     // Only integers f16 holds exactly: how the others round is the narrowing's

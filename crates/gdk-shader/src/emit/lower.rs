@@ -502,8 +502,8 @@ struct Lower<'a> {
     ballots: Map<Value, (V, V)>,
     /// Single-half host-wave ballots for `EXEC` masks in `self.halves` (used by
     /// intra-half cross-lane ops `dpp`, `ds_swizzle_b32`, `ds_bpermute_b32`,
-    /// `v_permlanex16_b32` so ballots run in `EXEC`'s defining block, never
-    /// inside a structurised branch).
+    /// `v_permlane16_b32`, `v_permlanex16_b32` so ballots run in `EXEC`'s
+    /// defining block, never inside a structurised branch).
     half_ballots: Map<Value, V>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
@@ -895,7 +895,10 @@ impl<'a> Lower<'a> {
                     || n.starts_with("v_mbcnt")
                     || matches!(
                         n,
-                        "v_readlane_b32" | "v_writelane_b32" | "v_permlanex16_b32"
+                        "v_readlane_b32"
+                            | "v_writelane_b32"
+                            | "v_permlane16_b32"
+                            | "v_permlanex16_b32"
                     )
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
@@ -3913,8 +3916,9 @@ impl<'a> Lower<'a> {
 
     /// `inst`'s `EXEC` as the current 32-lane host wave's ballot taken in the
     /// block that writes it (for `self.halves`, where `dpp`, `ds_swizzle_b32`,
-    /// `ds_bpermute_b32`, and `v_permlanex16_b32` only ever index host lanes
-    /// `0..31` within the same half and need no cross-half exchange). Avoids
+    /// `ds_bpermute_b32`, `v_permlane16_b32` and `v_permlanex16_b32` only
+    /// ever index host lanes `0..31` within the same half and need no
+    /// cross-half exchange). Avoids
     /// Apple Metal IR conversion folding in-branch `waveActiveBallot` to `true`
     /// on wave64 compute shaders split into 32-lane halves.
     fn exec_half_ballot(&mut self, inst: &Inst) -> Option<(V, V)> {
@@ -7751,15 +7755,16 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.select(c, is, a, old);
                 self.write_i(inst, r, None)
             }
-            "v_permlanex16_b32" => {
+            "v_permlane16_b32" | "v_permlanex16_b32" => {
                 self.cross_lane(false)?;
                 let (value, low, high) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let lane = self.lane_index();
                 let [two, seven, eight, fifteen, sixteen, row_mask] =
                     [2, 7, 8, 15, 16, !15].map(|n| self.s.m.i32(n));
                 // The nibble for this lane comes from src1 at offsets 0..7
-                // and src2 at offsets 8..15. It indexes the other row of 16
-                // in the same 32-lane half of the wave.
+                // and src2 at offsets 8..15. It indexes the lane's own row of
+                // 16 (v_permlane16) or the other row in the same 32-lane half
+                // of the wave (v_permlanex16).
                 let in_row = self.s.m.bin(c, Bin::And, lane, fifteen);
                 let hi = self.s.m.cmp(c, pred::IUGE, in_row, eight);
                 let selectors = self.s.m.select(c, hi, high, low);
@@ -7767,8 +7772,10 @@ impl<'a> Lower<'a> {
                 let shift = self.s.m.bin(c, Bin::Shl, nibble, two);
                 let pick = self.s.m.bin(c, Bin::LShr, selectors, shift);
                 let pick = self.s.m.bin(c, Bin::And, pick, fifteen);
-                let row = self.s.m.bin(c, Bin::And, lane, row_mask);
-                let row = self.s.m.bin(c, Bin::Xor, row, sixteen);
+                let mut row = self.s.m.bin(c, Bin::And, lane, row_mask);
+                if name == "v_permlanex16_b32" {
+                    row = self.s.m.bin(c, Bin::Xor, row, sixteen);
+                }
                 let source = self.s.m.bin(c, Bin::Or, row, pick);
 
                 // With FI clear, guest EXEC controls whether the source
@@ -8272,7 +8279,9 @@ impl<'a> Lower<'a> {
             return self.write_half(inst, r, guard);
         }
         // 16-bit integers: computed on the low halves, the low 16 bits kept.
-        if v.clamp || v.omod != 0 || v.abs != 0 || v.neg != 0 {
+        // The f16 source of a conversion to one takes abs and neg.
+        let cvt = matches!(name, "v_cvt_u16_f16" | "v_cvt_i16_f16");
+        if v.clamp || v.omod != 0 || !cvt && (v.abs != 0 || v.neg != 0) {
             return Err("modifiers on a 16-bit integer operation");
         }
         let r = match name {
@@ -8280,6 +8289,7 @@ impl<'a> Lower<'a> {
                 // Toward zero, saturating at the 16-bit range (infinities
                 // included); NaN gives 0. Clamped in f32 first, where every
                 // f16 is exact, so the conversion never leaves i32's range.
+                // half_fsrc applies abs and neg.
                 let a = self.half_fsrc(inst, 0)?;
                 let (lo, hi) = if name == "v_cvt_u16_f16" {
                     (0.0f32, 65535.0f32)
