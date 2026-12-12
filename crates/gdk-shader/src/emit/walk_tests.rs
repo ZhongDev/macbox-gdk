@@ -318,8 +318,8 @@ fn a_count_where_only_some_lanes_ran_is_handed_over() {
 }
 
 /// [`under_a_group_branch`] with a tail that makes the lowering start over
-/// once: an SCC joined from a compare and from a signed add's carry (which
-/// has no DXIL form here), read by `s_cselect_b32` into a value nothing
+/// once: an SCC joined from a compare and from `s_absdiff_i32`'s (which
+/// does not lower here), read by `s_cselect_b32` into a value nothing
 /// stores.
 fn with_a_retry() -> Vec<u32> {
     let mut w = under_a_group_branch();
@@ -327,7 +327,7 @@ fn with_a_retry() -> Vec<u32> {
     w.extend([
         0xBF06_8000, // s_cmp_eq_u32 s0, 0
         scc1(1),
-        0x8114_8100,    // s_add_i32 s20, s0, 1
+        0x9614_8100,    // s_absdiff_i32 s20, s0, 1
         0x8515_8081,    // s_cselect_b32 s21, 1, 0
         vop1(5, 1, 21), // v_mov_b32 v5, s21
         S_ENDPGM,
@@ -350,7 +350,7 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         .collect();
     for want in [
         "s_cmp_eq_u32 s0, 0",
-        "s_add_i32 s20, s0, 1",
+        "s_absdiff_i32 s20, s0, 1",
         "s_cselect_b32 s21, 1, 0",
         "v_mov_b32 v5, s21",
     ] {

@@ -181,6 +181,10 @@ const fn sop2(op: u16, sdst: u8, src0: u16, src1: u16) -> u32 {
         | (src0 as u32 & 0xFF)
 }
 
+const fn sopk(op: u16, sdst: u8, simm16: u16) -> u32 {
+    0xB000_0000 | (op as u32 & 0x1F) << 23 | (sdst as u32 & 0x7F) << 16 | simm16 as u32
+}
+
 const fn sopc(op: u16, src0: u16, src1: u16) -> u32 {
     0xBF00_0000 | (op as u32) << 16 | (src1 as u32 & 0xFF) << 8 | (src0 as u32 & 0xFF)
 }
@@ -1072,6 +1076,7 @@ const DENORMAL: &str = "denormal operands of min, max and float selects are the 
 const F16_ROUND: &str = "f16 results round toward zero";
 const F16_TWICE: &str = "f16 arithmetic rounds in f32 first, as the host chooses";
 const SCC_MIN_MAX: &str = "s_min and s_max set SCC from the result";
+const SCC_OVERFLOW: &str = "s_add_i32, s_addk_i32 and s_sub_i32 leave SCC without a value";
 const FLOOR_CVT: &str = "v_cvt_flr and v_cvt_rpi: NaN and the half";
 const MED3_ZERO: &str = "v_med3_f32 orders -0 and +0 as the host does";
 const CONSTANT_CMP: &str = "a constant compare removes the WARP device";
@@ -2710,9 +2715,22 @@ fn scalar_probes() -> Vec<Probe> {
         }
     };
     let mut p = vec![
-        // (SCC of the adds, their carry or overflow, the lowering refuses.)
-        sop2_probe(0x02, ab.clone(), |a, b| (a.wrapping_add(b), None)),
-        sop2_probe(0x00, ab.clone(), |a, b| (a.wrapping_add(b), None)),
+        // SCC: the unsigned forms' carry or borrow, the signed forms'
+        // overflow (RDNA2 ISA S_ADD/S_SUB).
+        sop2_probe(0x00, ab.clone(), |a, b| {
+            (a.wrapping_add(b), Some(a.checked_add(b).is_none()))
+        }),
+        sop2_probe(0x01, ab.clone(), |a, b| (a.wrapping_sub(b), Some(a < b))),
+        sop2_probe(0x02, ab.clone(), |a, b| {
+            let o = (a as i32).checked_add(b as i32).is_none();
+            (a.wrapping_add(b), Some(o))
+        })
+        .shows(SCC_OVERFLOW, |_| true),
+        sop2_probe(0x03, ab.clone(), |a, b| {
+            let o = (a as i32).checked_sub(b as i32).is_none();
+            (a.wrapping_sub(b), Some(o))
+        })
+        .shows(SCC_OVERFLOW, |_| true),
         sop2_probe(0x0E, ab.clone(), |a, b| (a & b, Some(a & b != 0))),
         sop2_probe(0x10, ab.clone(), |a, b| (a | b, Some(a | b != 0))),
         sop2_probe(0x26, ab.clone(), |a, b| (a.wrapping_mul(b), None)),
@@ -2791,6 +2809,42 @@ fn scalar_probes() -> Vec<Probe> {
         fields,
         move |i| vec![sbfe(i[0], i[1], true)],
     ));
+    // s_addk_i32 adds its sign-extended constant, SCC the signed overflow.
+    for k in [1u16, 0x7FFF, 0x8000, 0xFFFF] {
+        let body = [
+            sop1(0x03, 20, s(16)),
+            sopk(0x0F, 20, k),
+            sop2(0x0A, 21, int(1), int(0)),
+            vop1(0x01, 6, s(21)),
+            vop1(0x01, 5, s(20)),
+        ];
+        p.push(
+            scalar(body, unary(U32_EDGES), move |i| {
+                let b = k as i16 as i32;
+                let o = (i[0] as i32).checked_add(b).is_none();
+                vec![i[0].wrapping_add(b as u32), u32::from(o)]
+            })
+            .shows(SCC_OVERFLOW, |_| true),
+        );
+    }
+    // The overflow as s_addc_u32's carry in: s21 = s17 + s16 + SCC.
+    p.push(
+        scalar(
+            [
+                sop2(0x02, 20, s(16), s(17)),
+                sop2(0x04, 21, s(17), s(16)),
+                vop1(0x01, 5, s(20)),
+                vop1(0x01, 6, s(21)),
+            ],
+            ab.clone(),
+            |i| {
+                let o = (i[0] as i32).checked_add(i[1] as i32).is_none();
+                let r = i[0].wrapping_add(i[1]);
+                vec![r, r.wrapping_add(u32::from(o))]
+            },
+        )
+        .shows(SCC_OVERFLOW, |_| true),
+    );
     // Compares into SCC, read by s_cselect.
     for (op, f) in [
         (0x06u16, (|a: u32, b: u32| a == b) as fn(u32, u32) -> bool),
@@ -2936,6 +2990,14 @@ fn f16_arithmetic_rounds_once() {
     let mut p = sixteen_bit_probes();
     p.extend(mix_probes());
     defect(p, F16_TWICE);
+}
+
+/// `s_add_i32`, `s_addk_i32` and `s_sub_i32` set SCC to their signed
+/// overflow (RDNA2 ISA). Was a defect: the lowering gave that SCC no
+/// value, so a program reading it did not translate.
+#[test]
+fn scalar_signed_adds_set_scc_to_the_overflow() {
+    defect(scalar_probes(), SCC_OVERFLOW);
 }
 
 /// `s_min_*`/`s_max_*` set SCC to whether the first operand was chosen

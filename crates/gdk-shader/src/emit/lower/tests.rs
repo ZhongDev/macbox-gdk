@@ -362,6 +362,39 @@ fn a_scalar_carry_chain_reaches_the_select() {
 }
 
 #[test]
+fn signed_scalar_adds_give_scc_their_overflow() {
+    // s_add_i32, s_sub_i32 and s_addk_i32 set SCC to their signed overflow;
+    // a select on it, a carry in reading it and a branch on it all need
+    // that value (only code with an effect needs its operands).
+    let head = [
+        0xBE80_03C1, // s_mov_b32 s0, -1
+        0xBE81_0381, // s_mov_b32 s1, 1
+    ];
+    let tail = [
+        0xBF07_8002, // s_cmp_lg_u32 s2, 0
+        0xBF85_0001, // s_cbranch_scc1 -> s_endpgm
+        0xBE83_0380, // s_mov_b32 s3, 0
+        S_ENDPGM,
+    ];
+    let select = 0x8502_0001; // s_cselect_b32 s2, s1, s0
+    let bodies: [&[u32]; 5] = [
+        &[0x8102_0100, select],      // s_add_i32 s2, s0, s1
+        &[0x8182_0100, select],      // s_sub_i32 s2, s0, s1
+        &[0xB780_8000, select],      // s_addk_i32 s0, 0x8000
+        &[0x8102_0100, 0x8202_8001], // s_add_i32 s2, s0, s1; s_addc_u32 s2, s1, 0
+        &[
+            0x8182_0100, // s_sub_i32 s2, s0, s1
+            0xBF85_0001, // s_cbranch_scc1 -> s_endpgm
+            0xBE83_0380, // s_mov_b32 s3, 0
+        ],
+    ];
+    for body in bodies {
+        let words: Vec<u32> = head.iter().chain(body).chain(&tail).copied().collect();
+        lowers(&words, 0).unwrap_or_else(|e| panic!("{body:08x?}: {e}"));
+    }
+}
+
+#[test]
 fn v_cndmask_accepts_uniform_and_constant_masks() {
     // Uniform select (`s_cselect_b32`) and inline constant masks in `v_cndmask_b32`
     // (resolved in `Structured::other` or directly as constants).
