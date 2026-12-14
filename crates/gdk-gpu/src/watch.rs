@@ -3264,16 +3264,23 @@ fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
             let first_write = {
                 let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
                 set_dirty(c.2, true);
-                set.insert(page)
+                let first = set.insert(page);
+                // Saved in the same hold as the mark (`changed`, then
+                // `saved`, as marked copy-back takes them): a look between
+                // the two ([`Tracked::take_marked`], [`Tracked::prepare_marked`])
+                // found the page changed with nothing saved, as if the title
+                // wrote it unarmed, and kept it with the shaders' writes
+                // still in the copy.
+                if first && save {
+                    c.save(page);
+                }
+                first
             };
             // mac: by what and the kind of memory (`MACBOX_MEMORY_KINDS`).
             if first_write {
                 crate::memory_kinds::marked(page * PAGE);
             }
             texture |= !c.3;
-            if first_write && save {
-                c.save(page);
-            }
         }
         #[cfg(feature = "diagnostics")]
         g.written.insert(page);
