@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
 /// In the child: the crash log to use and what to do.
 const CHILD_LOG: &str = "MACBOX_TEST_DUMP_LOG";
 const CHILD_DOES: &str = "MACBOX_TEST_DUMP_DOES";
@@ -18,7 +23,10 @@ const PATTERN_BYTES: usize = 64 << 20;
 /// What a child does once crash reports and dumps are on: `null` writes to
 /// address 0; `pattern` first fills [`PATTERN_BYTES`] with [`PATTERN`] plus
 /// each word's index and prints where; `twice` has a second thread fault
-/// as soon as the dump's file appears.
+/// as soon as the dump's file appears; `late` faults holding the loader
+/// lock, so the dump cannot finish, and its filter then waits for the dump
+/// again, as gdk-hle's `exit` after the title's own filter does, and says
+/// how long that took.
 #[test]
 fn child() {
     let Some(log) = std::env::var_os(CHILD_LOG) else {
@@ -52,8 +60,44 @@ fn child() {
             std::thread::sleep(Duration::from_millis(50));
             fault();
         }
+        Ok("late") => {
+            // SAFETY: our filter, which takes the place of the one
+            // `report_crashes` set and calls `report_unhandled` itself.
+            unsafe { SetUnhandledExceptionFilter(Some(late_filter)) };
+            hold_the_loader_lock();
+            fault();
+        }
         _ => fault(),
     }
+}
+
+/// `late`'s filter: the report (whose dump waits out its bound), then the
+/// wait a title's `exit` would make.
+unsafe extern "system" fn late_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system's exception pointers.
+    unsafe { gdk_loader::report_unhandled(info) };
+    let began = Instant::now();
+    gdk_loader::wait_for_crash_dump();
+    eprintln!("waited again for {:.3} s", began.elapsed().as_secs_f64());
+    1 // EXCEPTION_EXECUTE_HANDLER: the process ends
+}
+
+/// Takes Wine's loader lock and keeps it: a thread that starts now (the
+/// one Wine's `MiniDumpWriteDump` starts) waits for it.
+fn hold_the_loader_lock() {
+    type Lock = unsafe extern "system" fn(u32, *mut u32, *mut usize) -> i32;
+    let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: ntdll is always loaded; the name ends with NUL and the
+    // signature is LdrLockLoaderLock's.
+    let lock: Lock = unsafe {
+        let module = GetModuleHandleW(ntdll.as_ptr());
+        let lock = GetProcAddress(module, c"LdrLockLoaderLock".as_ptr().cast())
+            .expect("LdrLockLoaderLock");
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, Lock>(lock)
+    };
+    let mut cookie = 0;
+    // SAFETY: flags 0 (wait for the lock), no disposition, our cookie.
+    assert_eq!(unsafe { lock(0, std::ptr::null_mut(), &mut cookie) }, 0);
 }
 
 fn fault() -> ! {
@@ -267,6 +311,28 @@ fn a_dump_not_done_in_time_does_not_hold_the_process() {
         log.contains("MacBox: the memory dump was not done within 0 s"),
         "{log}"
     );
+}
+
+#[test]
+fn a_wait_after_the_bound_ran_out_does_not_wait_again() {
+    // The dump cannot finish: the crashed thread holds the loader lock that
+    // the thread Wine's dump starts needs.
+    let (dir, output) = crash(Some("small"), "late", Some("4"), Duration::from_secs(120));
+    let log = std::fs::read_to_string(dir.path().join("crashes.log")).unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        log.contains("MacBox: the memory dump was not done within 4 s"),
+        "{log}\n{stderr}"
+    );
+    let again: f64 = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("waited again for "))
+        .and_then(|s| s.trim().strip_suffix(" s"))
+        .and_then(|s| s.parse().ok())
+        .expect("the filter says how long it waited again");
+    // The bound is one deadline from the crash, not a fresh one per wait.
+    assert!(again < 2.0, "waited again for {again} s\n{log}");
+    println!("waited again for {again:.3} s after a 4 s bound ran out");
 }
 
 #[test]

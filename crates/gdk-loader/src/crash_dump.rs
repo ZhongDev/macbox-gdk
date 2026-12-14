@@ -20,7 +20,8 @@
 //! the process ends as before. While a dump is written, threads that start
 //! run no title code (`crate::threads`), and a second unhandled exception or
 //! the title's `exit`, `abort` or `TerminateProcess` of itself waits for the
-//! dump with the same bound ([`wait`]), so a watchdog does not cut it off.
+//! dump until the same bound, counted from the crash, runs out ([`wait`]),
+//! so a watchdog does not cut it off and nothing waits past it.
 //! [`prepare`] also initialises dbghelp for the process without loading
 //! every module's symbols, which Wine's dump would otherwise do at the
 //! crash.
@@ -134,6 +135,19 @@ static REQUEST: Mutex<Option<(usize, u32, String)>> = Mutex::new(None);
 static PART: OnceLock<PathBuf> = OnceLock::new();
 /// The writer's result: the dump, its size and the seconds it took.
 static OUTCOME: OnceLock<Result<(PathBuf, u64, f64), String>> = OnceLock::new();
+/// When every wait for the dump ends: the request's time plus the bound
+/// (`None`: a bound past what `Instant` holds). One deadline, so a wait
+/// after the crashed thread gave up does not start a fresh bound.
+static DEADLINE: OnceLock<Option<Instant>> = OnceLock::new();
+
+/// What is left of the bound, set at the first call (the request).
+fn left(w: &Worker) -> Duration {
+    let now = Instant::now();
+    match *DEADLINE.get_or_init(|| now.checked_add(w.bound)) {
+        Some(deadline) => deadline.saturating_duration_since(now),
+        None => w.bound,
+    }
+}
 
 /// With `MACBOX_CRASH_DUMP` set, parks the writer for dumps into `dir` (the
 /// crash log's folder); also deletes `.dmp.part` files left there by
@@ -355,13 +369,14 @@ pub(crate) unsafe fn write(info: *const EXCEPTION_POINTERS, comment: String) -> 
                 .into(),
         );
     }
+    let left = left(w);
     // SAFETY: a plain query.
     let thread = unsafe { GetCurrentThreadId() };
     *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((info as usize, thread, comment));
     // SAFETY: our events.
     let waited = unsafe {
         SetEvent(w.start);
-        WaitForSingleObject(w.done, millis(w.bound))
+        WaitForSingleObject(w.done, millis(left))
     };
     Some(if waited != WAIT_OBJECT_0 {
         format!(
@@ -393,14 +408,15 @@ pub(crate) fn writing() -> bool {
     STATE.load(Ordering::Relaxed) == WRITING
 }
 
-/// Waits, with the bound, for a dump being written; returns at once when
-/// none is. For the title's ways of ending the process.
+/// Waits for a dump being written until the bound, counted from the
+/// crash, runs out; returns at once when none is written or it has run
+/// out. For the title's ways of ending the process.
 pub fn wait() {
     if let Some(w) = WORKER.get()
         && writing()
     {
         // SAFETY: our event.
-        unsafe { WaitForSingleObject(w.done, millis(w.bound)) };
+        unsafe { WaitForSingleObject(w.done, millis(left(w))) };
     }
 }
 
