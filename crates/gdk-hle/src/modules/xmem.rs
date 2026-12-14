@@ -3022,7 +3022,9 @@ fn private_allocation(base: usize) -> Option<usize> {
 /// already holds, which the title released before), `None` to free it.
 fn quarantine(base: usize) -> Option<BOOL> {
     let budget = quarantine_budget();
-    if budget == 0 {
+    // 32-bit memory is scarce: held, it would refuse later requests below
+    // 4 GiB. A private allocation starting above lies wholly above.
+    if budget == 0 || base < FOUR_GIB {
         return None;
     }
     let mut q = quarantined();
@@ -3873,6 +3875,19 @@ mod tests {
         assert_eq!(quarantined().released_bytes, 4 * MIB);
         assert_eq!(quarantined().releases.len(), 4);
         assert_eq!(host_query(later[3]).State, RESERVED);
+        // The title's release of 32-bit memory is not held.
+        let low = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_READWRITE,
+        );
+        assert!(!low.is_null() && (low as usize) < FOUR_GIB, "{low:p}");
+        assert_ne!(title_virtual_free(low, 0, MEM_RELEASE), 0);
+        let held = quarantined().releases.clone();
+        assert!(held.iter().all(|&(at, _)| at != low as usize), "{held:x?}");
+        assert_eq!(quarantined().releases.len(), 4);
         // 32-bit memory is released at once.
         let low = XMemAllocDefault(PAGE, ALLOC_32BIT);
         assert!(!low.is_null());
