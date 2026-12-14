@@ -535,6 +535,225 @@ fn the_host_fma_differences_are_the_midpoint_ties_of_random_triples() {
     );
 }
 
+// ---- the fused multiply-add rounded to odd ----
+
+/// `n` times 2^-48 rounded once to f16 toward zero (65,504 for finite
+/// values above it); `negative_zero` says the sign of an exact zero.
+fn round_units_toward_zero(n: i128, negative_zero: bool) -> u16 {
+    if n == 0 {
+        return if negative_zero { 0x8000 } else { 0 };
+    }
+    let sign = if n < 0 { 0x8000 } else { 0 };
+    let a = n.unsigned_abs();
+    let msb = 127 - a.leading_zeros();
+    let shift = msb.saturating_sub(10).max(24);
+    let bits = ((shift - 24) << 10) as u128 + (a >> shift);
+    sign | if bits >= 0x7C00 { 0x7BFF } else { bits as u16 }
+}
+
+/// The console's fused f16 multiply-add, `a * b + c` rounded once, to
+/// nearest even or (`rtz`, MODE's 16-bit round mode 3) toward zero.
+fn fma_exact_in(a: u16, b: u16, c: u16, rtz: bool) -> u16 {
+    if !rtz {
+        return fma_exact(a, b, c);
+    }
+    let finite = |h: u16| h & 0x7C00 != 0x7C00;
+    if !(finite(a) && finite(b) && finite(c)) {
+        return rtz16((value16(a) * value16(b) + value16(c)) as f32);
+    }
+    let product_negative = (a ^ b) & 0x8000 != 0;
+    let p = product_units(a, b);
+    let negative_zero = p == 0 && units(c) == 0 && product_negative && c & 0x8000 != 0;
+    round_units_toward_zero(p + units(c), negative_zero)
+}
+
+/// `Lower::fused_half_sum`, operation for operation: the f32 sum of the
+/// widened operands rounded to odd (its bits).
+fn fused_half_sum(a: u16, b: u16, c: u16) -> u32 {
+    let (a, b, c) = (widen(a), widen(b), widen(c));
+    let product = a * b;
+    let sum = product + c;
+    let addend_hi = sum - product;
+    let product_hi = sum - addend_hi;
+    let error = (product - product_hi) + (c - addend_hi);
+    let bits = sum.to_bits();
+    let down = ((bits ^ error.to_bits()) as i32 >> 31) as u32;
+    if error.abs() > 0.0 {
+        bits.wrapping_add(down) | 1
+    } else {
+        bits
+    }
+}
+
+/// The lowered forms of a fused f16 multiply-add with the exact narrowing
+/// ([`exact_narrow16`]): rounded to odd first (the default), and an f32
+/// multiply-add as before (`MACBOX_F16_FUSED_ODD=0` outside round mode 0
+/// of `v_fma_f16`, and for `v_fmac_f16` and `v_pk_fma_f16` always).
+fn fused_forms(a: u16, b: u16, c: u16, rtz: bool) -> (u16, u16) {
+    let odd = exact_narrow16(fused_half_sum(a, b, c), rtz);
+    let twice = exact_narrow16((widen(a) * widen(b) + widen(c)).to_bits(), rtz);
+    (odd, twice)
+}
+
+/// Whether two f16 results agree: the same bits, or both NaN.
+fn same16(x: u16, y: u16) -> bool {
+    let nan = |h: u16| h & 0x7FFF > 0x7C00;
+    x == y || nan(x) && nan(y)
+}
+
+/// Rounded to odd in f32 and then narrowed, a fused f16 multiply-add is
+/// the console's single rounding, to nearest even and toward zero, over
+/// the edge cases above, the GPU tests' witnesses, random triples of f16s
+/// (non-finite ones too) and products on an f16 midpoint with tiny
+/// addends; the f32 multiply-add rounded twice misses some in each mode.
+#[test]
+fn the_fused_multiply_add_rounded_to_odd_rounds_once() {
+    let mut triples: Vec<(u16, u16, u16)> = vec![
+        (0x3E00, 0x6C03, 0x0400),
+        (0x3E00, 0x6C01, 0x8400),
+        (0x3E00, 0x3956, 0x0001),
+        (0xBE00, 0x6C03, 0x8400),
+        (0x0400, 0x1000, 0),
+        (0x0400, 0x1000, 1),
+        (0x7BFF, 0x3C00, 0x4C00),
+        (0x7BFF, 0x3C00, 0x4BFF),
+        (0x8000, 0x3C00, 0x8000),
+        (0x8000, 0x3C00, 0x0000),
+        (0x3C00, 0x3C00, 0xBC00),
+        (0x7C00, 0x3C00, 0xFC00),
+        (0x7C00, 0x0000, 0x3C00),
+        (0x7C00, 0x3C00, 0x3C00),
+        (0x7E01, 0x3C00, 0x3C00),
+        (0x3C00, 0x3C00, 0xFE01),
+    ];
+    // The witnesses of the GPU tests (`valu_tests`, the Metal test
+    // `fused_f16_multiply_adds_round_once`), both halves of each.
+    for (a, b, c, _, _) in FUSED_WITNESSES {
+        for shift in [0, 16] {
+            triples.push((
+                (a >> shift) as u16,
+                (b >> shift) as u16,
+                (c >> shift) as u16,
+            ));
+        }
+    }
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..300_000 {
+        let r = next();
+        triples.push((r as u16, (r >> 16) as u16, (r >> 32) as u16));
+    }
+    for a in 0x0400u16..0x7800 {
+        for b in [0x3E00u16, 0x3D00, 0x3F00, 0x3A00, 0x3956] {
+            if f16_midpoint(widen(a) * widen(b)) {
+                for c in [0x0001u16, 0x8001, 0x0002, 0x8002, 0x0003, 0x0100, 0x8100] {
+                    triples.push((a, b, c));
+                }
+            }
+        }
+    }
+    for rtz in [false, true] {
+        let mut twice_missed = 0;
+        for &(a, b, c) in &triples {
+            let want = fma_exact_in(a, b, c, rtz);
+            let (odd, twice) = fused_forms(a, b, c, rtz);
+            assert!(
+                same16(odd, want),
+                "fma({a:#06x}, {b:#06x}, {c:#06x}), toward zero {rtz}: {odd:#06x}, want {want:#06x}"
+            );
+            twice_missed += usize::from(!same16(twice, want));
+        }
+        eprintln!(
+            "toward zero {rtz}: rounded to odd, all {} exact; rounded twice, {twice_missed} missed",
+            triples.len()
+        );
+        assert!(twice_missed > 0);
+    }
+    // The witnesses' own expectations are the single rounding.
+    for (a, b, c, nearest, toward_zero) in FUSED_WITNESSES {
+        for shift in [0, 16] {
+            let h = |x: u32| (x >> shift) as u16;
+            assert!(same16(fma_exact_in(h(a), h(b), h(c), false), h(nearest)));
+            assert!(same16(fma_exact_in(h(a), h(b), h(c), true), h(toward_zero)));
+        }
+    }
+}
+
+/// Fused f16 multiply-adds whose f32 sum rounds onto (or across) an f16
+/// rounding boundary, as pairs of halves: (a, b, c, a * b + c rounded to
+/// nearest even, rounded toward zero). After larp 11f4b76bf's GPU test.
+#[rustfmt::skip]
+pub(super) const FUSED_WITNESSES: [(u32, u32, u32, u32, u32); 8] = [
+    (0x3802_3E00, 0x4100_3C01, 0x0001_8001, 0x3D03_3E01, 0x3D02_3E01),
+    (0x2014_BE00, 0x2BD9_3C01, 0x3C00_0001, 0x3C01_BE01, 0x3C00_BE01),
+    (0x0001_4450, 0x3800_40E0, 0x0001_8002, 0x0002_4941, 0x0001_4941),
+    (0x7BFF_3E00, 0x3C01_3C01, 0, 0x7C00_3E02, 0x7BFF_3E01),
+    (0x7C00_8000, 0xBC00_3C00, 0x0000_8000, 0xFC00_8000, 0xFC00_8000),
+    (0x0001_3C00, 0x0001_3C00, 0xBC00_8001, 0xBC00_3C00, 0xBBFF_3BFF),
+    (0x3C00_3C00, 0x3C00_3C00, 0xBC00_0000, 0x0000_3C00, 0x0000_3C00),
+    (0x7C00_7C00, 0x0000_3C00, 0x3C00_FC00, 0x7E00_7E00, 0x7E00_7E00),
+];
+
+/// The fused multiply-adds' translations with the exact narrowing: rounded
+/// to odd by default, as before with `no_f16_fused_odd`; under
+/// `f16_host` the switch changes nothing, nor in programs without them.
+#[test]
+fn fused_f16_multiply_adds_round_to_odd_unless_switched_off() {
+    if forced() {
+        return;
+    }
+    let (v1, v2, v3) = (v(1), v(2), v(3));
+    let toward_zero = |body: &[u32]| [&[ROUND16_TOWARD_ZERO][..], body].concat();
+    let fma = vop3(0x34B, 0, [v1, v2, v3], false).to_vec();
+    let fmac = vec![0x36 << 25 | 2 << 9 | u32::from(v1)]; // v_fmac_f16 v0, v1, v2
+    let pk = vop3p(0x0E, 0, [v1, v2, v3]).to_vec();
+    let before = Mac {
+        no_f16_fused_odd: true,
+        ..Mac::default()
+    };
+    for (what, body) in [
+        ("v_fma_f16", fma.clone()),
+        ("v_fma_f16 toward zero", toward_zero(&fma)),
+        ("v_fmac_f16", fmac.clone()),
+        ("v_pk_fma_f16", pk.clone()),
+        ("v_pk_fma_f16 toward zero", toward_zero(&pk)),
+    ] {
+        let (new, old) = (lowered(&body, Mac::default()), lowered(&body, before));
+        assert_ne!(new.dxil, old.dxil, "{what}");
+        // `v_fma_f16` in round mode 0 had the 55-operation form.
+        if what == "v_fma_f16" {
+            assert!(
+                new.shape.instructions + 25 < old.shape.instructions,
+                "{what}: {} -> {}",
+                old.shape.instructions,
+                new.shape.instructions
+            );
+        }
+        let host = |no_f16_fused_odd| Mac {
+            f16_host: true,
+            no_f16_fused_odd,
+            ..Mac::default()
+        };
+        assert_eq!(
+            lowered(&body, host(false)).dxil,
+            lowered(&body, host(true)).dxil,
+            "{what}"
+        );
+    }
+    for body in [
+        vop3(0x132, 0, [v1, v2, 0], false).to_vec(), // v_add_f16
+        vop3(0x14B, 0, [v1, v2, v3], false).to_vec(), // v_fma_f32
+        vop3p(0x10, 0, [v1, v2, 0x80]).to_vec(),     // v_pk_mul_f16
+    ] {
+        assert_eq!(lowered(&body, Mac::default()).dxil, lowered(&body, before).dxil);
+    }
+}
+
 // ---- the translation ----
 
 /// `s_mov_b32 sdst, src0`.

@@ -935,6 +935,15 @@ pub struct Options {
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
     /// The shader cache keys on it. Mac.
     pub f16_host: bool,
+    /// Fused f16 multiply-adds (`v_fma_f16`, `v_fmac_f16`, `v_pk_fma_f16`,
+    /// `v_pk_fmac_f16`) as before (`MACBOX_F16_FUSED_ODD=0`): `v_fma_f16`
+    /// in round mode 0 through the 55-operation exact form, the rest an f32
+    /// multiply-add rounded twice. Without it (the default) each is rounded
+    /// to odd in f32 and then once to f16, the console's result in either
+    /// round mode, without [`Options::f16_host`] only (`lower::ops`,
+    /// `fused_half_sum`; after larp 11f4b76bf). The shader cache keys on
+    /// it. Mac.
+    pub no_f16_fused_odd: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -1788,6 +1797,7 @@ fn emit_form_with(
             wide_loads: options.wide_loads,
             no_wide_memory: options.no_wide_memory,
             f16_host: options.f16_host,
+            no_f16_fused_odd: options.no_f16_fused_odd,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             no_bvh_node_guard: options.no_bvh_node_guard,

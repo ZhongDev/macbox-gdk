@@ -104,7 +104,10 @@ fn v_rcp_f32_is_the_correctly_rounded_reciprocal() {
     }
 
     // ceil(w * rcp(w * 0.5)) over every even width w to 16384.
-    let widths: Vec<u32> = (1..=8192u32).map(|k| (2 * k) as f32).map(f32::to_bits).collect();
+    let widths: Vec<u32> = (1..=8192u32)
+        .map(|k| (2 * k) as f32)
+        .map(f32::to_bits)
+        .collect();
     let cases: Vec<[u32; 4]> = widths.iter().map(|&w| [w, 0, 0, 0]).collect();
     let body = [
         vop3(V_MUL_F32, 5, HALF, v(1), 0),
@@ -134,5 +137,137 @@ fn v_rcp_f32_is_the_correctly_rounded_reciprocal() {
         "{} reciprocals are not correctly rounded (largest gap {gap} steps)",
         off.len()
     );
-    assert!(wrong.is_empty(), "ceil(w * rcp(w / 2)) is not 2 for widths {wrong:?}");
+    assert!(
+        wrong.is_empty(),
+        "ceil(w * rcp(w / 2)) is not 2 for widths {wrong:?}"
+    );
+}
+
+/// Fused f16 multiply-adds whose f32 sum rounds onto (or across) an f16
+/// rounding boundary, as pairs of halves: (a, b, c, a * b + c rounded once
+/// to nearest even, toward zero). The same as `gdk_shader`'s
+/// `f16_host_tests::FUSED_WITNESSES` (checked there against exact sums).
+const FUSED_WITNESSES: [(u32, u32, u32, u32, u32); 8] = [
+    (
+        0x3802_3E00,
+        0x4100_3C01,
+        0x0001_8001,
+        0x3D03_3E01,
+        0x3D02_3E01,
+    ),
+    (
+        0x2014_BE00,
+        0x2BD9_3C01,
+        0x3C00_0001,
+        0x3C01_BE01,
+        0x3C00_BE01,
+    ),
+    (
+        0x0001_4450,
+        0x3800_40E0,
+        0x0001_8002,
+        0x0002_4941,
+        0x0001_4941,
+    ),
+    (0x7BFF_3E00, 0x3C01_3C01, 0, 0x7C00_3E02, 0x7BFF_3E01),
+    (
+        0x7C00_8000,
+        0xBC00_3C00,
+        0x0000_8000,
+        0xFC00_8000,
+        0xFC00_8000,
+    ),
+    (
+        0x0001_3C00,
+        0x0001_3C00,
+        0xBC00_8001,
+        0xBC00_3C00,
+        0xBBFF_3BFF,
+    ),
+    (
+        0x3C00_3C00,
+        0x3C00_3C00,
+        0xBC00_0000,
+        0x0000_3C00,
+        0x0000_3C00,
+    ),
+    (
+        0x7C00_7C00,
+        0x0000_3C00,
+        0x3C00_FC00,
+        0x7E00_7E00,
+        0x7E00_7E00,
+    ),
+];
+
+/// `v_fma_f16`, `v_fmac_f16` and `v_pk_fma_f16` with the exact 16-bit
+/// narrowing (`MACBOX_F16_HOST` off) round `a * b + c` once on this GPU, to
+/// nearest even and toward zero (MODE's 16-bit round mode 0 and 3): the
+/// f32 sum rounded to odd first (`gdk_shader`'s `lower::ops`,
+/// `fused_half_sum`). The forms before (`no_f16_fused_odd`) are a step off
+/// in some halves.
+#[test]
+fn fused_f16_multiply_adds_round_once() {
+    let name = "fused_f16_multiply_adds_round_once";
+    let Some(m) = bridge(name) else { return };
+    let nan = |h: u16| h & 0x7FFF > 0x7C00;
+    let fma = vop3(0x34B, 0, v(1), v(2), v(3)).to_vec();
+    let fmac = vec![0x36 << 25 | 2 << 9 | u32::from(v(1))]; // v_fmac_f16 v0, v1, v2
+    // v_pk_fma_f16 v0, v1, v2, v3 (op_sel_hi: the upper halves above).
+    let pk = vec![
+        0xCC0E_4000,
+        3 << 27 | u32::from(v(3)) << 18 | u32::from(v(2)) << 9 | u32::from(v(1)),
+    ];
+    let mut off = 0;
+    for mode in [0u32, 3] {
+        let cases: Vec<[u32; 4]> = FUSED_WITNESSES
+            .iter()
+            .flat_map(|&(a, b, c, nearest, toward_zero)| {
+                let case = [a, b, c, if mode == 0 { nearest } else { toward_zero }];
+                [case, case.map(|x| x.rotate_left(16))]
+            })
+            .collect();
+        for (what, op, packed) in [
+            ("v_fma_f16", &fma, false),
+            ("v_fmac_f16", &fmac, false),
+            ("v_pk_fma_f16", &pk, true),
+        ] {
+            // s_round_mode (MODE[3:2]); v0 = c, the accumulator and the
+            // half a scalar form keeps.
+            let mut body = vec![0xBFA4_0000 | mode << 2, 0x7E00_0200 | u32::from(v(3))];
+            body.extend_from_slice(op);
+            for no_f16_fused_odd in [false, true] {
+                let options = Options {
+                    no_f16_fused_odd,
+                    ..Options::default()
+                };
+                let Some((got, _)) = run(m, name, &body, &cases, options) else {
+                    return;
+                };
+                for (&[a, b, c, want], &g) in cases.iter().zip(&got) {
+                    let want = if packed {
+                        want
+                    } else {
+                        c & 0xFFFF_0000 | want & 0xFFFF
+                    };
+                    for shift in [0, 16] {
+                        let (gh, wh) = ((g >> shift) as u16, (want >> shift) as u16);
+                        let same = gh == wh || nan(gh) && nan(wh);
+                        if no_f16_fused_odd {
+                            off += usize::from(!same);
+                        } else {
+                            assert!(
+                                same,
+                                "{what} mode {mode}: {a:08x} * {b:08x} + {c:08x} = {g:08x}, want {want:08x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "fused f16 multiply-adds: all round once; the forms before are {off} halves a step off"
+    );
+    assert!(off > 0);
 }

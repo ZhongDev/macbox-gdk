@@ -998,6 +998,22 @@ pub(crate) fn no_bvh_node_guard() -> bool {
     })
 }
 
+/// Whether fused f16 multiply-adds are lowered as before
+/// (`gdk_shader::emit::Options::no_f16_fused_odd`): `MACBOX_F16_FUSED_ODD=0`.
+/// By default, without `MACBOX_F16_HOST`, each is rounded to odd in f32
+/// and then once to f16, as the console rounds it.
+pub(crate) fn no_f16_fused_odd() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let value = std::env::var("MACBOX_F16_FUSED_ODD").ok();
+        let off = !setting(value.as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_F16_FUSED_ODD=0: fused f16 multiply-adds as before");
+        }
+        off
+    })
+}
+
 /// Whether normalized codes of typed buffer and vertex loads convert in
 /// integers, as before (`gdk_shader::emit::Options::no_float_norm`):
 /// `MACBOX_FLOAT_NORM=0`. By default two float products and an add give

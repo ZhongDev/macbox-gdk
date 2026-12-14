@@ -243,7 +243,8 @@ impl<'a> Lower<'a> {
             } else {
                 self.half_fsrc(inst, 2)?
             };
-            if name == "v_fma_f16" && self.mode16 != Some(3) && !self.f16_host() {
+            let fused_odd = self.f16_fused_odd();
+            if name == "v_fma_f16" && !fused_odd && self.mode16 != Some(3) && !self.f16_host() {
                 if v.omod != 0 {
                     return Err("an output modifier on a 16-bit operation");
                 }
@@ -251,6 +252,8 @@ impl<'a> Lower<'a> {
                 return self.write_half(inst, half, guard);
             }
             let r = match name {
+                // Rounded to odd in f32, then once to f16 (`fused_half_sum`).
+                "v_fma_f16" | "v_fmac_f16" if fused_odd => self.fused_half_sum(a, b, acc),
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
                 // product is exact; the sum rounds twice; `host16`).
                 "v_fma_f16" | "v_fmac_f16" => self.fmad(a, b, acc),
@@ -557,6 +560,7 @@ impl<'a> Lower<'a> {
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
+                    _ if self.f16_fused_odd() => self.fused_half_sum(xs[0], xs[1], xs[2]),
                     // shortcut: FMad in f32, as v_fma_f16.
                     _ => self.fmad(xs[0], xs[1], xs[2]),
                 };

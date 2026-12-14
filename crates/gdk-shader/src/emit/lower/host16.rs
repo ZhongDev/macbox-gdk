@@ -3,10 +3,13 @@
 //! host's own conversion.
 //!
 //! Without the switch every f16 result is rounded in integer code
-//! ([`Lower::narrow16`], about 25 operations), and the fused `v_fma_f16` is
-//! made exact with TwoSum ([`Lower::fma_f16`], about 55), because D3D lets
-//! the host's `f32tof16` (`dx.op.legacyF32ToF16`) round toward zero. With
-//! it:
+//! ([`Lower::narrow16`], about 25 operations), because D3D lets the host's
+//! `f32tof16` (`dx.op.legacyF32ToF16`) round toward zero, and the fused
+//! multiply-adds (`v_fma_f16`, `v_fmac_f16`, `v_pk_fma_f16`) are rounded to
+//! odd in f32 with TwoSum first ([`Lower::fused_half_sum`], about 14), so
+//! that they round once in either round mode (`MACBOX_F16_FUSED_ODD=0`: as
+//! before, `v_fma_f16` in round mode 0 through [`Lower::fma_f16`], about
+//! 55, the others twice). With it:
 //!
 //! * a result rounded to nearest even (MODE's default) is the host's
 //!   conversion, one operation;
@@ -66,6 +69,16 @@ impl Lower<'_> {
     /// ([`super::Mac::f16_host`]; the module notes).
     pub(super) fn f16_host(&self) -> bool {
         self.x.mac.f16_host || forced("MACBOX_F16_HOST")
+    }
+
+    /// Whether the fused f16 multiply-adds (`v_fma_f16`, `v_fmac_f16`,
+    /// `v_pk_fma_f16`, `v_pk_fmac_f16`) round to odd in f32 before the
+    /// narrowing ([`Lower::fused_half_sum`]): with the exact narrowing only,
+    /// not under [`super::Mac::f16_host`] (whose conversion is not known to
+    /// round to nearest even on D3DMetal), and not with
+    /// [`super::Mac::no_f16_fused_odd`].
+    pub(super) fn f16_fused_odd(&self) -> bool {
+        !self.x.mac.no_f16_fused_odd && !self.f16_host()
     }
 
     /// [`Lower::narrow16`] through the host's conversion: `f` as an f16 in

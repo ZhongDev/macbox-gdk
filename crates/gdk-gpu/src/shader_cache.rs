@@ -434,6 +434,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And fused f16 multiply-adds as before (`MACBOX_F16_FUSED_ODD=0`);
+    // rounded to odd first (the default), nothing.
+    let key = if options.no_f16_fused_odd {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no f16 fused odd");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And quad permutations as one quad operation (`MACBOX_QUAD_SWAP=1`);
     // off, nothing.
     let key = if options.quad_swap {
@@ -839,6 +849,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         wide_loads: crate::mac_switches::wide_loads(),
         no_wide_memory: crate::mac_switches::no_wide_memory(),
         f16_host: crate::mac_switches::f16_host(),
+        no_f16_fused_odd: crate::mac_switches::no_f16_fused_odd(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         no_bvh_node_guard: crate::mac_switches::no_bvh_node_guard(),
@@ -1763,6 +1774,17 @@ mod tests {
         let fast = gdk_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(gdk_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    /// Fused f16 multiply-adds as before (`Options::no_f16_fused_odd`)
+    /// change translations, so the cache keys on it; the default keeps the
+    /// key without it.
+    #[test]
+    fn the_cache_keys_on_no_f16_fused_odd() {
+        let odd = gdk_shader::emit::Options::default();
+        let before = gdk_shader::emit::Options { no_f16_fused_odd: true, ..odd };
+        assert_ne!(translation_build(odd), translation_build(before));
+        assert_eq!(translation_build(odd), translation_build(gdk_shader::emit::Options { no_f16_fused_odd: false, ..odd }));
     }
 
     /// Normalized codes in integers (`Options::no_float_norm`) change

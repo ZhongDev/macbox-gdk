@@ -201,6 +201,11 @@ pub(crate) struct Mac {
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
+    /// Fused f16 multiply-adds as before: `v_fma_f16` through
+    /// [`Lower::fma_f16`] (round mode 0), the others an f32 `FMad` rounded
+    /// twice (`Lower::fused_half_sum`, `emit::Options::no_f16_fused_odd`,
+    /// `MACBOX_F16_FUSED_ODD=0`).
+    pub no_f16_fused_odd: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`; from staged-copy). Exact.

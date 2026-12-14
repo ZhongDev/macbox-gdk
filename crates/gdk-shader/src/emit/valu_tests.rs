@@ -458,6 +458,75 @@ fn v_fma_f16_rounds_once_and_preserves_other_half() {
     }
 }
 
+/// `v_fma_f16`, `v_fmac_f16` and `v_pk_fma_f16` round `a * b + c` once,
+/// to nearest even (MODE's 16-bit round mode 0) and toward zero (mode 3),
+/// over sums that an f32 multiply-add rounds onto or across an f16
+/// boundary (`f16_host_tests::FUSED_WITNESSES`, both halves of each, and
+/// the halves swapped); the scalar forms keep the destination's other
+/// half. With `no_f16_fused_odd` (the forms before) some come out a step
+/// off.
+#[test]
+fn fused_f16_multiply_adds_round_once_in_both_modes() {
+    use super::f16_host_tests::FUSED_WITNESSES;
+    let (v1, v2, v3) = (vgpr(1), vgpr(2), vgpr(3));
+    let fma = vop3(0x34B, 0, v1, v2, v3).to_vec();
+    let fmac = vec![0x36 << 25 | 2 << 9 | u32::from(v1)]; // v_fmac_f16 v0, v1, v2
+    // v_pk_fma_f16 v0, v1, v2, v3 (op_sel_hi: the upper halves above).
+    let pk = vec![
+        0xCC0E_4000,
+        3 << 27 | u32::from(v3) << 18 | u32::from(v2) << 9 | u32::from(v1),
+    ];
+    let mut off = 0;
+    for mode in [0u32, 3] {
+        let cases: Vec<[u32; 4]> = FUSED_WITNESSES
+            .iter()
+            .flat_map(|&(a, b, c, nearest, toward_zero)| {
+                let want = if mode == 0 { nearest } else { toward_zero };
+                let case = [a, b, c, want];
+                [case, case.map(|x| x.rotate_left(16))]
+            })
+            .collect();
+        for (name, op, packed) in [
+            ("v_fma_f16", &fma, false),
+            ("v_fmac_f16", &fmac, false),
+            ("v_pk_fma_f16", &pk, true),
+        ] {
+            // s_round_mode (MODE[3:2]); v0 = c, the accumulator and the
+            // half a scalar form keeps.
+            let mut body = vec![0xBFA4_0000 | mode << 2, vop1(1, 0, v3)];
+            body.extend_from_slice(op);
+            for no_f16_fused_odd in [false, true] {
+                let mac = lower::Mac {
+                    no_f16_fused_odd,
+                    ..Default::default()
+                };
+                let shader = try_build_valu_cs_with(&body, mac).expect("build");
+                run_cases(&shader, &cases, |backend, _, [a, b, c, want], got| {
+                    let want = if packed {
+                        want
+                    } else {
+                        c & 0xFFFF_0000 | want & 0xFFFF
+                    };
+                    for shift in [0, 16] {
+                        let (g, w) = ((got >> shift) as u16, (want >> shift) as u16);
+                        let same = g == w || is_f16_nan(g) && is_f16_nan(w);
+                        if no_f16_fused_odd {
+                            off += usize::from(!same);
+                        } else {
+                            assert!(
+                                same,
+                                "{backend} {name} mode {mode}: {a:08x} * {b:08x} + {c:08x} = {got:08x}, want {want:08x}"
+                            );
+                        }
+                    }
+                });
+            }
+        }
+    }
+    eprintln!("the forms before: {off} halves a step off");
+    assert!(off > 0);
+}
+
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits >> 15) << 31;
     let exp = (bits >> 10) & 0x1F;

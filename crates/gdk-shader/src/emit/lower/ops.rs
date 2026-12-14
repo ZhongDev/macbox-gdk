@@ -368,6 +368,48 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, nan, fallback, rounded)
     }
 
+    /// `a * b + addend` of f16 operands (widened) in f32 rounded to odd: the
+    /// f32 sum, its last bit set toward the exact value where the sum is
+    /// not exact. Narrowed to f16 to nearest even or toward zero
+    /// ([`Lower::narrow16`]), that is the exact value rounded once, as the
+    /// console's fused `v_fma_f16`, `v_fmac_f16` and `v_pk_fma_f16` are:
+    /// rounding to odd at 24 bits keeps the exact value's side of every
+    /// boundary of a format of 13 bits or fewer. The product of two f16s is
+    /// exact in f32 (22 significant bits, never an f32 denormal), so the
+    /// sum is the only rounding, and TwoSum gives its error exactly; that
+    /// error is a whole number of 2^-48, never an f32 denormal either. An
+    /// infinite or NaN sum makes the error NaN, and the ordered compare
+    /// keeps the sum. About 14 operations, against [`Lower::fma_f16`]'s 55;
+    /// the narrowing (clamp, round mode, NaN) is the caller's. Mac
+    /// (`Mac::no_f16_fused_odd` turns it off); after larp 11f4b76bf.
+    pub(super) fn fused_half_sum(&mut self, a: V, b: V, addend: V) -> V {
+        let c = self.cur;
+        let m = &mut self.s.m;
+        let product = m.bin(c, Bin::Mul, a, b);
+        let sum = m.bin(c, Bin::Add, product, addend);
+        let addend_hi = m.bin(c, Bin::Sub, sum, product);
+        let product_hi = m.bin(c, Bin::Sub, sum, addend_hi);
+        let product_lo = m.bin(c, Bin::Sub, product, product_hi);
+        let addend_lo = m.bin(c, Bin::Sub, addend, addend_hi);
+        let error = m.bin(c, Bin::Add, product_lo, addend_lo);
+        // Where the exact value is nearer zero than the sum (signs differ),
+        // one step down first; then the low bit set. An odd sum stays.
+        let bits = self.as_int(sum);
+        let error_bits = self.as_int(error);
+        let m = &mut self.s.m;
+        let signs = m.bin(c, Bin::Xor, bits, error_bits);
+        let k31 = m.i32(31);
+        let down = m.bin(c, Bin::AShr, signs, k31);
+        let toward = m.bin(c, Bin::Add, bits, down);
+        let one = m.i32(1);
+        let odd = m.bin(c, Bin::Or, toward, one);
+        let magnitude = self.unary(6, error);
+        let zero = self.s.m.f32(0);
+        let inexact = self.s.m.cmp(c, pred::OGT, magnitude, zero);
+        let r = self.s.m.select(c, inexact, odd, bits);
+        self.as_float(r)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
     /// conversion, one step back toward zero where it rounded away (which
     /// also turns an overflow to infinity into the largest finite half).
