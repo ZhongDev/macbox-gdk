@@ -19,8 +19,8 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-#[cfg(windows)]
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -1272,7 +1272,8 @@ pub(crate) extern "system" fn create_compute_x(
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
-/// type then its data, padded to 8 bytes.
+/// type then its data, padded to 8 bytes; the last one may end at its data
+/// (see [`subobject_end`]).
 #[repr(C)]
 pub(crate) struct StreamDesc {
     size: usize,
@@ -1305,6 +1306,38 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
         _ => None,
     }
+}
+
+/// Where a subobject's data ends, for a subobject of `kind` whose padded
+/// size is `padded`: only blend (4 + 328 bytes), sample description (4 + 8)
+/// and depth-stencil 1 (4 + 56) have a 4-byte alignment tail.
+fn data_end(kind: u32, padded: usize) -> usize {
+    match kind {
+        8 => 332,
+        17 => 12,
+        21 => 60,
+        _ => padded,
+    }
+}
+
+/// Where the subobject of `kind` and padded size `padded` at `at` ends in a
+/// stream of `len` bytes: at its padded end if that fits, else (with `tail`,
+/// `MACBOX_PSO_STREAM_TAIL`) at its data end if the stream ends there, a
+/// last subobject without its alignment tail. None if it is cut short.
+fn subobject_end(kind: u32, at: usize, padded: usize, len: usize, tail: bool) -> Option<usize> {
+    if let Some(end) = at.checked_add(padded).filter(|&end| end <= len) {
+        return Some(end);
+    }
+    let end = at.checked_add(data_end(kind, padded))?;
+    (tail && end == len).then_some(end)
+}
+
+/// mac: whether a stream's last subobject may end at its data, without the
+/// tail that pads it to 8 bytes (`MACBOX_PSO_STREAM_TAIL`, on by default;
+/// `0` drops it, and the state it holds, as before).
+fn stream_tail() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_PSO_STREAM_TAIL").ok().as_deref() != Some("0"))
 }
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
@@ -1362,8 +1395,29 @@ fn read_stream(
             );
             break;
         };
-        if at + size > stream.len() {
+        let Some(end) = subobject_end(kind, at, size, stream.len(), stream_tail()) else {
+            static CUT: AtomicU64 = AtomicU64::new(0);
+            if CUT.fetch_add(1, Ordering::Relaxed) < 12 {
+                tracing::warn!(
+                    kind,
+                    at,
+                    size,
+                    len = stream.len(),
+                    "pipeline subobject cut short; it and the rest are ignored"
+                );
+            }
             break;
+        };
+        if end < at + size {
+            static TAILLESS: AtomicU64 = AtomicU64::new(0);
+            if TAILLESS.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!(
+                    kind,
+                    at,
+                    len = stream.len(),
+                    "pipeline stream ends at its last subobject's data, without the alignment tail; it is read"
+                );
+            }
         }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8, which the
@@ -1372,11 +1426,12 @@ fn read_stream(
             shaders.extend(shader(stage, &code));
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
+        // SAFETY: a whole subobject of this kind lies at `at`: its data at
+        // least (`subobject_end`), which is all `read` reads.
         unsafe {
             graphics.read(kind, stream.as_ptr().add(at))
         };
-        at += size;
+        at = end;
     }
     // mac (`MACBOX_NO_DEPTH_WRITE`, off by default): listed pixel shaders'
     // pipelines get no depth write.
@@ -1834,6 +1889,111 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    /// A subobject ends at its padded size where that fits; a last blend,
+    /// sample description or depth-stencil 1 may end at its data instead
+    /// (with the switch on); anything shorter is cut short.
+    #[test]
+    fn a_last_subobject_may_lack_its_alignment_tail() {
+        for (kind, padded, data) in [(8, 336, 332), (17, 16, 12), (21, 64, 60)] {
+            assert_eq!(super::subobject(kind).map(|s| s.0), Some(padded));
+            assert_eq!(subobject_end(kind, 0, padded, padded, true), Some(padded));
+            assert_eq!(subobject_end(kind, 0, padded, padded + 8, true), Some(padded));
+            assert_eq!(subobject_end(kind, 0, padded, data, true), Some(data));
+            assert_eq!(subobject_end(kind, 24, padded, 24 + data, true), Some(24 + data));
+            assert_eq!(subobject_end(kind, 0, padded, data, false), None, "switch off");
+            for len in (data + 1..padded).chain([data - 1]) {
+                assert_eq!(subobject_end(kind, 0, padded, len, true), None, "{kind} {len}");
+            }
+            assert_eq!(subobject_end(kind, usize::MAX - 8, padded, usize::MAX, true), None);
+        }
+        // Rasterizer (4 + 44) has no tail: 44 bytes of its 48 are cut short.
+        assert_eq!(subobject_end(10, 0, 48, 44, true), None);
+        assert_eq!(subobject_end(10, 0, 48, 48, true), Some(48));
+        assert_eq!(subobject_end(16, usize::MAX, 8, usize::MAX, true), None);
+    }
+
+    /// A stream of a vertex shader and a pixel shader, then `last` (a
+    /// subobject at 48, its type included).
+    fn stream_ending_in(vs: &[u8], ps: &[u8], last: &[u8]) -> Vec<u8> {
+        let mut stream = vec![0u8; 48];
+        for (at, kind, code) in [(0, 1u64, vs), (24, 2, ps)] {
+            stream[at..at + 8].copy_from_slice(&kind.to_le_bytes());
+            stream[at + 8..at + 16].copy_from_slice(&(code.as_ptr() as u64).to_le_bytes());
+            stream[at + 16..at + 24].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        }
+        stream.extend_from_slice(last);
+        stream
+    }
+
+    /// A blend subobject that ends the stream at its data (332 bytes, no
+    /// tail) leaves the shaders before it as they were.
+    #[test]
+    fn a_tailless_last_blend_keeps_the_shaders() {
+        let (vs, ps) = ([3u8; 5], [6u8; 4]);
+        let mut blend = vec![0u8; 332];
+        blend[..4].copy_from_slice(&8u32.to_le_bytes());
+        let stream = stream_ending_in(&vs, &ps, &blend);
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(shaders(p), [("vertex", vs.to_vec()), ("pixel", ps.to_vec())]);
+    }
+
+    /// The graphics state of a stream that ends in `last`.
+    #[cfg(windows)]
+    fn state_ending_in(last: &[u8]) -> host::GraphicsState {
+        let (vs, ps) = ([3u8; 5], [6u8; 4]);
+        let stream = stream_ending_in(&vs, &ps, last);
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(shaders(p), [("vertex", vs.to_vec()), ("pixel", ps.to_vec())]);
+        pipeline(p).host.graphics.as_deref().unwrap().clone()
+    }
+
+    /// A last blend, sample description or depth-stencil 1 without its
+    /// alignment tail is read (dropped before, keeping the defaults); one
+    /// cut shorter still is dropped.
+    #[cfg(windows)]
+    #[test]
+    fn a_tailless_last_subobject_keeps_its_state() {
+        use std::mem::size_of;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_BLEND_DESC, D3D12_DEPTH_STENCIL_DESC1};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        assert_eq!(4 + size_of::<D3D12_BLEND_DESC>(), data_end(8, 336));
+        assert_eq!(4 + size_of::<DXGI_SAMPLE_DESC>(), data_end(17, 16));
+        assert_eq!(4 + size_of::<D3D12_DEPTH_STENCIL_DESC1>(), data_end(21, 64));
+        let subobject = |kind: u32, len: usize, words: &[(usize, u32)]| {
+            let mut s = vec![0u8; len];
+            s[..4].copy_from_slice(&kind.to_le_bytes());
+            for &(at, w) in words {
+                s[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            s
+        };
+        // Blend: RenderTarget[0].BlendEnable, at +4 +8.
+        let blend_on = offset_of!(D3D12_BLEND_DESC, RenderTarget) + 4;
+        let g = state_ending_in(&subobject(8, 332, &[(blend_on, 1)]));
+        assert!(g.blend.RenderTarget[0].BlendEnable.as_bool(), "blend dropped");
+        // Sample description: four samples.
+        let g = state_ending_in(&subobject(17, 12, &[(4, 4)]));
+        assert_eq!(g.samples.Count, 4, "sample description dropped");
+        // Depth-stencil 1: depth off, depth bounds on.
+        let bounds = offset_of!(D3D12_DEPTH_STENCIL_DESC1, DepthBoundsTestEnable) + 4;
+        let g = state_ending_in(&subobject(21, 60, &[(4, 0), (bounds, 1)]));
+        assert!(!g.depth.DepthEnable.as_bool(), "depth-stencil 1 dropped");
+        assert!(g.describe().ends_with(" depth bounds"), "{}", g.describe());
+        // Cut at 300 bytes: the blend is dropped, the defaults stay.
+        let g = state_ending_in(&subobject(8, 300, &[(blend_on, 1)]));
+        assert!(!g.blend.RenderTarget[0].BlendEnable.as_bool());
     }
 
     /// The pre-build reads a stream as the title's creation does: the same
