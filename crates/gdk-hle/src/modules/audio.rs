@@ -563,11 +563,13 @@ struct Trace {
     since: Instant,
     /// Samples per channel written to the ring.
     produced: usize,
-    /// Blocks the title took (command 18), how often, and how often it
-    /// found the ring less than full.
+    /// Blocks the title took (command 18), how often, how often it found
+    /// the ring less than full, and how often it took more blocks than
+    /// were written (a starved take: the decoder was late).
     taken: usize,
     takes: u32,
     partial_takes: u32,
+    starved_takes: u32,
     frames: u32,
     bad_frames: u32,
     /// The loudest sample written.
@@ -590,6 +592,7 @@ impl Trace {
             taken: 0,
             takes: 0,
             partial_takes: 0,
+            starved_takes: 0,
             frames: 0,
             bad_frames: 0,
             peak: 0,
@@ -726,6 +729,7 @@ impl Xma {
             taken = t.taken * SAMPLES_PER_BLOCK / context.channels(),
             takes = t.takes,
             partial_takes = t.partial_takes,
+            starved_takes = t.starved_takes,
             frames = t.frames,
             bad_frames = t.bad_frames,
             peak = t.peak,
@@ -751,6 +755,7 @@ impl Xma {
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
+        let starved = blocks > blocks_ready(context, size);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -762,8 +767,10 @@ impl Xma {
             t.taken += blocks as usize;
             t.takes += 1;
             t.partial_takes += u32::from(blocks < size);
+            t.starved_takes += u32::from(starved);
         }
         drop(slot);
+        report_takes(blocks, starved);
         wake_decoder();
     }
 
@@ -802,6 +809,55 @@ impl Xma {
         }
         active > 0
     }
+}
+
+/// The blocks between the title's read block and the decoder's write
+/// block: written and not yet taken. With the two on one block the ring is
+/// full when it is not writable, else empty.
+fn blocks_ready(context: Context, size: u32) -> u32 {
+    let write = context.field(0, 27, 5) % size;
+    let read = context.field(9, 0, 5) % size;
+    match (write + size - read) % size {
+        0 if context.field(1, 31, 1) == 0 => size,
+        ready => ready,
+    }
+}
+
+/// `MACBOX_XMA_STATS=1`: an INFO line about every minute of the title's
+/// takes from XMA output rings (command 18), the blocks they took, and how
+/// many were starved (more blocks taken than the decoder had written).
+fn report_takes(blocks: u32, starved: bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("MACBOX_XMA_STATS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static TAKES: AtomicU64 = AtomicU64::new(0);
+    static BLOCKS: AtomicU64 = AtomicU64::new(0);
+    static STARVED: AtomicU64 = AtomicU64::new(0);
+    BLOCKS.fetch_add(u64::from(blocks), Ordering::Relaxed);
+    STARVED.fetch_add(u64::from(starved), Ordering::Relaxed);
+    // The clock is read every 256 takes.
+    if !TAKES.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
+        return;
+    }
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = lock(&LAST);
+    let now = Instant::now();
+    let Some(since) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(since).as_secs() < 60 {
+        return;
+    }
+    *last = Some(now);
+    tracing::info!(
+        secs = now.duration_since(since).as_secs(),
+        takes = TAKES.swap(0, Ordering::Relaxed),
+        blocks = BLOCKS.swap(0, Ordering::Relaxed),
+        starved_takes = STARVED.swap(0, Ordering::Relaxed),
+        "XMA: output ring takes in the last minute"
+    );
 }
 
 fn pump(context: Context, voice: &mut Voice, switches: XmaSwitches) {
@@ -1941,6 +1997,40 @@ mod tests {
         ApuFree(input);
         ApuFree(output);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    /// A take of more blocks than the decoder has written counts as starved;
+    /// a take of what was written, or of a whole full ring, does not.
+    #[test]
+    fn xma_takes_past_what_was_written_count_as_starved() {
+        let mut contexts = [[0u32; 16]; 1];
+        let xma = Xma {
+            array: contexts.as_mut_ptr() as usize,
+            voices: vec![Mutex::new(None)],
+            occupied: vec![AtomicU64::new(0)],
+        };
+        let context = xma.context(0).unwrap();
+        // A ring of four blocks with nothing written: read and write on
+        // block 0, writable.
+        context.set(0, 4 << 22);
+        context.set(1, 1 << 31);
+        xma.enable(0);
+        let starved = || lock(&xma.voices[0]).as_ref().unwrap().trace.starved_takes;
+        xma.advance_read(0, 2);
+        assert_eq!(starved(), 1, "two taken, none written");
+        // Read on block 2; three written, up to block 1.
+        context.set_field(0, 27, 5, 1);
+        xma.advance_read(0, 3);
+        assert_eq!(starved(), 1, "the three written");
+        // Read on block 1 and the ring full: write on read, not writable.
+        context.set_field(1, 31, 1, 0);
+        xma.advance_read(0, 4);
+        assert_eq!(starved(), 1, "a whole full ring");
+        // Taken, so empty again: write on read, writable.
+        xma.advance_read(0, 1);
+        assert_eq!(starved(), 2, "one taken from an empty ring");
+        let takes = lock(&xma.voices[0]).as_ref().unwrap().trace.takes;
+        assert_eq!(takes, 4);
     }
 
     /// A slot holds a pointer, not the voice (and its decoder of several KB):
