@@ -349,9 +349,11 @@ struct Scheduler {
     finished: Condvar,
 }
 
-/// Priority weights per class (low, normal, high and real-time), as the
-/// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+/// Priority classes: low, normal, high and real-time.
+const CLASSES: usize = 4;
+/// Priority weights per class, as the console's: about 10x per level,
+/// counted against request sizes.
+const COST: [u64; CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
@@ -370,9 +372,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; CLASSES],
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -395,6 +397,10 @@ struct Lanes {
     /// on ([`lanes_oldest`]), rather than sharing the workers among the
     /// lanes by bytes.
     oldest: bool,
+    /// Real-time is a class of its own, and a tie in virtual time goes to
+    /// the higher class ([`realtime_on`]); else real-time shares high's
+    /// class and a tie goes to the lower one, as before.
+    realtime: bool,
 }
 
 /// Whether, within a priority class, the oldest submitted read starts
@@ -407,11 +413,36 @@ struct Lanes {
 /// the batches in the order they were submitted, with the same total work.
 /// A small batch on another queue of the same class now waits for the
 /// reads submitted before it to start; `fair` shares as before. The
-/// classes' round robin is unchanged either way (high and real-time are
-/// one class).
+/// classes' round robin is unchanged either way.
 fn lanes_oldest() -> bool {
     static OLDEST: OnceLock<bool> = OnceLock::new();
     *OLDEST.get_or_init(|| std::env::var_os("MACBOX_DSTORAGE_LANES").is_none_or(|v| v != "fair"))
+}
+
+/// Whether real-time queues are a priority class of their own, about 10x
+/// high's share as each level is the next's, and a tie in virtual time
+/// (at start, or when several classes resume in one burst) starts the
+/// higher class's read: the default. `MACBOX_DSTORAGE_REALTIME=high`
+/// folds real-time into high's class, and a tie starts the lower class,
+/// as before.
+fn realtime_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("MACBOX_DSTORAGE_REALTIME").is_none_or(|v| v != "high");
+        if !on {
+            tracing::info!(
+                "MACBOX_DSTORAGE_REALTIME=high: real-time DirectStorage queues share high's class"
+            );
+        }
+        on
+    })
+}
+
+/// A queue priority's class (0 low to 3 real-time); with `realtime`
+/// false, real-time is high's.
+fn class_of(priority: i8, realtime: bool) -> usize {
+    let top = if realtime { 2 } else { 1 };
+    priority.clamp(-1, top).wrapping_add(1) as usize
 }
 
 /// `MACBOX_DSTORAGE_STATS=1`: an INFO line about every 10 s with how many
@@ -549,9 +580,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: STAGING,
                     idle: 0,
                     finish_waiters: 0,
-                    clock: [0; 3],
+                    clock: [0; CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; CLASSES],
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
@@ -560,6 +591,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     ordered: order_on(),
                     overtaken: [0; 3],
                     oldest: lanes_oldest(),
+                    realtime: realtime_on(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -702,7 +734,9 @@ impl Lanes {
     /// the waiting read needs, so it still starts as soon as it fits.
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let (_, _, class) = busy()
+            .map(|(_, l)| (self.clock[l.class], self.rank(l.class), l.class))
+            .min()?;
         let oldest = self.oldest;
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
@@ -725,8 +759,19 @@ impl Lanes {
         self.begin(id, seq, staging)
     }
 
-    /// The most deserving read that needs no staging: by class time, then
-    /// lane clock and sequence number (or the sequence number alone with
+    /// Where a class goes among classes at the same virtual time, lowest
+    /// first: the higher class with [`Lanes::realtime`], else the lower.
+    fn rank(&self, class: usize) -> usize {
+        if self.realtime {
+            CLASSES - 1 - class
+        } else {
+            class
+        }
+    }
+
+    /// The most deserving read that needs no staging: by class time (a tie
+    /// to the higher class with [`Lanes::realtime`]), then lane clock and
+    /// sequence number (or the sequence number alone with
     /// [`Lanes::oldest`]), among the first [`UNSTAGED_SCAN`] reads of each
     /// lane.
     fn unstaged(&self) -> Option<(u64, u64)> {
@@ -739,7 +784,9 @@ impl Lanes {
                     .take(UNSTAGED_SCAN)
                     .find(|(_, r)| staging_bytes(r) == 0)?;
                 let clock = if self.oldest { 0 } else { l.clock };
-                Some(((self.clock[l.class], clock, seq), id, seq))
+                // Before, a tie between classes had no class term here.
+                let rank = if self.realtime { self.rank(l.class) } else { 0 };
+                Some(((self.clock[l.class], rank, clock, seq), id, seq))
             })
             .min()
             .map(|(_, id, seq)| (id, seq))
@@ -882,7 +929,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: class_of(priority, realtime_on()),
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1909,9 +1956,9 @@ mod tests {
             staging,
             idle: 0,
             finish_waiters: 0,
-            clock: [0; 3],
+            clock: [0; CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; CLASSES],
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -1920,6 +1967,7 @@ mod tests {
             ordered: false,
             overtaken: [0; 3],
             oldest: false,
+            realtime: true,
         }
     }
 
@@ -1933,12 +1981,16 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn priorities_share_by_bytes_about_tenfold() {
+    /// Lanes of normal, high and real-time priority, 400 equal reads
+    /// each, submitted; with `realtime` false real-time is high's class.
+    fn three_priorities(oldest: bool, realtime: bool) -> [u32; 3] {
         let mut l = lanes(STAGING);
-        l.lanes.insert(0, Lane::new(0, 4096));
-        l.lanes.insert(1, Lane::new(1, 4096));
-        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
+        (l.oldest, l.realtime) = (oldest, realtime);
+        for (id, priority) in [0, 1, 2].into_iter().enumerate() {
+            let mut lane = Lane::new(priority, 4096);
+            lane.class = class_of(priority, realtime);
+            l.lanes.insert(id as u64, lane);
+        }
         for _ in 0..400 {
             for id in 0..3 {
                 read(&mut l, id, 0, 4096);
@@ -1953,7 +2005,18 @@ mod tests {
             started[job.lane as usize] += 1;
             l.finish(&job, Ok(()));
         }
-        // Normal gets about a tenth of what high and real-time get together.
+        started
+    }
+
+    /// Each level gets about ten times the bytes of the one below.
+    #[test]
+    fn priorities_share_by_bytes_about_tenfold() {
+        let started = three_priorities(false, true);
+        assert_eq!(started.iter().sum::<u32>(), 330);
+        assert_eq!(started, [3, 30, 297], "{started:?}");
+        // As before, with MACBOX_DSTORAGE_REALTIME=high: normal gets about a
+        // tenth of what high and real-time get together.
+        let started = three_priorities(false, false);
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
@@ -1963,26 +2026,111 @@ mod tests {
     /// stays; within one, the queue submitted first goes first.
     #[test]
     fn oldest_first_keeps_the_priorities_round_robin() {
+        assert_eq!(three_priorities(true, true), [3, 30, 297]);
+        assert_eq!(three_priorities(true, false), [30, 300, 0]);
+    }
+
+    #[test]
+    fn priorities_map_to_four_classes() {
+        let classes = [i8::MIN, -1, 0, 1, 2, i8::MAX].map(|p| class_of(p, true));
+        assert_eq!(classes, [0, 0, 1, 2, 3, 3]);
+        let classes = [i8::MIN, -1, 0, 1, 2, i8::MAX].map(|p| class_of(p, false));
+        assert_eq!(classes, [0, 0, 1, 2, 2, 2]);
+    }
+
+    /// One lane per class, inserted low to real-time (so sequence numbers
+    /// run against priority), one read each: the first starts at equal
+    /// virtual time.
+    fn first_starts(realtime: bool, oldest: bool) -> Vec<u64> {
         let mut l = lanes(STAGING);
-        l.oldest = true;
-        l.lanes.insert(0, Lane::new(0, 4096));
-        l.lanes.insert(1, Lane::new(1, 4096));
-        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
-        for _ in 0..400 {
-            for id in 0..3 {
-                read(&mut l, id, 0, 4096);
-            }
-        }
-        for id in 0..3 {
+        (l.realtime, l.oldest) = (realtime, oldest);
+        for id in 0..4 {
+            let mut lane = Lane::new(0, 64);
+            lane.class = id as usize;
+            l.lanes.insert(id, lane);
+            read(&mut l, id, 0, 16);
             l.submit(id);
         }
-        let mut started = [0u32; 3];
-        for _ in 0..330 {
-            let job = l.start().unwrap();
-            started[job.lane as usize] += 1;
-            l.finish(&job, Ok(()));
+        (0..4).map(|_| l.start().unwrap().lane).collect()
+    }
+
+    /// At equal virtual time the higher class starts first; before, the
+    /// lower one did.
+    #[test]
+    fn a_tie_in_virtual_time_starts_the_higher_class() {
+        for oldest in [false, true] {
+            assert_eq!(first_starts(true, oldest), [3, 2, 1, 0]);
+            assert_eq!(first_starts(false, oldest), [0, 1, 2, 3]);
         }
-        assert_eq!(started, [30, 300, 0]);
+        // A later tie: ten 1 KiB real-time reads against one 1 KiB high
+        // read, after one of each has run, still goes to real-time.
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(2, 64));
+        read(&mut l, 0, 0, 1024);
+        read(&mut l, 0, 0, 1024);
+        for _ in 0..20 {
+            read(&mut l, 1, 0, 1024);
+        }
+        l.submit(0);
+        l.submit(1);
+        let order: Vec<u64> = (0..12).map(|_| l.start().unwrap().lane).collect();
+        assert_eq!(order, [1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+        let next = l.start().unwrap().lane;
+        assert_eq!(next, 0, "high's turn after ten real-time reads");
+    }
+
+    /// Classes that resume together in one burst start from the same
+    /// time (`now`, the class time of the last start): high's read goes
+    /// before low's, submitted first; before, low's went first.
+    #[test]
+    fn a_burst_after_idle_starts_the_higher_class() {
+        for realtime in [true, false] {
+            let mut l = lanes(STAGING);
+            l.realtime = realtime;
+            l.lanes.insert(0, Lane::new(-1, 64));
+            l.lanes.insert(1, Lane::new(1, 64));
+            // Both idle, with credit left behind below the last start.
+            (l.clock, l.now) = ([5, 0, 7, 0], 50);
+            read(&mut l, 0, 0, 100);
+            l.submit(0);
+            read(&mut l, 1, 0, 100);
+            l.submit(1);
+            assert_eq!((l.clock[0], l.clock[2]), (50, 50));
+            let first = l.start().unwrap().lane;
+            assert_eq!(first, if realtime { 1 } else { 0 });
+        }
+    }
+
+    /// With staging full, among reads that need none at equal class time,
+    /// the higher class's starts.
+    #[test]
+    fn an_unstaged_tie_starts_the_higher_class() {
+        for realtime in [true, false] {
+            let mut l = lanes(100);
+            l.realtime = realtime;
+            for (id, class) in [(0, 0), (1, 1), (2, 2)] {
+                let mut lane = Lane::new(0, 64);
+                lane.class = class;
+                l.lanes.insert(id, lane);
+            }
+            // Lane 0 (low) takes the staging; the next compressed read waits.
+            read(&mut l, 0, ZLIB, 90);
+            l.submit(0);
+            let staged = l.start().unwrap();
+            assert_eq!(staged.lane, 0);
+            read(&mut l, 2, ZLIB, 90);
+            read(&mut l, 1, 0, 16); // raw: no staging
+            read(&mut l, 2, MEMORY_SOURCE | ZLIB, 16); // memory: no staging
+            l.submit(1);
+            l.submit(2);
+            l.clock = [0; CLASSES];
+            let next = l.start().unwrap();
+            assert_eq!(next.staging, 0);
+            // Before, the lower class was picked first, and its read
+            // needed no staging.
+            assert_eq!(next.lane, if realtime { 2 } else { 1 });
+        }
     }
 
     /// Enqueues status entry `index` of `array` on lane `id`.
