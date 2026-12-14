@@ -126,6 +126,9 @@ enum SubmitJob {
         overlay: Option<Arc<super::texture::MetalTexture>>,
         /// `bridge::PLANE_*` (`crate::hdr`).
         flags: u64,
+        /// `MACBOX_SNAP_DIR`: the snapshot this present takes, decided
+        /// in the title's present order.
+        snap: Option<super::snap::Due>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
@@ -280,7 +283,8 @@ pub(crate) fn present(
     if needs_refit {
         flush_submits();
         note_present_on_submit(frame);
-        super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref());
+        let snap = super::snap::before_present(frame);
+        super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref(), snap);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
         m.present(frame, size, tex_h, ov_h, flags, true);
@@ -293,7 +297,10 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay, flags });
+    // Here rather than on the worker: pass dumps are armed and disarmed
+    // between the title's presents, whatever the worker's lag.
+    let snap = super::snap::before_present(frame);
+    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay, flags, snap });
 }
 
 /// Diagnostic (`MACBOX_METAL_SYNC=1`, off by default): each submission
@@ -944,9 +951,9 @@ fn workers() {
                             crate::fence::let_go(fence as This);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay, flags } => {
+                    SubmitJob::Present { frame, size, texture, overlay, flags, snap } => {
                         note_present_on_submit(frame);
-                        super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref());
+                        super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref(), snap);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         m.present(frame, size, tex_h, ov_h, flags, false);

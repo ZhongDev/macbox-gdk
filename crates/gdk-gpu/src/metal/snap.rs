@@ -10,7 +10,9 @@
 //! With passes named (`MACBOX_SNAP_PASSES`, or the words `go` holds, which
 //! win: shader hashes, `name:<text>` for the debug names shader containers
 //! may carry, or `*`, [`Filter`]), `go` instead arms the next
-//! frame: each draw or dispatch of a pipeline named that lists record from
+//! frame (in the title's present order, on its thread: the lists it
+//! records up to its next present, however far the submit worker lags):
+//! each draw or dispatch of a pipeline named that lists record from
 //! then on ends its render pass and copies, on the GPU right after it, its
 //! render target 0, its depth target (from whichever side, the texture or
 //! its writable twin, is newer) and the unordered-access views its shaders declare
@@ -106,18 +108,36 @@ impl Shot {
     }
 }
 
+/// The title presents frame `frame` (on its own thread, in its present
+/// order): whether this present takes a snapshot ([`Due`], handed to
+/// [`at_present`] with the present), after it arms or disarms pass dumps.
+pub(crate) fn before_present(frame: u64) -> Option<Due> {
+    snaps()?.before_present(frame, Instant::now())
+}
+
 /// Frame `frame` is about to be presented with `texture` and `overlay`
 /// (on the submit worker, or the presenting thread when the layer is
-/// refitted): saves them if `go` asked for it.
+/// refitted): saves them, and the passes dumped, if [`before_present`]
+/// said this present takes a snapshot.
 pub(crate) fn at_present(
     m: &'static Metal,
     frame: u64,
     texture: Option<&Arc<MetalTexture>>,
     overlay: Option<&Arc<MetalTexture>>,
+    due: Option<Due>,
 ) {
-    if let Some(s) = snaps() {
-        s.at_present(m, frame, texture, overlay, Instant::now());
+    if let Some(due) = due
+        && let Some(s) = snaps()
+    {
+        s.write(m, frame, texture, overlay, due);
     }
+}
+
+/// A present that takes a snapshot ([`before_present`]): the passes dumped
+/// since the present before it, if it armed them.
+pub(crate) struct Due {
+    armed: bool,
+    passes: Vec<Arc<PassDump>>,
 }
 
 impl Snaps {
@@ -126,32 +146,15 @@ impl Snaps {
         Snaps { dir, poll: Mutex::new(Poll::new(EVERY)), busy: AtomicBool::new(false) }
     }
 
-    /// [`at_present`] at `now`: the thread writing the snapshot, if `go`
-    /// asked for one and something could be copied.
-    pub(crate) fn at_present(
-        &'static self,
-        m: &'static Metal,
-        frame: u64,
-        texture: Option<&Arc<MetalTexture>>,
-        overlay: Option<&Arc<MetalTexture>>,
-        now: Instant,
-    ) -> Option<std::thread::JoinHandle<Vec<PathBuf>>> {
-        let shots = || -> Vec<Shot> {
-            [("present", texture), ("overlay", overlay)]
-                .into_iter()
-                .filter_map(|(name, t)| t.map(|t| Shot::of(name, t)))
-                .collect()
-        };
-        let finish = move |files: &[PathBuf]| self.finish(files);
-        // Passes armed at an earlier present: their frame is presented now.
+    /// [`before_present`] at `now`. Pass dumps are armed and disarmed here,
+    /// on the title's thread, so they cover the lists the title records
+    /// between two of its presents, however far the submit worker lags.
+    pub(crate) fn before_present(&self, frame: u64, now: Instant) -> Option<Due> {
+        // Passes armed at the title's last present: their frame is this one.
         if ARMED.load(Ordering::Acquire) {
             let passes = disarm();
             tracing::info!(frame, passes = passes.len(), "metal snapshot: the armed frame is presented");
-            let writer = take(m, &self.dir, frame, shots(), passes, finish);
-            if writer.is_none() {
-                self.finish(&[]);
-            }
-            return writer;
+            return Some(Due { armed: true, passes });
         }
         if self.busy.load(Ordering::Acquire) || !self.poll.lock().unwrap_or_else(|e| e.into_inner()).due(now) {
             return None;
@@ -168,12 +171,44 @@ impl Snaps {
             arm(filter);
             return None;
         }
-        let writer = take(m, &self.dir, frame, shots(), Vec::new(), finish);
+        Some(Due { armed: false, passes: Vec::new() })
+    }
+
+    /// Takes snapshot `due` of frame `frame`: the thread writing it, if
+    /// something could be copied.
+    pub(crate) fn write(
+        &'static self,
+        m: &'static Metal,
+        frame: u64,
+        texture: Option<&Arc<MetalTexture>>,
+        overlay: Option<&Arc<MetalTexture>>,
+        due: Due,
+    ) -> Option<std::thread::JoinHandle<Vec<PathBuf>>> {
+        let shots: Vec<Shot> =
+            [("present", texture), ("overlay", overlay)].into_iter().filter_map(|(name, t)| t.map(|t| Shot::of(name, t))).collect();
+        let writer = take(m, &self.dir, frame, shots, due.passes, move |files: &[PathBuf]| self.finish(files));
         if writer.is_none() {
-            tracing::warn!(frame, "metal snapshot: nothing presented could be copied");
+            if !due.armed {
+                tracing::warn!(frame, "metal snapshot: nothing presented could be copied");
+            }
             self.finish(&[]);
         }
         writer
+    }
+
+    /// [`Snaps::before_present`] and then [`Snaps::write`] at `now`, on one
+    /// thread.
+    #[cfg(test)]
+    pub(crate) fn at_present(
+        &'static self,
+        m: &'static Metal,
+        frame: u64,
+        texture: Option<&Arc<MetalTexture>>,
+        overlay: Option<&Arc<MetalTexture>>,
+        now: Instant,
+    ) -> Option<std::thread::JoinHandle<Vec<PathBuf>>> {
+        let due = self.before_present(frame, now)?;
+        self.write(m, frame, texture, overlay, due)
     }
 
     /// The snapshot is written (`files`): `go` goes, `done` lists them.
@@ -345,6 +380,14 @@ pub(crate) fn arm(filter: Filter) {
 pub(crate) fn disarm() -> Vec<Arc<PassDump>> {
     ARMED.store(false, Ordering::Release);
     CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).take().map(|c| c.dumps).unwrap_or_default()
+}
+
+/// Held by tests that arm snapshots or record pass dumps: what is armed
+/// is the process's, so such tests run one at a time.
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Debug names of the shaders made while snapshots are on, by hash
@@ -656,6 +699,7 @@ mod tests {
     /// once the snapshot is disarmed.
     #[test]
     fn passes_are_claimed_by_debug_name_and_labelled_with_it() {
+        let _lock = test_lock();
         let mut ildn = vec![0, 0, 10, 0];
         ildn.extend(b"blur_h.pdb\0\0");
         let mut container = b"DXBC".to_vec();
@@ -678,5 +722,35 @@ mod tests {
         assert!(disarm().is_empty(), "nothing recorded");
         assert!(!armed());
         assert_eq!(claim("draw", &["fedcba9876543210"]), None, "disarmed");
+    }
+
+    /// Pass dumps are armed at the title's present that finds `go` and
+    /// taken at its next one, both decided on the presenting thread before
+    /// the present is queued for the submit worker, so the worker's lag
+    /// does not move them; `go` naming no pass takes the present itself.
+    #[test]
+    fn passes_are_armed_and_taken_at_the_titles_presents() {
+        let _lock = test_lock();
+        let dir = std::env::temp_dir().join(format!("macbox-snap-order-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("folder");
+        let snaps = Snaps::new(dir.clone());
+        let (t0, ms) = (Instant::now(), Duration::from_millis);
+        assert!(snaps.before_present(1, t0).is_none(), "no go, no snapshot");
+        std::fs::write(dir.join("go"), b"*").expect("go");
+        assert!(snaps.before_present(2, t0 + ms(600)).is_none(), "the present that finds go takes nothing");
+        assert!(armed(), "armed before that present is queued");
+        assert_eq!(claim("draw", &["0123456789abcdef"]).map(|(seq, _)| seq), Some(0), "the next frame's passes are dumped");
+        let due = snaps.before_present(3, t0 + ms(610)).expect("the armed frame is presented");
+        assert!(due.armed, "with the passes dumped since");
+        assert!(!armed(), "disarmed before that present is queued");
+        assert_eq!(claim("draw", &["0123456789abcdef"]), None, "the frame after is not dumped");
+        assert!(snaps.before_present(4, t0 + ms(1200)).is_none(), "nothing more until it is written");
+        snaps.finish(&[]);
+        assert!(std::fs::File::open(dir.join("go")).is_err(), "go removed");
+        std::fs::write(dir.join("go"), b"").expect("go");
+        let due = snaps.before_present(5, t0 + ms(1800)).expect("the present alone");
+        assert!(!due.armed && due.passes.is_empty() && !armed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
