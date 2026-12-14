@@ -101,10 +101,12 @@ mod tests {
             r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
             Some(Provenance::Host)
         );
-        // Console-only DLLs never pass through.
+        // Console-only DLLs never pass through: a name xmem.dll has no
+        // export of here is missing, not the host's.
+        assert_eq!(r.classify("xmem.dll", &name("XMemNotAnExport")), None);
         assert_eq!(
             r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
-            None
+            Some(Provenance::Hle)
         );
     }
 

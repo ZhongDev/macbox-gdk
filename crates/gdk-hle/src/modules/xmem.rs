@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
 use gdk_core::memory_trace::{self, Kind};
@@ -160,17 +160,32 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    virtual_alloc(base, size, kind, flags, protect, 0)
+}
+
+/// [`XMemVirtualAlloc`], and a reservation at an address of our choice
+/// aligned to `align` too (a power of two above 64 KiB; 0 or less: the
+/// host's 64 KiB, or 2 MiB for 2 MiB pages).
+fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    align: usize,
+) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
     // mac: the protection as the title asked, before the console bits go.
     let asked = protect;
+    let pages = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        2 * MIB
+    } else {
+        0
+    };
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+        Alignment: pages.max(if align > PAGE { align } else { 0 }),
     };
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -260,9 +275,11 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     // A 32-bit request that found no room below 4 GiB: the guards there
-    // make way for it.
+    // make way for it. A guard fits a request aligned above 64 KiB only
+    // with room to align it in.
     if at.is_null() && constrained && highest < FOUR_GIB {
-        at = low_guards::retry(size, || allocate(&mut parameter, kind, protect));
+        let fits = size.saturating_add(align.saturating_sub(PAGE));
+        at = low_guards::retry(fits, || allocate(&mut parameter, kind, protect));
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -499,6 +516,27 @@ fn header_mismatch(address: usize, attributes: u64, layout: Layout, header: [usi
     }
 }
 
+/// The alignment a 32-bit [`XMemAllocDefault`] reservation is given: the
+/// attributes' alignment field when it asks for more than the host's
+/// 64 KiB and `on` (`MACBOX_XMEM_ALIGN32` is not `0`); else 0, the 64 KiB
+/// a reservation always has. The page-size field is not read: what its
+/// values mean is not checked against the platform's header.
+fn align32(attributes: u64, on: bool) -> usize {
+    let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f);
+    if on && align > PAGE { align } else { 0 }
+}
+
+/// `MACBOX_XMEM_ALIGN32=0`: 32-bit [`XMemAllocDefault`] reservations get
+/// the host's 64 KiB alignment whatever the attributes ask, as before.
+fn align32_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| align32_switch(std::env::var("MACBOX_XMEM_ALIGN32").ok().as_deref()))
+}
+
+fn align32_switch(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
     let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
@@ -508,11 +546,51 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
-/// The allocation and free routines the title's exe exports as
+/// The routines the title set with [`XMemSetAllocationHooks`] (each 0 for
+/// the default); [`RUNTIME_SET`] says they are set, stored last.
+static RUNTIME_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static RUNTIME_FREE: AtomicUsize = AtomicUsize::new(0);
+static RUNTIME_SET: AtomicBool = AtomicBool::new(false);
+
+/// Sets the routines [`XMemAlloc`] and [`XMemFree`] call from now on, in
+/// place of the exe's `__XMemAllocationHooks__`; a null routine is the
+/// default allocator's, and two nulls go back to the exe's export (or the
+/// default without one). Atomics, not a lock: `XMemAlloc` and `XMemFree`
+/// stay lock-free. Returns 1 (if the platform's routine returns nothing,
+/// the caller ignores it).
+pub extern "system" fn XMemSetAllocationHooks(alloc: usize, free: usize) -> BOOL {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            alloc = format_args!("{alloc:#x}"),
+            free = format_args!("{free:#x}"),
+            "XMemSetAllocationHooks: the title sets its allocator"
+        );
+    });
+    if alloc == 0 && free == 0 {
+        RUNTIME_SET.store(false, Ordering::Release);
+        RUNTIME_ALLOC.store(0, Ordering::Relaxed);
+        RUNTIME_FREE.store(0, Ordering::Relaxed);
+        return 1;
+    }
+    RUNTIME_ALLOC.store(alloc, Ordering::Relaxed);
+    RUNTIME_FREE.store(free, Ordering::Relaxed);
+    RUNTIME_SET.store(true, Ordering::Release);
+    1
+}
+
+/// The allocation and free routines: those the title set with
+/// [`XMemSetAllocationHooks`], else those its exe exports as
 /// `__XMemAllocationHooks__` (a console title does): `XMemAlloc` and
 /// `XMemFree` call them, for the title's own calls and its middleware's;
 /// the `…Default` exports do not.
 fn hooks() -> [usize; 2] {
+    if RUNTIME_SET.load(Ordering::Acquire) {
+        return [
+            RUNTIME_ALLOC.load(Ordering::Relaxed),
+            RUNTIME_FREE.load(Ordering::Relaxed),
+        ];
+    }
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {
         Some(&at) => at,
@@ -566,12 +644,13 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
-        let at = XMemVirtualAlloc(
+        let at = virtual_alloc(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
+            align32(attributes, align32_on()),
         );
         if !at.is_null() && !register(at as usize, Block::Reserved) {
             release_reservation(at);
@@ -2384,8 +2463,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
     max_wait_serial
 }
 
-/// The oldest layout we know; newer titles pass other flag values (Minecraft
-/// 0x20000001) and read the same leading fields.
+/// The oldest layout we know; newer titles pass other values of `which`
+/// (0x2000_0001 is seen) and read the same leading fields. Only these 0x50
+/// bytes are written whatever `which` asks for: the other versions' sizes
+/// are not checked against the platform's header, and writing more than a
+/// caller's structure holds would overrun it.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct WorkingSet {
@@ -2408,7 +2490,14 @@ pub struct WorkingSet {
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            which = format_args!("{which:#x}"),
+            "XMemGetWorkingSetStatistics: the structure version the title asks for (0x50 bytes written)"
+        );
+    });
     if out.is_null() {
         return 0;
     }
@@ -2559,6 +2648,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),
             hle_export!(XMemFreeDefault),
+            hle_export!(XMemSetAllocationHooks),
             hle_export!(XMemIsToolsMemAvailable),
             hle_export!(XMemAllocatePhysicalPages),
             hle_export!(XMemFreePhysicalPages),
@@ -2758,6 +2848,117 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    #[test]
+    fn the_32_bit_alignment_field_is_honoured_above_64_kib() {
+        assert_eq!(align32(0x11 << ALIGNMENT_SHIFT, true), 128 << 10);
+        assert_eq!(align32(0x15 << ALIGNMENT_SHIFT, true), 2 * MIB);
+        assert_eq!(
+            align32(0x10 << ALIGNMENT_SHIFT, true),
+            0,
+            "64 KiB: the host's own"
+        );
+        assert_eq!(align32(0x4 << ALIGNMENT_SHIFT, true), 0);
+        assert_eq!(align32(0x15 << ALIGNMENT_SHIFT, false), 0, "switched off");
+        assert!(align32_switch(None) && align32_switch(Some("1")));
+        assert!(!align32_switch(Some("0")) && !align32_switch(Some(" 0 ")));
+        let _one = default_blocks();
+        // Four of each, so a result 64 KiB-aligned only cannot pass by
+        // chance.
+        for field in [0x11u64, 0x12, 0x15] {
+            let align = 1usize << field;
+            for _ in 0..4 {
+                let attributes = ALLOC_32BIT | field << ALIGNMENT_SHIFT;
+                let p = XMemAllocDefault(3 * PAGE, attributes);
+                assert!(!p.is_null(), "field {field:#x}");
+                assert!((p as usize) < FOUR_GIB, "{p:p}");
+                assert_eq!(p as usize % align, 0, "field {field:#x}: {p:p}");
+                // SAFETY: 3 pages were committed read-write.
+                unsafe { p.cast::<u8>().write_bytes(0x5a, 3 * PAGE) };
+                XMemFreeDefault(p, attributes);
+                assert_eq!(recorded(p), None);
+            }
+        }
+    }
+
+    /// An object type (the attributes' low bits) only the hook test
+    /// passes: other tests' `XMemAlloc` calls reach the counting hooks
+    /// while they are set, and are not counted.
+    const HOOK_TEST_TYPE: u64 = 0x2a5;
+    static HOOK_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+    static HOOK_FREES: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn counting_alloc(size: usize, attributes: u64) -> *mut c_void {
+        if attributes & 0x3fff == HOOK_TEST_TYPE {
+            HOOK_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        XMemAllocDefault(size, attributes)
+    }
+
+    extern "system" fn counting_free(address: *mut c_void, attributes: u64) {
+        if attributes & 0x3fff == HOOK_TEST_TYPE {
+            HOOK_FREES.fetch_add(1, Ordering::Relaxed);
+        }
+        XMemFreeDefault(address, attributes)
+    }
+
+    /// Clears the routines set, a failed test's too.
+    struct HooksCleared;
+
+    impl Drop for HooksCleared {
+        fn drop(&mut self) {
+            XMemSetAllocationHooks(0, 0);
+        }
+    }
+
+    #[test]
+    fn allocation_hooks_set_at_run_time_are_called() {
+        let _one = default_blocks();
+        let _cleared = HooksCleared;
+        let before = hooks();
+        assert_eq!(
+            XMemSetAllocationHooks(
+                counting_alloc as *const () as usize,
+                counting_free as *const () as usize
+            ),
+            1
+        );
+        let p = XMemAlloc(64, HOOK_TEST_TYPE);
+        assert!(!p.is_null());
+        assert_eq!(recorded(p).map(|b| matches!(b, Block::Heap(_))), Some(true));
+        XMemFree(p, HOOK_TEST_TYPE);
+        assert_eq!(HOOK_ALLOCS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOOK_FREES.load(Ordering::Relaxed), 1);
+        // Null and null: back to what was there before.
+        assert_eq!(XMemSetAllocationHooks(0, 0), 1);
+        assert_eq!(hooks(), before);
+        let p = XMemAlloc(64, HOOK_TEST_TYPE);
+        XMemFree(p, HOOK_TEST_TYPE);
+        assert_eq!(
+            HOOK_ALLOCS.load(Ordering::Relaxed),
+            1,
+            "not called once cleared"
+        );
+        assert_eq!(HOOK_FREES.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn statistics_write_80_bytes_whatever_the_version() {
+        #[repr(C, align(8))]
+        struct Room([u8; 128]);
+        for which in [0, 1, 0x2000_0001, 0xf000_0000] {
+            let mut room = Room([0xa5; 128]);
+            assert_eq!(
+                XMemGetWorkingSetStatistics(which, room.0.as_mut_ptr().cast()),
+                1
+            );
+            assert!(
+                room.0[0x50..].iter().all(|&b| b == 0xa5),
+                "which {which:#x}"
+            );
+            assert_ne!(room.0[..8], [0xa5; 8], "the limit is written");
+        }
     }
 
     /// Tests that hand out `XMemAllocDefault` blocks, one at a time: a
