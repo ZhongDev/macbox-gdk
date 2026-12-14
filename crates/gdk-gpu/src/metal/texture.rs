@@ -1576,10 +1576,15 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
     } else {
         0
     };
-    let mut usage = usage_for(desc) | more | upfront_write;
+    // The atomic usage of a texture this one replaces (`more`) is decided
+    // again: another format may not take it.
+    let mut usage = usage_for(desc) | (more & !SHADER_ATOMIC) | upfront_write;
     if !format::shader_writable(format) {
         usage &= !2;
     }
+    // Never in `usage_for`: `texture_of` would remake an aliased texture
+    // over it, losing what the GPU wrote.
+    usage |= atomic_usage(atomic_usage_on(), format, raw_format, samples, usage);
     let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
     let mips = crate::resource::mip_count(desc);
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
@@ -2037,6 +2042,53 @@ fn subresource_spans(layout: &gdk_formats::texture::Layout, slices: u32, mips: u
         })
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default()
+}
+
+/// `MTLTextureUsageShaderAtomic`.
+pub(crate) const SHADER_ATOMIC: u64 = 0x20;
+
+/// The atomic usage a texture of Metal format `format` (made for
+/// `raw_format`), `samples` samples and usage `usage` takes, with
+/// `MACBOX_METAL_ATOMIC_USAGE=1` (`on`): `MTLTextureUsageShaderAtomic` for
+/// single-sample shader-writable R32Uint and R32Sint textures, the formats
+/// Metal takes texture atomics on in every GPU family (creating a texture
+/// of another format with it fails an always-on assertion: R32Float, so
+/// R32_TYPELESS and R32_FLOAT resources go without). RGB9E5 textures kept
+/// as R32Uint are left out.
+fn atomic_usage(on: bool, format: u64, raw_format: u64, samples: u32, usage: u64) -> u64 {
+    let takes = on
+        && samples == 1
+        && usage & 2 != 0
+        && matches!(format, mtl::R32_UINT | mtl::R32_SINT)
+        && raw_format != mtl::RGB9E5_FLOAT;
+    if takes { SHADER_ATOMIC } else { 0 }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`atomic_usage_on`] for textures made on this thread.
+    pub(crate) static TEST_ATOMIC_USAGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `MACBOX_METAL_ATOMIC_USAGE=1`: integer textures shaders write are made
+/// with `MTLTextureUsageShaderAtomic` ([`atomic_usage`]). Off by default:
+/// Metal asks for it on textures accessed atomically, but texture atomics
+/// gave exact results without it on the GPUs tested
+/// (`metal::tests::image_atomics`), and it may change how the textures are
+/// laid out.
+fn atomic_usage_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ATOMIC_USAGE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_METAL_ATOMIC_USAGE").ok().as_deref() == Some("1");
+        if on {
+            tracing::info!("MACBOX_METAL_ATOMIC_USAGE=1: R32Uint and R32Sint textures shaders write take MTLTextureUsageShaderAtomic");
+        }
+        on
+    })
 }
 
 /// The bit of level `level` of slice `slice` in a texture's `copied` set
@@ -3093,6 +3145,48 @@ mod tests {
         assert!(!set_copied(&one, 2, 1));
         assert!(!set_copied(&one, 2, 1));
         assert!(set_copied(&one, 2, 0));
+    }
+
+    #[test]
+    fn the_atomic_usage_goes_to_writable_single_sample_r32_integer_textures_only() {
+        use mtl::*;
+        let written = 1 | 2 | 0x10;
+        assert_eq!(atomic_usage(true, R32_UINT, R32_UINT, 1, written), SHADER_ATOMIC);
+        assert_eq!(atomic_usage(true, R32_SINT, R32_SINT, 1, written), SHADER_ATOMIC);
+        assert_eq!(atomic_usage(false, R32_UINT, R32_UINT, 1, written), 0, "MACBOX_METAL_ATOMIC_USAGE off");
+        assert_eq!(atomic_usage(true, R32_UINT, R32_UINT, 4, written), 0, "multisampled");
+        assert_eq!(atomic_usage(true, R32_UINT, R32_UINT, 1, 1 | 0x10), 0, "not written by shaders");
+        assert_eq!(atomic_usage(true, R32_FLOAT, R32_FLOAT, 1, written), 0, "Metal asserts on R32Float");
+        assert_eq!(atomic_usage(true, R32_UINT, RGB9E5_FLOAT, 1, written), 0, "RGB9E5 kept as R32Uint");
+        assert_eq!(atomic_usage(true, RG32_UINT, RG32_UINT, 1, written), 0);
+    }
+
+    /// With the atomic usage on, an R32_UINT texture with unordered access
+    /// takes it while no resource asks for it (`usage_for`), so an
+    /// R32_FLOAT alias over the same memory finds the same texture rather
+    /// than remaking it; a texture of another format made to replace it
+    /// with its usage does not take it (Metal would stop the process).
+    #[test]
+    fn the_atomic_usage_makes_no_remake_and_is_not_carried_to_another_format() {
+        let name = "the_atomic_usage_makes_no_remake_and_is_not_carried_to_another_format";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        TEST_ATOMIC_USAGE.with(|on| on.set(Some(true)));
+        // DXGI R32_UINT with unordered access, then R32_FLOAT.
+        let resource = crate::resource::test_texture_flagged(16, 16, 42, 1, 1, 1, UNORDERED);
+        let (memory, desc) = crate::resource::texture_memory(resource).expect("title memory");
+        let t = texture_of(memory as usize, &desc).expect("texture");
+        assert_eq!(t.usage & SHADER_ATOMIC, SHADER_ATOMIC);
+        assert_eq!(usage_for(&desc) & SHADER_ATOMIC, 0, "never asked for");
+        let mut alias = desc;
+        alias.format = 41;
+        let same = texture_of(memory as usize, &alias).expect("alias");
+        assert!(Arc::ptr_eq(&t, &same), "the alias remade the texture");
+        let float = make(memory as usize, &alias, t.usage).expect("an R32Float texture");
+        assert_eq!((float.format, float.usage & SHADER_ATOMIC), (mtl::R32_FLOAT, 0));
+        TEST_ATOMIC_USAGE.with(|on| on.set(None));
     }
 
     #[test]

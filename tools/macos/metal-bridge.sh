@@ -6845,17 +6845,40 @@ static NTSTATUS make_texture(void *p)
         d.arrayLength = a->layers ? a->layers : 1;
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
-        d.usage = (MTLTextureUsage)a->usage;
+        MTLTextureUsage usage = (MTLTextureUsage)a->usage;
+        // MTLTextureUsageShaderAtomic (MACBOX_METAL_ATOMIC_USAGE): Metal
+        // asserts, always, on a texture of a format it takes no texture
+        // atomics on, so only single-sample R32Uint and R32Sint textures
+        // keep it; another usage asked with it is dropped and logged.
+        if ((usage & MTLTextureUsageShaderAtomic)
+            && !((a->format == MTLPixelFormatR32Uint || a->format == MTLPixelFormatR32Sint)
+                 && (a->samples ? a->samples : 1) == 1 && a->type != MTLTextureTypeTextureBuffer)) {
+            static _Atomic int warned;
+            if (atomic_fetch_add(&warned, 1) < 4)
+                fprintf(stderr, "macbox_metal: shader atomic usage dropped from a texture of format %llu\n", (unsigned long long)a->format);
+            usage &= ~MTLTextureUsageShaderAtomic;
+        }
+        d.usage = usage;
         d.storageMode = (MTLStorageMode)a->storage;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
-            t = alloc_private_texture(d);
-            pooled = (t != nil);
+        for (int tries = 0; !t && tries < 2; tries++) {
+            if (tries) {
+                // A texture refused with the atomic usage: once more without.
+                if (!(d.usage & MTLTextureUsageShaderAtomic)) break;
+                static _Atomic int refused;
+                if (atomic_fetch_add(&refused, 1) < 4)
+                    fprintf(stderr, "macbox_metal: a texture with shader atomic usage was refused; made without it\n");
+                d.usage &= ~MTLTextureUsageShaderAtomic;
+            }
+            if (a->storage == MTLStorageModePrivate) {
+                t = alloc_private_texture(d);
+                pooled = (t != nil);
+            }
+            if (!t) t = [device newTextureWithDescriptor:d];
         }
-        if (!t) t = [device newTextureWithDescriptor:d];
         if (!t) return 0;
         if (!pooled) {
             make_resident(t);

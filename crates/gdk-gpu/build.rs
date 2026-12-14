@@ -43,6 +43,7 @@ fn main() {
         ("src/metal/count-test.hlsl", "metal-count.dxil"),
         ("src/metal/indirect-producer-test.hlsl", "metal-indirect-producer.dxil"),
         ("src/metal/sampler-test.hlsl", "metal-sampler.dxil"),
+        ("src/metal/atomic-test.hlsl", "metal-atomic.dxil"),
     ] {
         println!("cargo:rerun-if-changed={src}");
         compile("cs_6_6", "main", std::path::Path::new(src), dst);
