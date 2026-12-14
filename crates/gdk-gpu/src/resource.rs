@@ -1710,15 +1710,13 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     };
     let mut layout = plane.layout.clone();
     let size = usize::try_from(t.size).ok()?;
-    // The ocean's height map (R32_FLOAT, 256x256, SW_64KB_R_X) at a 64 KiB
-    // boundary is addressed with the console's pipes and packers.
-    const R32_FLOAT: u32 = 41;
-    if r.desc.format == R32_FLOAT && (r.data() as usize).is_multiple_of(65536) {
-        layout.configure_render_xor(match crate::console::current() {
-            crate::console::Console::SeriesS => texture::RenderPipeConfig::Pipes8Packers4,
-            crate::console::Console::SeriesX => texture::RenderPipeConfig::Pipes32Packers8,
-        });
-    }
+    configure_render_xor(
+        &mut layout,
+        r.desc.format,
+        r.data() as usize,
+        crate::console::current(),
+        render_xor_r32_only(),
+    );
     let room = match r.backing {
         Backing::Committed(ref memory) => Some(memory.layout.size()),
         // SAFETY: a placed resource holds its heap.
@@ -1733,6 +1731,55 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
         return None;
     }
     Some((layout, r.data() as usize, size))
+}
+
+/// mac (S58, `MACBOX_RENDER_XOR`): whether render-target XOR addressing
+/// is kept to the one plane it first covered (`r32`), read once.
+#[cfg(windows)]
+fn render_xor_r32_only() -> bool {
+    static R32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R32.get_or_init(|| {
+        let r32 = render_xor_rule(std::env::var("MACBOX_RENDER_XOR").ok().as_deref());
+        if r32 {
+            tracing::info!("MACBOX_RENDER_XOR=r32: only 256x256 R32_FLOAT render-target XOR planes are addressed, as before");
+        }
+        r32
+    })
+}
+
+/// `MACBOX_RENDER_XOR`'s rule: `r32` keeps the older gate.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn render_xor_rule(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("r32"))
+}
+
+/// Gives `layout`, of a texture of DXGI `format` whose title memory starts
+/// at `data`, the console's render-target XOR addressing where it applies
+/// (`gdk_formats::texture::Layout::configure_render_xor`: one-mip,
+/// single-sampled 2D `SW_64KB_R_X` planes of 2-, 4- or 8-byte elements)
+/// and the memory starts at a 64 KiB boundary. The addressing has no pipe
+/// or bank XOR of the surface's own (pipeBankXor 0), as checked for a base
+/// at that boundary; other bases are left unaddressed. `r32_only`
+/// (`MACBOX_RENDER_XOR=r32`): only a 256x256 R32_FLOAT plane, as before.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn configure_render_xor(
+    layout: &mut texture::Layout,
+    format: u32,
+    data: usize,
+    console: crate::console::Console,
+    r32_only: bool,
+) {
+    const R32_FLOAT: u32 = 41;
+    if !data.is_multiple_of(65536) {
+        return;
+    }
+    if r32_only && (format != R32_FLOAT || (layout.desc.width, layout.desc.height) != (256, 256)) {
+        return;
+    }
+    layout.configure_render_xor(match console {
+        crate::console::Console::SeriesS => texture::RenderPipeConfig::Pipes8Packers4,
+        crate::console::Console::SeriesX => texture::RenderPipeConfig::Pipes32Packers8,
+    });
 }
 
 /// mac (`MACBOX_DEPTH_TOUCH_LOG`, `crate::depth_touch`): dimension, width,
@@ -3247,6 +3294,54 @@ mod tests {
     #[test]
     fn a_null_view_has_no_alias_source() {
         assert_eq!(alias_source(std::ptr::null()), None);
+    }
+
+    /// mac (S58): render-target XOR planes of 2-, 4- and 8-byte elements at
+    /// a 64 KiB boundary are addressed on either console, unaligned ones
+    /// not; `MACBOX_RENDER_XOR=r32` keeps only the 256x256 R32_FLOAT plane.
+    #[test]
+    fn render_target_xor_planes_are_addressed_at_a_64_kib_boundary() {
+        use crate::console::Console;
+        use texture::{Desc, Dimension, Swizzle};
+        let plane = |width, height, element_bytes| {
+            texture::Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth: 1,
+                mips: 1,
+                element_bytes,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_R_X,
+            })
+            .unwrap()
+        };
+        const RG32_FLOAT: u32 = 16;
+        const R32_FLOAT: u32 = 41;
+        for console in [Console::SeriesS, Console::SeriesX] {
+            for (format, layout, r32_only, data, addressed) in [
+                (RG32_FLOAT, plane(256, 256, 8), false, 0x40_0000, true),
+                (RG32_FLOAT, plane(256, 256, 8), false, 0x40_8000, false),
+                (RG32_FLOAT, plane(256, 256, 8), true, 0x40_0000, false),
+                (R32_FLOAT, plane(256, 256, 4), true, 0x40_0000, true),
+                (R32_FLOAT, plane(512, 256, 4), true, 0x40_0000, false),
+                (R32_FLOAT, plane(512, 256, 4), false, 0x41_0000, true),
+                (R32_FLOAT, plane(256, 256, 4), false, 0x40_0100, false),
+            ] {
+                let mut layout = layout;
+                configure_render_xor(&mut layout, format, data, console, r32_only);
+                assert_eq!(
+                    layout.addressable(),
+                    addressed,
+                    "{console:?} f{format} {:?} r32 {r32_only} {data:#x}",
+                    layout.desc
+                );
+            }
+        }
+        assert!(!render_xor_rule(None));
+        assert!(!render_xor_rule(Some("all")));
+        assert!(render_xor_rule(Some(" R32 ")));
     }
 
     #[test]

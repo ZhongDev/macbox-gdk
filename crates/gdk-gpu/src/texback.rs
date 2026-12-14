@@ -54,8 +54,9 @@
 //! unmapped pages under it ([`Ticket`]: looked at, and the release held off,
 //! while the write is made); when a page of its memory is not committed
 //! (the read of the bytes the texels do not cover fails); and when its
-//! layout cannot be tiled (XOR modes: refused when noted, logged once per
-//! kind). The bytes written are the texture's console layout, which lies
+//! layout cannot be tiled (XOR modes other than one-mip render-target
+//! planes of 2-, 4- or 8-byte elements at a 64 KiB boundary: refused when
+//! noted, logged once per kind). The bytes written are the texture's console layout, which lies
 //! inside the memory the texture was given when the title made it
 //! committed or placed (`crate::resource::title_texture`).
 //!

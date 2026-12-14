@@ -241,7 +241,7 @@ pub struct Layout {
     /// Byte offsets inside a block for each coordinate, per axis.
     /// Empty for linear and unsupported modes.
     pattern: &'static SwizzlePattern,
-    /// The one XOR layout that has addressing, once configured
+    /// The render-target XOR addressing, once configured
     /// ([`Layout::configure_render_xor`]).
     render_xor: Option<RenderPipeConfig>,
 }
@@ -254,37 +254,72 @@ pub enum RenderPipeConfig {
     Pipes32Packers8,
 }
 
-// AMD addrlib `gfx10SwizzlePattern.h`, GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO,
-// 4 bytes per element: the contributions of X0..X7 and Y0..Y7 to the low 16
-// address bits. Z, sample and coordinates above 255 contribute nothing.
-const fn render_axis(bits: [u16; 8]) -> [u16; 256] {
-    let mut offsets = [0; 256];
+// AMD addrlib `gfx10SwizzlePattern.h`, GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO
+// rows 26-28 (8 pipes, 4 packers) and 46-48 (32 pipes, 8 packers), 2, 4 and
+// 8 bytes per element: the contributions of X0..X8 and Y0..Y8 to the low 16
+// address bits (0 where a row has no X8 or Y8 term). Z and sample bits
+// (arrays, MSAA) and coordinates above 511 contribute nothing to these rows.
+const fn render_axis(bits: [u16; 9]) -> [u16; 512] {
+    let mut offsets = [0; 512];
     let mut coord = 1usize;
-    while coord < 256 {
+    while coord < 512 {
         offsets[coord] = offsets[coord & (coord - 1)] ^ bits[coord.trailing_zeros() as usize];
         coord += 1;
     }
     offsets
 }
 
+/// The X and Y offset tables of one console and element size.
+type RenderAxes = [[u16; 512]; 2];
+
 impl RenderPipeConfig {
-    /// Byte offset of dword (`x`, `y`) of a 256x256 plane in 128x128 blocks
-    /// of 64 KiB.
-    fn offset(self, x: usize, y: usize) -> usize {
-        static S: [[u16; 256]; 2] = [
-            render_axis([4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000]),
-            render_axis([0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000]),
+    /// The in-block XOR offset of element (`x`, `y`) of a plane of
+    /// `element_bytes` (2, 4 or 8) elements; `None` for other sizes.
+    fn offset(self, element_bytes: u32, x: usize, y: usize) -> Option<usize> {
+        static S2: RenderAxes = [
+            render_axis([2, 4, 8, 0x80, 0x200, 0x1400, 0x2100, 0x8000, 0x4000]),
+            render_axis([
+                0x10, 0x20, 0x40, 0x800, 0x300, 0x400, 0x4100, 0x8000, 0x2000,
+            ]),
         ];
-        static X: [[u16; 256]; 2] = [
-            render_axis([4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100]),
-            render_axis([0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100]),
+        static S4: RenderAxes = [
+            render_axis([4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000, 0]),
+            render_axis([
+                0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000, 0x2000,
+            ]),
         ];
-        let axes = match self {
-            Self::Pipes8Packers4 => &S,
-            Self::Pipes32Packers8 => &X,
+        static S8: RenderAxes = [
+            render_axis([8, 0x20, 0x40, 0x1000, 0x200, 0x4400, 0x8100, 0x2000, 0]),
+            render_axis([0x10, 0x80, 0x800, 0x2000, 0x300, 0x400, 0x8100, 0x4000, 0]),
+        ];
+        static X2: RenderAxes = [
+            render_axis([2, 4, 8, 0x80, 0x200, 0x800, 0x1400, 0x8100, 0x1000]),
+            render_axis([
+                0x10, 0x20, 0x40, 0x2000, 0x300, 0x400, 0x4800, 0x8100, 0x1000,
+            ]),
+        ];
+        static X4: RenderAxes = [
+            render_axis([4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100, 0x1000]),
+            render_axis([
+                0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100, 0x1000,
+            ]),
+        ];
+        static X8: RenderAxes = [
+            render_axis([8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000]),
+            render_axis([
+                0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000,
+            ]),
+        ];
+        let axes = match (self, element_bytes) {
+            (Self::Pipes8Packers4, 2) => &S2,
+            (Self::Pipes8Packers4, 4) => &S4,
+            (Self::Pipes8Packers4, 8) => &S8,
+            (Self::Pipes32Packers8, 2) => &X2,
+            (Self::Pipes32Packers8, 4) => &X4,
+            (Self::Pipes32Packers8, 8) => &X8,
+            _ => return None,
         };
-        let block = (y / 128) * 2 + x / 128;
-        block * 65536 + usize::from(axes[0][x] ^ axes[1][y])
+        Some(usize::from(axes[0][x & 511] ^ axes[1][y & 511]))
     }
 }
 
@@ -643,31 +678,46 @@ impl Layout {
         }
     }
 
-    /// Gives a single 256x256 `R32` plane in 64 KiB blocks (`SW_64KB_R_X`,
-    /// the layout of a render target) the addressing of the console `config`
-    /// names. Any other layout is left as it is.
+    /// Gives a single-sampled 2D plane of 2-, 4- or 8-byte elements (not
+    /// block compressed) in 64 KiB blocks, one mip and one slice
+    /// (`SW_64KB_R_X`, the layout of a render target) the addressing of the
+    /// console `config` names, with no pipe or bank XOR of its own (its
+    /// memory at a 64 KiB boundary). Any other layout is left as it is.
     pub fn configure_render_xor(&mut self, config: RenderPipeConfig) {
         let d = &self.desc;
         if d.dimension == Dimension::Tex2d
             && d.swizzle == Swizzle::SW_64KB_R_X
-            && (d.width, d.height, d.depth, d.mips) == (256, 256, 1, 1)
-            && (d.element_bytes, d.block, d.samples) == (4, 1, 1)
-            && self.block == [128, 128, 1]
-            && self.size == 256 * 256 * 4
+            && (d.depth, d.mips, d.block, d.samples) == (1, 1, 1, 1)
+            && matches!(d.element_bytes, 2 | 4 | 8)
+            && self.slices == 1
+            && self.mips.len() == 1
+            && self.mips[0].tail.is_none()
         {
             self.render_xor = Some(config);
         }
     }
 
+    /// Byte offset of element (`x`, `y`) of the render-target XOR plane:
+    /// its 64 KiB block, row by row, and the console's XOR inside it.
+    fn render_xor_offset(&self, config: RenderPipeConfig, m: &Mip, x: usize, y: usize) -> usize {
+        let [bw, bh, _] = self.block.map(|b| b as usize);
+        let block = (y / bh) * (m.pitch as usize / bw) + x / bw;
+        let inside = config
+            .offset(self.desc.element_bytes, x, y)
+            .expect("configured for 2, 4 or 8 bytes");
+        (block << 16) + inside
+    }
+
     /// Whether [`Layout::offset`] and the copies work for this layout:
     /// linear, the modes without pipe or bank XOR (single-sampled), and the
-    /// one XOR layout [`Layout::configure_render_xor`] takes.
+    /// XOR layouts [`Layout::configure_render_xor`] takes.
     ///
-    /// shortcut: no addressing for the other XOR modes (`_X`, `_T`) and
-    /// MSAA; they need the GPU's pipe and bank configuration (Series X and S
-    /// differ). Titles use them for render targets and depth, which the
-    /// host renders; add them when a title copies into or out of one, as the
-    /// ocean's CPU code reads its height map.
+    /// shortcut: no addressing for the other XOR modes (`_X`, `_T`), MSAA,
+    /// and render-target XOR planes of 1- or 16-byte elements, arrays or
+    /// mips; they need the GPU's pipe and bank configuration (Series X and
+    /// S differ) and other addrlib rows. Titles use them for render targets
+    /// and depth, which the host renders; add them when a title copies into
+    /// or out of one.
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.render_xor.is_some()
     }
@@ -700,7 +750,7 @@ impl Layout {
             });
         }
         if let Some(config) = self.render_xor {
-            return Ok(config.offset(x as usize, y as usize) as u64);
+            return Ok(self.render_xor_offset(config, m, x as usize, y as usize) as u64);
         }
         let (slice, z) = self.split(z);
         let base = u64::from(slice) * self.slice_size + m.offset;
@@ -1084,14 +1134,16 @@ impl Layout {
             return Ok(());
         }
         if let Some(config) = self.render_xor {
+            // The low four address bits are X bits in every row, in order,
+            // so 16 bytes of a row lie together; the last run of a row can
+            // be short.
             for y in row_range.start as usize..row_range.end as usize {
-                // X0 and X1 select adjacent dwords in both equations, so four
-                // dwords lie together.
-                for x in (0..256).step_by(4) {
+                for x in (0..m.width as usize).step_by(16 / n) {
+                    let lx = x * n;
                     copy.span(
-                        config.offset(x, y),
-                        (y - y_base as usize) * row_pitch + 4 * x,
-                        16,
+                        self.render_xor_offset(config, m, x, y),
+                        (y - y_base as usize) * row_pitch + lx,
+                        16.min(bytes - lx),
                     );
                 }
             }
@@ -1768,22 +1820,221 @@ mod tests {
         }
     }
 
+    /// mac (S58): the render-target XOR plane of 2-, 4- and 8-byte
+    /// elements at any size, on both consoles. FNV-1a of every element's
+    /// address (little-endian u32, row by row) as AMD's PAL
+    /// `Addr2ComputeSurfaceAddrFromCoord` gives them (GFX10.3, no pipe or
+    /// bank XOR), from victory-bogdy c61413f; odd sizes take the X8 and Y8
+    /// terms and a short last run. Tiles put each element where its
+    /// address says, padding untouched, and detiles give every row back.
+    #[test]
+    fn render_xor_matches_independent_addrlib_offsets_and_padded_rows() {
+        for (config, n, digests) in [
+            (
+                RenderPipeConfig::Pipes32Packers8,
+                2,
+                [0x1051_4417_061b_8725u64, 0x11a5_5308_ad39_a7b9],
+            ),
+            (
+                RenderPipeConfig::Pipes32Packers8,
+                4,
+                [0xd455_6429_b544_c925, 0x7a23_0211_6719_e58f],
+            ),
+            (
+                RenderPipeConfig::Pipes32Packers8,
+                8,
+                [0x30aa_2558_9f79_5b25, 0xb5f4_83c6_ddf1_1404],
+            ),
+            (
+                RenderPipeConfig::Pipes8Packers4,
+                2,
+                [0x67cd_e4ff_6e72_8f25, 0x2eb4_8d52_f015_da36],
+            ),
+            (
+                RenderPipeConfig::Pipes8Packers4,
+                4,
+                [0xce79_8e86_f5ab_1d25, 0x6cdd_f048_fc97_e768],
+            ),
+            (
+                RenderPipeConfig::Pipes8Packers4,
+                8,
+                [0xe107_baa8_9506_c525, 0x7b7f_2a81_2bdc_611b],
+            ),
+        ] {
+            for ((w, h), expected) in [(256, 256), (513, 357)].into_iter().zip(digests) {
+                let mut l = Layout::new(&desc(w, h, 1, n, Swizzle::SW_64KB_R_X)).unwrap();
+                assert!(!l.addressable());
+                l.configure_render_xor(config);
+                assert!(l.addressable(), "{config:?} {n} B {w}x{h}");
+                let n = n as usize;
+                let pitch = w as usize * n + 32;
+                let mut linear = vec![0x55; pitch * h as usize];
+                let mut tiled = vec![0xee; l.size as usize];
+                let mut reference = tiled.clone();
+                let mut digest = 0xcbf2_9ce4_8422_2325u64;
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = l.offset(0, x, y, 0).unwrap() as u32;
+                        for b in at.to_le_bytes() {
+                            digest = (digest ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                        let seed = u64::from(x + w * y)
+                            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            .to_le_bytes();
+                        let src = y as usize * pitch + x as usize * n;
+                        linear[src..][..n].copy_from_slice(&seed[..n]);
+                        reference[at as usize..][..n].copy_from_slice(&seed[..n]);
+                    }
+                }
+                assert_eq!(digest, expected, "{config:?} {n} B {w}x{h}");
+                l.tile(&mut tiled, 0, 0, &linear, pitch, 0).unwrap();
+                assert!(tiled == reference, "{config:?} {n} B {w}x{h}");
+                let mut back = vec![0x55; linear.len()];
+                l.detile(&tiled, 0, 0, &mut back, pitch, 0).unwrap();
+                assert!(back == linear, "{config:?} {n} B {w}x{h}");
+            }
+        }
+    }
+
+    /// Render-target XOR planes at odd sizes: every element's address is
+    /// its own, inside the layout and aligned; tiles and detiles round trip
+    /// with each run's length, a short last one too; and row bands detile
+    /// as the whole plane does.
+    #[test]
+    fn render_xor_planes_of_odd_sizes_round_trip() {
+        for config in [
+            RenderPipeConfig::Pipes8Packers4,
+            RenderPipeConfig::Pipes32Packers8,
+        ] {
+            for (w, h, n) in [
+                (515, 77, 2),
+                (129, 65, 8),
+                (513, 33, 4),
+                (1, 1, 4),
+                (7, 300, 2),
+                (600, 3, 8),
+                (257, 129, 4),
+            ] {
+                let mut l = Layout::new(&desc(w, h, 1, n, Swizzle::SW_64KB_R_X)).unwrap();
+                l.configure_render_xor(config);
+                assert!(l.addressable(), "{config:?} {w}x{h} {n} B");
+                let n = n as usize;
+                let mut seen = vec![false; l.size as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = l.offset(0, x, y, 0).unwrap() as usize;
+                        assert!(
+                            at.is_multiple_of(n) && at + n <= seen.len(),
+                            "{config:?} {w}x{h} ({x}, {y})"
+                        );
+                        assert!(
+                            !std::mem::replace(&mut seen[at], true),
+                            "{config:?} {w}x{h} ({x}, {y}) twice"
+                        );
+                    }
+                }
+                assert_eq!(l.offset(0, w, 0, 0), Err(Error::Invalid));
+                let row = w as usize * n + 3;
+                let linear: Vec<u8> = (0..row * h as usize)
+                    .map(|i| (i ^ (i >> 7)) as u8)
+                    .collect();
+                let mut tiled = vec![0xccu8; l.size as usize];
+                l.tile(&mut tiled, 0, 0, &linear, row, 0).unwrap();
+                // Nothing but the elements is written.
+                let mut covered = vec![false; seen.len()];
+                for (at, _) in seen.iter().enumerate().filter(|&(_, &s)| s) {
+                    covered[at..at + n].fill(true);
+                }
+                assert!(
+                    tiled.iter().zip(&covered).all(|(&b, &c)| c || b == 0xcc),
+                    "{config:?} {w}x{h}"
+                );
+                let mut back = vec![0xccu8; linear.len()];
+                l.detile(&tiled, 0, 0, &mut back, row, 0).unwrap();
+                for y in 0..h as usize {
+                    let line = y * row;
+                    assert_eq!(
+                        back[line..line + w as usize * n],
+                        linear[line..line + w as usize * n],
+                        "{config:?} {w}x{h} row {y}"
+                    );
+                    assert!(
+                        back[line + w as usize * n..line + row]
+                            .iter()
+                            .all(|&b| b == 0xcc)
+                    );
+                }
+                for band in [0..h.min(5), h / 3..h, h..h] {
+                    let mut part = vec![0xccu8; band.len() * row];
+                    l.detile_rows_band(&tiled, 0, 0, &mut part, row, band.clone())
+                        .unwrap();
+                    let from = band.start as usize * row;
+                    for (i, (a, b)) in part.chunks(row).zip(back[from..].chunks(row)).enumerate() {
+                        assert_eq!(
+                            a[..w as usize * n],
+                            b[..w as usize * n],
+                            "{config:?} {w}x{h} band {band:?} row {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The layouts render-target XOR addressing does not cover keep none:
+    /// other modes, mips, arrays, MSAA, 1- and 16-byte elements, block
+    /// compression, 3D.
     #[test]
     fn render_xor_leaves_other_layouts_alone() {
-        let mut other = Layout::new(&Desc {
-            dimension: Dimension::Tex2d,
-            width: 128,
-            height: 128,
-            depth: 1,
-            mips: 1,
-            element_bytes: 4,
-            block: 1,
-            samples: 1,
-            swizzle: Swizzle::SW_64KB_R_X,
-        })
-        .unwrap();
-        other.configure_render_xor(RenderPipeConfig::Pipes8Packers4);
-        assert!(!other.addressable());
+        let plane = desc(128, 128, 1, 4, Swizzle::SW_64KB_R_X);
+        for d in [
+            Desc { mips: 2, ..plane },
+            Desc { depth: 2, ..plane },
+            Desc {
+                samples: 4,
+                ..plane
+            },
+            Desc {
+                element_bytes: 1,
+                ..plane
+            },
+            Desc {
+                element_bytes: 16,
+                ..plane
+            },
+            Desc {
+                block: 4,
+                element_bytes: 8,
+                ..plane
+            },
+            Desc {
+                dimension: Dimension::Tex3d,
+                depth: 4,
+                ..plane
+            },
+            Desc {
+                swizzle: Swizzle::SW_64KB_D_X,
+                ..plane
+            },
+            Desc {
+                swizzle: Swizzle::SW_64KB_Z_X,
+                ..plane
+            },
+        ] {
+            let Ok(mut other) = Layout::new(&d) else {
+                continue;
+            };
+            for config in [
+                RenderPipeConfig::Pipes8Packers4,
+                RenderPipeConfig::Pipes32Packers8,
+            ] {
+                other.configure_render_xor(config);
+                assert!(!other.addressable(), "{d:?}");
+            }
+        }
+        let mut plane = Layout::new(&plane).unwrap();
+        plane.configure_render_xor(RenderPipeConfig::Pipes8Packers4);
+        assert!(plane.addressable());
     }
 
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
