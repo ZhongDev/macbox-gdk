@@ -306,6 +306,10 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// A pixel program discards, at its entry, the pixels the console's
+    /// per-quad sample mask leaves out, and never gets the early
+    /// depth-stencil flag (`emit::Options::quad_mask`, `lower::quad_mask`).
+    pub quad_mask: bool,
 }
 
 thread_local! {
@@ -421,6 +425,9 @@ impl Lower<'_> {
         } = self.x.native.io
             && self.x.mac.early_depth
             && self.s.pixel
+            // A pixel the quad mask discards must write no depth
+            // (`Mac::quad_mask`).
+            && !self.x.mac.quad_mask
             && early_depth(db_shader_control, input_addr, &self.s.outputs)
             // A discard that stands in for the clipper must come before
             // the depth write (`Lower::soft_clip`).

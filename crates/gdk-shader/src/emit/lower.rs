@@ -55,6 +55,7 @@ mod mesh;
 mod operands;
 mod ops;
 mod phis;
+mod quad_mask;
 mod quad_swap;
 mod scalar;
 mod smem;
@@ -206,6 +207,9 @@ pub(crate) struct Lowered {
     /// Whether the module sets DXIL `ForceEarlyDepthStencil`.
     #[cfg(test)]
     pub early_depth_stencil: bool,
+    /// Written `dx.op.discard` calls.
+    #[cfg(test)]
+    pub discards: usize,
     /// Blocks of the written raw buffer loads, and of those that read the
     /// title-memory page table, one entry per load.
     #[cfg(test)]
@@ -1651,6 +1655,11 @@ impl<'a> Lower<'a> {
         if p.thread_counts {
             self.launched();
         }
+        // Mac (`Options::quad_mask`): the pixels the console's quad mask
+        // leaves out are discarded before anything else runs.
+        if self.s.pixel && self.x.mac.quad_mask {
+            self.kill_by_quad_mask().map_err(|w| unsupported(0, w))?;
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -1751,6 +1760,11 @@ impl<'a> Lower<'a> {
         self.fill_phis()?;
         if !self.mem_cache_sound() {
             return Err(Stop::MemCache);
+        }
+        // Mac (`Options::quad_mask`, `quad_mask`): no stores to title memory
+        // from a pixel the mask leaves out either.
+        if self.s.pixel && self.x.mac.quad_mask && self.s.memory_dirty.is_some() {
+            return Err(unsupported(0, "a quad mask over a pixel program that stores"));
         }
         self.early_depth_flag();
         let user_data = self.user_reads.values().copied().collect();
@@ -1882,6 +1896,8 @@ impl<'a> Lower<'a> {
                 .constant_call_args("dx.op.rawBufferStore.i32", 4),
             #[cfg(test)]
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            discards: self.s.m.written_calls("dx.op.discard"),
             #[cfg(test)]
             raw_loads,
             #[cfg(test)]

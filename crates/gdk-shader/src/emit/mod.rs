@@ -326,8 +326,10 @@ mod mask_join_tests;
 #[cfg(test)]
 mod scalar_pack_tests;
 mod deltas;
+mod quad_ps;
 mod rect;
 pub use container::sign as sign_container;
+pub use quad_ps::quad_mask_ps;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
@@ -740,6 +742,34 @@ pub const USER_DISPATCH_THREADS: u32 = 0x106;
 /// only by translations made with [`Options::frame_seconds_at`], in place
 /// of the title's dword there.
 pub const USER_FRAME_SECONDS: u32 = 0x107;
+/// A console container holding only the output signature of a pixel
+/// program that writes `float4` render target 0 (`SV_Target0`): for
+/// synthetic pixel programs translated with [`emit_with`] by other crates'
+/// GPU tests (mac).
+#[doc(hidden)]
+pub fn target0_signature_container() -> Vec<u8> {
+    let target = container::SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    };
+    let osg1 = container::signature(&[target], false);
+    crate::dxbc::build(&[(FourCC::OSG1, &osg1)])
+}
+
+/// `RootType::Other` code of a user-data dword the host fills, at a draw
+/// under the console's per-quad sample mask (`OMSetSampleMaskX`), with the
+/// pixels of a 2x2 quad that keep a sample: bit `(x & 1) | (y & 1) << 1`
+/// for the pixel at `(x, y)`, `0xF` for every pixel (mac). Read only by
+/// pixel translations made with [`Options::quad_mask`].
+pub const USER_QUAD_MASK: u32 = 0x108;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1161,6 +1191,17 @@ pub struct Options {
     /// such a first-lane read takes the lowest lane of EXEC. For an A/B of
     /// a regression; the shader cache keys on it. Mac.
     pub per_lane_branches: bool,
+    /// A pixel program for draws under the console's per-quad sample mask
+    /// (`OMSetSampleMaskX`, newer lists' method 0x470), which Metal cannot
+    /// apply in its pipeline: at entry, before anything else, the program
+    /// discards a pixel whose bit `(x & 1) | (y & 1) << 1` of user data
+    /// [`USER_QUAD_MASK`] is clear (declaring `SV_Position` where the
+    /// console's signature lacks it), and it never gets the early
+    /// depth-stencil flag, so a discarded pixel writes no depth either. A
+    /// program that stores or runs atomics is refused (`lower::quad_mask`).
+    /// Other stages ignore it. The host makes it a variant of the title's
+    /// pipeline; the shader cache keys on it. Mac.
+    pub quad_mask: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1725,6 +1766,7 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            quad_mask: options.quad_mask,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

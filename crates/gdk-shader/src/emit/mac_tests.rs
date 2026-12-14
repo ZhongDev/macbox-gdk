@@ -96,6 +96,15 @@ fn lowered_with(
     mac: Mac,
     atomic_locks: bool,
 ) -> lower::Lowered {
+    try_lowered(native, outputs, mac, atomic_locks).unwrap()
+}
+
+fn try_lowered(
+    native: &NativeProgram,
+    outputs: Vec<SigElement>,
+    mac: Mac,
+    atomic_locks: bool,
+) -> Result<lower::Lowered, crate::ShaderError> {
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -120,7 +129,6 @@ fn lowered_with(
         mac,
         view_marks: false,
     })
-    .unwrap()
 }
 
 const EARLY: Mac = Mac {
@@ -162,6 +170,7 @@ const EARLY: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    quad_mask: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -304,6 +313,114 @@ fn the_early_depth_option_reaches_the_translation() {
     }
 }
 
+// ---- The quad mask (`Mac::quad_mask`, `lower::quad_mask`) ----
+
+const QUAD: Mac = Mac {
+    quad_mask: true,
+    ..EARLY
+};
+
+/// A pixel program translated with the quad mask reads the position (which
+/// it declares), the host's mask word past its own user data, discards
+/// once, and has no early depth flag even where the console asks for depth
+/// first and the setting is on.
+#[test]
+fn the_quad_mask_discards_at_entry_without_early_depth() {
+    use crate::native::RootType;
+    let prepass = pixel(&colour(), PREPASS, POSITION);
+    let plain = lowered(&prepass, vec![target()], EARLY);
+    assert!(plain.early_depth);
+    assert_eq!(plain.discards, 0);
+    assert!(plain.user_data.is_empty());
+    let quad = lowered(&prepass, vec![target()], QUAD);
+    assert!(!quad.early_depth, "a discarded pixel writes no depth");
+    assert!(!quad.early_depth_stencil);
+    assert_eq!(quad.discards, 1);
+    assert_eq!(
+        quad.user_data,
+        [super::UserData {
+            index: 4,
+            slot: 0,
+            root: RootType::Other(super::USER_QUAD_MASK),
+            dword: 0,
+        }]
+    );
+    let c = Container::parse(&quad.dxil).unwrap();
+    let inputs = super::signature(c.part(FourCC::ISG1).unwrap().data).unwrap();
+    let position: Vec<_> = inputs.iter().filter(|e| e.kind == 3).collect();
+    assert_eq!(position.len(), 1);
+    assert_eq!((position[0].name.as_str(), position[0].comp), ("SV_Position", 9));
+    // Without the setting the program is as it was.
+    let off = lowered(&prepass, vec![target()], Mac { quad_mask: false, ..QUAD });
+    assert_eq!(off.dxil, plain.dxil);
+    // dxil.dll, where there is one, checks the module.
+    #[cfg(windows)]
+    if let Ok(mut v) =
+        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+    {
+        v.validate(&mut quad.dxil.clone()).unwrap();
+    }
+}
+
+/// Programs that store are refused (their draws are drawn whole), and other
+/// stages are the same with the setting.
+#[test]
+fn the_quad_mask_refuses_stores_and_leaves_other_stages_alone() {
+    let atomic = atomic_pixel(UMAX, 0x3, true);
+    assert!(try_lowered(&atomic, vec![], Mac::default(), true).is_ok());
+    let refused = try_lowered(&atomic, vec![], QUAD, true).err().expect("refused");
+    assert!(refused.to_string().contains("quad mask"), "{refused}");
+    let compute = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: [v_mov(0, 128), S_ENDPGM]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect(),
+    };
+    let quad = lowered(&compute, vec![], QUAD);
+    assert_eq!(quad.discards, 0);
+    assert_eq!(quad.dxil, lowered(&compute, vec![], EARLY).dxil);
+}
+
+/// `Options::quad_mask` reaches the lowering through `emit_with`, and the
+/// mask word is among the user data the host fills.
+#[test]
+fn the_quad_mask_option_reaches_the_translation() {
+    let native = pixel(&colour(), PREPASS, POSITION);
+    let osg1 = container::signature(&[target()], false);
+    let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    let c = Container::parse(&bytes).unwrap();
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let emit = |options| emit_with(&c, &native, &p, &st, &io, &res, options).unwrap();
+    let early = Options {
+        early_depth: true,
+        ..Default::default()
+    };
+    let plain = emit(early);
+    let quad = emit(Options {
+        quad_mask: true,
+        ..early
+    });
+    assert_ne!(quad.dxil, plain.dxil);
+    assert!(
+        quad.user_data
+            .iter()
+            .any(|u| u.root == crate::native::RootType::Other(super::USER_QUAD_MASK))
+    );
+    assert_eq!(quad.user_data_dwords(), 8);
+}
+
 // ---- Lock writers (`Mac::lock_helpers`, `Mac::lock_keys`) ----
 
 const WRITERS: Mac = Mac {
@@ -345,6 +462,7 @@ const WRITERS: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    quad_mask: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

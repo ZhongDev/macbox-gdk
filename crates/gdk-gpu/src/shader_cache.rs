@@ -573,6 +573,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And a pixel program's form for draws under the per-quad sample mask
+    // (`crate::quad_mask`; `MACBOX_QUAD_MASK=0` makes none); the title's
+    // own form, nothing.
+    let key = if options.quad_mask {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"quad mask");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And cube image operations as cubes, not cube arrays
     // (`MACBOX_CUBE_ARRAYS=0`); cube arrays (the default), nothing.
     let key = if options.no_cube_arrays {
@@ -814,6 +825,9 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         frame_seconds_at: None,
         // The pipeline selects its counted variant when a command counts threads.
         thread_counts: false,
+        // A pipeline makes its quad mask form when a draw needs it
+        // (`crate::quad_mask`).
+        quad_mask: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         halves_order: crate::mac_switches::halves_order(),
         shader_clean: crate::mac_switches::shader_clean(),
@@ -1489,6 +1503,17 @@ mod tests {
                 ..wave
             })
         );
+    }
+
+    /// The quad mask's form of a pixel program (`Options::quad_mask`) is a
+    /// translation of its own, so the cache keys on it; the title's form,
+    /// nothing changes.
+    #[test]
+    fn the_cache_keys_on_the_quad_mask() {
+        let plain = gdk_shader::emit::Options::default();
+        let quad = gdk_shader::emit::Options { quad_mask: true, ..plain };
+        assert_ne!(translation_build(plain), translation_build(quad));
+        assert_eq!(translation_build(plain), translation_build(gdk_shader::emit::Options { quad_mask: false, ..plain }));
     }
 
     /// Cube image operations as cubes (`Options::no_cube_arrays`) change
