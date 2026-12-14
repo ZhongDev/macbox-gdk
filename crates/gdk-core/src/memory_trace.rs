@@ -79,6 +79,15 @@ pub enum Kind {
     TextureBack,
     /// A bottom-of-pipe write landed once its submission finished.
     OwedWrite,
+    /// `MACBOX_FREE_QUARANTINE`: a title release of `address`, `length`
+    /// was decommitted and held reserved, so a stale access faults; the
+    /// bytes then held in all.
+    VirtualQuarantined,
+    /// The oldest held release went back to the host (past the budget).
+    VirtualQuarantineReleased,
+    /// `MACBOX_FREE_QUARANTINE`: a heap block freed by `XMemFreeDefault`
+    /// was filled with 0xfeeefeee and held: attributes.
+    HeapQuarantined,
 }
 
 /// A kind's name, ring and field names (empty: not written out) for the
@@ -110,7 +119,7 @@ const CAPACITIES: [usize; HISTORIES] = [1 << 16, 1 << 16, 1 << 18, 1 << 16, 1 <<
 
 /// By [`Kind`], in order.
 #[rustfmt::skip]
-const SHAPES: [Shape; 20] = [
+const SHAPES: [Shape; 23] = [
     shape("virtual-allocated", VIRTUAL, ["address", "length", "type", "flags", "protect"]),
     shape("virtual-free-requested", VIRTUAL, ["address", "length", "type", "", ""]),
     shape("virtual-freed", VIRTUAL, ["address", "length", "type", "", ""]),
@@ -131,6 +140,9 @@ const SHAPES: [Shape; 20] = [
     shape("gpu-wrote", GPU, ["address", "length", "", "", ""]),
     shape("texture-back", GPU, ["address", "length", "owner", "", ""]),
     shape("owed-write", GPU, ["address", "length", "serial", "", ""]),
+    shape("virtual-quarantined", VIRTUAL, ["address", "length", "held", "", ""]),
+    shape("virtual-quarantine-released", VIRTUAL, ["address", "length", "", "", ""]),
+    shape("heap-quarantined", HEAP, ["address", "length", "attributes", "", ""]),
 ];
 
 impl Kind {
@@ -501,7 +513,8 @@ mod tests {
 
     #[test]
     fn every_kind_has_its_shape() {
-        assert_eq!(Kind::OwedWrite as usize + 1, SHAPES.len());
+        assert_eq!(Kind::HeapQuarantined as usize + 1, SHAPES.len());
+        assert_eq!(Kind::VirtualQuarantined.shape().name, "virtual-quarantined");
         assert_eq!(Kind::PhysicalUnmapping.shape().name, "physical-unmapping");
         assert_eq!(size_of::<Slot>(), 64);
         assert!(CAPACITIES.iter().all(|c| c.is_power_of_two()));

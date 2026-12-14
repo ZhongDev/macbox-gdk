@@ -952,7 +952,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
                     [attributes, 0, 0],
                 );
                 sub_saturating(&TITLE_HEAP, layout.size() - layout.align());
-                dealloc(user.sub(layout.align()), layout);
+                let block = user.sub(layout.align());
+                let size = layout.size() - layout.align();
+                if !quarantine_block(user, size, block, layout, attributes) {
+                    dealloc(block, layout);
+                }
             }
         }
         Some(Block::Reserved) => release_reservation(address),
@@ -2836,6 +2840,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         [kind.into(), 0, 0],
     );
     let mut freed = None;
+    // A whole allocation released that is neither a direct reservation
+    // nor a placeholder reservation of ours: `MACBOX_FREE_QUARANTINE` may
+    // hold it.
+    let mut whole = false;
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
         if in_direct_reservation(address as usize, size.max(1)) {
             return 1;
@@ -2879,6 +2887,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&(address as usize))
                 .map(|&end| end.saturating_sub(address as usize));
+            whole = kind == MEM_RELEASE && res_len.is_none();
             if let Some(res_len) = res_len {
                 let wait_serial = unmap(&mut physical(), address as usize, res_len, false, true);
                 let _ = take_direct_reservation(address as usize);
@@ -2890,13 +2899,20 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         }
         if kind & MEM_RELEASE != 0 {
             freed = gdk_gpu::title_memory_freed(address as usize, size);
-            if size == 0 {
-                placeholder_reservations().remove(&(address as usize));
+            if size == 0
+                && placeholder_reservations()
+                    .remove(&(address as usize))
+                    .is_some()
+            {
+                whole = false;
             }
         }
     }
-    // The title's own arguments.
-    let ok = free_tracked(address, size, kind);
+    let ok = match whole.then(|| quarantine(address as usize)).flatten() {
+        Some(()) => 1,
+        // The title's own arguments.
+        None => free_tracked(address, size, kind),
+    };
     if ok != 0 {
         let (at, len) = freed.unwrap_or((address as usize, size));
         memory_trace::record(Kind::VirtualFreed, at, len, [kind.into(), 0, 0]);
@@ -2909,6 +2925,162 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         gdk_gpu::title_memory_remapped(at, len);
     }
     ok
+}
+
+// `MACBOX_FREE_QUARANTINE=<MiB>` (off unless set): a diagnostic that
+// tells a title's use-after-free from a write of ours. A whole allocation
+// the title releases is decommitted and held reserved, so a stale access
+// faults where it happens (the crash report names the address, and the
+// memory trace the release), until more than the budget is held, when the
+// oldest goes back to the host. `XMemFreeDefault`'s heap blocks are filled
+// with 0xfeeefeee and held the same way. 32-bit memory (scarce below
+// 4 GiB), direct and placeholder reservations, and decommits are freed as
+// before.
+
+/// What a held heap block is filled with (the host heap's freed fill).
+const POISON: [u8; 4] = 0xfeee_feee_u32.to_le_bytes();
+
+/// Releases and heap blocks held, oldest first, and their bytes.
+#[derive(Default)]
+struct Quarantine {
+    releases: std::collections::VecDeque<(usize, usize)>,
+    released_bytes: usize,
+    blocks: std::collections::VecDeque<(usize, Layout)>,
+    block_bytes: usize,
+}
+
+static QUARANTINE: Mutex<Quarantine> = Mutex::new(Quarantine {
+    releases: std::collections::VecDeque::new(),
+    released_bytes: 0,
+    blocks: std::collections::VecDeque::new(),
+    block_bytes: 0,
+});
+
+fn quarantined() -> MutexGuard<'static, Quarantine> {
+    QUARANTINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The bytes held of each kind (0: off), from `MACBOX_FREE_QUARANTINE`.
+fn quarantine_budget() -> usize {
+    #[cfg(test)]
+    if let Some(budget) = tests::QUARANTINE_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget =
+            quarantine_switch(std::env::var("MACBOX_FREE_QUARANTINE").ok().as_deref());
+        if budget != 0 {
+            tracing::info!(
+                mb = budget / MIB,
+                "MACBOX_FREE_QUARANTINE: released title memory and XMem heap blocks are held, a stale access faults"
+            );
+        }
+        budget
+    })
+}
+
+fn quarantine_switch(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(0, |mb| mb.saturating_mul(MIB))
+}
+
+/// The extent of the allocation at `base` if all of it is private memory
+/// (no view, no placeholder: those the host frees otherwise).
+fn private_allocation(base: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE};
+    let mut at = base;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size; our own process.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut m,
+                size_of_val(&m),
+            )
+        };
+        if got == 0 || m.State == MEM_FREE || m.AllocationBase as usize != base || m.RegionSize == 0
+        {
+            break;
+        }
+        if m.Type != MEM_PRIVATE {
+            return None;
+        }
+        at = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+    }
+    (at > base).then_some(at - base)
+}
+
+/// Holds the title's release of the allocation at `base` instead of
+/// releasing it, if the quarantine is on and it fits: `Some` when held.
+fn quarantine(base: usize) -> Option<()> {
+    let budget = quarantine_budget();
+    if budget == 0 {
+        return None;
+    }
+    let len = private_allocation(base).filter(|&len| len <= budget)?;
+    let mut q = quarantined();
+    if free_tracked(base as *mut c_void, len, MEM_DECOMMIT) == 0 {
+        return None;
+    }
+    q.releases.push_back((base, len));
+    q.released_bytes += len;
+    memory_trace::record(
+        Kind::VirtualQuarantined,
+        base,
+        len,
+        [q.released_bytes as u64, 0, 0],
+    );
+    while q.released_bytes > budget
+        && let Some((old, old_len)) = q.releases.pop_front()
+    {
+        q.released_bytes -= old_len;
+        free_tracked(old as *mut c_void, 0, MEM_RELEASE);
+        memory_trace::record(Kind::VirtualQuarantineReleased, old, old_len, [0; 3]);
+    }
+    Some(())
+}
+
+/// Fills a heap block freed by [`XMemFreeDefault`] (`size` bytes at
+/// `user`, allocated as `block` with `layout`) and holds it, if the
+/// quarantine is on: whether it is held (else the caller frees it).
+fn quarantine_block(
+    user: *mut u8,
+    size: usize,
+    block: *mut u8,
+    layout: Layout,
+    attributes: u64,
+) -> bool {
+    let budget = quarantine_budget();
+    if budget == 0 || layout.size() > budget {
+        return false;
+    }
+    // SAFETY: the block's `size` user bytes, ours until freed below.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(user, size) };
+    for (b, &p) in bytes.iter_mut().zip(POISON.iter().cycle()) {
+        *b = p;
+    }
+    memory_trace::record(
+        Kind::HeapQuarantined,
+        user as usize,
+        size,
+        [attributes, 0, 0],
+    );
+    let mut q = quarantined();
+    q.blocks.push_back((block as usize, layout));
+    q.block_bytes += layout.size();
+    while q.block_bytes > budget
+        && let Some((old, old_layout)) = q.blocks.pop_front()
+    {
+        q.block_bytes -= old_layout.size();
+        // SAFETY: a block of ours held since its free, allocated so.
+        unsafe { dealloc(old as *mut u8, old_layout) };
+    }
+    true
 }
 
 /// [`title_virtual_free`] for the title's imports of `VirtualFree`.
@@ -2949,6 +3121,13 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The quarantine's budget on this thread, in place of
+        /// `MACBOX_FREE_QUARANTINE`.
+        pub(super) static QUARANTINE_BUDGET: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     #[test]
     fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
@@ -3587,6 +3766,101 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(32, pages.as_ptr()), 1);
         let held = physical();
         assert_eq!(TITLE_PAGES.load(Ordering::Relaxed), held.pages.len());
+    }
+
+    /// Releases what the quarantine holds and turns it off on this
+    /// thread, a failed test's too.
+    struct QuarantineOff;
+
+    impl Drop for QuarantineOff {
+        fn drop(&mut self) {
+            QUARANTINE_BUDGET.with(|b| b.set(None));
+            let mut q = quarantined();
+            for (at, _) in std::mem::take(&mut q.releases) {
+                free_tracked(at as *mut c_void, 0, MEM_RELEASE);
+            }
+            for (at, layout) in std::mem::take(&mut q.blocks) {
+                // SAFETY: a held block of ours.
+                unsafe { dealloc(at as *mut u8, layout) };
+            }
+            (q.released_bytes, q.block_bytes) = (0, 0);
+        }
+    }
+
+    fn host_query(at: *const c_void) -> MEMORY_BASIC_INFORMATION {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer; our own process.
+        let got = unsafe { VirtualQueryEx(GetCurrentProcess(), at, &mut m, size_of_val(&m)) };
+        assert_ne!(got, 0);
+        m
+    }
+
+    fn committed_mib() -> *mut c_void {
+        let p = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!p.is_null());
+        // SAFETY: a fresh committed MiB.
+        unsafe { p.cast::<u8>().write_bytes(0x77, MIB) };
+        p
+    }
+
+    #[test]
+    fn the_free_quarantine_holds_released_memory_reserved() {
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_RESERVE as RESERVED};
+        assert_eq!(quarantine_switch(None), 0);
+        assert_eq!(quarantine_switch(Some("0")), 0);
+        assert_eq!(quarantine_switch(Some(" 64 ")), 64 * MIB);
+        assert_eq!(quarantine_switch(Some("lots")), 0);
+        let _one = default_blocks();
+        let _off = QuarantineOff;
+        // Off: a release frees the range.
+        QUARANTINE_BUDGET.with(|b| b.set(Some(0)));
+        let p = committed_mib();
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+        assert_eq!(host_query(p).State, MEM_FREE);
+        // On, 4 MiB: held reserved, nothing committed, so a stale access
+        // faults; not counted as the title's.
+        QUARANTINE_BUDGET.with(|b| b.set(Some(4 * MIB)));
+        let first = committed_mib();
+        assert_ne!(title_virtual_free(first, 0, MEM_RELEASE), 0);
+        let m = host_query(first);
+        assert_eq!((m.State, m.AllocationBase), (RESERVED, first));
+        assert_eq!(m.RegionSize, MIB);
+        assert_eq!(tracked(first, MIB), 0);
+        // Past the budget the oldest goes back to the host.
+        let later: Vec<_> = (0..4).map(|_| committed_mib()).collect();
+        for &p in &later {
+            assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+        }
+        let m = host_query(first);
+        assert!(
+            m.State == MEM_FREE || m.AllocationBase != first,
+            "{:#x}",
+            m.State
+        );
+        assert!(later.iter().all(|&p| host_query(p).State == RESERVED));
+        assert_eq!(quarantined().released_bytes, 4 * MIB);
+        // 32-bit memory is released at once.
+        let low = XMemAllocDefault(PAGE, ALLOC_32BIT);
+        assert!(!low.is_null());
+        XMemFreeDefault(low, ALLOC_32BIT);
+        assert_eq!(host_query(low).State, MEM_FREE);
+        // A heap block is filled and held; a second free is refused.
+        let block = XMemAllocDefault(64, 0).cast::<u8>();
+        assert!(!block.is_null());
+        XMemFreeDefault(block.cast(), 0);
+        // SAFETY: held by the quarantine, not freed.
+        let bytes = unsafe { std::slice::from_raw_parts(block, 64) };
+        assert!(bytes.chunks(4).all(|w| w == POISON), "{bytes:x?}");
+        assert_eq!(quarantined().blocks.len(), 1);
+        XMemFreeDefault(block.cast(), 0);
+        assert_eq!(quarantined().blocks.len(), 1);
     }
 
     #[test]
