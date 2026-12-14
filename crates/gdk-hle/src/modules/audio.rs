@@ -1054,11 +1054,12 @@ fn dump_input(index: u32, context: Context) {
 /// what wakes it for the next one. Callers enable the voice first and the
 /// thread looks for voices before it parks; an unpark that lands before the
 /// park leaves a token that makes it return at once. So the thread either
-/// sees the voice or is woken, and a wake-up is never missed.
+/// sees the voice or is woken, and a wake-up is never missed. If the
+/// thread does not start, the log says so and there is nothing to wake.
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
+    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+    let decoder = DECODER.get_or_init(|| {
+        decoder_thread(
             std::thread::Builder::new()
                 .name("macbox XMA decoder".into())
                 .spawn(|| {
@@ -1072,10 +1073,27 @@ fn wake_decoder() {
                             std::thread::park();
                         }
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                }),
+        )
+    });
+    if let Some(decoder) = decoder {
+        decoder.unpark();
+    }
+}
+
+/// The decoder thread `spawned`, if it started. One that did not start is
+/// logged, and nothing takes its place: it used to be the calling thread,
+/// which never decodes, so every XMA voice stayed silent without a word.
+fn decoder_thread<T>(
+    spawned: std::io::Result<std::thread::JoinHandle<T>>,
+) -> Option<std::thread::Thread> {
+    match spawned {
+        Ok(handle) => Some(handle.thread().clone()),
+        Err(error) => {
+            tracing::error!(%error, "XMA decoder thread did not start: XMA voices stay silent");
+            None
+        }
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1609,6 +1627,21 @@ mod tests {
             }
         }
         data
+    }
+
+    /// A decoder thread that does not start leaves no decoder to wake. It
+    /// used to be replaced by the calling thread, which never decodes, so
+    /// every XMA voice stayed silent and nothing said why.
+    #[test]
+    fn a_decoder_thread_that_does_not_start_is_not_the_caller() {
+        let failed: std::io::Result<std::thread::JoinHandle<()>> =
+            Err(std::io::Error::other("injected spawn failure"));
+        assert!(decoder_thread(failed).is_none());
+        let handle = std::thread::Builder::new().spawn(|| {}).unwrap();
+        let id = handle.thread().id();
+        let started = decoder_thread(Ok(handle)).expect("a started thread is the decoder");
+        assert_eq!(started.id(), id);
+        assert_ne!(started.id(), std::thread::current().id());
     }
 
     /// What `write_pcm_block` replaced: one sample at a time off the front.
