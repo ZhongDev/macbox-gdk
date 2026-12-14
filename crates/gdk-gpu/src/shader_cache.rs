@@ -272,7 +272,8 @@ pub fn halves_whole_wave() -> bool {
 
 /// Whether lane-dependent inputs stay out of the values one per console
 /// wave in halves (`gdk_shader::emit::Options::halves_uniform_strict`,
-/// `MACBOX_HALVES_UNIFORM_STRICT=1`; the rule is in `mac_switches`).
+/// on native Metal by default, `MACBOX_HALVES_UNIFORM_STRICT`; the rule is
+/// in `mac_switches`).
 pub fn halves_uniform_strict() -> bool {
     crate::mac_switches::uniform_strict()
 }
@@ -625,7 +626,8 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         key
     };
     // And lane-dependent inputs kept out of the values one per console wave
-    // (`MACBOX_HALVES_UNIFORM_STRICT=1`); off, nothing.
+    // (`MACBOX_HALVES_UNIFORM_STRICT`, on native Metal by default); off,
+    // nothing.
     let key = if options.halves_uniform_strict {
         let mut h = blake3::Hasher::new();
         h.update(&key);

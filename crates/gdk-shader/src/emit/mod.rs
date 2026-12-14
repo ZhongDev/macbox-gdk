@@ -1080,14 +1080,19 @@ pub struct Options {
     pub frame_seconds_at: Option<u32>,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
-    /// read is kept for) no longer takes three lane-dependent inputs as
-    /// such: `v_div_fmas`'s VCC (no operand names it), the inline sources
-    /// 251-254 (VCCZ, EXECZ, SCC, the LDS direct read) and attribute
-    /// operands, and the implicit vector reads of a MAC's accumulator and
-    /// `v_swap_b32`'s other side. More conservative only: a first-lane read
-    /// of such a value is handed over across the halves or refused instead
-    /// of kept. macOS port (FIocker,
-    /// 8dd30fc6). The shader cache keys on it. Mac.
+    /// read is kept for) no longer takes lane-dependent inputs as such:
+    /// `v_div_fmas`'s VCC (no operand names it), the inline sources 251-254
+    /// (VCCZ, EXECZ, SCC, the LDS direct read) and attribute operands, the
+    /// destination's old value that a MAC, a `c` dot product, `v_swap_b32`
+    /// or an M0-relative move reads in every lane
+    /// (`lower::halves::reads_destination`), every dword of a scalar
+    /// operand (a 64-bit mask's high one), and constant or opaque lane
+    /// masks whose lane bit differs. `lower::lds_rounds` then also keeps
+    /// such an old value among the reads that must be the group's. More
+    /// conservative only: a first-lane read of such a value is handed over
+    /// across the halves or refused instead of kept. macOS port (FIocker,
+    /// 8dd30fc6; larp 46d036be0). The gdk-gpu runtime turns it on for
+    /// native Metal by default. The shader cache keys on it. Mac.
     pub halves_uniform_strict: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a

@@ -415,21 +415,29 @@ pub(crate) fn no_fast_min_max() -> bool {
 }
 
 /// macOS port (FIocker, 8dd30fc6): whether
-/// the analysis of values one per console wave in halves leaves out three
+/// the analysis of values one per console wave in halves leaves out
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
-/// and attributes, a MAC's accumulator and `v_swap_b32`'s other side;
-/// `gdk_shader::emit::Options::halves_uniform_strict`): only with
-/// `MACBOX_HALVES_UNIFORM_STRICT=1`. More conservative only: a first-lane
-/// read of such a value is handed over across the halves, or the program
-/// refused, where it was kept as the host wave's first lane before.
+/// and attributes, the destination's old value of a MAC, a `c` dot
+/// product, `v_swap_b32` and the M0-relative moves, the high dword of a
+/// 64-bit lane mask, and constant or opaque lane masks whose lane bit
+/// differs; `gdk_shader::emit::Options::halves_uniform_strict`), and
+/// `lds_rounds` takes no MAC or dot product over a per-lane old value for
+/// a group value. On by default on native Metal (`MACBOX_GPU=metal`);
+/// `MACBOX_HALVES_UNIFORM_STRICT=0` restores the old rules, `1` turns them
+/// on anywhere. More conservative only: a first-lane read of such a value
+/// is handed over across the halves, or the program refused, where it was
+/// kept as the host wave's first lane before.
 pub(crate) fn uniform_strict() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_UNIFORM_STRICT").ok().as_deref(), false);
+        let value = std::env::var("MACBOX_HALVES_UNIFORM_STRICT").ok();
+        let on = setting(value.as_deref().map(str::trim), !cfg!(test) && metal_default());
         if on {
             tracing::info!(
-                "MACBOX_HALVES_UNIFORM_STRICT=1: in halves, VCC of v_div_fmas, inline sources 251-254, attributes and implicit MAC/swap reads are not one value per console wave"
+                "MACBOX_HALVES_UNIFORM_STRICT=1: in halves, VCC of v_div_fmas, inline sources 251-254, attributes, implicit destination reads (MAC, dot, swap, M0-relative moves), both dwords of scalar masks and constant masks are not one value per console wave"
             );
+        } else if value.as_deref().map(str::trim) == Some("0") {
+            tracing::info!("MACBOX_HALVES_UNIFORM_STRICT=0: in halves, the analysis of values one per console wave keeps its old rules");
         }
         on
     })

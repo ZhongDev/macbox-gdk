@@ -302,6 +302,11 @@ fn parts<'a>(
 /// The barriers the form places, as the instruction's name or "end" for a
 /// block's end, in program order; `None` where it places none.
 fn placed(words: &[u32]) -> Option<Vec<String>> {
+    placed_with(words, Mac::default())
+}
+
+/// [`placed`] with the Mac options `mac` (the rounds on).
+fn placed_with(words: &[u32], mac: Mac) -> Option<Vec<String>> {
     let native = native(words, 64, 512);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
@@ -313,7 +318,7 @@ fn placed(words: &[u32]) -> Option<Vec<String>> {
         &st,
         &io,
         &res,
-        with_rounds(Mac::default()),
+        with_rounds(mac),
         HalvesLocal::default(),
     );
     let mut at: Vec<_> = lower::lds_rounds::wanted(&x, 64, 128)?
@@ -362,6 +367,50 @@ fn the_broadcast_in_a_loop_gets_its_barriers() {
             placed(&words).as_deref(),
             Some(&["ds_read_b32".to_owned(), "end".to_owned()][..])
         );
+    }
+}
+
+/// The loop's count read with `v_readfirstlane` from a MAC or a `c` dot
+/// product over operands every lane holds alike (`v9` is 0) but whose
+/// destination is each lane's thread id (`v5`), for rounds inside a loop
+/// the group goes round together (so the rounds' own count must be the
+/// group's): the result is each lane's own, so it is no group value and the
+/// rounds are not met. Only with
+/// `Mac::uniform_strict` (the old rule kept the accumulator out of the
+/// reads checked, and placed barriers on a count that is not the group's).
+fn accumulated(op: u32) -> Vec<u32> {
+    let count = [
+        0x7E0A_0300, // v_mov_b32 v5, v0
+        v_mov(9, 0),
+        op,          // v_fmac_f32 v5, v9, v9 / v_dot4c_i32_i8 v5, v9, v9
+        0x7E2A_0505, // v_readfirstlane_b32 s21, v5
+    ];
+    program(64, &count, true)
+}
+const V_FMAC: u32 = 0x560A_1309;
+const V_DOT4C: u32 = 0x1A0A_1309;
+
+#[test]
+fn a_count_accumulated_over_each_lanes_own_value_is_no_group_value() {
+    for (op, name) in [
+        (V_FMAC, "v_fmac_f32 v5, v9, v9"),
+        (V_DOT4C, "v_dot4c_i32_i8 v5, v9, v9"),
+    ] {
+        let words = accumulated(op);
+        let all = text(&words);
+        let want =
+            format!("v_mov_b32 v5, v0\nv_mov_b32 v9, 0\n{name}\nv_readfirstlane_b32 s21, v5\n");
+        assert!(all.contains(&want), "{want:?} not in:\n{all}");
+        let strict = Mac {
+            uniform_strict: true,
+            ..Mac::default()
+        };
+        assert_eq!(placed_with(&words, strict), None, "{name}");
+        // The old rule: the accumulator left out, the count the group's.
+        assert!(placed(&words).is_some(), "{name}");
+        // The thread id read directly is no group value either way.
+        let direct = program(64, &[0x7E2A_0500], true); // v_readfirstlane_b32 s21, v0
+        assert_eq!(placed(&direct), None);
     }
 }
 

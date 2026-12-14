@@ -138,6 +138,16 @@ fn lowered_with(
     host_wave32: bool,
     narrow_waves: bool,
 ) -> Result<lower::Lowered, crate::ShaderError> {
+    lowered_mac(native, host_wave32, narrow_waves, Default::default())
+}
+
+/// [`lowered_with`] with the Mac options `mac`.
+fn lowered_mac(
+    native: &NativeProgram,
+    host_wave32: bool,
+    narrow_waves: bool,
+    mac: lower::Mac,
+) -> Result<lower::Lowered, crate::ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
@@ -159,7 +169,7 @@ fn lowered_with(
         bias_as_gradients: false,
         narrow_waves,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac,
         host_wave32,
     })
 }
@@ -223,6 +233,16 @@ fn the_test_programs_are_what_their_comments_say() {
             &[
                 "v_mbcnt_lo_u32_b32 v1, -1, 0",
                 "v_readfirstlane_b32 s12, v0",
+                "v_mov_b32 v2, s12",
+            ],
+        ),
+        (
+            first_lane_of_an_accumulator(),
+            &[
+                "v_cvt_f32_u32 v1, v0",
+                "v_mov_b32 v8, 1.0",
+                "v_fmac_f32 v1, v8, v8",
+                "v_readfirstlane_b32 s12, v1",
                 "v_mov_b32 v2, s12",
             ],
         ),
@@ -1010,6 +1030,17 @@ fn differences_in(
             shader(lowered_with(&n, false, narrow_waves).expect("one wave32")),
         )]
     };
+    differences_of(&forms, threads, per_lane, want)
+}
+
+/// [`differences_in`] for the translations `forms`, by name ("halves",
+/// "wave64", "wave32").
+fn differences_of(
+    forms: &[(&str, super::HostShader)],
+    threads: u32,
+    per_lane: usize,
+    want: &[u32],
+) -> Vec<String> {
     let views = [
         View::Texture(1, 1, &[[0.0; 4]]),
         View::Buffer {
@@ -1028,7 +1059,7 @@ fn differences_in(
     let mut failed = Vec::new();
     for (adapter, host) in &hosts {
         let wave32 = host.wave32().unwrap_or(false);
-        for (form, shader) in &forms {
+        for (form, shader) in forms {
             let label = format!("{adapter} ({form})");
             // A host of 32-lane waves only ever runs the halves. NVIDIA
             // refuses the console's own form; D3DMetal makes its pipeline
@@ -1169,6 +1200,62 @@ fn first_lanes_kept_in_halves_match_the_console_on_every_gpu() {
     let mut failed = differences(&first_lane_of_the_thread_id(), 32, 1, &[0; 32]);
     let want: Vec<u32> = (0..128).flat_map(|l| [l >> 6, l & 63]).collect();
     failed.extend(differences(&first_lane_alike(), 128, 2, &want));
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// `v_readfirstlane_b32` of a MAC whose operands every lane holds alike
+/// (1.0 times 1.0) but whose accumulator is the lane's own thread id: the
+/// console's first lane gives 1.0 to all 64 lanes.
+fn first_lane_of_an_accumulator() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x7E02_0D00, // v_cvt_f32_u32 v1, v0
+        0x7E10_02F2, // v_mov_b32 v8, 1.0
+        0x5602_1108, // v_fmac_f32 v1, v8, v8
+        0x7E18_0501, // v_readfirstlane_b32 s12, v1
+        0x7E04_020C, // v_mov_b32 v2, s12
+    ]);
+    w.extend(store(2, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`first_lane_of_an_accumulator`] in halves on every hardware adapter:
+/// with `Mac::uniform_strict` (the Metal default) the accumulated value is
+/// no value one per console wave, so the read is handed over and every lane
+/// gets lane 0's 1.0, as on the console (and as one wave64). With the old
+/// rules the MAC counted as alike and the upper half read its own first
+/// lane, console lane 32: 33.0 in lanes 32 to 63.
+#[test]
+fn a_first_lane_read_of_an_accumulator_matches_the_console_on_every_gpu() {
+    let n = native(&first_lane_of_an_accumulator(), true, 64, 0);
+    let strict = lower::Mac {
+        uniform_strict: true,
+        ..Default::default()
+    };
+    let forms = [
+        (
+            "halves",
+            shader(lowered_mac(&n, true, false, strict).expect("halves")),
+        ),
+        (
+            "wave64",
+            shader(lowered_mac(&n, false, false, strict).expect("one wave64")),
+        ),
+    ];
+    let want = vec![1.0f32.to_bits(); 64];
+    let failed = differences_of(&forms, 64, 1, &want);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    // The old rules, in halves: the hole.
+    let old = [(
+        "halves",
+        shader(lowered_mac(&n, true, false, Default::default()).expect("halves")),
+    )];
+    let hole: Vec<u32> = (0..64u32)
+        .map(|l| if l < 32 { 1.0f32 } else { 33.0 }.to_bits())
+        .collect();
+    let failed = differences_of(&old, 64, 1, &hole);
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
