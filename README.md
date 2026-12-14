@@ -24,7 +24,7 @@ Always launch through `tools/macos/run.sh` rather than invoking `gdk-run.exe` di
 tools/macos/run.sh run --execute /path/to/your/title/executable.exe
 ```
 
-Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). The first launch compiles shaders and populates the on-disk DXIL and Metal binary archive caches, so frame times settle once the cache is warm.
+Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). `run.sh` keeps save data in `~/Library/Application Support/macbox-gdk/data` unless `MACBOX_DATA_DIR` or `data_dir` in `macbox.toml` says otherwise; data from the earlier default inside the Wine prefix (under `~/Library/Caches`) is copied there at the first run and left in place. The first launch compiles shaders and populates the on-disk DXIL and Metal binary archive caches, so frame times settle once the cache is warm.
 
 Useful overrides (prefix the command above):
 

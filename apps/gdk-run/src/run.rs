@@ -72,6 +72,15 @@ pub fn run(
         }
     }
     let cfg = gdk_core::Config::load()?;
+    // Before any data subfolder is made: saves from before run.sh's default
+    // data folder move with it (copied; the earlier folder stays).
+    if let Some(earlier) = cfg.adopt_earlier_data()? {
+        println!(
+            "data           copied from {} to {} (the earlier folder is kept)",
+            earlier.display(),
+            cfg.data_dir.display()
+        );
+    }
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     gdk_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());

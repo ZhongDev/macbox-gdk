@@ -12,7 +12,9 @@ game_dir = '/path/outside/repo/gdk-title'
 # outside the repository; defaults to %LOCALAPPDATA%/macbox/cache (or ~/.cache/macbox/cache).
 # cache_dir = '/path/outside/repo/cache'
 
-# Persistent title storage. Never placed inside cache_dir.
+# Persistent title storage. Never placed inside cache_dir. On macOS,
+# tools/macos/run.sh defaults it to ~/Library/Application Support/macbox-gdk/data
+# (MACBOX_DEFAULT_DATA_DIR); a value here wins over that.
 # data_dir = '/path/outside/repo/data'
 
 # Additional directories scanned by `gdk-run census`.

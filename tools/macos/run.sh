@@ -126,8 +126,24 @@ d MACBOX_INPUT_LATCH 1
 # <width>x<height>f<DXGI format>, comma-separated.
 d MACBOX_TEXTURE_BACK 1
 
+# Titles' saves, storage and T: drive go to ~/Library/Application Support,
+# not the Wine prefix's %LOCALAPPDATA% under ~/Library/Caches (which Time
+# Machine skips and cleaners clear). MACBOX_DATA_DIR and a config file's
+# data_dir still win over this; gdk-run copies the earlier folder's contents
+# over at the first run (the earlier folder is kept). MACBOX_DEFAULT_DATA_DIR=
+# (empty) keeps the earlier location. While a title started before this
+# default is still running, the copy waits, so this run shares its folder.
+data_default="$HOME/Library/Application Support/macbox-gdk/data"
+if [ -z "${MACBOX_DEFAULT_DATA_DIR+x}" ]; then
+    if [ -z "${MACBOX_DATA_DIR:-}" ] && [ -z "$(ls -A "$data_default" 2>/dev/null)" ] && pgrep -f 'gdk-run\.exe' > /dev/null 2>&1; then
+        echo "run.sh: a gdk-run.exe is running, so the data folder stays where it was for this run" >&2
+    else
+        export MACBOX_DEFAULT_DATA_DIR="$data_default"
+    fi
+fi
+
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_DEFAULT_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"
