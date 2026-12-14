@@ -689,6 +689,7 @@ impl Metal {
                 archive_shards = format_args!("{}+{}", archive.shards_loaded, archive.shards_written),
                 dropped = ?crate::list::metal::dropped(),
                 indirect_pass_breaks = crate::list::metal::take_indirect_pass_breaks(),
+                barrier_groups = %crate::barrier_groups::take(),
                 clear_passes_saved = crate::clear_merge::take_saved(),
                 skipped = crate::pipeline::take_pending_skips(),
                 skipped_compute = crate::pipeline::take_compute_skips(),

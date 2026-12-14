@@ -651,6 +651,17 @@ impl Recording {
         Some(p)
     }
 
+    /// A barrier over everything, as [`barrier`] records for no barriers:
+    /// every deferred clear flushed, the open pass ended, a full barrier.
+    fn barrier_all(&mut self) -> crate::barrier_groups::Outcome {
+        let pass_ended = self.pass.is_some();
+        let clears = self.pending_clears.len() as u32;
+        self.flush_pending_clears();
+        self.end_pass();
+        self.emit_indirect_barrier();
+        crate::barrier_groups::Outcome { full: true, pass_ended, clears, ..Default::default() }
+    }
+
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
@@ -2414,8 +2425,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     0
 }
 
+/// `ID3D12GraphicsCommandList7::Barrier`: a full barrier, as
+/// [`barrier`] makes for no barriers (every deferred clear flushed, the
+/// pass ended), counted in the frame summary (`crate::barrier_groups`).
 extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
-    barrier(this, 0, std::ptr::null());
+    let mut outcome = crate::barrier_groups::Outcome::default();
+    with_state(this, |r| outcome = r.barrier_all());
+    crate::barrier_groups::COUNTS.note(&outcome);
 }
 
 /// The width of each channel of an integer view format, for its clear
@@ -3874,6 +3890,23 @@ mod tests {
         // Outside a pass, a barrier leaves nothing to end.
         r.emit_indirect_barrier();
         assert!(!r.pass_saw_ind_barrier);
+    }
+
+    /// Enhanced barriers record what `ResourceBarrier` with no barriers
+    /// does: the open pass ended, then one full barrier (a second right
+    /// after it adds no word), and say so for the frame summary.
+    #[test]
+    fn enhanced_barriers_end_the_pass_and_record_a_full_barrier() {
+        use crate::barrier_groups::Outcome;
+        use crate::metal::stream::Kind;
+        let key = PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) };
+        let mut r = Recording { pass: Some(key), ..Default::default() };
+        assert_eq!(r.barrier_all(), Outcome { full: true, pass_ended: true, ..Default::default() });
+        assert!(r.pass.is_none());
+        assert!(!r.pass_saw_ind_barrier);
+        assert_eq!(r.current.stream.words(), [Kind::EndPass as u64 | 1 << 16, Stream::BARRIER_WORD]);
+        assert_eq!(r.barrier_all(), Outcome { full: true, ..Default::default() });
+        assert_eq!(r.current.stream.words().len(), 2);
     }
 
     /// The same through the list's `ResourceBarrier` and `ExecuteIndirect`

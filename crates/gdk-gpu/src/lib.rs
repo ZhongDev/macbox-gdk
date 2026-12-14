@@ -29,6 +29,9 @@ mod alias_physical;
 mod alias_plan;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
+mod barrier_groups;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
 mod batch;
 #[cfg(windows)]
 mod bindless;
