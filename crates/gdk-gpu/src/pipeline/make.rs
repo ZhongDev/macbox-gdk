@@ -222,12 +222,33 @@ fn screen_pass(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> boo
 /// What identifies a title pipeline across runs: its shader containers
 /// and graphics state.
 pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
+    key_with(shaders, graphics, shaders.iter().any(|s| s.quad_masked()))
+}
+
+/// The [`key`] of the quad mask's form of a graphics pipeline of `shaders`
+/// and `graphics` (`crate::quad_mask`), without making it: the same
+/// shaders (its pixel shader keeps the title's hash), or with
+/// `super::quad_mask_ps` after them where there is no pixel shader.
+pub(crate) fn quad_key(shaders: &[Arc<Shader>], graphics: &GraphicsState) -> String {
+    if shaders.iter().any(|s| s.stage == "pixel") {
+        return key_with(shaders, Some(graphics), true);
+    }
+    let mut with = shaders.to_vec();
+    with.push(super::quad_mask_ps());
+    key_with(&with, Some(graphics), true)
+}
+
+fn key_with(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>, quad: bool) -> String {
     let mut key = blake3::Hasher::new();
     for s in shaders {
         key.update(s.stage.as_bytes());
         key.update(s.hash.as_bytes());
     }
     key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    // The quad mask's form (its pixel shader has the title's hash).
+    if quad {
+        key.update(b"quad mask");
+    }
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -458,6 +479,22 @@ fn ready_in(p: &Arc<Pending>, frame: u64, lasting_cap: Option<Duration>) -> Opti
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     let _ = ready(p);
     p.metal.get()?.as_ref()
+}
+
+/// mac (`crate::quad_mask`): `p`'s Metal pipeline if it is made; never
+/// waits, and never starts it.
+pub(crate) fn made_metal(p: &Pending) -> Option<&super::metal::MetalPipeline> {
+    p.metal.get()?.as_ref()
+}
+
+/// mac (`crate::quad_mask`): `p` was drawn with, which [`ready`] notes for
+/// the pipelines it gives: listed for an early start in later runs.
+pub(crate) fn note_use(p: &Pending) {
+    if !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+        #[cfg(feature = "diagnostics")]
+        log("used", &p.key, String::new);
+    }
 }
 
 /// Starts making `p` now, without waiting for it.

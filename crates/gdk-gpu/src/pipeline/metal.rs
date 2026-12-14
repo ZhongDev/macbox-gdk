@@ -69,6 +69,11 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// Samples a pixel, and the state's static sample mask (1 and all ones
+    /// for compute): what a per-quad mask is read against
+    /// (`crate::quad_mask::class`).
+    pub(crate) samples: u32,
+    pub(crate) sample_mask: u32,
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -283,6 +288,8 @@ impl MetalPipeline {
             return refuse(2, "only vertex, mesh, pixel and compute stages are translated", shaders);
         }
         let mesh = find("mesh");
+        // A pixel program discarding by the quad mask (`crate::quad_mask`).
+        let quad = find("pixel").is_some_and(|ps| ps.quad_masked());
         let mut stages: Vec<(Arc<Shader>, Visibility)> = if let Some(cs) = compute {
             vec![(cs.clone(), Visibility::All)]
         } else {
@@ -304,10 +311,17 @@ impl MetalPipeline {
             && let Some(bytes) = gdk_shader::emit::mesh_outputs(&ms.translated()?.host.dxil)
                 .map(|o| o.bytes().max(o.metal_bytes()))
             && bytes > super::link_mesh_over()
-            && let Some((ms, ps)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref))
         {
-            stages = vec![(ms, Visibility::Mesh)];
-            stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
+            // A linked pair is translated with this run's options, so the
+            // quad mask's variant would be the plain pair: refused, and its
+            // draws drawn whole (`crate::quad_mask`).
+            if quad {
+                return refuse(2, "a quad-masked pixel shader of a linked mesh pair", shaders);
+            }
+            if let Some((ms, ps)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref)) {
+                stages = vec![(ms, Visibility::Mesh)];
+                stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
+            }
         }
         if mesh.is_some()
             && super::refuse_over_limit_mesh()
@@ -362,6 +376,8 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    samples: 1,
+                    sample_mask: u32::MAX,
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -435,6 +451,8 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
         }))
     }
 }

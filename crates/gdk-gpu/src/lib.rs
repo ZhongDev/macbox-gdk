@@ -65,6 +65,9 @@ mod draw;
 pub mod dxgi;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
+// mac: the per-quad sample mask on Metal (`MACBOX_QUAD_MASK`); its rules
+// are plain std, so their tests run everywhere.
+mod quad_mask;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
 mod unwrapped_views;
 // mac: float clear values for integer render targets (D3D11.3 5.2.3.1);

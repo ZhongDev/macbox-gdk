@@ -690,6 +690,9 @@ impl Metal {
                 dropped = ?crate::list::metal::dropped(),
                 indirect_pass_breaks = crate::list::metal::take_indirect_pass_breaks(),
                 barrier_groups = %crate::barrier_groups::take(),
+                // mac (`crate::quad_mask`): masked draws with the form that
+                // discards, drawn whole while it is not made, skipped.
+                quad_draws = ?crate::list::metal::take_quad_draws(),
                 clear_passes_saved = crate::clear_merge::take_saved(),
                 skipped = crate::pipeline::take_pending_skips(),
                 skipped_compute = crate::pipeline::take_compute_skips(),

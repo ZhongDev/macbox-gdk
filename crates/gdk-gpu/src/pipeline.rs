@@ -202,6 +202,13 @@ impl Shader {
         }
     }
 
+    /// Whether it is a pixel shader's form discarding by the console's
+    /// per-quad sample mask (`crate::quad_mask`).
+    #[cfg(windows)]
+    pub(crate) fn quad_masked(&self) -> bool {
+        self.options.is_some_and(|o| o.quad_mask)
+    }
+
     /// A variant with its own translation options and translation result.
     #[cfg(windows)]
     fn own(stage: &'static str, bytes: &[u8], options: gdk_shader::emit::Options) -> Arc<Shader> {
@@ -282,6 +289,15 @@ impl Shader {
                                 && gdk_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
                     });
+                    // mac: a title pixel shader's container makes its quad
+                    // mask form later (`crate::quad_mask`); that form's own
+                    // is never linked, so it goes.
+                    let keep = (keep && !self.quad_masked())
+                        || (self.stage == "pixel"
+                            && self.options.is_none()
+                            && crate::metal::on()
+                            && crate::quad_mask::on()
+                            && done.0.is_ok());
                     let need_counted_source = self.stage == "compute"
                         && self.options.is_none() && self.counted.get().is_none()
                         && self.spilled.get().is_none()
@@ -684,6 +700,11 @@ struct Pipeline {
     /// (`MACBOX_BVH_BUILDER=1`, [`builder::forms`]); None otherwise.
     #[cfg(windows)]
     threads: Option<builder::ThreadForm>,
+    /// mac (`crate::quad_mask`): the form whose pixel shader discards by
+    /// the console's per-quad sample mask, made at the first draw that
+    /// needs it (`None`: it has none).
+    #[cfg(windows)]
+    quad: OnceLock<Option<Arc<make::Pending>>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -740,6 +761,81 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
         return None;
     }
     make::ready_metal(&pipeline(this).host)
+}
+
+/// mac (`crate::quad_mask`): the Metal pipeline of a title pipeline's form
+/// that discards by the per-quad sample mask, if it is made; the first call
+/// starts making it, and none waits for it.
+#[cfg(windows)]
+pub(crate) fn metal_quad_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let g = p.host.graphics.as_deref()?;
+    let quad = p.quad.get_or_init(|| quad_form(&p.shaders, g)).as_ref()?;
+    make::begin(quad);
+    let made = make::made_metal(quad);
+    if made.is_some() {
+        make::note_use(quad);
+    }
+    made
+}
+
+/// mac (`crate::quad_mask`): the form of a graphics pipeline of `shaders`
+/// and `g` whose pixel shader is translated with
+/// `gdk_shader::emit::Options::quad_mask`, or, for a pipeline without one,
+/// that has [`quad_mask_ps`]; `None` when the pixel shader's container is
+/// gone, or when a pipeline without one writes a render target (a pixel
+/// shader that writes none would leave it undefined).
+#[cfg(windows)]
+fn quad_form(shaders: &[Arc<Shader>], g: &host::GraphicsState) -> Option<Arc<make::Pending>> {
+    let Some(ps) = shaders.iter().find(|s| s.stage == "pixel") else {
+        let targets = (g.targets.NumRenderTargets as usize).min(8);
+        let independent = g.blend.IndependentBlendEnable.as_bool();
+        let writes = (0..targets).any(|i| {
+            g.targets.RTFormats[i].0 != 0 && g.blend.RenderTarget[if independent { i } else { 0 }].RenderTargetWriteMask != 0
+        });
+        if writes {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("quad mask: a pipeline without a pixel shader writes a render target; its masked draws are drawn whole"));
+            return None;
+        }
+        let mut shaders = shaders.to_vec();
+        shaders.push(quad_mask_ps());
+        return Some(Arc::new(make::Pending::new(shaders, Some(Box::new(g.clone())), skip_hashes())));
+    };
+    let container = {
+        let mut container = ps.container.lock().unwrap_or_else(|e| e.into_inner());
+        ps.reload_container(&mut container);
+        container.clone()
+    };
+    if container.is_empty() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(pixel = %ps.hash, "quad mask: a pixel shader's container is gone; its masked draws are drawn whole"));
+        return None;
+    }
+    let options = gdk_shader::emit::Options { quad_mask: true, ..crate::shader_cache::runtime_options() };
+    let quad = Shader::own("pixel", &container, options);
+    let shaders = shaders.iter().map(|s| if Arc::ptr_eq(s, ps) { quad.clone() } else { s.clone() }).collect();
+    Some(Arc::new(make::Pending::new(shaders, Some(Box::new(g.clone())), skip_hashes())))
+}
+
+/// mac (`crate::quad_mask`): the pixel shader a depth-only pipeline's quad
+/// mask form has (`gdk_shader::emit::quad_mask_ps`), one for all.
+#[cfg(windows)]
+pub(crate) fn quad_mask_ps() -> Arc<Shader> {
+    static PS: OnceLock<Arc<Shader>> = OnceLock::new();
+    PS.get_or_init(|| {
+        let shader = Shader {
+            options: Some(gdk_shader::emit::Options { quad_mask: true, ..Default::default() }),
+            ..Shader::new("pixel", b"macbox: the quad mask's depth-only pixel shader")
+        };
+        let host = gdk_shader::emit::quad_mask_ps();
+        let _ = shader.translated.set(Some(Translated { host, used: Vec::new() }));
+        Arc::new(shader)
+    })
+    .clone()
 }
 
 /// The variant whose entry mask excludes lanes past the requested thread grid.
@@ -1051,9 +1147,22 @@ fn hand_out(
         builder,
         #[cfg(windows)]
         threads,
+        #[cfg(windows)]
+        quad: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
+    // mac (`crate::quad_mask`): the form an earlier run drew with starts
+    // now, as its title pipeline does (`make::early`).
+    #[cfg(windows)]
+    if crate::metal::on()
+        && crate::quad_mask::on()
+        && let Some(g) = pipeline.host.graphics.as_deref()
+        && library::wanted_early(&make::quad_key(&pipeline.shaders, g))
+        && let Some(quad) = pipeline.quad.get_or_init(|| quad_form(&pipeline.shaders, g))
+    {
+        make::begin(quad);
+    }
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
@@ -1533,6 +1642,38 @@ mod tests {
         for q in [p, other] {
             slot::<extern "system" fn(This) -> u32>(q, 0x10)(q);
         }
+    }
+
+    /// mac (`crate::quad_mask`): a pipeline's quad mask form, with its
+    /// pixel shader or with the depth-only one, has a key of its own, the
+    /// one an earlier run's list names it by at the title's creation.
+    #[cfg(windows)]
+    #[test]
+    fn quad_mask_forms_are_keyed_apart_as_their_early_start_names_them() {
+        let g = host::GraphicsState::default();
+        let vs = Arc::new(Shader::new("vertex", b"a vertex shader"));
+        let ps = Arc::new(Shader::new("pixel", b"a pixel shader"));
+        let both = [vs.clone(), ps.clone()];
+        let quad = quad_form(&both, &g).expect("a form");
+        assert_ne!(quad.key, make::key(&both, Some(&g)));
+        assert_eq!(quad.key, make::quad_key(&both, &g));
+        let depth = quad_form(std::slice::from_ref(&vs), &g).expect("a depth-only form");
+        assert_ne!(depth.key, make::key(std::slice::from_ref(&vs), Some(&g)));
+        assert_eq!(depth.key, make::quad_key(std::slice::from_ref(&vs), &g));
+        assert_ne!(depth.key, quad.key);
+        let synthetic = quad_mask_ps();
+        assert!(synthetic.quad_masked() && synthetic.translated().is_some());
+        // A pipeline without a pixel shader that writes a target has none.
+        let mut writing = host::GraphicsState::default();
+        writing.targets.NumRenderTargets = 1;
+        writing.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        writing.blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+        assert!(quad_form(std::slice::from_ref(&vs), &writing).is_none());
+        writing.blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        assert!(quad_form(std::slice::from_ref(&vs), &writing).is_some(), "it writes none");
+        // A pixel shader whose container is gone has none.
+        ps.container.lock().unwrap().clear();
+        assert!(quad_form(&both, &g).is_none());
     }
 
     #[test]

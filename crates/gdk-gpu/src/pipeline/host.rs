@@ -35,6 +35,36 @@ pub(crate) struct GraphicsState {
     pub(crate) samples: DXGI_SAMPLE_DESC,
 }
 
+/// A copy whose input elements point into its own names (mac: a variant of
+/// the pipeline is made from the same state, `crate::quad_mask`).
+impl Clone for GraphicsState {
+    fn clone(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|e| match self.names.iter().position(|n| n.as_ptr().cast() == e.SemanticName.0) {
+                Some(i) => D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(names[i].as_ptr().cast()), ..*e },
+                None => *e,
+            })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -1177,6 +1207,39 @@ mod tests {
             AlignedByteOffset: offset,
             InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
             InstanceDataStepRate: 0,
+        }
+    }
+
+    /// A copy (mac: the quad mask's form of a pipeline, `crate::quad_mask`)
+    /// reads its input names from its own strings, the original gone.
+    #[test]
+    fn a_copy_of_a_state_keeps_its_own_input_names() {
+        let elements = [element(DXGI_FORMAT_R32G32_FLOAT, 0), D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(c"NORMAL".as_ptr().cast()),
+            ..element(DXGI_FORMAT_R8G8B8A8_UNORM, 8)
+        }];
+        let layout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: 2 };
+        // A stream's subobject 12: its type, then (at +8) the layout.
+        let mut subobject = [0u8; 24];
+        // SAFETY: 16 bytes fit at +8.
+        unsafe { subobject.as_mut_ptr().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout) };
+        let mut state = GraphicsState { sample_mask: 0x5, ..GraphicsState::default() };
+        // SAFETY: a whole subobject 12.
+        unsafe { state.read(12, subobject.as_ptr()) };
+        let described = state.describe();
+        let copy = state.clone();
+        drop(state);
+        assert_eq!(copy.describe(), described);
+        assert_eq!(copy.sample_mask, 0x5);
+        let names: Vec<String> = copy
+            .inputs
+            .iter()
+            // SAFETY: the copy's names live as long as it does.
+            .map(|e| unsafe { e.SemanticName.to_string() }.unwrap())
+            .collect();
+        assert_eq!(names, ["TEXCOORD", "NORMAL"]);
+        for (e, n) in copy.inputs.iter().zip(&copy.names) {
+            assert_eq!(e.SemanticName.0, n.as_ptr().cast(), "its own strings");
         }
     }
 

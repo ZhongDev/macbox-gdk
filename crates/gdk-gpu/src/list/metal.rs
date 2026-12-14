@@ -376,6 +376,12 @@ pub(crate) struct Recording {
     cache_unmap_epoch: u64,
     cache_grow_epoch: u64,
     caches: Option<Box<RecordingCaches>>,
+    /// mac (`crate::quad_mask`): the per-quad sample mask (list method
+    /// 0x470) the next draws are under, if one leaves samples out.
+    quad_mask: Option<u64>,
+    /// The pixels of a quad the draw being bound keeps (user data
+    /// `USER_QUAD_MASK`; all four without a mask).
+    quad_bits: u32,
 }
 
 const REC_WRAP_SETS: usize = 32;
@@ -1408,6 +1414,7 @@ impl Recording {
                 self.thread_counts.get(dword as usize).copied().unwrap_or(0)
             }
             (_, RootType::Other(gdk_shader::emit::USER_FRAME_SECONDS)) => 0,
+            (_, RootType::Other(gdk_shader::emit::USER_QUAD_MASK)) => self.quad_bits,
             // A root view the shader reads through the heap
             // (`gdk_shader::emit`, "Root SRVs and root UAVs"): the raw
             // view of the wrap (or contiguous multi-wrap span) holding the
@@ -1440,6 +1447,43 @@ impl Recording {
             (Some(Root::Constants(c)), RootType::Constants) => c.get(dword as usize).copied().unwrap_or(0),
             _ => 0,
         })
+    }
+
+    /// mac (`crate::quad_mask`): the pipeline a draw with `p` (the title
+    /// pipeline's) runs under the list's quad mask, and the mask's pixels
+    /// in [`Recording::quad_bits`]: `p` itself without a mask, with one that
+    /// keeps every sample, or while the form that discards is not made yet
+    /// (drawn whole, as before). `None`: the draw writes nothing and is
+    /// skipped (its render pass still opens, as the draw's would).
+    fn quad_form(
+        &mut self,
+        p: &'static crate::pipeline::metal::MetalPipeline,
+    ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        use crate::quad_mask::Class;
+        self.quad_bits = 0xf;
+        let Some(mask) = self.quad_mask else { return Some(p) };
+        let bits = match crate::quad_mask::class(mask, p.samples, p.sample_mask) {
+            Class::Whole => return Some(p),
+            Class::Skip if !stores(p) => {
+                QUAD_DRAWS[2].fetch_add(1, Ordering::Relaxed);
+                self.pass();
+                return None;
+            }
+            // Its stores still run, in no pixel.
+            Class::Skip => 0,
+            Class::Pixels(bits) => bits,
+        };
+        match crate::pipeline::metal_quad_pipeline(self.pipeline as This) {
+            Some(quad) => {
+                QUAD_DRAWS[0].fetch_add(1, Ordering::Relaxed);
+                self.quad_bits = u32::from(bits);
+                Some(quad)
+            }
+            None => {
+                QUAD_DRAWS[1].fetch_add(1, Ordering::Relaxed);
+                Some(p)
+            }
+        }
     }
 
     /// Opens the render pass the targets need, unless it is open.
@@ -1631,6 +1675,7 @@ impl Recording {
         expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let p = self.quad_form(p)?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -1797,6 +1842,23 @@ impl Recording {
     }
 }
 
+/// mac (`crate::quad_mask`): draws under a quad mask that ran its form that
+/// discards, that ran whole because that form is not made (or cannot be),
+/// and that were skipped (all-zero masks, nothing stored).
+static QUAD_DRAWS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`QUAD_DRAWS`] since the last call.
+pub(crate) fn take_quad_draws() -> [u64; 3] {
+    QUAD_DRAWS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// Whether a stage of `p` stores to memory, a view or a root view.
+fn stores(p: &crate::pipeline::metal::MetalPipeline) -> bool {
+    p.stages.iter().any(|(s, _)| {
+        s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
+    })
+}
+
 /// A render-target or depth record's attachment: its texture (or a view in
 /// the record's format), level and slice, with the texture and its level's size.
 /// The level, first slice (or 3D depth plane) and slice count a render target
@@ -1953,7 +2015,25 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     if crate::mask_count::on() {
         crate::mask_count::pipeline(this, pipeline);
     }
-    with_state(this, |r| r.pipeline = pipeline as usize);
+    // mac: the quad mask lasts until a pipeline is set (`crate::quad_mask`).
+    let clear = crate::quad_mask::mode() == crate::quad_mask::Mode::Pipeline;
+    with_state(this, |r| {
+        r.pipeline = pipeline as usize;
+        if clear {
+            r.quad_mask = None;
+        }
+    });
+}
+
+/// `OMSetSampleMaskX(mask)`, newer lists' 0x470: logged and counted as on
+/// the D3D12 path (`super::sample_mask_x`), and, unless
+/// `MACBOX_QUAD_MASK=0`, the draws after it are under it
+/// (`crate::quad_mask`).
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    super::sample_mask_x(this, mask);
+    if crate::quad_mask::on() {
+        with_state(this, |r| r.quad_mask = (mask != u64::MAX).then_some(mask));
+    }
 }
 
 extern "system" fn topology(this: This, topology: u32) {
@@ -4080,7 +4160,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (72, wait64 as *const ()),
         (78, dispatch_x as *const ()),
     ];
-    const MORE: [(usize, *const ()); 8] = [
+    const MORE: [(usize, *const ()); 9] = [
         (83, copy_texture_region_x as *const ()),
         (84, copy_resource_x as *const ()),
         (98, dispatch_mesh_x as *const ()),
@@ -4088,16 +4168,18 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (129, sync as *const ()),
         (130, sync as *const ()),
         (137, reset_x as *const ()),
+        (142, sample_mask_x as *const ()),
         (146, barrier_groups as *const ()),
     ];
     let mut f = list_table(newer);
     let mut i = 0;
     while i < METHODS.len() + MORE.len() {
         let (slot, method) = if i < METHODS.len() { METHODS[i] } else { MORE[i - METHODS.len()] };
-        // 146 (enhanced barriers) is a newer list's own slot; the rest move
-        // as `newer_slot` says.
-        let at = if slot == 146 { slot } else if newer { super::newer_slot(slot) } else { slot };
-        if slot != 146 || newer {
+        // 142 (the quad sample mask) and 146 (enhanced barriers) are a
+        // newer list's own slots; the rest move as `newer_slot` says.
+        let own = slot == 142 || slot == 146;
+        let at = if own || !newer { slot } else { super::newer_slot(slot) };
+        if !own || newer {
             f[at] = method;
         }
         i += 1;
@@ -4717,6 +4799,43 @@ mod tests {
         }
         release(allocator);
         release(pipeline);
+    }
+
+    /// Newer lists' 0x470 is the quad mask on Metal; a mask that leaves
+    /// samples out lasts until a pipeline set or the list's reset
+    /// (`crate::quad_mask`, by default), and a full one is no mask.
+    #[test]
+    fn the_quad_mask_lasts_until_a_pipeline_set_or_a_reset() {
+        assert_eq!(table(true)[142], sample_mask_x as *const ());
+        assert_ne!(table(false)[142], sample_mask_x as *const (), "older lists have no 0x470");
+        let name = "the_quad_mask_lasts_until_a_pipeline_set_or_a_reset";
+        if !super::super::metal_lists() || crate::quad_mask::mode() != crate::quad_mask::Mode::Pipeline {
+            println!("SKIPPED {name}: lists do not record for Metal (MACBOX_GPU=metal), or MACBOX_QUAD_MASK is set");
+            return;
+        }
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::super::create_allocator(null, 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), crate::object::S_OK);
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        let mut list = null;
+        assert_eq!(super::super::create_list(null, 0, 0, allocator, null, &super::super::LIST_IIDS[1], &mut list), crate::object::S_OK);
+        // SAFETY: the list made above.
+        let l = unsafe { &*list.cast::<List>() };
+        let mask = || l.metal.lock().unwrap().as_ref().and_then(|r| r.quad_mask);
+        const HALF: u64 = 0x0000_ffff_ffff_0000;
+        sample_mask_x(list, HALF);
+        assert_eq!(mask(), Some(HALF));
+        sample_mask_x(list, u64::MAX);
+        assert_eq!(mask(), None, "a full mask is none");
+        sample_mask_x(list, HALF);
+        set_pipeline(list, null);
+        assert_eq!(mask(), None, "a pipeline set ends it");
+        sample_mask_x(list, 0);
+        assert_eq!(mask(), Some(0));
+        assert_eq!(reset(list, allocator, null), crate::object::S_OK);
+        assert_eq!(mask(), None, "a reset ends it");
+        release(list);
+        release(allocator);
     }
 
     /// A render target clear recorded before a wait for a value runs before
