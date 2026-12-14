@@ -12,6 +12,8 @@ pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
+// mac: frame snapshots on demand (`MACBOX_SNAP_DIR`).
+pub(crate) mod snap;
 pub(crate) mod stream;
 pub(crate) mod texture;
 #[cfg(test)]

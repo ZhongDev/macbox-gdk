@@ -1761,6 +1761,61 @@ fn a_title_written_texture_is_uploaded_once_and_again_when_it_changes() {
     assert_eq!(bytes, texels.to_vec());
 }
 
+/// `MACBOX_SNAP_DIR`: nothing is saved until `go` is in the folder (looked
+/// for at most every 500 ms); then the presented texture's texels reach
+/// `frame-<n>-present.png` and `summary.txt` (with their BLAKE3), `go` is
+/// removed and `done` lists the files.
+#[test]
+fn a_snapshot_saves_the_presented_texture_once_go_is_there() {
+    let Some(m) = bridge("a_snapshot_saves_the_presented_texture_once_go_is_there") else { return };
+    const RGBA8_UNORM: u32 = 28;
+    let (w, h) = (64u32, 20u32);
+    let resource = crate::resource::test_texture(u64::from(w), h, RGBA8_UNORM, 1);
+    let (memory, _) = crate::resource::texture_memory(resource).expect("title memory");
+    let len = (w * h * 4) as usize;
+    // SAFETY: the texture's w x h x 4 bytes, linear.
+    let texels = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), len) };
+    for (i, b) in texels.iter_mut().enumerate() {
+        *b = (i * 13 % 253) as u8;
+    }
+    let t = texture::texture(resource).expect("Metal texture");
+    let mut s = Stream::default();
+    let staging = t.refresh(1, &mut s);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    drop(staging);
+
+    let dir = std::env::temp_dir().join(format!("macbox-snap-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("folder");
+    let snaps: &'static snap::Snaps = Box::leak(Box::new(snap::Snaps::new(dir.clone())));
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    assert!(snaps.at_present(m, 7, Some(&t), None, t0).is_none(), "no go, no snapshot");
+    std::fs::write(dir.join("go"), b"").expect("go");
+    assert!(snaps.at_present(m, 8, Some(&t), None, t0 + ms(100)).is_none(), "not looked for again so soon");
+    let writer = snaps.at_present(m, 9, Some(&t), None, t0 + ms(600)).expect("a snapshot");
+    let files = writer.join().expect("writer");
+    assert_eq!(files, [dir.join("frame-9-present.png"), dir.join("summary.txt")]);
+
+    let png = std::fs::read(dir.join("frame-9-present.png")).expect("png");
+    assert_eq!(&png[16..24], &[0, 0, 0, 64, 0, 0, 0, 20], "full size");
+    let idat = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&png[41..41 + idat]).expect("zlib");
+    let rgb: Vec<u8> = raw.chunks_exact(1 + 3 * w as usize).flat_map(|r| r[1..].to_vec()).collect();
+    let want: Vec<u8> = texels.as_chunks::<4>().0.iter().flat_map(|p| p[..3].to_vec()).collect();
+    assert_eq!(rgb, want, "the texture's texels");
+    let summary = std::fs::read_to_string(dir.join("summary.txt")).expect("summary");
+    let hash = blake3::hash(texels).to_hex();
+    assert!(summary.starts_with(&format!("frame 9 present 64x20 rgba8 blake3={hash} ")), "{summary}");
+    assert!(std::fs::File::open(dir.join("go")).is_err(), "go removed");
+    let done = std::fs::read_to_string(dir.join("done")).expect("done");
+    assert_eq!(done.lines().count(), 2, "{done}");
+    assert!(snaps.at_present(m, 10, Some(&t), None, t0 + ms(1200)).is_none(), "idle again without go");
+    assert_eq!(m.errors(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Wine implements `MEM_WRITE_WATCH` by mapping untouched pages Mach
 /// `VM_PROT_READ` even though `VirtualQuery` reports `PAGE_READWRITE`.
 /// Wrapping them without lifting Mach `VM_PROT_WRITE` faults on GPU stores;

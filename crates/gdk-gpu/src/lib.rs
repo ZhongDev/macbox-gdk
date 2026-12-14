@@ -134,6 +134,10 @@ mod shadow;
 mod copy_back_spans;
 #[cfg(any(windows, test))]
 mod snapshot_spans;
+// mac: Metal frame snapshots' images (`MACBOX_SNAP_DIR`) and the capture's
+// PNG chunks; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod snap_image;
 pub mod signature;
 // mac: the serial path's clocks, log only;
 // plain std, so its tests run everywhere.

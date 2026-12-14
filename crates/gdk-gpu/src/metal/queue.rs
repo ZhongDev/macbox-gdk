@@ -277,6 +277,7 @@ pub(crate) fn present(
     if needs_refit {
         flush_submits();
         note_present_on_submit(frame);
+        super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref());
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
         m.present(frame, size, tex_h, ov_h, true);
@@ -942,6 +943,7 @@ fn workers() {
                     }
                     SubmitJob::Present { frame, size, texture, overlay } => {
                         note_present_on_submit(frame);
+                        super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref());
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         m.present(frame, size, tex_h, ov_h, false);
