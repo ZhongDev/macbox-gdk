@@ -14,6 +14,7 @@ const TEST_FAULT_LOG: &str = "MACBOX_TEST_FAULT_LOG";
 const TEST_THROW_LOG: &str = "MACBOX_TEST_THROW_LOG";
 const TEST_TRACE_LOG: &str = "MACBOX_TEST_TRACE_LOG";
 const TEST_TRACE_CODE: &str = "MACBOX_TEST_TRACE_CODE";
+const TEST_GONE_LOG: &str = "MACBOX_TEST_GONE_STDERR_LOG";
 
 #[test]
 fn first_chance_breakpoint_logging() {
@@ -134,6 +135,45 @@ fn unhandled_fault_lists_the_memory_at_the_registers() {
         assert!(listing.contains("\n  rsi -> "), "{report}");
         assert!(!listing.contains("\n  rax -> "), "{report}");
     }
+}
+
+/// With stderr a pipe whose reader has gone, every write to it fails. The
+/// report of an unhandled access violation still reaches the crash log:
+/// with `eprintln!` the first line's failed write panicked inside the
+/// exception filter, which aborted before the record was appended.
+#[test]
+fn an_unhandled_fault_is_logged_when_stderr_is_gone() {
+    if let Some(log) = std::env::var_os(TEST_GONE_LOG) {
+        gdk_loader::log_crashes_to(PathBuf::from(log));
+        gdk_loader::report_crashes();
+        // SAFETY: faults on purpose, writing address 8; the process ends
+        // in the unhandled-exception filter.
+        unsafe { std::ptr::write_volatile(std::ptr::without_provenance_mut::<u64>(8), 1) };
+        unreachable!("the write faults");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("gone.log");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_unhandled_fault_is_logged_when_stderr_is_gone",
+            "--nocapture",
+        ])
+        .env(TEST_GONE_LOG, &log)
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "the fault ends the process");
+    let report = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        report.contains("unhandled exception 0xc0000005 at "),
+        "{report}"
+    );
+    assert!(report.contains("(write 0x8: "), "{report}");
+    assert!(!report.contains("panic on thread"), "{report}");
 }
 
 /// `throw;` with no exception active raises a C++ exception whose

@@ -110,13 +110,15 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
         let _ = HOST.set(host());
         let print = std::panic::take_hook();
+        // To the file first, as everywhere here: the printer may symbolize
+        // a backtrace or wait on a console another thread holds.
         std::panic::set_hook(Box::new(move |info| {
-            print(info);
             append_to_log(&format!(
                 "MacBox: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 report_end()
             ));
+            print(info);
         }));
     }
 }
@@ -125,8 +127,18 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
     let text = with_report_end(text);
-    eprint!("{text}");
     append_to_log(&text);
+    say(&text);
+}
+
+/// Writes `text` to stderr and ignores a failure. `eprint!` panics when
+/// the write fails (a pipe whose reader has gone, say), and a panic in an
+/// exception handler aborts the process before the crash log has the
+/// record. Through std's stderr still, so lines keep its lock (no
+/// splicing with log lines) and its console conversion.
+pub(crate) fn say(text: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
 /// `text` as [`log_crash`] records it: then the host and the title's last
@@ -941,8 +953,8 @@ fn stacks_at_crash(why: &'static str) {
             "MacBox: every thread's stack at {why} is in {}\n",
             path.display()
         );
-        eprint!("{text}");
         append_to_log(&text);
+        say(&text);
     }
 }
 
@@ -1113,9 +1125,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
     // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
+        let at = text.len();
         text.push_str(&l);
         text.push('\n');
+        say(&text[at..]);
     };
     line(format!(
         "MacBox: {what} {:#010x} at {}{detail}",
@@ -1152,7 +1165,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
     }
     if to_file {
         let end = report_end();
-        eprint!("{end}");
+        say(&end);
         text.push_str(&end);
         append_to_log(&text);
     }
@@ -1175,10 +1188,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
             text.push_str(l);
             text.push('\n');
         }
-        eprint!("{text}");
         if to_file {
             append_to_log(&text);
         }
+        say(&text);
     }
     // Last: the longest to write, and what the records above need not wait for.
     if let Some(trace) = trace {
@@ -1188,20 +1201,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
             locate(at)
         );
         match write_memory_trace(&trace, &header, record, context) {
-            Ok(Some(path)) => eprintln!("  memory trace saved to {}", path.display()),
+            Ok(Some(path)) => say(&format!("  memory trace saved to {}\n", path.display())),
             Ok(None) => {}
-            Err(error) => eprintln!("  saving the memory trace failed: {error}"),
+            Err(error) => say(&format!("  saving the memory trace failed: {error}\n")),
         }
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
         let bytes = read_guarded(*address, *len);
         let saved = std::fs::write(file, &bytes);
-        eprintln!(
-            "  saved {address:#x}+{:#x} of +{len:#x} to {} ({saved:?})",
+        say(&format!(
+            "  saved {address:#x}+{:#x} of +{len:#x} to {} ({saved:?})\n",
             bytes.len(),
             file.display()
-        );
+        ));
     }
 }
 

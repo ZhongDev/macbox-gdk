@@ -174,7 +174,7 @@ fn watch(out: std::fs::File, after: Duration, mut walker: Walker) {
             );
             modules(&out);
         }
-        eprint!("{text}");
+        crate::crash::say(&text);
     }
 }
 
