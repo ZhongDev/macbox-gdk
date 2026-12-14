@@ -658,7 +658,7 @@ impl Shadow {
             copied: std::sync::OnceLock::new(),
         });
         if let Some(base) = marks {
-            self::marks().owners.insert(base, Arc::downgrade(&shadow));
+            self::marks().owners.insert(base, (pages(start, len), Arc::downgrade(&shadow)));
         }
         shadow
     }
@@ -697,7 +697,7 @@ impl Shadow {
             copied: std::sync::OnceLock::new(),
         });
         if let Some(base) = marks {
-            self::marks().owners.insert(base, Arc::downgrade(&shadow));
+            self::marks().owners.insert(base, (pages(start, len), Arc::downgrade(&shadow)));
         }
         shadow
     }
@@ -754,7 +754,7 @@ impl Shadow {
             copied: std::sync::OnceLock::new(),
         });
         if let Some(base) = marks {
-            self::marks().owners.insert(base, Arc::downgrade(&shadow));
+            self::marks().owners.insert(base, (pages(start, len), Arc::downgrade(&shadow)));
         }
         shadow
     }
@@ -1937,8 +1937,16 @@ pub(crate) fn forget_early() {
     }
 }
 
+/// Never dropped under `BUFFERS`, `ALIASED`, `LOOSE` or [`MARKS`]: this
+/// takes [`MARKS`] (a std mutex, not reentrant) and the watch's and arena's
+/// locks, and releases a host buffer. Callers take the last reference out
+/// of the registry under its lock and drop it after.
 impl Drop for Shadow {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(probe) = DROP_PROBE.with(std::cell::Cell::get) {
+            probe(self);
+        }
         crate::host::relay::declare_all::clear(std::ptr::from_ref(self) as usize);
         if let Some(slice) = self.slice {
             arena().give_back(slice);
@@ -1969,8 +1977,37 @@ struct Marks {
     free: BTreeMap<u32, u32>,
     /// Bits handed out at some time: those past it are clear.
     end: u32,
-    /// The copy holding each run, by its first bit.
-    owners: BTreeMap<u32, std::sync::Weak<Shadow>>,
+    /// The copy holding each run, by its first bit: the run's length and
+    /// the copy.
+    owners: BTreeMap<u32, (u32, std::sync::Weak<Shadow>)>,
+}
+
+/// The copy holding bit `n` of `owners` (runs by first bit, as
+/// [`Marks::owners`]) and the bit's place in its run. None for a bit past
+/// every run (an out-of-bounds store marks the bits after a view's), without
+/// taking a reference to the copy before it: dropped under [`MARKS`] as the
+/// last one, it would take [`MARKS`] again (`Shadow::drop`).
+fn owner_of<T>(owners: &BTreeMap<u32, (u32, std::sync::Weak<T>)>, n: u32) -> Option<(Arc<T>, u32)> {
+    let (&base, (run, copy)) = owners.range(..=n).next_back()?;
+    let k = n - base;
+    if k >= *run {
+        return None;
+    }
+    let copy = copy.upgrade()?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_UPGRADE.with(std::cell::Cell::get) {
+        hook(Arc::as_ptr(&copy).cast());
+    }
+    Some((copy, k))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called by [`owner_of`] right after it takes a reference to a copy,
+    /// with the copy.
+    static AFTER_UPGRADE: std::cell::Cell<Option<fn(*const ())>> = const { std::cell::Cell::new(None) };
+    /// Called by `Shadow::drop` first.
+    static DROP_PROBE: std::cell::Cell<Option<fn(&Shadow)>> = const { std::cell::Cell::new(None) };
 }
 
 static MARKS: Mutex<Marks> = Mutex::new(Marks {
@@ -2506,21 +2543,23 @@ pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withhe
     let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MarkedUs);
     marked.sort_unstable();
     marked.dedup();
+    // The copies found go after `marks()` is released: a last reference
+    // dropped under it would take it again (`Shadow::drop`).
     let page_of = |m: &Marks, n: u32| {
-        let (&base, copy) = m.owners.range(..=n).next_back()?;
-        let copy = copy.upgrade()?;
-        let k = n - base;
-        (k < pages(copy.start, copy.len)).then(|| {
-            let page = (((copy.start >> 16) + u64::from(k)) << 16) as usize;
-            (copy, page)
-        })
+        let (copy, k) = owner_of(&m.owners, n)?;
+        let page = (((copy.start >> 16) + u64::from(k)) << 16) as usize;
+        Some((copy, page))
     };
     // Held back: dropped from the copies (`crate::memory::drop_withheld`).
     if !held.is_empty() {
-        let m = marks();
-        for (_, page) in held.into_iter().filter_map(|n| page_of(&m, n)) {
+        let held: Vec<(Arc<Shadow>, usize)> = {
+            let m = marks();
+            held.into_iter().filter_map(|n| page_of(&m, n)).collect()
+        };
+        for &(_, page) in &held {
             crate::memory::drop_withheld(page, PAGE);
         }
+        drop(held);
     }
     if marked.is_empty() {
         return Vec::new();
@@ -2686,8 +2725,11 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers();
-    if let Some(entry) = map.remove(&(start, resource)) {
+    let gone = {
+        let mut map = buffers();
+        let Some(entry) = map.remove(&(start, resource)) else {
+            return;
+        };
         if entry.end.saturating_sub(start) > BIG_THRESHOLD {
             BIG_BUFFERS
                 .write()
@@ -2703,7 +2745,10 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         } else {
             lookup_changed();
         }
-    }
+        entry.shadow
+    };
+    // The last reference may go here, outside the registry's lock.
+    drop(gone);
 }
 
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.
@@ -2968,21 +3013,33 @@ pub(crate) fn try_aliased_overlap(start: u64, end: u64) -> Option<bool> {
 
 pub(crate) fn register_aliased(shadow: Arc<Shadow>) {
     ALIASED_SPAN.fetch_max(shadow.len, Ordering::Relaxed);
-    let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
-    if map.insert(shadow.start, shadow).is_none() {
-        ALIASED_COUNT.fetch_add(1, Ordering::Release);
-    }
-    changed();
+    let replaced = {
+        let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
+        let replaced = map.insert(shadow.start, shadow);
+        if replaced.is_none() {
+            ALIASED_COUNT.fetch_add(1, Ordering::Release);
+        }
+        changed();
+        replaced
+    };
+    // The last reference may go here, outside the registry's lock.
+    drop(replaced);
 }
 
 pub(crate) fn unregister_aliased(start: u64) -> bool {
-    let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
-    let removed = map.remove(&start).is_some();
-    if removed {
-        ALIASED_COUNT.fetch_sub(1, Ordering::Release);
-        changed();
-    }
-    removed
+    let removed = {
+        let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
+        let removed = map.remove(&start);
+        if removed.is_some() {
+            ALIASED_COUNT.fetch_sub(1, Ordering::Release);
+            changed();
+        }
+        removed
+    };
+    let was = removed.is_some();
+    // The last reference may go here, outside the registry's lock.
+    drop(removed);
+    was
 }
 
 /// The aliased regions `(start, end)` overlapping `[start, end)`, in order.
@@ -5859,5 +5916,148 @@ void main(uint3 id : SV_DispatchThreadID) {
         unregister(inner_b_id, base + 0x14_0000);
         unregister(outer_id, base);
         assert_eq!(buffer_holding(base + 0x100, 1), None);
+    }
+
+    /// A copy's last reference never drops under [`MARKS`] when a bit past
+    /// its run is looked up: no reference is taken. Here a stand-in owner
+    /// whose only other reference goes right after any upgrade
+    /// (`AFTER_UPGRADE`), with a test lock standing in for [`MARKS`]. A bit
+    /// in the run gives the owner, to drop after the lock.
+    #[test]
+    fn a_mark_past_a_run_takes_no_reference_to_its_copy() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        // 0: alive; 1: dropped outside LOCK; 2: dropped under it.
+        static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        struct Owner;
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                let under = matches!(LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+                STATE.store(if under { 2 } else { 1 }, Ordering::SeqCst);
+            }
+        }
+        thread_local! {
+            static HELD: std::cell::RefCell<Option<Arc<Owner>>> = const { std::cell::RefCell::new(None) };
+        }
+        let owner = Arc::new(Owner);
+        let owners = BTreeMap::from([(4, (2, Arc::downgrade(&owner)))]);
+        HELD.with(|h| *h.borrow_mut() = Some(owner));
+        AFTER_UPGRADE.with(|a| a.set(Some(|_| drop(HELD.with(|h| h.borrow_mut().take())))));
+        let lock = LOCK.lock().unwrap();
+        assert!(owner_of(&owners, 3).is_none(), "below every run");
+        assert!(owner_of(&owners, 6).is_none(), "past the run");
+        assert_eq!(STATE.load(Ordering::SeqCst), 0, "dropped while looking past the run");
+        assert!(HELD.with(|h| h.borrow().is_some()), "no reference was taken");
+        let found = owner_of(&owners, 5);
+        assert_eq!(found.as_ref().map(|f| f.1), Some(1));
+        drop(lock);
+        drop(found);
+        AFTER_UPGRADE.with(|a| a.set(None));
+        assert_eq!(STATE.load(Ordering::SeqCst), 1, "the last reference goes after the lock");
+    }
+
+    thread_local! {
+        /// [`locks_free`] when a copy last dropped on this thread.
+        static FREE_AT_DROP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// A copy [`take_marks`]'s upgrade leaves as the last reference.
+        static LAST: std::cell::RefCell<Option<Arc<Shadow>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Whether this thread holds none of `BUFFERS`, `ALIASED` and
+    /// [`MARKS`]: all free at once within half a second (another test may
+    /// hold one a moment).
+    fn locks_free() -> bool {
+        use std::sync::TryLockError::WouldBlock;
+        (0..500).any(|_| {
+            let free = !matches!(BUFFERS.try_write(), Err(WouldBlock))
+                && !matches!(ALIASED.try_write(), Err(WouldBlock))
+                && !matches!(MARKS.try_lock(), Err(WouldBlock));
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            free
+        })
+    }
+
+    /// The title releases a buffer whose copy nothing else holds, and a
+    /// zero-copy region is replaced and released: each copy drops after
+    /// the registry's lock is gone.
+    #[test]
+    fn released_copies_drop_outside_the_registries_locks() {
+        let Some(h) = host() else { return };
+        let p = crate::watch::tests::pool(1);
+        register(p, p as u64, PAGE as u64);
+        let Some(copy) = find_uncached(p as u64, p as u64 + 16) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        let weak = Arc::downgrade(&copy);
+        drop(copy);
+        DROP_PROBE.with(|d| d.set(Some(|_| FREE_AT_DROP.with(|f| f.set(Some(locks_free()))))));
+        unregister(p, p as u64);
+        assert_eq!(weak.strong_count(), 0, "the copy is gone");
+        assert_eq!(FREE_AT_DROP.with(|f| f.take()), Some(true), "unregister dropped it under a lock");
+        let base = 0x7000_6000_0000u64;
+        let aliased = || {
+            let (buffer, data) = h.shared_buffer(0x10000)?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            Some(Shadow::new_aliased(buffer, data, gpu, base, 0x10000))
+        };
+        if let (Some(first), Some(second)) = (aliased(), aliased()) {
+            register_aliased(first);
+            register_aliased(second);
+            assert_eq!(FREE_AT_DROP.with(|f| f.take()), Some(true), "register_aliased dropped under a lock");
+            assert!(unregister_aliased(base));
+            assert_eq!(FREE_AT_DROP.with(|f| f.take()), Some(true), "unregister_aliased dropped under a lock");
+        }
+        DROP_PROBE.with(|d| d.set(None));
+    }
+
+    /// The marked copy-back finds a copy by a marked bit of a page held
+    /// back (shaders that use title memory, while it is withheld) while the
+    /// copy's other references go (the title released it, a list let it
+    /// go), so the one it takes is the last: the copy drops outside
+    /// [`MARKS`]; before, the copy-back hung on its own lock. (A stray bit
+    /// past a run: [`a_mark_past_a_run_takes_no_reference_to_its_copy`]; set
+    /// here, it could name another test's copy made meanwhile and put its
+    /// pages back over memory that test let go.)
+    #[test]
+    fn a_copy_found_by_its_marks_drops_outside_their_lock() {
+        let p = crate::watch::tests::pool(1);
+        register(p, p as u64, PAGE as u64);
+        let (Some(copy), Some(b)) = (find_uncached(p as u64, p as u64 + 16), bitmap(true)) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        let n = copy.marks.expect("tracked memory gets mark bits");
+        unregister(p, p as u64);
+        let weak = Arc::downgrade(&copy);
+        let data = b.data;
+        let (done, finished) = std::sync::mpsc::channel();
+        // On a thread of its own, so that a hang fails the test.
+        std::thread::spawn(move || {
+            LAST.with(|l| *l.borrow_mut() = Some(copy));
+            // Only ours: other tests' copies may be marked too.
+            AFTER_UPGRADE.with(|a| {
+                a.set(Some(|copy| {
+                    let ours = LAST.with(|l| l.borrow().as_ref().is_some_and(|c| Arc::as_ptr(c).cast() == copy));
+                    if ours {
+                        drop(LAST.with(|l| l.borrow_mut().take()));
+                    }
+                }))
+            });
+            // As a submission holds the bitmaps (the tests above).
+            let quiet = host().and_then(|h| h.quiet());
+            // SAFETY: a dword of the mapped bitmap.
+            unsafe { *(data as *mut u32).add(n as usize / 32) |= 1 << (n % 32) };
+            copy_back_marks(&[], true);
+            drop(quiet);
+            AFTER_UPGRADE.with(|a| a.set(None));
+            drop(LAST.with(|l| l.borrow_mut().take()));
+            let _ = done.send(());
+        });
+        let finished = finished.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(finished.is_ok(), "the copy-back hung");
+        assert_eq!(weak.strong_count(), 0, "the copy is gone");
     }
 }
