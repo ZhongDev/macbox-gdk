@@ -822,11 +822,7 @@ fn pump(context: Context, voice: &mut Voice, switches: XmaSwitches) {
         let write = context.field(0, 27, 5) % size;
         let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
         let written = with_heap_bytes(address as u32, BLOCK_BYTES, |out| {
-            for pair in out.as_chunks_mut::<2>().0 {
-                let sample = voice.pcm.pop_front().unwrap_or(0);
-                voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-                pair.copy_from_slice(&sample.to_le_bytes());
-            }
+            write_pcm_block(&mut voice.pcm, &mut voice.trace.peak, out);
         });
         if written.is_none() {
             return;
@@ -843,6 +839,29 @@ fn pump(context: Context, voice: &mut Voice, switches: XmaSwitches) {
             context.set_field(1, 31, 1, 0);
         }
     }
+}
+
+/// Moves one output block of samples from the front of `pcm` into `out`,
+/// silence after them if there are fewer, and raises `peak` to the
+/// loudest. The queue's two runs are read as slices: this runs with the
+/// heap locked, which the title's allocations wait on.
+fn write_pcm_block(pcm: &mut VecDeque<i16>, peak: &mut i16, out: &mut [u8]) {
+    let samples = pcm.len().min(out.len() / 2);
+    let (front, back) = pcm.as_slices();
+    let front = &front[..samples.min(front.len())];
+    let back = &back[..samples - front.len()];
+    let (out, silence) = out.split_at_mut(samples * 2);
+    let (out_front, out_back) = out.as_chunks_mut::<2>().0.split_at_mut(front.len());
+    let mut loudest = *peak;
+    for (input, output) in [(front, out_front), (back, out_back)] {
+        for (&sample, bytes) in input.iter().zip(output) {
+            *bytes = sample.to_le_bytes();
+            loudest = loudest.max(sample.saturating_abs());
+        }
+    }
+    *peak = loudest;
+    silence.fill(0);
+    pcm.drain(..samples);
 }
 
 /// Decodes until `voice.pcm` holds a whole block, or what is left of a
@@ -1590,6 +1609,58 @@ mod tests {
             }
         }
         data
+    }
+
+    /// What `write_pcm_block` replaced: one sample at a time off the front.
+    fn write_pcm_block_by_sample(pcm: &mut VecDeque<i16>, peak: &mut i16, out: &mut [u8]) {
+        for pair in out.as_chunks_mut::<2>().0 {
+            let sample = pcm.pop_front().unwrap_or(0);
+            *peak = (*peak).max(sample.saturating_abs());
+            pair.copy_from_slice(&sample.to_le_bytes());
+        }
+    }
+
+    /// A block read from a queue that wraps, so both of its runs are used,
+    /// and a short block padded with silence, give the same bytes, peak and
+    /// queue left as the per-sample loop did.
+    #[test]
+    fn pcm_blocks_read_both_runs_and_pad_only_the_short_block() {
+        let mut pcm = VecDeque::with_capacity(SAMPLES_PER_BLOCK + 4);
+        let capacity = pcm.capacity();
+        pcm.extend((0..capacity).map(|i| i as i16));
+        pcm.drain(..capacity - 2);
+        let added: Vec<i16> = (0..SAMPLES_PER_BLOCK)
+            .map(|i| if i == 11 { i16::MIN } else { -(i as i16) })
+            .collect();
+        pcm.extend(&added);
+        assert_eq!(
+            (pcm.as_slices().0.len(), pcm.as_slices().1.len()),
+            (2, SAMPLES_PER_BLOCK),
+            "the queue wraps"
+        );
+        let mut old = pcm.clone();
+        let mut old_peak = 0;
+        let mut peak = 0;
+        // A full block, then the short one of two samples, then an empty
+        // queue's block of silence.
+        for round in 0..3 {
+            let mut bytes = [0x55; BLOCK_BYTES];
+            let mut old_bytes = [0xaa; BLOCK_BYTES];
+            write_pcm_block(&mut pcm, &mut peak, &mut bytes);
+            write_pcm_block_by_sample(&mut old, &mut old_peak, &mut old_bytes);
+            assert_eq!(bytes, old_bytes, "round {round}");
+            assert_eq!((peak, pcm.len()), (old_peak, old.len()), "round {round}");
+            assert!(pcm.iter().eq(old.iter()));
+        }
+        assert_eq!(peak, i16::MAX);
+        assert!(pcm.is_empty());
+        // A short block from a queue that does not wrap: its samples, then
+        // silence.
+        let mut pcm: VecDeque<i16> = [7, -9].into_iter().collect();
+        let mut bytes = [0x55; BLOCK_BYTES];
+        write_pcm_block(&mut pcm, &mut peak, &mut bytes);
+        assert_eq!(&bytes[..4], &[7, 0, 0xf7, 0xff]);
+        assert!(bytes[4..].iter().all(|&b| b == 0));
     }
 
     /// A read block past the end of the ring (6 on a ring of four) is block
