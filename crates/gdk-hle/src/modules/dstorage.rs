@@ -596,7 +596,18 @@ struct Firing {
 struct Due {
     ticket: u64,
     firing: Arc<Firing>,
-    completions: Vec<Completion>,
+    completions: Vec<(Completion, Taken)>,
+}
+
+/// A completion taken out of its lane ([`Lane::defer`]), counted on the
+/// lane until it has completed (or been dropped): while any is, a later
+/// status entry of the lane is not written directly but waits its turn.
+struct Taken(Arc<AtomicU32>);
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Due {
@@ -623,8 +634,9 @@ impl Drop for Due {
         }
         drop(turn);
         let _next = Next(firing);
-        for completion in std::mem::take(&mut self.completions) {
+        for (completion, taken) in std::mem::take(&mut self.completions) {
             completion.complete();
+            drop(taken);
         }
     }
 }
@@ -781,10 +793,12 @@ struct Lane {
     auto_submit: bool,
     /// Completions whose turn came, a fence signal first, to complete once
     /// the scheduler is unlocked ([`Lanes::take_due`]).
-    due: Vec<Completion>,
-    /// Fence signals of this lane taken to fire and not fired yet: a
-    /// status entry behind one waits its turn too.
-    signals_out: Arc<AtomicU32>,
+    due: Vec<(Completion, Taken)>,
+    /// This lane's completions in `due` or taken from it and not completed
+    /// yet (fence signals and the status entries behind them): while any
+    /// is, a status entry waits its turn behind them rather than being
+    /// written at once, so entries complete in queue order.
+    completing: Arc<AtomicU32>,
     /// Failed requests since the title last retrieved the error record,
     /// the first one's result, and the queue's error event, set by a
     /// failure once the title has asked for it.
@@ -1326,7 +1340,7 @@ impl Lane {
             closed: false,
             auto_submit: true,
             due: Vec::new(),
-            signals_out: Arc::default(),
+            completing: Arc::default(),
             errors: 0,
             first_error: S_OK,
             error_event: None,
@@ -1384,20 +1398,25 @@ impl Lane {
                         .into_values()
                         .next();
                     status.result = first.unwrap_or(S_OK);
-                    // Behind a fence signal not yet fired, it waits its turn.
-                    if self.due.is_empty() && self.signals_out.load(Ordering::Acquire) == 0 {
+                    // Behind a fence signal, or a status entry, taken and
+                    // not completed yet, it waits its turn.
+                    if self.completing.load(Ordering::Acquire) == 0 {
                         status.write();
                     } else {
-                        self.due.push(Completion::Status(status));
+                        self.defer(Completion::Status(status));
                     }
                 }
-                Completion::Signal(mut signal) => {
-                    self.signals_out.fetch_add(1, Ordering::AcqRel);
-                    signal.out = Some(Arc::clone(&self.signals_out));
-                    self.due.push(Completion::Signal(signal));
-                }
+                Completion::Signal(signal) => self.defer(Completion::Signal(signal)),
             }
         }
+    }
+
+    /// Leaves a completion to complete once the scheduler is unlocked,
+    /// counted until it has.
+    fn defer(&mut self, completion: Completion) {
+        self.completing.fetch_add(1, Ordering::AcqRel);
+        let taken = Taken(Arc::clone(&self.completing));
+        self.due.push((completion, taken));
     }
 }
 
@@ -1513,19 +1532,13 @@ impl Completion {
 struct Signal {
     fence: *mut c_void,
     value: u64,
-    /// Its lane's count of signals out, once taken to fire.
-    out: Option<Arc<AtomicU32>>,
 }
 
 impl Signal {
     fn new(fence: *mut c_void, value: u64) -> Signal {
         let add_ref: extern "system" fn(*mut c_void) -> u32 = fence_method(fence, 1);
         add_ref(fence);
-        Signal {
-            fence,
-            value,
-            out: None,
-        }
+        Signal { fence, value }
     }
 
     /// Moves the fence to the value (what waits on it may run).
@@ -1546,10 +1559,6 @@ impl Drop for Signal {
     fn drop(&mut self) {
         let release: extern "system" fn(*mut c_void) -> u32 = fence_method(self.fence, 2);
         release(self.fence);
-        // Fired (or dropped): status entries behind it no longer wait.
-        if let Some(out) = self.out.take() {
-            out.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 }
 
@@ -3327,11 +3336,58 @@ mod tests {
         assert_eq!(fence.signals.load(Ordering::Acquire), 1);
         assert_eq!(result(array.cast(), 0), S_OK);
         assert_eq!(fence.refs.load(Ordering::Acquire), 1);
-        // The lane counts no signal out: a later status is written at once.
+        // The lane counts nothing taken: a later status is written at once.
         status_in(&mut l, 0, array, 0);
         l.submit(0);
         assert_eq!(result(array.cast(), 0), S_OK);
         assert!(l.take_due().is_none());
+    }
+
+    /// A status entry taken to write behind a signal holds a later one
+    /// back even once the signal has fired: entries complete in queue
+    /// order. Before, the lane counted only signals out, so the later
+    /// entry was written at once while the earlier one still waited.
+    #[test]
+    fn a_status_waits_for_an_earlier_one_not_yet_written() {
+        let fence = mock_fence();
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 16);
+        signal_in(&mut l, 0, &fence, 1);
+        read(&mut l, 0, 0, 16);
+        status_in(&mut l, 0, array, 0);
+        read(&mut l, 0, 0, 16);
+        status_in(&mut l, 0, array, 1);
+        l.submit(0);
+        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        // The first read makes the signal due, the second the entry behind
+        // it: two batches, taken in that order.
+        l.finish(&jobs[0], Ok(()));
+        let signal = l.take_due().unwrap();
+        l.finish(&jobs[1], Ok(()));
+        let first = l.take_due().unwrap();
+        signal.fire();
+        assert_eq!(fence.value.load(Ordering::Acquire), 1);
+        l.finish(&jobs[2], Ok(()));
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+        assert_eq!(
+            result(array.cast(), 1),
+            E_PENDING,
+            "written before the entry ahead of it"
+        );
+        first.fire();
+        assert_eq!(result(array.cast(), 0), S_OK);
+        assert_eq!(result(array.cast(), 1), E_PENDING);
+        l.take_due().unwrap().fire();
+        assert_eq!(result(array.cast(), 1), S_OK);
+        // Nothing is counted any more: a later entry is written at once.
+        assert_eq!(l.lanes[&0].completing.load(Ordering::Acquire), 0);
+        status_in(&mut l, 0, array, 0);
+        l.submit(0);
+        assert_eq!(result(array.cast(), 0), S_OK);
+        assert!(l.take_due().is_none());
+        assert_eq!(fence.refs.load(Ordering::Acquire), 1);
     }
 
     /// A queue that submitted itself holds a signal behind a held read into
