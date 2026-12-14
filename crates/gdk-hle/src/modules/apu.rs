@@ -358,8 +358,9 @@ pub extern "system" fn XApuEnqueueCommand(
                 };
                 match decoder {
                     Ok(decoder) => {
-                        let converter = (process != DECODE_OPUS)
-                            .then(|| Converter::new(channels as usize, start_pitch));
+                        let converter = (process != DECODE_OPUS).then(|| {
+                            Converter::new(channels as usize, start_pitch, apu_convert::filter())
+                        });
                         *slot = Some(Stream { decoder, converter });
                         S_OK
                     }
@@ -1362,7 +1363,7 @@ mod tests {
         let packets = tone_packets(10);
         let (plain, plain_base) = connect(1, 0);
         assert_eq!(activate(plain, 0, 1), S_OK);
-        let mut reference = Converter::new(1, 2.0);
+        let mut reference = Converter::new(1, 2.0, apu_convert::filter());
         for packet in &packets {
             let decoded = decode_packet(plain, plain_base, 0, packet, 0, u32::MAX);
             let decoded: Vec<f32> = floats(decoded.as_ptr(), decoded.len() / 4);
