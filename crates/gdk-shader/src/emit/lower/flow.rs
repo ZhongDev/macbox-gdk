@@ -79,6 +79,10 @@ impl<'a> Lower<'a> {
     /// Lanes that left EXEC inside a uniform loop (the BVH walks) take no
     /// edge into its header; the others take the wave's.
     pub(super) fn uniform_join(&self, b: usize) -> bool {
+        // Paired: every branch is the console wave's.
+        if self.paired {
+            return true;
+        }
         let st = self.x.st;
         let preds = &self.x.p.blocks[b].preds;
         preds.iter().filter(|&&q| self.block[q].is_some()).all(|&q| match st.exits[q] {

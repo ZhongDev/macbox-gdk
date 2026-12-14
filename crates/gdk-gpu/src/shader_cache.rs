@@ -681,6 +681,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And console waves paired in host waves (`MACBOX_PAIRED_WAVES=1`), with
+    // the VGPR cap (`MACBOX_PAIRED_MAX_VGPRS`); off, nothing.
+    let key = if options.paired_waves {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"paired waves");
+        h.update(&options.paired_max_vgprs.to_le_bytes());
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the first lane handed over at one barrier
     // (`MACBOX_HALVES_FAST_FIRST=1`); off, nothing.
     let key = if options.halves_fast_first {
@@ -833,6 +844,8 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
+        paired_waves: crate::mac_switches::paired_waves(),
+        paired_max_vgprs: crate::mac_switches::paired_max_vgprs(),
         fast_flush: crate::mac_switches::fast_flush(),
         no_fast_min_max: crate::mac_switches::no_fast_min_max(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
@@ -1483,6 +1496,22 @@ mod tests {
         assert_ne!(translation_build(marked), translation_build(dropped));
         let same = gdk_shader::emit::Options { drop_read_miss_marks: false, ..marked };
         assert_eq!(translation_build(marked), translation_build(same));
+    }
+
+    /// Paired console waves (`Options::paired_waves`) and their VGPR cap
+    /// change the translation, so the cache keys on them; off, nothing
+    /// changes, and the cap alone changes nothing.
+    #[test]
+    fn the_cache_keys_on_paired_waves() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { paired_waves: true, ..off };
+        let capped = gdk_shader::emit::Options { paired_max_vgprs: 64, ..on };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_ne!(translation_build(on), translation_build(capped));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options { paired_max_vgprs: 64, ..off })
+        );
     }
 
     /// Branches on compares of scalars taken per lane, as before

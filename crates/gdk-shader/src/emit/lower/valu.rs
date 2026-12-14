@@ -178,7 +178,7 @@ impl<'a> Lower<'a> {
             // Row (16 lanes) and bank (4 lanes of a row) write masks. Rows are
             // the console wave's: in halves the upper half holds rows 2 and 3.
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let row_lane = if self.halves {
+            let row_lane = if self.halves || self.paired {
                 self.console_lane()
             } else {
                 lane

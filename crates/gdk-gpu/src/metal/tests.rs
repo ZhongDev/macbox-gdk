@@ -16,6 +16,8 @@ mod hdr;
 #[cfg(macbox_dxc_metal)]
 mod quad_mask;
 #[cfg(macbox_dxc_metal)]
+mod paired_waves;
+#[cfg(macbox_dxc_metal)]
 mod split_wave_lds;
 #[cfg(macbox_dxc_metal)]
 mod valu_lanes;

@@ -128,7 +128,7 @@ impl<'a> Lower<'a> {
     /// This lane's bit of the mask `lo`, `hi` (wave64), by its console lane.
     pub(super) fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
         self.s.flags |= flags::WAVE_OPS;
-        let lane = if self.halves {
+        let lane = if self.halves || self.paired {
             self.console_lane()
         } else {
             self.s.op(
@@ -245,7 +245,7 @@ impl<'a> Lower<'a> {
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
-        let [x, y, _] = self.s.threads.expect("compute");
+        let [x, y, _] = self.console_threads().expect("compute");
         let e = self.s.entry;
         let f = self.relabelled_flat();
         let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
@@ -437,7 +437,8 @@ impl<'a> Lower<'a> {
             return Some(self.s.m.cmp(c, pred::NE, picked, zero));
         }
         if !mesh_quad && self.console_lanes {
-            let exec = if self.halves {
+            // Paired: the source lane is a host lane of the same lane.
+            let exec = if self.halves || self.paired {
                 self.exec_half_ballot(inst)
             } else {
                 self.exec_ballot(inst)

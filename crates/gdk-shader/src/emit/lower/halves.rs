@@ -125,6 +125,9 @@ impl Lower<'_> {
     /// [`Shader::wave_size`]-aligned ids from its first lane (see
     /// [`Lower::thread_id`]); made once, in the entry block.
     pub(super) fn relabelled_flat(&mut self) -> V {
+        if self.paired {
+            return self.paired_console_flat();
+        }
         if let Some(f) = self.relabelled {
             return f;
         }
@@ -161,6 +164,9 @@ impl Lower<'_> {
     /// This lane's index in its console wave: the host lane, or in halves
     /// the host lane in the half the host wave holds.
     pub(super) fn console_lane(&mut self) -> V {
+        if self.paired {
+            return self.paired_console_lane();
+        }
         if !self.halves {
             return self.lane_index();
         }

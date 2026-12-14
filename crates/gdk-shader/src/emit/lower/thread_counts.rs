@@ -26,11 +26,16 @@ impl Lower<'_> {
     /// thread a group, which the host passes in user-data dwords past the
     /// console's own ([`super::super::USER_DISPATCH_THREADS`]). A count of 0
     /// puts every lane on (the host passes none: a dispatch of groups).
+    ///
+    /// Paired (`paired`), a group not a multiple of 64 has whole console
+    /// waves on the host: the lanes past the group start with EXEC off too
+    /// (where the program counts threads only for that, `padded_only`, the
+    /// dispatch's count is not read).
     pub(super) fn launched(&mut self) {
         let p = self.x.p;
         let (Some(&(_, exec)), Some(threads)) = (
             p.inputs.iter().find(|i| i.0 == Reg::S(EXEC)),
-            self.s.threads,
+            self.console_threads(),
         ) else {
             return;
         };
@@ -44,6 +49,18 @@ impl Lower<'_> {
         let free = ends.chain([user]).max().unwrap_or(0);
         let e = self.s.entry;
         let mut on = self.s.m.bool(true);
+        if self.paired {
+            let group: u32 = threads.iter().product();
+            if !group.is_multiple_of(64) {
+                let flat = self.paired_console_flat();
+                let n = self.s.m.i32(group);
+                on = self.s.m.cmp(e, pred::IULT, flat, n);
+            }
+            if self.lockstep.is_some_and(|l| l.padded_only) {
+                self.lane_bits.insert(exec, on);
+                return;
+            }
+        }
         // A dimension of one thread a group has no partial group.
         for (word, d) in (0..3u8).filter(|&d| threads[usize::from(d)] > 1).enumerate() {
             let (Val::I32(t), Val::I32(g)) = (self.thread_id(d), self.compute_id("groupId.i32", 94, d)) else {

@@ -262,6 +262,39 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
+/// Whether a wave64 compute program no exact form takes runs each console
+/// wave in one 32-lane host wave, each host thread running console lanes
+/// `n` and `n + 32` (`gdk_shader::emit::Options::paired_waves`, after
+/// srt54558's fork): `MACBOX_PAIRED_WAVES=1`. Off by default: each thread
+/// holds two lanes' registers; without it such programs keep half-local
+/// reads (each 32-lane half answering for itself).
+pub(crate) fn paired_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_PAIRED_WAVES").ok().as_deref().map(str::trim), false);
+        if on {
+            tracing::info!(
+                max_vgprs = paired_max_vgprs(),
+                "MACBOX_PAIRED_WAVES=1: wave64 compute programs no exact form takes run each console wave in one 32-lane host wave"
+            );
+        }
+        on
+    })
+}
+
+/// With [`paired_waves`]: programs of more VGPRs than this keep half-local
+/// reads instead of pairing (`gdk_shader::emit::Options::paired_max_vgprs`):
+/// `MACBOX_PAIRED_MAX_VGPRS=<n>`; unset, empty or `0`: no cap (the default).
+pub(crate) fn paired_max_vgprs() -> u16 {
+    static MAX: OnceLock<u16> = OnceLock::new();
+    *MAX.get_or_init(|| paired_cap(std::env::var("MACBOX_PAIRED_MAX_VGPRS").ok().as_deref()))
+}
+
+/// [`paired_max_vgprs`]'s rule: a number of VGPRs, anything else no cap.
+fn paired_cap(value: Option<&str>) -> u16 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
 /// After staged-copy's `FAST_EXCHANGE` (upstream, `fork/gdk-shader-speed.patch`,
 /// the fused pair exchange): whether, with `MACBOX_HALVES_WHOLE_WAVE=1`, a
 /// first-lane read under a narrowed EXEC is handed over across the 32-lane
@@ -2197,9 +2230,19 @@ pub(crate) fn key(
 pub(crate) mod tests {
     use super::{
         AliasPhysical, WithheldCopies, alias_physical_rule, withheld_copies_rule, copy_order, epoch, heap_locks, copy_back_spans_rule, heap_sync_fast_rule, heap_sync_pause,
-        on_unless_zero, heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
+        on_unless_zero, heap_sync_threads, key, overlapping_rule, paired_cap, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
+
+    /// `MACBOX_PAIRED_MAX_VGPRS`: a number caps, anything else is no cap.
+    #[test]
+    fn the_paired_cap_is_a_number_or_none() {
+        assert_eq!(paired_cap(None), 0);
+        assert_eq!(paired_cap(Some("")), 0);
+        assert_eq!(paired_cap(Some("x")), 0);
+        assert_eq!(paired_cap(Some(" 64 ")), 64);
+        assert_eq!(paired_cap(Some("0")), 0);
+    }
 
     #[test]
     fn alias_physical_counts_only_when_set() {

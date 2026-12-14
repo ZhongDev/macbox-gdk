@@ -713,6 +713,9 @@ impl Lower<'_> {
         &mut self,
         gb: super::super::lockstep::GroupBranch,
     ) -> Result<V, Why> {
+        if self.paired {
+            return self.paired_lockstep_stay(gb);
+        }
         use super::super::lockstep::GroupCond;
         if let GroupCond::Const(v) = gb.cond {
             return Ok(self.s.m.bool(v));

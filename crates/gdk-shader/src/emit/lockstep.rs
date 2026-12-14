@@ -109,6 +109,13 @@ pub(crate) struct Plan {
     /// Whether `barriers` already order all intra-wave LDS accesses of a
     /// one-wave group (so `Lower::new` marks LDS as synced).
     pub syncs_lds: bool,
+    /// Paired wave64 ([`paired_exact`], `lower::paired`): each 32-lane host
+    /// wave runs one console wave, each host thread lanes `n` and `n + 32`.
+    pub paired: bool,
+    /// With `paired`: the program counts its threads (`thread_counts`) only
+    /// so that the lanes past a group not a multiple of 64 start with EXEC
+    /// off, not for a dispatch counted in threads.
+    pub padded_only: bool,
 }
 
 /// `input`'s program translated with single-console-wave regions lowered in
@@ -116,13 +123,11 @@ pub(crate) struct Plan {
 /// access exact; `None` otherwise.
 pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
     let native = input.native;
-    if !(options.halves_whole_wave
-        && options.halves_walk
-        && options.halves_exchange
-        && options.host_wave32
-        && native.wave64
-        && native.stage == HwStage::Cs)
-    {
+    if !(options.host_wave32 && native.wave64 && native.stage == HwStage::Cs) {
+        return None;
+    }
+    let whole_wave = options.halves_whole_wave && options.halves_walk && options.halves_exchange;
+    if !whole_wave && !options.paired_waves {
         return None;
     }
     let StageIo::Cs(cs) = &native.io else {
@@ -133,7 +138,30 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
 
-    let strict_opts = |local: bool| Options {
+    if emit_form_with(input, strict(options, false), None, None).is_ok() {
+        return None;
+    }
+
+    let made = if !whole_wave {
+        None
+    } else if threads <= 64 {
+        one_wave_exact(input, options, cs, threads)
+    } else {
+        spine_exact(input, options, cs)
+    };
+    // Mac (`Options::paired_waves`): what the forms above leave, paired.
+    made.or_else(|| {
+        options
+            .paired_waves
+            .then(|| paired_exact(input, options, threads))
+            .flatten()
+    })
+}
+
+/// `options` without half-local reads (`local` false) or with them: the
+/// strict form, and the form that finds the blocks wanting hand-overs.
+fn strict(options: Options, local: bool) -> Options {
+    Options {
         halves_local: local,
         halves_shared_lds: if !options.halves_whole_wave_no_lds {
             local
@@ -141,16 +169,18 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
             options.halves_shared_lds
         },
         ..options
-    };
-
-    if emit_form_with(input, strict_opts(false), None, None).is_ok() {
-        return None;
     }
+}
 
-    if threads <= 64 {
-        return one_wave_exact(input, options, cs, threads);
-    }
-
+/// [`exact`] for a group of more than one console wave: each outermost
+/// opened skip that selects one console wave run in group lockstep.
+fn spine_exact(
+    input: &EmitInput<'_>,
+    options: Options,
+    cs: &crate::native::ComputeIo,
+) -> Option<HostShader> {
+    let native = input.native;
+    let strict_opts = |local: bool| strict(options, local);
     // Find which blocks still need cross-half hand-overs.
     let (made, wanted) =
         lower::exchanges_wanted(|| emit_form_with(input, strict_opts(true), None, None));
@@ -198,6 +228,8 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: false,
+        paired: false,
+        padded_only: false,
     };
     let mut branch_specs: Vec<(usize, usize, usize)> = Vec::new();
     let mut lockstep_branch_flags = vec![false; n];
@@ -325,9 +357,149 @@ fn one_wave_exact(
     if n == 0 {
         return None;
     }
+    let reachable = reachable_direct(p)?;
+    let st = structure::structure_lockstep(p, &branch_blocks(p, &reachable)).ok()?;
+    let res = resource::track(p, &input.native.layout, input.native.stage, Some(&st)).ok()?;
 
-    // Reachable blocks from entry `0`; refuse indirect exits.
-    let mut reachable = vec![false; n];
+    // Compute which reachable blocks lie on a cycle (for `exchanged_halves`
+    // post-load barriers).
+    let mut looped = vec![false; n];
+    for b in 0..n {
+        if !reachable[b] {
+            continue;
+        }
+        let mut vis = vec![false; n];
+        let mut s = p.blocks[b].exit.successors();
+        while let Some(x) = s.pop() {
+            if x == b {
+                looped[b] = true;
+                break;
+            }
+            if reachable[x] && !std::mem::replace(&mut vis[x], true) {
+                s.extend(p.blocks[x].exit.successors());
+            }
+        }
+    }
+
+    let mut plan = Plan {
+        blocks: reachable.clone(),
+        looped,
+        branches: group_branches(p, &st, &res, &reachable, threads, false)?,
+        barriers: Set::default(),
+        syncs_lds: cs.lds_bytes() > 0,
+        paired: false,
+        padded_only: false,
+    };
+
+    // Order intra-wave LDS across the two 32-lane host waves: placing a group
+    // barrier before and after every LDS write/atomic orders every RAW, WAR
+    // and WAW pair across all paths and loop iterations.
+    if cs.lds_bytes() > 0 {
+        for (b, block) in p.blocks.iter().enumerate() {
+            if !reachable[b] {
+                continue;
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                if inst_writes_lds(inst) {
+                    if i == 0 || block.insts[i - 1].name() != "s_barrier" {
+                        plan.barriers.insert((b, i));
+                    }
+                    if block.insts.get(i + 1).is_none_or(|n| n.name() != "s_barrier") {
+                        plan.barriers.insert((b, i + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    let strict = Options {
+        halves_local: false,
+        halves_shared_lds: if !options.halves_whole_wave_no_lds {
+            false
+        } else {
+            options.halves_shared_lds
+        },
+        ..options
+    };
+    let form = EmitInput {
+        c: input.c,
+        native: input.native,
+        p,
+        st: &st,
+        io: input.io,
+        res: &res,
+    };
+    emit_form_with(&form, strict, None, Some(&plan)).ok()
+}
+
+/// Paired wave64 lowering (`Options::paired_waves`, `lower::paired`): the
+/// whole program with each console wave in one 32-lane host wave, each host
+/// thread running console lanes `n` and `n + 32`, for a group of any size.
+///
+/// The host group is `ceil(threads / 64) * 32` threads, each host wave a
+/// console wave; a group not a multiple of 64 starts its last wave's
+/// missing lanes with EXEC off (`Plan::padded_only`, `lower::thread_counts`).
+/// Every branch on lane data is decided for the console wave by ballots of
+/// both lanes over the host wave ([`group_branches`], then
+/// `Lower::paired_lockstep_stay`): no group barrier and no shared memory,
+/// so the console waves of a group branch on their own as on the console.
+/// Ballots, lane reads, wave reductions and LDS between lanes of one
+/// console wave then need nothing of the other host waves.
+///
+/// Not tried for programs of more than [`Options::paired_max_vgprs`] VGPRs
+/// where half-local reads would take them (each host thread holds two
+/// lanes' registers).
+fn paired_exact(input: &EmitInput<'_>, options: Options, threads: u32) -> Option<HostShader> {
+    let native = input.native;
+    if options.paired_max_vgprs > 0 && options.halves_local && native.vgprs > options.paired_max_vgprs {
+        return None;
+    }
+    let padded_only = !threads.is_multiple_of(64) && !input.p.thread_counts;
+    let padded;
+    let p = if padded_only {
+        let mut q = input.p.clone();
+        q.thread_counts = true;
+        padded = q;
+        &padded
+    } else {
+        input.p
+    };
+    if p.blocks.is_empty() {
+        return None;
+    }
+    let reachable = reachable_direct(p)?;
+    let st = structure::structure_lockstep(p, &branch_blocks(p, &reachable)).ok()?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st)).ok()?;
+    let io = io::raise(p, native).ok()?;
+    let plan = Plan {
+        blocks: reachable.clone(),
+        looped: vec![false; p.blocks.len()],
+        branches: group_branches(p, &st, &res, &reachable, threads, true)?,
+        barriers: Set::default(),
+        syncs_lds: true,
+        paired: true,
+        padded_only,
+    };
+    let strict = Options {
+        halves_local: false,
+        halves_shared_lds: false,
+        ..options
+    };
+    let form = EmitInput {
+        c: input.c,
+        native,
+        p,
+        st: &st,
+        io: &io,
+        res: &res,
+    };
+    emit_form_with(&form, strict, None, Some(&plan)).ok()
+}
+
+/// The blocks reachable from the entry, or `None` where one of them ends
+/// in an indirect jump.
+fn reachable_direct(p: &ir::Program) -> Option<Vec<bool>> {
+    let mut reachable = vec![false; p.blocks.len()];
     let mut stack = vec![0usize];
     while let Some(b) = stack.pop() {
         if std::mem::replace(&mut reachable[b], true) {
@@ -338,17 +510,36 @@ fn one_wave_exact(
         }
         stack.extend(p.blocks[b].exit.successors());
     }
+    Some(reachable)
+}
 
-    let mut lockstep_branch_flags = vec![false; n];
-    for b in 0..n {
-        if reachable[b] && matches!(p.blocks[b].exit, Exit::Branch { .. }) {
-            lockstep_branch_flags[b] = true;
-        }
-    }
+/// The reachable blocks that end in a two-way branch: every one is a
+/// group-lockstep branch to `structure::structure_lockstep`.
+fn branch_blocks(p: &ir::Program, reachable: &[bool]) -> Vec<bool> {
+    (0..p.blocks.len())
+        .map(|b| reachable[b] && matches!(p.blocks[b].exit, Exit::Branch { .. }))
+        .collect()
+}
 
-    let st = structure::structure_lockstep(p, &lockstep_branch_flags).ok()?;
-    let res = resource::track(p, &input.native.layout, input.native.stage, Some(&st)).ok()?;
-
+/// How every reachable two-way branch of a whole-program lockstep form goes
+/// ([`one_wave_exact`], [`paired_exact`]); `None` where one cannot be
+/// decided for the wave.
+///
+/// Scalar branches on uniform values are left to the lanes, except where
+/// the value comes from memory or LDS (two host waves could load it at
+/// different times: decided by console lane 0), or depends on a waterfall
+/// loop's per-lane descriptor (refused). With `paired` a mask operation's
+/// SCC is exact (a ballot of both lanes) and the per-lane taint only flows
+/// through scalar data, not through lane masks or VGPRs (srt54558's fork,
+/// 976a74e and 5cdc696); without it as before.
+fn group_branches(
+    p: &ir::Program,
+    st: &Structured,
+    res: &resource::Resources,
+    reachable: &[bool],
+    threads: u32,
+    paired: bool,
+) -> Option<Map<usize, GroupBranch>> {
     // Map SSA values to their defining instruction (for branch classification
     // and uniform-scalar verification).
     let mut defs: Map<Value, (usize, usize)> = Map::default();
@@ -388,7 +579,8 @@ fn one_wave_exact(
                     mem_scalar.insert(w);
                 }
             }
-            if let Some(scc) = inst.write(Reg::Scc)
+            if !paired
+                && let Some(scc) = inst.write(Reg::Scc)
                 && matches!(inst.fields, Fields::Sop { .. })
                 && !matches!(
                     inst.name(),
@@ -402,6 +594,17 @@ fn one_wave_exact(
             }
         }
     }
+    // Paired: the taint does not flow through lane masks (EXEC, compares)
+    // or VGPRs, so a waterfall loop's `v_cmp` and `s_and_saveexec` leave
+    // the uniform branches after it alone.
+    let scalar_data = |r: Reg, v: Value| {
+        !paired
+            || matches!(r, Reg::Scc)
+            || matches!(r, Reg::S(c) if c != crate::ir::EXEC && c != crate::ir::EXEC + 1)
+                && !st.masks.contains_key(&v)
+                && !st.highs.contains_key(&v)
+    };
+    let scalar_inst = |inst: &ir::Inst| !paired || matches!(inst.fields, Fields::Sop { .. } | Fields::Smem { .. });
     let mut phi_unsafe: Set<Value> = per_lane_scalar.iter().chain(&mask_scc).copied().collect();
     loop {
         let mut changed = false;
@@ -410,15 +613,17 @@ fn one_wave_exact(
                 continue;
             }
             for phi in &block.phis {
-                if phi.args.iter().any(|a| per_lane_scalar.contains(a))
-                    && per_lane_scalar.insert(phi.value)
-                {
-                    changed = true;
-                }
-                if phi.args.iter().any(|a| phi_unsafe.contains(a))
-                    && phi_unsafe.insert(phi.value)
-                {
-                    changed = true;
+                if scalar_data(phi.reg, phi.value) {
+                    if phi.args.iter().any(|a| per_lane_scalar.contains(a))
+                        && per_lane_scalar.insert(phi.value)
+                    {
+                        changed = true;
+                    }
+                    if phi.args.iter().any(|a| phi_unsafe.contains(a))
+                        && phi_unsafe.insert(phi.value)
+                    {
+                        changed = true;
+                    }
                 }
                 if phi.args.iter().any(|a| mem_scalar.contains(a))
                     && mem_scalar.insert(phi.value)
@@ -427,17 +632,27 @@ fn one_wave_exact(
                 }
             }
             for inst in &block.insts {
-                if inst.reads.iter().any(|&(_, v)| per_lane_scalar.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if per_lane_scalar.insert(w) {
-                            changed = true;
+                if scalar_inst(inst) {
+                    if inst
+                        .reads
+                        .iter()
+                        .any(|&(r, v)| scalar_data(r, v) && per_lane_scalar.contains(&v))
+                    {
+                        for &(r, w) in &inst.writes {
+                            if scalar_data(r, w) && per_lane_scalar.insert(w) {
+                                changed = true;
+                            }
                         }
                     }
-                }
-                if inst.reads.iter().any(|&(_, v)| phi_unsafe.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if phi_unsafe.insert(w) {
-                            changed = true;
+                    if inst
+                        .reads
+                        .iter()
+                        .any(|&(r, v)| scalar_data(r, v) && phi_unsafe.contains(&v))
+                    {
+                        for &(r, w) in &inst.writes {
+                            if scalar_data(r, w) && phi_unsafe.insert(w) {
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -455,35 +670,8 @@ fn one_wave_exact(
         }
     }
 
-    // Compute which reachable blocks lie on a cycle (for `exchanged_halves`
-    // post-load barriers).
-    let mut looped = vec![false; n];
-    for b in 0..n {
-        if !reachable[b] {
-            continue;
-        }
-        let mut vis = vec![false; n];
-        let mut s = p.blocks[b].exit.successors();
-        while let Some(x) = s.pop() {
-            if x == b {
-                looped[b] = true;
-                break;
-            }
-            if reachable[x] && !std::mem::replace(&mut vis[x], true) {
-                s.extend(p.blocks[x].exit.successors());
-            }
-        }
-    }
-
-    let mut plan = Plan {
-        blocks: reachable.clone(),
-        looped,
-        branches: Map::default(),
-        barriers: Set::default(),
-        syncs_lds: cs.lds_bytes() > 0,
-    };
-
     // Classify every reachable branch block.
+    let mut branches = Map::default();
     for (b, &reaches) in reachable.iter().enumerate() {
         if !reaches {
             continue;
@@ -559,9 +747,10 @@ fn one_wave_exact(
                     // Mask-op SCC tracked in `structure`'s `scc_lane`.
                     let &(db, di) = defs.get(&scc)?;
                     let def_name = p.blocks[db].insts[di].name();
-                    // Ops that can set bits in non-dispatched lanes (`threads..64`)
-                    // only match the console when all 64 lanes are dispatched.
-                    if threads < 64
+                    // Ops that can set bits in non-dispatched lanes (past
+                    // `threads` in the last console wave) only match the
+                    // console when every wave is whole.
+                    if !threads.is_multiple_of(64)
                         && matches!(
                             def_name,
                             "s_cmp_eq_u64"
@@ -589,7 +778,7 @@ fn one_wave_exact(
             }
             _ => return None,
         };
-        plan.branches.insert(
+        branches.insert(
             b,
             GroupBranch {
                 exec: Bool::TRUE,
@@ -599,46 +788,7 @@ fn one_wave_exact(
             },
         );
     }
-
-    // Order intra-wave LDS across the two 32-lane host waves: placing a group
-    // barrier before and after every LDS write/atomic orders every RAW, WAR
-    // and WAW pair across all paths and loop iterations.
-    if cs.lds_bytes() > 0 {
-        for (b, block) in p.blocks.iter().enumerate() {
-            if !reachable[b] {
-                continue;
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                if inst_writes_lds(inst) {
-                    if i == 0 || block.insts[i - 1].name() != "s_barrier" {
-                        plan.barriers.insert((b, i));
-                    }
-                    if block.insts.get(i + 1).is_none_or(|n| n.name() != "s_barrier") {
-                        plan.barriers.insert((b, i + 1));
-                    }
-                }
-            }
-        }
-    }
-
-    let strict = Options {
-        halves_local: false,
-        halves_shared_lds: if !options.halves_whole_wave_no_lds {
-            false
-        } else {
-            options.halves_shared_lds
-        },
-        ..options
-    };
-    let form = EmitInput {
-        c: input.c,
-        native: input.native,
-        p,
-        st: &st,
-        io: input.io,
-        res: &res,
-    };
-    emit_form_with(&form, strict, None, Some(&plan)).ok()
+    Some(branches)
 }
 
 /// Reverse-postorder index per block (`usize::MAX` if unreachable).

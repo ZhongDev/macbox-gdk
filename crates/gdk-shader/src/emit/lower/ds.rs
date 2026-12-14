@@ -95,7 +95,7 @@ impl<'a> Lower<'a> {
             let within_half = self.s.m.bin(c, Bin::And, lane, mask31);
             // In halves the host wave is the half: its lanes are numbered
             // from 0, so the lane within the half is the host lane.
-            let lane = if self.x.native.wave64 && !self.halves {
+            let lane = if self.x.native.wave64 && !self.halves && !self.paired {
                 let me = self.lane_index();
                 let not31 = k(self, !31);
                 let base = self.s.m.bin(c, Bin::And, me, not31);
@@ -105,7 +105,7 @@ impl<'a> Lower<'a> {
             };
             let r = self.read_lane(x, lane);
             let exec = if self.console_lanes {
-                if self.halves {
+                if self.halves || self.paired {
                     self.exec_half_ballot(inst)
                 } else {
                     self.exec_ballot(inst)

@@ -363,6 +363,8 @@ mod waterfall_tests;
 mod wave_branch_tests;
 mod walk;
 #[cfg(test)]
+mod paired_tests;
+#[cfg(test)]
 mod walk_tests;
 #[cfg(test)]
 mod whole_wave_tests;
@@ -1202,6 +1204,21 @@ pub struct Options {
     /// Other stages ignore it. The host makes it a variant of the title's
     /// pipeline; the shader cache keys on it. Mac.
     pub quad_mask: bool,
+    /// With [`Options::host_wave32`]: a wave64 compute program that no
+    /// exact form takes (the strict translation, the walk, the group
+    /// lockstep) runs each console wave in one 32-lane host wave, each host
+    /// thread running console lanes `n` and `n + 32` (`emit::lockstep`,
+    /// `lower::paired`): ballots, lane reads, wave reductions and LDS
+    /// between the two halves of a console wave are then exact without
+    /// group barriers, instead of each half's own (half-local reads). Twice
+    /// the live registers a thread. Off by default; the shader cache keys
+    /// on it. Mac, after srt54558's fork.
+    pub paired_waves: bool,
+    /// With [`Options::paired_waves`]: programs of more VGPRs than this,
+    /// where half-local reads are allowed, are not paired (0: no cap, the
+    /// default). Trades exactness for registers. The shader cache keys on
+    /// it.
+    pub paired_max_vgprs: u16,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
