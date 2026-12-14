@@ -15,8 +15,9 @@
 //!
 //! Input layouts are Metal's vertex fetch (`metal-bridge.sh`): each element
 //! by its semantic, the title's slot at buffer 6 + slot, strides with each
-//! draw's buffers. Not yet: input layouts in rectangle lists; such
-//! pipelines are refused and counted ([`refused`]).
+//! draw's buffers. A rectangle list drawn with an input layout is expanded
+//! into triangles (`crate::primitive::expand_rects`), on rectangle- and
+//! triangle-type pipelines ([`takes_rect_lists`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,8 +63,9 @@ pub(crate) struct MetalPipeline {
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
-    /// is a rectangle-list pipeline with an input layout (expanded to triangles
-    /// by `crate::primitive::expand_rects` on `DrawInstanced`).
+    /// pipeline has an input layout and can draw a rectangle list
+    /// ([`takes_rect_lists`]; expanded to triangles by
+    /// `crate::primitive::expand_rects` on `DrawInstanced`).
     pub(crate) rect_inputs: Vec<(u32, u32, u32)>,
     /// Per-stage GPU address of its static samplers' table (in `stages` order,
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
@@ -124,6 +126,31 @@ fn vertex_inputs(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Option<(Vec<VertexInput
         slots |= 1 << slot;
     }
     Some((out, slots, rect_elems))
+}
+
+/// Whether a pipeline of topology type `kind` with an input layout draws
+/// a rectangle list by expanding it into triangles: a rectangle type, or
+/// with `any` (`rect_any_pso`) a triangle type too, as the D3D12 path
+/// does (the list's topology is set apart from the pipeline on console).
+/// Point, line and patch types are left out: Metal would refuse triangles
+/// on their pipelines.
+fn takes_rect_lists(kind: i32, any: bool) -> bool {
+    kind == RECTANGLES || (any && kind == 3)
+}
+
+/// `MACBOX_METAL_RECT_ANY_PSO=0`: only rectangle-type pipelines with an
+/// input layout draw rectangle lists, as before (a triangle-type one's
+/// draws are dropped, counted in the fourth `dropped` slot). On by
+/// default.
+fn rect_any_pso() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(std::env::var("MACBOX_METAL_RECT_ANY_PSO").as_deref(), Ok("0"));
+        if !on {
+            tracing::info!("MACBOX_METAL_RECT_ANY_PSO=0: only rectangle-type pipelines draw rectangle lists");
+        }
+        on
+    })
 }
 
 impl Drop for MetalPipeline {
@@ -391,7 +418,11 @@ impl MetalPipeline {
         let Some((inputs, vertex_slots, rect_elems)) = vertex_inputs(&g.inputs) else {
             return refuse(0, "an input layout Metal's vertex fetch cannot read", shaders);
         };
-        let rect_inputs = if !inputs.is_empty() && g.topology.0 == RECTANGLES { rect_elems } else { Vec::new() };
+        let rect_inputs = if !inputs.is_empty() && takes_rect_lists(g.topology.0, rect_any_pso()) {
+            rect_elems
+        } else {
+            Vec::new()
+        };
         // Rectangle lists without input layouts: the geometry shader that adds
         // each rectangle's fourth corner, as on the D3D12 path (which refuses
         // those whose pixel shader reads non-provoking vertex values too).
@@ -517,6 +548,19 @@ mod tests {
         assert_eq!((r.cull, r.winding, r.clip), (0, 1, 0));
         // D3D12's default blend: one, zero, add, every channel.
         assert_eq!(t.blend[0], blend_word(false, [1, 0, 0], [1, 0, 0], 15));
+    }
+
+    #[test]
+    fn rectangle_lists_expand_on_rectangle_and_triangle_type_pipelines() {
+        let triangle = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0;
+        assert!(takes_rect_lists(RECTANGLES, true));
+        assert!(takes_rect_lists(RECTANGLES, false));
+        assert!(takes_rect_lists(triangle, true));
+        assert!(!takes_rect_lists(triangle, false), "MACBOX_METAL_RECT_ANY_PSO=0");
+        for other in [D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH] {
+            assert!(!takes_rect_lists(other.0, true), "{other:?}");
+        }
+        assert!(!takes_rect_lists(QUADS, true));
     }
 
     #[test]

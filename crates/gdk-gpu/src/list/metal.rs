@@ -2221,7 +2221,9 @@ impl Recording {
     /// Whether the draw goes through the pipeline's geometry program (its
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
-    /// rectangle list without a geometry program is dropped (counted).
+    /// rectangle list without a geometry program is dropped (counted: a
+    /// direct draw by [`Recording::drop_rect_list`], an indirect one as
+    /// indirect).
     fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
         let sizes = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.geometry);
         match (self.topology, sizes) {
@@ -2230,6 +2232,22 @@ impl Recording {
             (t, Some(s)) if primitive(t) == Some(3) => Ok(Some(s)),
             _ => Ok(None),
         }
+    }
+
+    /// A direct draw of a rectangle list whose pipeline has neither a
+    /// geometry program nor rectangle inputs: dropped, counted in
+    /// [`DROPPED`]'s fourth slot and logged once.
+    fn drop_rect_list(&self) {
+        DROPPED[3].fetch_add(1, Ordering::Relaxed);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let p = crate::pipeline::metal_pipeline(self.pipeline as This);
+            tracing::warn!(
+                input_layout = p.is_some_and(|p| p.vertex_slots != 0),
+                mesh = p.is_some_and(|p| p.mesh),
+                "metal: a rectangle list drawn with a pipeline that cannot take one, dropped (dropped[3])"
+            );
+        });
     }
 }
 
@@ -2247,6 +2265,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             return;
         }
         let Ok(geometry) = r.geometry_draw() else {
+            r.drop_rect_list();
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
@@ -2284,6 +2303,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
             return;
         }
         let Ok(geometry) = r.geometry_draw() else {
+            r.drop_rect_list();
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
@@ -3279,11 +3299,13 @@ fn depth32_pair(a: u64, b: u64) -> bool {
     matches!((a, b), (DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8) | (DEPTH32_FLOAT_STENCIL8, DEPTH32_FLOAT))
 }
 
-/// Commands dropped on the Metal backend: `[indirect, resolve, other]`.
-static DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Commands dropped on the Metal backend: `[indirect, resolve, other,
+/// rectangle list]`, the last a direct draw of a rectangle list whose
+/// pipeline has neither a geometry program nor rectangle inputs.
+static DROPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// `(indirect, resolve, other)` commands dropped so far.
-pub(crate) fn dropped() -> [u64; 3] {
+/// `(indirect, resolve, other, rectangle list)` commands dropped so far.
+pub(crate) fn dropped() -> [u64; 4] {
     DROPPED.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
@@ -4838,6 +4860,33 @@ mod tests {
         release(allocator);
     }
 
+    /// A direct rectangle-list draw whose pipeline can take none (here no
+    /// pipeline: neither a geometry program nor rectangle inputs) is
+    /// dropped and counted in `dropped()[3]`, indexed or not; it was
+    /// dropped uncounted.
+    #[test]
+    fn a_rectangle_list_no_pipeline_can_draw_is_counted_as_dropped() {
+        let name = "a_rectangle_list_no_pipeline_can_draw_is_counted_as_dropped";
+        if !super::super::metal_lists() {
+            println!("SKIPPED {name}: lists do not record for Metal (MACBOX_GPU=metal)");
+            return;
+        }
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::super::create_allocator(null, 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), crate::object::S_OK);
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        let mut list = null;
+        assert_eq!(super::super::create_list(null, 0, 0, allocator, null, &super::super::LIST_IIDS[1], &mut list), crate::object::S_OK);
+        topology(list, RECTANGLE_LIST);
+        // Other tests may drop rectangle lists too: at least ours count.
+        let before = dropped()[3];
+        draw(list, 6, 1, 0, 0);
+        draw_indexed(list, 6, 1, 0, 0, 0);
+        assert!(dropped()[3] >= before + 2, "two rectangle-list draws dropped and counted");
+        release(list);
+        release(allocator);
+    }
+
     /// A render target clear recorded before a wait for a value runs before
     /// the wait: it closes the segment, so the clear is not held behind it.
     #[test]
@@ -5427,5 +5476,144 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    /// A rectangle list drawn with a triangle-type pipeline that has an
+    /// input layout (`IASetPrimitiveTopology` sets the list's topology apart
+    /// from the pipeline on console): the pipeline takes rectangle inputs
+    /// (`MACBOX_METAL_RECT_ANY_PSO`; without them the draw is dropped), and
+    /// its rectangles, expanded as a segment expands them at submission,
+    /// draw whole through Metal's vertex fetch. Four rectangles of three
+    /// corners (float2 positions, the right angle at each corner in turn)
+    /// in the cells of a 64x64 target, drawn plainly, then the last two
+    /// picked by 16-bit indices with a base vertex; every pixel checked.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn a_triangle_type_pipeline_with_an_input_layout_draws_rectangle_lists() {
+        use crate::metal::stream::{Attachment, RenderStage};
+        use crate::metal::{TextureArgs, format::mtl};
+        use crate::pipeline::{Shader, Translated, host::GraphicsState, metal::MetalPipeline};
+        use gdk_shader::emit::{HostShader, UserData};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        const DRAW_INPUT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-input.dxil"));
+        const DRAW_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ps.dxil"));
+        let name = "a_triangle_type_pipeline_with_an_input_layout_draws_rectangle_lists";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let host = |stage, dxil: &[u8], user_data| HostShader {
+            stage,
+            dxil: dxil.to_vec(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: false,
+            heap_writes: false,
+            view_marks: false,
+            host_reads: Default::default(),
+        };
+        // The pixel program's colour: four dwords of user data at b0.
+        let colour_data = vec![UserData { index: 0, slot: 0, root: gdk_shader::native::RootType::Constants, dword: 0 }];
+        let vs = Shader::for_test("vertex", Translated { host: host(gdk_shader::HwStage::Vs, DRAW_INPUT, Vec::new()), used: Vec::new() });
+        let ps = Shader::for_test("pixel", Translated { host: host(gdk_shader::HwStage::Ps, DRAW_PS, colour_data), used: Vec::new() });
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT(28);
+        g.samples.Count = 1;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.inputs = vec![D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(c"POSITION".as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT(16),
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        }];
+        let Some(p) = MetalPipeline::new(&[vs, ps], Some(&g)) else {
+            if std::env::var_os("MACBOX_MSC_LIB").is_none() {
+                println!("SKIPPED {name}: no converter (MACBOX_MSC_LIB)");
+                return;
+            }
+            panic!("the pipeline was refused");
+        };
+        assert!(p.geometry.is_none(), "a plain vertex pipeline");
+        assert_eq!(p.rect_inputs, [(0, 0, 16)], "a triangle-type pipeline with an input layout takes rectangle lists");
+        // Rectangle r in cell (r % 2, r / 2), the 16x16 pixels at its
+        // centre; its corners with the right angle at corner r % 3.
+        let mut vertices = Vec::new();
+        for r in 0..4u32 {
+            let (x0, y0) = ((r % 2) as f32 * 32.0 + 8.0, (r / 2) as f32 * 32.0 + 8.0);
+            let corners = [[x0, y0], [x0 + 16.0, y0], [x0, y0 + 16.0]];
+            for k in 0..3 {
+                let [x, y] = corners[(k + 3 - r as usize % 3) % 3];
+                // Row 0 is clip space's top (y = 1).
+                vertices.extend([x / 32.0 - 1.0, 1.0 - y / 32.0]);
+            }
+        }
+        let bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // Rectangles 2 and 3 by index, the indices counted from vertex 3.
+        let indices: Vec<u8> = (3..9u16).flat_map(u16::to_le_bytes).collect();
+        let colour: Vec<u8> = [0.25f32, 0.5, 0.75, 1.0].iter().flat_map(|c| c.to_le_bytes()).collect();
+        for indexed in [false, true] {
+            let rects = if indexed { 2 } else { 4 };
+            let out = m.new_buffer_unzeroed(65536).expect("expanded vertices");
+            let mut segment = Segment::default();
+            segment.rect_expands.push(RectExpand {
+                src_va: bytes.as_ptr() as u64,
+                src_size: bytes.len(),
+                dst_ptr: out.cpu as *mut u8,
+                rects,
+                stride: 8,
+                elements: p.rect_inputs.iter().map(|&(_, offset, format)| (offset, format)).collect(),
+                indexed: indexed.then(|| (indices.as_ptr() as u64, false, 3)),
+                handle: out.handle,
+            });
+            segment.expand_rects();
+            let target = m
+                .texture(TextureArgs { kind: 2, format: mtl::RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.render_pipeline(p.handle, p.depth);
+            let r = p.raster;
+            s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            s.args(RenderStage::Fragment, (0, 0), &colour);
+            s.vertex_buffers(&[(0, out.handle, 0, 8)]);
+            s.draw(3, 0, rects as u32 * 6, 1, 0);
+            s.end_pass();
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+            let first = if indexed { 2 } else { 0 };
+            let mut wrong = Vec::new();
+            for (i, px) in pixels.chunks(4).enumerate() {
+                let (x, y) = (i % 64, i / 64);
+                let r = y / 32 * 2 + x / 32;
+                let inside = r >= first && (8..24).contains(&(x % 32)) && (8..24).contains(&(y % 32));
+                let want = if inside { [64u8, 128, 191, 255] } else { [0; 4] };
+                if px.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1) {
+                    wrong.push((x, y));
+                }
+            }
+            assert!(wrong.is_empty(), "indexed {indexed}: {} pixels wrong, the first at {:?}", wrong.len(), wrong.first());
+            // The segment's expansion buffer goes with it.
+            m.release(target.handle);
+        }
     }
 }
