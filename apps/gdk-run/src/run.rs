@@ -128,9 +128,9 @@ pub fn run(
         Some("1") => true,
         _ => gdk_gpu::rosetta(),
     } {
+        let (patched, refused) = gdk_loader::nop_clwb_loops(image.base() as u64, image.info());
         println!(
-            "clwb loops     {} made NOPs",
-            gdk_loader::nop_clwb_loops(image.base() as u64, image.info())
+            "clwb loops     {patched} made NOPs ({refused} refused: not in a .pdata function)"
         );
     } else {
         println!("clwb loops     left as they are");

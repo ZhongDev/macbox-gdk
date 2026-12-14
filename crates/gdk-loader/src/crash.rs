@@ -712,20 +712,22 @@ fn clwb_loop_sites(code: &[u8]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The write-back loops the supported build has . Anything else is
-/// not that build, or a pattern that is no loop, and nothing is patched.
-const CLWB_LOOPS: usize = 8;
-
 /// Turns the `clwb` of every [`clwb_loop`] in the executable sections of
 /// the image mapped at `base` into a NOP of its length, and returns how
-/// many. Under Rosetta `clwb` faults and each loop costs an exception
-/// (~300 us through Wine): the world load ran ~15,000 a second on job
-/// threads and crawled . The loop's `add`/`cmp`/`jbe` stay, so its
+/// many, and how many loops it found but refused. Under Rosetta `clwb`
+/// faults and each loop costs an exception (~300 us through Wine): a
+/// title writing back whole buffers while it loads ran ~15,000 a second on
+/// job threads and crawled. The loop's `add`/`cmp`/`jbe` stay, so its
 /// registers end as before. Before any title thread runs.
 ///
-/// Nothing is patched, and 0 returned, unless exactly [`CLWB_LOOPS`] loops
-/// are found: the count found is logged otherwise.
-pub fn nop_clwb_loops(base: u64, info: &gdk_pe::ImageInfo) -> usize {
+/// Bytes are only taken for a loop where they are one: the loop lies
+/// inside a function the image's `.pdata` names (`RtlLookupFunctionEntry`),
+/// and decoding that function from its start lands on the `clwb` (see
+/// [`decodes_to`]), so the pattern is not data in a code section or bytes
+/// inside another instruction. A loop in a function with no `.pdata` entry
+/// (a leaf) is refused and keeps its trap, where the emulation does the
+/// whole loop at once.
+pub fn nop_clwb_loops(base: u64, info: &gdk_pe::ImageInfo) -> (usize, usize) {
     use gdk_pe::layout::section_flags::MEM_EXECUTE;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
@@ -736,21 +738,21 @@ pub fn nop_clwb_loops(base: u64, info: &gdk_pe::ImageInfo) -> usize {
         let len = s.virtual_size.min(s.file_size) as usize;
         // SAFETY: the mapped section, readable code.
         let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
-        sites.extend(clwb_loop_sites(code).into_iter().map(|(at, n)| (start, at, n)));
+        for (at, n) in clwb_loop_sites(code) {
+            let Some(pass) = clwb_loop(&code[at..(at + 32).min(code.len())]) else {
+                continue;
+            };
+            sites.push((start + at as u64, n, pass.len));
+        }
     }
-    if sites.len() != CLWB_LOOPS {
-        tracing::warn!(
-            found = sites.len(),
-            expected = CLWB_LOOPS,
-            "clwb write-back loops are not patched: this is not the build they were counted in"
-        );
-        return 0;
-    }
+    let found = sites.len();
+    sites.retain(|&(at, _, len)| in_a_function(at, len));
+    let refused = found - sites.len();
     let mut patched = 0;
-    for (start, at, n) in sites {
+    for (at, n, _) in sites {
         const NOP4: [u8; 4] = [0x0f, 0x1f, 0x40, 0x00];
         const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00];
-        let site = (start + at as u64) as *mut u8;
+        let site = at as *mut u8;
         let mut old = 0;
         // SAFETY: the title's code, writable for the moment of the
         // write, before any title thread runs.
@@ -764,9 +766,58 @@ pub fn nop_clwb_loops(base: u64, info: &gdk_pe::ImageInfo) -> usize {
         }
         patched += 1;
     }
-    // SAFETY: flushes the whole instruction cache of our process.
-    unsafe { FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0) };
-    patched
+    if found != 0 {
+        // SAFETY: flushes the whole instruction cache of our process.
+        unsafe { FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0) };
+        tracing::info!(
+            base = format_args!("{base:#x}"),
+            patched,
+            refused,
+            "clwb write-back loops made NOPs (refused: not where a .pdata function decodes to)"
+        );
+    }
+    (patched, refused)
+}
+
+/// Whether the `len` bytes at `at` lie inside one function of the
+/// `.pdata` tables the loader registered, and decoding that function (or
+/// its chained part) from its start lands on `at`.
+fn in_a_function(at: u64, len: usize) -> bool {
+    let mut image = 0;
+    // SAFETY: looks up the function table entry covering `at`; nothing
+    // keeps a reference to the entry past this call.
+    let entry = unsafe { RtlLookupFunctionEntry(at, &mut image, null_mut()) };
+    if entry.is_null() {
+        return false;
+    }
+    // SAFETY: a non-null entry belongs to `image`, which the lookup wrote.
+    let (begin, end) = unsafe {
+        (
+            image + u64::from((*entry).BeginAddress),
+            image + u64::from((*entry).EndAddress),
+        )
+    };
+    if at < begin || at + len as u64 > end {
+        return false;
+    }
+    // SAFETY: the function's bytes up to `at`, mapped code of the image.
+    let code = unsafe { std::slice::from_raw_parts(begin as *const u8, (at - begin) as usize) };
+    decodes_to(code, begin, at)
+}
+
+/// Whether decoding `code` (at address `from`) instruction by instruction
+/// reaches `to` exactly: an instruction starts there.
+fn decodes_to(code: &[u8], from: u64, to: u64) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, Instruction};
+    let mut decoder = Decoder::with_ip(64, code, from, DecoderOptions::NONE);
+    let mut ins = Instruction::default();
+    while decoder.can_decode() && decoder.ip() < to {
+        decoder.decode_out(&mut ins);
+        if ins.is_invalid() {
+            return false;
+        }
+    }
+    decoder.ip() == to
 }
 
 /// `clzero` at `context.Rip`. An exception costs about a microsecond and
@@ -1864,6 +1915,7 @@ fn read_guarded(address: usize, len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY;
 
     #[test]
     fn skip_lists_take_hex_rvas() {
@@ -2553,6 +2605,206 @@ mod tests {
         // With REX.B: clwb [r9]; add r9, 0x40; cmp r9, rax.
         let rex = [0x66, 0x41, 0x0f, 0xae, 0x31, 0x49, 0x83, 0xc1, 0x40, 0x49, 0x39, 0xc1, 0x76, 0xf2];
         assert_eq!(clwb_loop_sites(&rex), vec![(0, 5)]);
+    }
+
+    /// A page of `functions` (each its bytes, then `int3`s to 64 bytes) as
+    /// the executable section of an image based at the page, with a
+    /// `.pdata` entry for each function where `listed` says so, registered
+    /// as the loader registers an image's. Returns the page, the image,
+    /// and the table to unregister and free.
+    fn clwb_image(
+        functions: &[Vec<u8>],
+        listed: impl Fn(usize) -> bool,
+    ) -> (
+        *mut u8,
+        gdk_pe::ImageInfo,
+        Box<[IMAGE_RUNTIME_FUNCTION_ENTRY]>,
+    ) {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlAddFunctionTable;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+            VirtualProtect,
+        };
+        let size = 64 * (functions.len() + 1);
+        // SAFETY: fresh memory of ours, filled before it is made executable.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size.max(4096),
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!page.is_null());
+        let mut table = Vec::new();
+        // SAFETY: inside the allocation.
+        unsafe {
+            std::ptr::write_bytes(page, 0xcc, size);
+            // Unwind info at the end: version 1, no prologue, no codes.
+            page.add(size - 64)
+                .copy_from_nonoverlapping([1u8, 0, 0, 0].as_ptr(), 4);
+        }
+        for (i, f) in functions.iter().enumerate() {
+            assert!(f.len() <= 64);
+            // SAFETY: inside the allocation.
+            unsafe {
+                page.add(64 * i)
+                    .copy_from_nonoverlapping(f.as_ptr(), f.len())
+            };
+            if listed(i) {
+                let mut entry = IMAGE_RUNTIME_FUNCTION_ENTRY {
+                    BeginAddress: 64 * i as u32,
+                    EndAddress: (64 * i + f.len()) as u32,
+                    ..Default::default()
+                };
+                entry.Anonymous.UnwindData = (size - 64) as u32;
+                table.push(entry);
+            }
+        }
+        let table = table.into_boxed_slice();
+        // SAFETY: the page is ours; the table outlives its registration.
+        unsafe {
+            assert_ne!(
+                VirtualProtect(page.cast(), size, PAGE_EXECUTE_READ, &mut 0),
+                0
+            );
+            if !table.is_empty() {
+                assert!(RtlAddFunctionTable(
+                    table.as_ptr(),
+                    table.len() as u32,
+                    page as u64
+                ));
+            }
+        }
+        let info = gdk_pe::ImageInfo {
+            machine: 0x8664,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: page as u64,
+            size_of_image: size as u32,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections: vec![gdk_pe::SectionInfo {
+                name: ".text".to_owned(),
+                rva: 0,
+                virtual_size: (size - 64) as u32,
+                file_offset: 0,
+                file_size: (size - 64) as u32,
+                characteristics: gdk_pe::layout::section_flags::MEM_EXECUTE,
+            }],
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: !table.is_empty(),
+            exception_table: None,
+            has_load_config: false,
+            codeview: None,
+        };
+        (page, info, table)
+    }
+
+    /// Unregisters and frees what [`clwb_image`] made.
+    fn free_clwb_image(page: *mut u8, table: &[IMAGE_RUNTIME_FUNCTION_ENTRY]) {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlDeleteFunctionTable;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: registered and allocated by `clwb_image`.
+        unsafe {
+            if !table.is_empty() {
+                assert!(RtlDeleteFunctionTable(table.as_ptr()));
+            }
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// A function with a clwb loop on `base` (a register below 8 but rsp
+    /// and rbp; rax is the limit), after a `mov` so it does not start it:
+    /// mov rdx, rcx; clwb [base]; add base, 0x40; cmp base, rax; jbe; ret.
+    fn clwb_function(base: u8) -> Vec<u8> {
+        let mut f = vec![0x48, 0x89, 0xca];
+        f.extend([0x66, 0x0f, 0xae, 0x30 | base]);
+        f.extend([0x48, 0x83, 0xc0 | base, 0x40]);
+        f.extend([0x48, 0x39, 0xc0 | base]);
+        f.extend([0x76, 0xf3, 0xc3]);
+        f
+    }
+
+    #[test]
+    fn clwb_loops_in_pdata_functions_are_made_nops_however_many_there_are() {
+        for loops in [0, 1, 3, 8, 9] {
+            let functions: Vec<Vec<u8>> = (0..loops)
+                .map(|i| clwb_function([1, 2, 3, 6, 7][i % 5]))
+                .collect();
+            let (page, info, table) = clwb_image(&functions, |_| true);
+            assert_eq!(
+                nop_clwb_loops(page as u64, &info),
+                (loops, 0),
+                "{loops} loops"
+            );
+            for (i, function) in functions.iter().enumerate() {
+                // SAFETY: inside the page.
+                let clwb = unsafe { std::slice::from_raw_parts(page.add(64 * i + 3), 4) };
+                assert_eq!(clwb, [0x0f, 0x1f, 0x40, 0x00], "{loops} loops: loop {i}");
+                // SAFETY: as above.
+                let rest = unsafe { std::slice::from_raw_parts(page.add(64 * i + 7), 10) };
+                assert_eq!(rest, &function[7..], "{loops} loops: loop {i}");
+            }
+            free_clwb_image(page, &table);
+        }
+    }
+
+    #[test]
+    fn clwb_loops_outside_pdata_or_inside_other_instructions_are_left() {
+        // The second function has no .pdata entry (a leaf).
+        let functions = [clwb_function(1), clwb_function(2)];
+        let (page, info, table) = clwb_image(&functions, |i| i == 0);
+        assert_eq!(nop_clwb_loops(page as u64, &info), (1, 1));
+        // SAFETY: inside the page.
+        let unlisted = unsafe { std::slice::from_raw_parts(page.add(64 + 3), 4) };
+        assert_eq!(unlisted, [0x66, 0x0f, 0xae, 0x32]);
+        free_clwb_image(page, &table);
+        // A loop's bytes whose clwb is the end of a movabs immediate:
+        // movabs rax, 0x31ae0f6600000000; add rcx, 0x40; cmp rcx, rax;
+        // jbe (back to the immediate's 66); ret. The jbe goes where the
+        // pattern starts, but no instruction does.
+        let mut inside = vec![0x48, 0xb8, 0, 0, 0, 0, 0x66, 0x0f, 0xae, 0x31];
+        inside.extend([0x48, 0x83, 0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf3, 0xc3]);
+        assert_eq!(clwb_loop_sites(&inside), vec![(6, 4)]);
+        let (page, info, table) = clwb_image(&[inside.clone()], |_| true);
+        assert_eq!(nop_clwb_loops(page as u64, &info), (0, 1));
+        // SAFETY: inside the page.
+        let left = unsafe { std::slice::from_raw_parts(page, inside.len()) };
+        assert_eq!(left, &inside[..]);
+        free_clwb_image(page, &table);
+    }
+
+    #[test]
+    fn decoding_lands_only_on_instruction_starts() {
+        // mov rdx, rcx (3); clwb [rcx] (4); movabs rax, imm64 (10)
+        let code = [
+            0x48, 0x89, 0xca, 0x66, 0x0f, 0xae, 0x31, 0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8,
+        ];
+        for (to, lands) in [
+            (0, true),
+            (3, true),
+            (7, true),
+            (17, true),
+            (1, false),
+            (5, false),
+            (9, false),
+        ] {
+            let upto = &code[..to];
+            assert_eq!(
+                decodes_to(upto, 0x1000, 0x1000 + to as u64),
+                lands,
+                "to {to}"
+            );
+        }
     }
 
     #[test]
