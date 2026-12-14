@@ -9,6 +9,9 @@
 
 #[cfg(windows)]
 pub mod apu;
+// The converter of `apu`, apart so its arithmetic is tested on the host.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod apu_convert;
 pub mod audio;
 pub mod d3d12x;
 pub mod display;
