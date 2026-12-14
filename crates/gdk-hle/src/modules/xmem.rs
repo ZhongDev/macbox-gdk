@@ -72,6 +72,237 @@ fn take_direct_reservation(base: usize) -> Option<usize> {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+// The title's own memory, as `XMemGetWorkingSetStatistics` can tell it
+// (`MACBOX_XMEM_TITLE_USED=1`): physical pages, what XMem committed, and
+// `XMemAllocDefault`'s heap blocks. Kept whatever the switch says, for the
+// log.
+
+/// Physical pages held (updated under the physical lock).
+static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of live [`XMemAllocDefault`] heap blocks, as the title asked.
+static TITLE_HEAP: AtomicUsize = AtomicUsize::new(0);
+
+fn add_saturating(counter: &AtomicUsize, n: usize) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_add(n))
+    });
+}
+
+fn sub_saturating(counter: &AtomicUsize, n: usize) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(n))
+    });
+}
+
+/// Distinct ranges `[start, end)` (host pages) and their bytes.
+#[derive(Debug, Default)]
+struct LiveRanges {
+    ranges: BTreeMap<usize, usize>,
+    bytes: usize,
+}
+
+impl LiveRanges {
+    const fn new() -> LiveRanges {
+        LiveRanges {
+            ranges: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+
+    /// `[start, end)` is committed (again, maybe in part).
+    fn add(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        let touching: Vec<(usize, usize)> = self
+            .ranges
+            .range(..=end)
+            .rev()
+            .take_while(|&(_, &b)| b >= start)
+            .map(|(&a, &b)| (a, b))
+            .collect();
+        let (mut s, mut e) = (start, end);
+        for (a, b) in touching {
+            self.ranges.remove(&a);
+            self.bytes -= b - a;
+            s = s.min(a);
+            e = e.max(b);
+        }
+        self.ranges.insert(s, e);
+        self.bytes += e - s;
+    }
+
+    /// `[start, end)` is decommitted or released.
+    fn remove(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        let overlapping: Vec<(usize, usize)> = self
+            .ranges
+            .range(..end)
+            .rev()
+            .take_while(|&(_, &b)| b > start)
+            .map(|(&a, &b)| (a, b))
+            .collect();
+        for (a, b) in overlapping {
+            self.ranges.remove(&a);
+            self.bytes -= b.min(end) - a.max(start);
+            if a < start {
+                self.ranges.insert(a, start);
+            }
+            if b > end {
+                self.ranges.insert(end, b);
+            }
+        }
+    }
+
+    /// Bytes of `[start, end)` held.
+    #[cfg(test)]
+    fn covered(&self, start: usize, end: usize) -> usize {
+        self.ranges
+            .range(..end)
+            .rev()
+            .take_while(|&(_, &b)| b > start)
+            .map(|(&a, &b)| b.min(end).saturating_sub(a.max(start)))
+            .sum()
+    }
+
+    /// Whether a range holds `at`.
+    fn holds(&self, at: usize) -> bool {
+        self.ranges
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, &b)| b > at)
+    }
+}
+
+/// What XMem committed ([`LiveRanges`]), and the reservations
+/// [`XMemVirtualAlloc`] made at addresses of its choice (`base -> len`),
+/// so a release of one (size 0) knows its extent without asking the host.
+struct Own {
+    live: LiveRanges,
+    reserved: BTreeMap<usize, usize>,
+}
+
+static OWN: Mutex<Own> = Mutex::new(Own {
+    live: LiveRanges::new(),
+    reserved: BTreeMap::new(),
+});
+/// [`Own::live`]'s bytes, read without the lock.
+static OWN_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn own() -> MutexGuard<'static, Own> {
+    OWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The host pages `[at, at + size)` touches.
+fn host_pages(at: usize, size: usize) -> (usize, usize) {
+    const HOST_PAGE: usize = 4096;
+    let end = at.saturating_add(size).saturating_add(HOST_PAGE - 1) & !(HOST_PAGE - 1);
+    (at & !(HOST_PAGE - 1), end)
+}
+
+/// [`XMemVirtualAlloc`] made a reservation at `at` (of its choice) and
+/// committed `committed` of it.
+fn own_allocated(at: usize, size: usize, reserved: bool, committed: bool) {
+    if !reserved && !committed {
+        return;
+    }
+    let mut own = own();
+    if reserved {
+        own.reserved.insert(at, size);
+    }
+    if committed {
+        let (start, end) = host_pages(at, size);
+        own.live.add(start, end);
+        OWN_LIVE.store(own.live.bytes, Ordering::Relaxed);
+    }
+}
+
+/// The host's `VirtualFree(address, size, kind)`, with what it decommits
+/// or releases taken out of [`OWN`]. The lock is held across the call
+/// when it may free tracked memory, so a commit of the same addresses on
+/// another thread right after it is counted after the free. A release
+/// (size 0) of a reservation [`XMemVirtualAlloc`] did not make, of which
+/// a range is held at its base, asks the host for the allocation's
+/// extent; held ranges any other free leaves behind stay counted.
+fn free_tracked(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    let frees = kind & (MEM_DECOMMIT | MEM_RELEASE) != 0
+        && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
+    let at = address as usize;
+    let mut held = frees.then(own);
+    let span = held.as_deref().and_then(|own| match size {
+        0 => own
+            .reserved
+            .get(&at)
+            .map(|&len| (at, at.saturating_add(len)))
+            .or_else(|| own.live.holds(at).then(|| allocation_span(at)).flatten()),
+        _ => Some(host_pages(at, size)),
+    });
+    // SAFETY: the caller's arguments, as the title or XMem passed them.
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0
+        && let Some(own) = held.as_deref_mut()
+    {
+        if let Some((start, end)) = span {
+            own.live.remove(start, end);
+            OWN_LIVE.store(own.live.bytes, Ordering::Relaxed);
+        }
+        if kind & MEM_RELEASE != 0 && size == 0 {
+            own.reserved.remove(&at);
+        }
+    }
+    ok
+}
+
+/// The extent of the allocation whose base is `base`, from the host.
+fn allocation_span(base: usize) -> Option<(usize, usize)> {
+    let mut at = base;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size; our own process.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut m,
+                size_of_val(&m),
+            )
+        };
+        if got == 0 || m.AllocationBase as usize != base || m.RegionSize == 0 {
+            break;
+        }
+        at = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+    }
+    (at > base).then_some((base, at))
+}
+
+/// The title's own memory: `pages` physical pages, `live` bytes XMem
+/// committed and `heap` bytes of heap blocks.
+fn own_bytes(pages: usize, live: usize, heap: usize) -> usize {
+    pages
+        .saturating_mul(PAGE)
+        .saturating_add(live)
+        .saturating_add(heap)
+}
+
+/// What `XMemGetWorkingSetStatistics` tells as used: the title's own
+/// memory with `MACBOX_XMEM_TITLE_USED=1`, else the process figure.
+fn told(own: usize, process: usize, on: bool) -> usize {
+    if on { own } else { process }
+}
+
+/// `MACBOX_XMEM_TITLE_USED=1`: tell the title its own memory as used.
+fn title_used_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| title_used_switch(std::env::var("MACBOX_XMEM_TITLE_USED").ok().as_deref()))
+}
+
+fn title_used_switch(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -317,8 +548,17 @@ fn virtual_alloc(
     if !at.is_null() && base.is_null() {
         gdk_gpu::title_memory_reserved(at as usize, size);
     }
-    if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+    // Committed title memory: never a placeholder, which the direct-Metal
+    // path above commits on the host.
+    let committed = !at.is_null()
+        && !placeholder
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0;
+    if committed {
         gdk_gpu::title_memory_committed(at as usize, size);
+    }
+    if !at.is_null() {
+        own_allocated(at as usize, size, base.is_null(), committed);
     }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
@@ -686,6 +926,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             .write([layout.size(), layout.align()]);
     }
     memory_trace::record(Kind::HeapAllocated, user as usize, size, [attributes, 0, 0]);
+    add_saturating(&TITLE_HEAP, size);
     user.cast()
 }
 
@@ -710,6 +951,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
                     layout.size() - layout.align(),
                     [attributes, 0, 0],
                 );
+                sub_saturating(&TITLE_HEAP, layout.size() - layout.align());
                 dealloc(user.sub(layout.align()), layout);
             }
         }
@@ -743,8 +985,8 @@ fn release_reservation(address: *mut c_void) {
         [MEM_RELEASE.into(), 0, 0],
     );
     let freed = gdk_gpu::title_memory_freed(address as usize, 0);
-    // SAFETY: the host checks that `address` is a reservation's base.
-    if unsafe { VirtualFree(address, 0, MEM_RELEASE) } != 0 {
+    // The host checks that `address` is a reservation's base.
+    if free_tracked(address, 0, MEM_RELEASE) != 0 {
         let (at, len) = freed.unwrap_or((address as usize, 0));
         memory_trace::record(Kind::VirtualFreed, at, len, [MEM_RELEASE.into(), 0, 0]);
         if freed.is_some() {
@@ -964,7 +1206,8 @@ impl Physical {
     }
 
     /// Forgets page `number`; once numbers are given again, it is free.
-    fn free(&mut self, number: usize) {
+    /// Whether it was live.
+    fn free(&mut self, number: usize) -> bool {
         if let Some(slice) = self.pages.remove(&number) {
             memory_trace::record(
                 Kind::PhysicalFreed,
@@ -980,7 +1223,9 @@ impl Physical {
             if let Some(free) = &mut self.free {
                 free_number(free, number);
             }
+            return true;
         }
+        false
     }
 }
 
@@ -1182,6 +1427,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
                 page += 1;
             }
         }
+        add_saturating(&TITLE_PAGES, n);
         return 1;
     }
     // A pagefile-backed section of `size` bytes, its pages committed when
@@ -1250,6 +1496,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
+    add_saturating(&TITLE_PAGES, n);
     1
 }
 
@@ -1291,10 +1538,13 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     let mut physical = physical();
+    let mut freed = 0;
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.free(unsafe { *pages.add(i) });
+        freed += usize::from(physical.free(unsafe { *pages.add(i) }));
     }
+    // Under the lock, so the count follows the pages' order.
+    sub_saturating(&TITLE_PAGES, freed);
     1
 }
 
@@ -2485,32 +2735,66 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
+/// The title's budget, and as what it uses our process's commit, or with
+/// `MACBOX_XMEM_TITLE_USED=1` its own memory: physical pages, what XMem
+/// committed and `XMemAllocDefault`'s heap blocks (not what it takes from
+/// the host outside XMem: its image, CRT heap, `VirtualAlloc`). Under Wine
+/// on macOS the process figure is the whole task's address space, far
+/// above a console's budget. No tools memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
 pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        tracing::info!(
-            which = format_args!("{which:#x}"),
-            "XMemGetWorkingSetStatistics: the structure version the title asks for (0x50 bytes written)"
-        );
-    });
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let log = call.is_multiple_of(1024);
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
+    let on = title_used_on();
+    let pages = TITLE_PAGES.load(Ordering::Relaxed);
+    let live = OWN_LIVE.load(Ordering::Relaxed);
+    let heap = TITLE_HEAP.load(Ordering::Relaxed);
+    let own = own_bytes(pages, live, heap);
+    let process = if !on || log {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        counters.PagefileUsage
+    } else {
+        0
     };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = gdk_gpu::console::current().title_memory();
+    let title_limit = gpu_optimal
+        .saturating_add(standard)
+        .saturating_sub(TRANSFERRED.load(Ordering::Relaxed));
+    let title_used = told(own, process, on);
+    if log {
+        tracing::info!(
+            which = format_args!("{which:#x}"),
+            calls = call + 1,
+            limit_mb = title_limit / MIB,
+            told_mb = title_used / MIB,
+            process_mb = process / MIB,
+            pages_mb = pages.saturating_mul(PAGE) / MIB,
+            live_mb = live / MIB,
+            heap_mb = heap / MIB,
+            own_told = on,
+            "XMemGetWorkingSetStatistics: the title asked how much memory it uses (0x50 bytes written)"
+        );
+    }
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
+        // Only with the switch, which changes what the title is told.
+        physical_pages: if on {
+            u32::try_from(pages).unwrap_or(u32::MAX)
+        } else {
+            0
+        },
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -2611,8 +2895,8 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
             }
         }
     }
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualFree(address, size, kind) };
+    // The title's own arguments.
+    let ok = free_tracked(address, size, kind);
     if ok != 0 {
         let (at, len) = freed.unwrap_or((address as usize, size));
         memory_trace::record(Kind::VirtualFreed, at, len, [kind.into(), 0, 0]);
@@ -3165,6 +3449,144 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn live_ranges_count_distinct_committed_bytes() {
+        let mut live = LiveRanges::default();
+        live.add(0x1000, 0x5000);
+        live.add(0x3000, 0x8000); // overlaps
+        live.add(0x8000, 0x9000); // touches
+        assert_eq!(live.bytes, 0x8000);
+        assert_eq!(live.ranges.len(), 1);
+        live.add(0x2000, 0x4000); // inside: nothing new
+        assert_eq!(live.bytes, 0x8000);
+        live.remove(0x4000, 0x6000); // splits
+        assert_eq!(live.bytes, 0x6000);
+        assert_eq!(live.ranges.len(), 2);
+        assert_eq!(live.covered(0, 0x10000), 0x6000);
+        assert_eq!(live.covered(0x3000, 0x7000), 0x2000);
+        assert!(live.holds(0x1000) && !live.holds(0x4000) && !live.holds(0x9000));
+        live.remove(0, 0x20000);
+        assert_eq!((live.bytes, live.ranges.len()), (0, 0));
+        live.remove(0x1000, 0x2000); // nothing there
+        live.add(0x5000, 0x5000); // empty
+        assert_eq!(live.bytes, 0);
+    }
+
+    #[test]
+    fn the_told_figure_is_the_process_s_unless_switched() {
+        assert_eq!(told(5, 9, false), 9);
+        assert_eq!(told(5, 9, true), 5);
+        assert!(!title_used_switch(None) && !title_used_switch(Some("0")));
+        assert!(title_used_switch(Some("1")));
+        assert_eq!(own_bytes(2, 3, 4), 2 * PAGE + 7);
+        assert_eq!(own_bytes(usize::MAX, 1, 1), usize::MAX);
+        let counter = AtomicUsize::new(1);
+        sub_saturating(&counter, 2);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        add_saturating(&counter, usize::MAX);
+        add_saturating(&counter, 1);
+        assert_eq!(counter.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(host_pages(0x1001, 0x1000), (0x1000, 0x3000));
+    }
+
+    fn tracked(at: *mut c_void, len: usize) -> usize {
+        own().live.covered(at as usize, at as usize + len)
+    }
+
+    #[test]
+    fn the_title_s_own_memory_follows_commits_frees_heap_and_pages() {
+        let _one = default_blocks();
+        // 16 MiB committed through XMem, then a part decommitted by the
+        // title, then the whole released.
+        let p = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            16 * MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!p.is_null());
+        assert_eq!(tracked(p, 16 * MIB), 16 * MIB);
+        // SAFETY: inside our reservation.
+        let middle = unsafe { p.cast::<u8>().add(4 * MIB) }.cast();
+        assert_ne!(title_virtual_free(middle, 4 * MIB, MEM_DECOMMIT), 0);
+        assert_eq!(tracked(p, 16 * MIB), 12 * MIB);
+        // A release with a size fails on the host and changes nothing.
+        assert_eq!(title_virtual_free(p, 4 * MIB, MEM_RELEASE), 0);
+        assert_eq!(tracked(p, 16 * MIB), 12 * MIB);
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+        assert_eq!(tracked(p, 16 * MIB), 0);
+        assert!(!own().reserved.contains_key(&(p as usize)));
+        // A reservation committed later, at an address the title gives.
+        let r = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!r.is_null());
+        assert_eq!(tracked(r, 4 * MIB), 0, "reserved only");
+        assert_eq!(
+            XMemVirtualAlloc(r, MIB, MEM_COMMIT, GRAPHICS, PAGE_READWRITE),
+            r
+        );
+        assert_eq!(tracked(r, 4 * MIB), MIB);
+        assert_ne!(title_virtual_free(r, 0, MEM_RELEASE), 0);
+        assert_eq!(tracked(r, 4 * MIB), 0);
+        // A 64 KiB-page reservation takes physical pages later: nothing.
+        let placeholder = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            8 * MIB,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!placeholder.is_null());
+        assert_eq!(tracked(placeholder, 8 * MIB), 0);
+        assert_ne!(title_virtual_free(placeholder, 0, MEM_RELEASE), 0);
+        // 32-bit memory goes through XMemVirtualAlloc.
+        let low = XMemAllocDefault(2 * MIB, ALLOC_32BIT);
+        assert!(!low.is_null());
+        assert_eq!(tracked(low, 2 * MIB), 2 * MIB);
+        XMemFreeDefault(low, ALLOC_32BIT);
+        assert_eq!(tracked(low, 2 * MIB), 0);
+        // Heap blocks (the tests that make them run one at a time).
+        let heap = TITLE_HEAP.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(4 * MIB, 0);
+        assert!(!block.is_null());
+        assert_eq!(TITLE_HEAP.load(Ordering::Relaxed), heap + 4 * MIB);
+        XMemFreeDefault(block, 0);
+        XMemFreeDefault(block, 0); // refused: counted once
+        assert_eq!(TITLE_HEAP.load(Ordering::Relaxed), heap);
+    }
+
+    #[test]
+    fn physical_pages_are_counted_once_each() {
+        let mut count = 32usize;
+        let mut pages = vec![0usize; 32];
+        // The count moves under the physical lock: holding it, the count
+        // is the live pages', whatever other tests allocate.
+        {
+            let held = physical();
+            assert_eq!(TITLE_PAGES.load(Ordering::Relaxed), held.pages.len());
+        }
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            1
+        );
+        {
+            let held = physical();
+            assert_eq!(TITLE_PAGES.load(Ordering::Relaxed), held.pages.len());
+            assert!(pages.iter().all(|p| held.pages.contains_key(p)));
+        }
+        assert_eq!(XMemFreePhysicalPages(32, pages.as_ptr()), 1);
+        // A second free of the same pages frees nothing.
+        assert_eq!(XMemFreePhysicalPages(32, pages.as_ptr()), 1);
+        let held = physical();
+        assert_eq!(TITLE_PAGES.load(Ordering::Relaxed), held.pages.len());
     }
 
     #[test]
