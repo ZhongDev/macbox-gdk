@@ -20,12 +20,12 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::lock;
-use super::xasync::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+use super::xasync::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
@@ -38,6 +38,8 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// From the non-cached heap (`ApuAlloc` flag 2).
+    non_cached: bool,
 }
 
 struct Heap {
@@ -49,23 +51,38 @@ struct Heap {
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
     created: bool,
+    /// The cached and non-cached sizes `ApuCreateHeap` was given, or
+    /// [`IMPLICIT_SIZES`] for a heap the first allocation made.
+    sizes: [u32; 2],
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
-    blocks: BTreeMap::new(),
-    by_apu: BTreeMap::new(),
-    free: BTreeMap::new(),
-    created: false,
-});
+static HEAP: Mutex<Heap> = Mutex::new(Heap::EMPTY);
+
+/// The sizes `ApuHeapGetState` reports for a heap the first allocation
+/// made, as no `ApuCreateHeap` gave any: 64 MiB cached, 1 MiB non-cached.
+// shortcut: guessed sizes, so that an engine sizing its pools from the
+// state does not read an empty heap; ours grows past them either way.
+const IMPLICIT_SIZES: [u32; 2] = [64 << 20, 1 << 20];
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
 
 impl Heap {
+    const EMPTY: Heap = Heap {
+        blocks: BTreeMap::new(),
+        by_apu: BTreeMap::new(),
+        free: BTreeMap::new(),
+        created: false,
+        sizes: [0; 2],
+    };
+
     /// First fit in the free ranges.
     fn take(&mut self, size: u32, align: u32) -> Option<u32> {
         if self.free.is_empty() && !self.created {
             self.free.insert(APU_BASE, u32::MAX);
+        }
+        if !self.created {
+            self.sizes = IMPLICIT_SIZES;
         }
         self.created = true;
         let (start, end, apu) = self.free.iter().find_map(|(&start, &end)| {
@@ -129,7 +146,7 @@ impl HeapRefusal {
 }
 
 /// Zeroed host memory and its device address.
-fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> {
+fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
     let mut heap = lock(&HEAP);
     let fit = Layout::from_size_align(size.max(1), align.max(16))
         .ok()
@@ -148,8 +165,15 @@ fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> 
             len_bytes: layout.size(),
         });
     }
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+    heap.blocks.insert(
+        ptr as usize,
+        Block {
+            size,
+            apu,
+            layout,
+            non_cached,
+        },
+    );
     heap.by_apu.insert(apu, ptr as usize);
     Ok((ptr, apu))
 }
@@ -168,10 +192,10 @@ fn heap_free(ptr: *mut u8) {
 
 /// Sizes the heap once, before anything is allocated from it. The console
 /// reserves both parts up front; we allocate per block, so the sizes only
-/// decide whether the call is valid.
+/// decide whether the call is valid and what `ApuHeapGetState` reports.
 // shortcut: the cached and non-cached sizes are not enforced as limits;
 // enforce them if a title relies on running out.
-pub extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
+pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     const ALREADY_ALLOCATED: HRESULT = 0x8ACA_0001_u32 as i32;
     if cached == 0 {
         return E_INVALIDARG;
@@ -181,7 +205,66 @@ pub extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
         return ALREADY_ALLOCATED;
     }
     heap.created = true;
+    heap.sizes = [cached, non_cached];
     heap.free.insert(APU_BASE, u32::MAX);
+    S_OK
+}
+
+/// `ApuHeapState`: one heap's use.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApuHeapState {
+    pub bytes_free: u32,
+    pub bytes_allocated: u32,
+    pub bytes_lost: u32,
+    pub largest_free_block: u32,
+    pub allocations: u32,
+}
+
+impl Heap {
+    /// The cached or non-cached heap's state: what was allocated from it,
+    /// what blocks were rounded up by (lost: only a block of 0 bytes, which
+    /// `ApuAlloc` refuses, is), and what is left of its size (free, also
+    /// the largest free block). None before the heap exists.
+    // shortcut: blocks are separate host allocations, so the free space is
+    // one block, as large as all of it.
+    fn state(&self, non_cached: bool) -> Option<ApuHeapState> {
+        if !self.created {
+            return None;
+        }
+        let mut s = ApuHeapState::default();
+        let mut used = 0u64;
+        for block in self.blocks.values().filter(|b| b.non_cached == non_cached) {
+            s.allocations += 1;
+            s.bytes_allocated = s.bytes_allocated.saturating_add(block.size as u32);
+            s.bytes_lost = s
+                .bytes_lost
+                .saturating_add((block.layout.size() - block.size) as u32);
+            used += block.layout.size() as u64;
+        }
+        s.bytes_free = u64::from(self.sizes[usize::from(non_cached)]).saturating_sub(used) as u32;
+        s.largest_free_block = s.bytes_free;
+        Some(s)
+    }
+}
+
+/// `(state out, 1 cached or 2 non-cached)`: [`Heap::state`]; E_INVALIDARG
+/// for other flags or a null state, `0x8ACA0002` before the heap exists.
+pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> HRESULT {
+    const NOT_ALLOCATED: HRESULT = 0x8ACA_0002_u32 as i32;
+    let non_cached = match flags {
+        1 => false,
+        2 => true,
+        _ => return E_INVALIDARG,
+    };
+    if state.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(s) = lock(&HEAP).state(non_cached) else {
+        return NOT_ALLOCATED;
+    };
+    // SAFETY: checked non-null; the title passes room for the state.
+    unsafe { state.write(s) };
     S_OK
 }
 
@@ -238,12 +321,12 @@ pub extern "system" fn ApuAlloc(
     apu: *mut u32,
     size: u32,
     align: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
     if out.is_null() || size == 0 || align < 4 || !align.is_power_of_two() {
         return E_INVALIDARG;
     }
-    let (ptr, address) = match heap_alloc(size as usize, align as usize) {
+    let (ptr, address) = match heap_alloc(size as usize, align as usize, flags & 2 != 0) {
         Ok(block) => block,
         Err(refusal) => {
             refusal.report();
@@ -306,7 +389,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         if counts[i] == 0 {
             continue;
         }
-        let (ptr, apu) = match heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256) {
+        let (ptr, apu) = match heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256, false) {
             Ok(block) => block,
             Err(refusal) => {
                 arrays.iter().for_each(|&p| heap_free(p.cast()));
@@ -955,6 +1038,10 @@ struct AcpMethods {
     pop_message: extern "system" fn(*mut Acp, *mut Message) -> bool,
     message_count: extern "system" fn(*mut Acp) -> u32,
     release: extern "system" fn(*mut Acp),
+    /// Eight slots past `release`, so that a method a newer title calls
+    /// there logs and fails instead of jumping through whatever follows
+    /// the table.
+    spare: [extern "system" fn(*mut Acp) -> HRESULT; 8],
 }
 
 static ACP_METHODS: AcpMethods = AcpMethods {
@@ -964,7 +1051,38 @@ static ACP_METHODS: AcpMethods = AcpMethods {
     pop_message,
     message_count,
     release,
+    spare: [
+        beyond::<0x30>,
+        beyond::<0x38>,
+        beyond::<0x40>,
+        beyond::<0x48>,
+        beyond::<0x50>,
+        beyond::<0x58>,
+        beyond::<0x60>,
+        beyond::<0x68>,
+    ],
 };
+
+/// The spare slots called so far, one bit each from 0x30.
+static SPARE_SEEN: AtomicU8 = AtomicU8::new(0);
+
+/// The spare slot at byte offset `SLOT`: E_NOTIMPL in RAX (a method that
+/// returns a bool or a count reads it as true or 0x80004001), with a
+/// warning and a crash-log line the first time each slot is called.
+extern "system" fn beyond<const SLOT: usize>(_: *mut Acp) -> HRESULT {
+    let bit = 1u8 << ((SLOT - 0x30) / 8);
+    if SPARE_SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::warn!(
+            slot = format_args!("{SLOT:#x}"),
+            "audio coprocessor method not implemented"
+        );
+        #[cfg(windows)]
+        gdk_loader::log_crash(&format!(
+            "MacBox: audio coprocessor method {SLOT:#x} called (not implemented: E_NOTIMPL)"
+        ));
+    }
+    E_NOTIMPL
+}
 
 fn state(this: *mut Acp) -> MutexGuard<'static, State> {
     // SAFETY: title code calls methods on the object `AcpHalCreate` made,
@@ -1095,6 +1213,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuAlloc),
             hle_export!(ApuCreateHeap),
             hle_export!(ApuFree),
+            hle_export!(ApuHeapGetState),
             hle_export!(ApuIsVirtualAddressValid),
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
@@ -1106,6 +1225,122 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn heap_state_has_the_libraries_shape() {
+        assert_eq!(size_of::<ApuHeapState>(), 20);
+        assert_eq!(std::mem::offset_of!(ApuHeapState, bytes_free), 0);
+        assert_eq!(std::mem::offset_of!(ApuHeapState, bytes_allocated), 4);
+        assert_eq!(std::mem::offset_of!(ApuHeapState, bytes_lost), 8);
+        assert_eq!(std::mem::offset_of!(ApuHeapState, largest_free_block), 12);
+        assert_eq!(std::mem::offset_of!(ApuHeapState, allocations), 16);
+        assert!(module().exports.iter().any(|e| e.name == "ApuHeapGetState"));
+    }
+
+    /// A cached and a non-cached block each count in their own heap only.
+    /// (Other tests share the heap, so this compares before and after.)
+    #[test]
+    fn heap_state_counts_each_heap() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut first = std::ptr::null_mut();
+        assert_eq!(ApuAlloc(&mut first, std::ptr::null_mut(), 16, 16, 1), S_OK);
+        let get = |flags| {
+            let mut s = ApuHeapState::default();
+            assert_eq!(ApuHeapGetState(&mut s, flags), S_OK);
+            s
+        };
+        let (cached, non_cached) = (get(1), get(2));
+        let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(ApuAlloc(&mut a, std::ptr::null_mut(), 4096, 256, 1), S_OK);
+        assert_eq!(ApuAlloc(&mut b, std::ptr::null_mut(), 100, 64, 2), S_OK);
+        let (cached2, non_cached2) = (get(1), get(2));
+        assert_eq!(cached2.allocations, cached.allocations + 1);
+        assert_eq!(cached2.bytes_allocated, cached.bytes_allocated + 4096);
+        assert_eq!(non_cached2.allocations, non_cached.allocations + 1);
+        assert_eq!(
+            non_cached2.bytes_allocated,
+            non_cached.bytes_allocated + 100
+        );
+        assert_eq!(non_cached2.bytes_lost, non_cached.bytes_lost);
+        assert_eq!(cached2.bytes_free, cached.bytes_free.saturating_sub(4096));
+        assert_eq!(
+            non_cached2.bytes_free,
+            non_cached.bytes_free.saturating_sub(100)
+        );
+        assert_eq!(non_cached2.largest_free_block, non_cached2.bytes_free);
+        assert_eq!(
+            ApuHeapGetState(&mut ApuHeapState::default(), 3),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            ApuHeapGetState(&mut ApuHeapState::default(), 0),
+            E_INVALIDARG
+        );
+        assert_eq!(ApuHeapGetState(std::ptr::null_mut(), 1), E_INVALIDARG);
+        ApuFree(a);
+        ApuFree(b);
+        assert_eq!(get(1), cached);
+        assert_eq!(get(2), non_cached);
+        ApuFree(first);
+    }
+
+    /// On a heap of its own: none before it exists; the sizes it was made
+    /// with less what is used; the default sizes for a heap the first
+    /// allocation made.
+    #[test]
+    fn heap_state_of_a_fresh_heap() {
+        let mut heap = Heap::EMPTY;
+        assert_eq!(heap.state(false), None);
+        assert_eq!(heap.state(true), None);
+        heap.take(64, 16).unwrap();
+        assert_eq!(heap.state(false).unwrap().bytes_free, 64 << 20);
+        assert_eq!(heap.state(true).unwrap().bytes_free, 1 << 20);
+
+        let mut heap = Heap::EMPTY;
+        heap.created = true;
+        heap.sizes = [4096, 1024];
+        let layout = Layout::from_size_align(112, 16).unwrap();
+        heap.blocks.insert(
+            0x1000,
+            Block {
+                size: 100,
+                apu: APU_BASE,
+                layout,
+                non_cached: true,
+            },
+        );
+        let want = ApuHeapState {
+            bytes_free: 1024 - 112,
+            bytes_allocated: 100,
+            bytes_lost: 12,
+            largest_free_block: 1024 - 112,
+            allocations: 1,
+        };
+        assert_eq!(heap.state(true), Some(want));
+        let cached = heap.state(false).unwrap();
+        assert_eq!((cached.bytes_free, cached.allocations), (4096, 0));
+    }
+
+    /// The eight slots after `release` are distinct, return E_NOTIMPL and
+    /// note their first call.
+    #[test]
+    fn the_coprocessor_table_has_room_after_its_last_method() {
+        let spare = ACP_METHODS.spare;
+        for (i, f) in spare.iter().enumerate() {
+            for g in &spare[i + 1..] {
+                assert_ne!(*f as usize, *g as usize);
+            }
+            assert_eq!(f(std::ptr::null_mut()), E_NOTIMPL);
+            assert_ne!(SPARE_SEEN.load(Ordering::Relaxed) & 1 << i, 0, "slot {i}");
+            assert_eq!(f(std::ptr::null_mut()), E_NOTIMPL);
+        }
+        assert_eq!(
+            size_of::<AcpMethods>(),
+            14 * size_of::<usize>(),
+            "release at 0x28, spares 0x30 to 0x68"
+        );
+        assert_eq!(std::mem::offset_of!(AcpMethods, spare), 0x30);
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
