@@ -727,10 +727,11 @@ fn clwb_loop_sites(code: &[u8]) -> Vec<(usize, usize)> {
 /// Bytes are only taken for a loop where they are one: the loop lies
 /// inside a function the image's `.pdata` names (`RtlLookupFunctionEntry`),
 /// and decoding that function from its start lands on the `clwb` (see
-/// [`decodes_to`]), so the pattern is not data in a code section or bytes
-/// inside another instruction. A loop in a function with no `.pdata` entry
-/// (a leaf) is refused and keeps its trap, where the emulation does the
-/// whole loop at once.
+/// [`decodes_to`]), or, with no `.pdata` entry, inside a leaf function as
+/// [`in_a_leaf`] finds one; so the pattern is not data in a code section or
+/// bytes inside another instruction. Any other loop is refused and keeps
+/// its trap, where the emulation does the whole loop at once: a title
+/// whose leaf loops were left to trap on every call hung loading a save.
 pub fn nop_clwb_loops(base: u64, info: &gdk_pe::ImageInfo) -> (usize, usize) {
     use gdk_pe::layout::section_flags::MEM_EXECUTE;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -746,14 +747,17 @@ pub fn nop_clwb_loops(base: u64, info: &gdk_pe::ImageInfo) -> (usize, usize) {
             let Some(pass) = clwb_loop(&code[at..(at + 32).min(code.len())]) else {
                 continue;
             };
-            sites.push((start + at as u64, n, pass.len));
+            sites.push((start + at as u64, n, pass.len, code));
         }
     }
     let found = sites.len();
-    sites.retain(|&(at, _, len)| in_a_function(at, len));
+    sites.retain(|&(at, _, len, code)| {
+        let section = code.as_ptr() as u64;
+        in_a_function(at, len) || in_a_leaf(code, section, at)
+    });
     let refused = found - sites.len();
     let mut patched = 0;
-    for (at, n, _) in sites {
+    for (at, n, _, _) in sites {
         const NOP4: [u8; 4] = [0x0f, 0x1f, 0x40, 0x00];
         const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00];
         let site = at as *mut u8;
@@ -777,7 +781,7 @@ pub fn nop_clwb_loops(base: u64, info: &gdk_pe::ImageInfo) -> (usize, usize) {
             base = format_args!("{base:#x}"),
             patched,
             refused,
-            "clwb write-back loops made NOPs (refused: not where a .pdata function decodes to)"
+            "clwb write-back loops made NOPs (refused: not where a .pdata or padded leaf function decodes to)"
         );
     }
     (patched, refused)
@@ -807,6 +811,32 @@ fn in_a_function(at: u64, len: usize) -> bool {
     // SAFETY: the function's bytes up to `at`, mapped code of the image.
     let code = unsafe { std::slice::from_raw_parts(begin as *const u8, (at - begin) as usize) };
     decodes_to(code, begin, at)
+}
+
+/// Whether the loop at `at` (in `section`, which starts at `section_at`),
+/// which no `.pdata` function covers, lies in a leaf function: one that
+/// starts just after `int3` padding, on a 16-byte boundary, at most 4 KiB
+/// before it, which no `.pdata` function covers either, and decoding from
+/// that start lands on `at`. Compilers pad between functions with `int3`;
+/// a match in data or inside another instruction is not reached so.
+fn in_a_leaf(section: &[u8], section_at: u64, at: u64) -> bool {
+    let covered = |address: u64| {
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `address`;
+        // nothing keeps a reference to it.
+        !unsafe { RtlLookupFunctionEntry(address, &mut image, null_mut()) }.is_null()
+    };
+    if covered(at) {
+        return false;
+    }
+    let offset = (at - section_at) as usize;
+    let floor = offset.saturating_sub(4096);
+    let Some(pad) = section[floor..offset].iter().rposition(|&b| b == 0xcc) else {
+        return false;
+    };
+    let start = floor + pad + 1;
+    let from = section_at + start as u64;
+    from % 16 == 0 && !covered(from) && decodes_to(&section[start..offset], from, at)
 }
 
 /// Whether decoding `code` (at address `from`) instruction by instruction
@@ -2778,15 +2808,31 @@ mod tests {
     }
 
     #[test]
-    fn clwb_loops_outside_pdata_or_inside_other_instructions_are_left() {
-        // The second function has no .pdata entry (a leaf).
-        let functions = [clwb_function(1), clwb_function(2)];
-        let (page, info, table) = clwb_image(&functions, |i| i == 0);
-        assert_eq!(nop_clwb_loops(page as u64, &info), (1, 1));
+    fn clwb_loops_in_padded_leaves_are_made_nops_and_other_unlisted_ones_left() {
+        // No .pdata entries: the first function starts the section (no
+        // padding before it), the second follows the first's int3 padding
+        // on a 16-byte boundary, the third's padding ends one byte into it.
+        let mut off_boundary = vec![0xcc];
+        off_boundary.extend(clwb_function(3));
+        let functions = [clwb_function(1), clwb_function(2), off_boundary];
+        let (page, info, table) = clwb_image(&functions, |_| false);
+        assert_eq!(nop_clwb_loops(page as u64, &info), (1, 2));
         // SAFETY: inside the page.
-        let unlisted = unsafe { std::slice::from_raw_parts(page.add(64 + 3), 4) };
-        assert_eq!(unlisted, [0x66, 0x0f, 0xae, 0x32]);
+        let (first, second, third) = unsafe {
+            (
+                std::slice::from_raw_parts(page.add(3), 4),
+                std::slice::from_raw_parts(page.add(64 + 3), 4),
+                std::slice::from_raw_parts(page.add(128 + 4), 4),
+            )
+        };
+        assert_eq!(first, [0x66, 0x0f, 0xae, 0x31], "no padding before it: left");
+        assert_eq!(second, [0x0f, 0x1f, 0x40, 0x00], "a padded leaf: made a NOP");
+        assert_eq!(third, [0x66, 0x0f, 0xae, 0x33], "padding off a boundary: left");
         free_clwb_image(page, &table);
+    }
+
+    #[test]
+    fn clwb_loops_inside_other_instructions_are_left() {
         // A loop's bytes whose clwb is the end of a movabs immediate:
         // movabs rax, 0x31ae0f6600000000; add rcx, 0x40; cmp rcx, rax;
         // jbe (back to the immediate's 66); ret. The jbe goes where the

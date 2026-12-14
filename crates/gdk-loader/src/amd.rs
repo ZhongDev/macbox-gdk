@@ -86,7 +86,7 @@ impl Prepared {
         [
             match self.clwb {
                 Some((patched, refused)) => format!(
-                    "clwb loops     {patched} made NOPs ({refused} refused: not in a .pdata function)"
+                    "clwb loops     {patched} made NOPs ({refused} refused: not in a .pdata or padded leaf function)"
                 ),
                 None => "clwb loops     left as they are".to_owned(),
             },
