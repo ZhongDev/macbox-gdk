@@ -23,6 +23,8 @@ mod paired_waves;
 mod split_wave_lds;
 #[cfg(macbox_dxc_metal)]
 mod valu_lanes;
+#[cfg(macbox_dxc_metal)]
+mod float_exact;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
