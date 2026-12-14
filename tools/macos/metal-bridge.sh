@@ -555,9 +555,18 @@ enum {
     GPROF_CB_WALL_NS  = 10,
     GPROF_MFX_WALL_NS = 11,
     GPROF_BUCKETS     = 12,
-    GPROF_MAX_SAMPLES = 4096,
-    GPROF_MAX_RECS    = 1024,
+    // Per command buffer: 8192 timestamps (4096 where Metal refuses that
+    // many), 4096 encoder records. Past either, encoders run untimed and
+    // `gprof_dropped` counts them.
+    GPROF_MAX_SAMPLES = 8192,
+    GPROF_MIN_SAMPLES = 4096,
+    GPROF_MAX_RECS    = 4096,
     GPROF_SLOTS       = 32,
+    GPROF_CMETA_MAX   = 16384,
+    GPROF_CHOT_MAX    = 1024,
+    GPROF_LCHOT_MAX   = 512,
+    GPROF_RHOT_MAX    = 64,
+    GPROF_LRHOT_MAX   = 32,
 };
 
 struct gprof_rec {
@@ -565,19 +574,26 @@ struct gprof_rec {
     uint16_t flags;  // compute: 1=title 2=clamp 4=aux; render: 1=depth_only; blit: 1=sdepth 2=other
     uint16_t s0, s1, s2, s3;
     uint16_t rw, rh;
+    uint32_t disps;  // compute: dispatches (direct, or indirect records) in this encoder
     u64 cpipe;       // 0=none, ~0ull=multi-pipeline, else single pipeline handle
 };
 
 struct gprof_cmeta { u64 handle, hash; uint32_t dxil_len; uint16_t tx, ty, tz; };
-struct gprof_chot  { u64 cpipe, ticks, encs; };
+struct gprof_chot  { u64 cpipe, ticks, encs, disps; };
 struct gprof_rhot  { uint16_t w, h, depth_only; u64 ticks, encs; };
 static os_unfair_lock gprof_hot_lock = OS_UNFAIR_LOCK_INIT;
-static struct gprof_cmeta gprof_cmeta_tab[4096];
+static struct gprof_cmeta gprof_cmeta_tab[GPROF_CMETA_MAX];
 static u64 gprof_cmeta_n;
-static struct gprof_chot gprof_chot_tab[512];
+static struct gprof_chot gprof_chot_tab[GPROF_CHOT_MAX];
 static u64 gprof_chot_n;
-static struct gprof_rhot gprof_rhot_tab[64];
+static struct gprof_rhot gprof_rhot_tab[GPROF_RHOT_MAX];
 static u64 gprof_rhot_n;
+// Coverage the gpu_hot line reports, since the last report: encoders a
+// timed command buffer ran untimed (past its samples or records) and the
+// title dispatches in them, command buffers that found no free sample
+// buffer, and timed encoders the per-command-buffer or global hot tables
+// had no room for.
+static _Atomic u64 gprof_dropped, gprof_dropped_disps, gprof_untimed_cbs, gprof_hot_over;
 
 // Labels `cpipe_debug_label` made, by handle (direct-mapped, under
 // `gprof_hot_lock`); one per tag.
@@ -605,7 +621,7 @@ static void gprof_note_cpipe(u64 handle, const uint8_t *dxil, u64 len, u64 tx, u
             break;
         }
     }
-    if (!updated && gprof_cmeta_n < 4096) gprof_cmeta_tab[gprof_cmeta_n++] = rec;
+    if (!updated && gprof_cmeta_n < GPROF_CMETA_MAX) gprof_cmeta_tab[gprof_cmeta_n++] = rec;
     u64 slot = (handle >> 4) % CPIPE_LABEL_SLOTS;
     if (cpipe_label_handle[slot] == handle) {
         cpipe_label_handle[slot] = 0;
@@ -618,6 +634,7 @@ static _Atomic u64 gprof_accum[GPROF_BUCKETS];
 static id<MTLCounterSet> gprof_ts_set;
 static int gprof_ts_checked;
 static __strong id<MTLCounterSampleBuffer> gprof_ring_sb[GPROF_SLOTS];
+static u64 gprof_ring_cap[GPROF_SLOTS];
 static _Atomic int gprof_ring_busy[GPROF_SLOTS];
 static u64 gprof_cal_wall_ns;
 static MTLTimestamp gprof_cal_gpu;
@@ -777,9 +794,12 @@ static void log_encoder_infos(NSError *e)
     }
 }
 
-static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot)
+// A free timestamp sample buffer from the ring and its sample count
+// (`*out_cap`), else nil.
+static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot, u64 *out_cap)
 {
     *out_slot = -1;
+    *out_cap = 0;
     if (!device) return nil;
     if (!gprof_ts_checked) {
         gprof_ts_checked = 1;
@@ -803,18 +823,30 @@ static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot)
         int expected = 0;
         if (atomic_compare_exchange_strong(&gprof_ring_busy[i], &expected, 1)) {
             if (!gprof_ring_sb[i]) {
+                u64 cap = GPROF_MAX_SAMPLES;
                 MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
                 d.counterSet = gprof_ts_set;
-                d.sampleCount = GPROF_MAX_SAMPLES;
+                d.sampleCount = cap;
                 d.storageMode = MTLStorageModeShared;
                 NSError *err = nil;
                 gprof_ring_sb[i] = [device newCounterSampleBufferWithDescriptor:d error:&err];
                 if (!gprof_ring_sb[i]) {
+                    cap = GPROF_MIN_SAMPLES;
+                    d.sampleCount = cap;
+                    err = nil;
+                    gprof_ring_sb[i] = [device newCounterSampleBufferWithDescriptor:d error:&err];
+                }
+                if (!gprof_ring_sb[i]) {
                     atomic_store(&gprof_ring_busy[i], 0);
                     return nil;
                 }
+                gprof_ring_cap[i] = cap;
+                static _Atomic int said;
+                if (!atomic_exchange(&said, 1))
+                    fprintf(stderr, "macbox_metal: GPU profiler: %llu timestamps per command buffer\n", cap);
             }
             *out_slot = i;
+            *out_cap = gprof_ring_cap[i];
             return gprof_ring_sb[i];
         }
     }
@@ -896,6 +928,10 @@ static void stats_maybe_report_locked(void)
         u64 w1 = now_ns();
         u64 raw[GPROF_BUCKETS];
         for (int b = 0; b < GPROF_BUCKETS; b++) raw[b] = atomic_exchange(&gprof_accum[b], 0);
+        u64 dropped = atomic_exchange(&gprof_dropped, 0);
+        u64 dropped_disps = atomic_exchange(&gprof_dropped_disps, 0);
+        u64 untimed_cbs = atomic_exchange(&gprof_untimed_cbs, 0);
+        u64 hot_over = atomic_exchange(&gprof_hot_over, 0);
         if (w1 > gprof_cal_wall_ns && g1 > gprof_cal_gpu) {
             double to_ms = ((double)(w1 - gprof_cal_wall_ns) / (double)(g1 - gprof_cal_gpu)) * 1e-6 / f;
             double cb_ms = (double)raw[GPROF_CB_WALL_NS] * 1e-6 / f;
@@ -913,38 +949,44 @@ static void stats_maybe_report_locked(void)
             double enc_sum = ct + cc + cm + ca + rd + rc + bs + bo;
             fprintf(stderr,
                     "macbox_metal: gpu_ms/frame (n=%llu): cb=%.2f mfx=%.2f | comp(title=%.2f clamp=%.2f mix=%.2f aux=%.2f) "
-                    "| rend(vtx=%.2f frag=%.2f depth=%.2f color=%.2f) | blit(sdepth=%.2f other=%.2f) | enc_sum=%.2f\n",
-                    gstats.frames, cb_ms, mfx_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum);
-            struct gprof_chot csnap[512];
-            struct gprof_rhot rsnap[64];
+                    "| rend(vtx=%.2f frag=%.2f depth=%.2f color=%.2f) | blit(sdepth=%.2f other=%.2f) | enc_sum=%.2f%s%s\n",
+                    gstats.frames, cb_ms, mfx_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum,
+                    dropped ? " [SAMPLES_CAPPED]" : "", untimed_cbs ? " [UNTIMED_CBS]" : "");
+            // Under `submit_lock`, the only caller.
+            static struct gprof_chot csnap[GPROF_CHOT_MAX];
+            static struct gprof_rhot rsnap[GPROF_RHOT_MAX];
             u64 cn = 0, rn = 0;
             os_unfair_lock_lock(&gprof_hot_lock);
             cn = gprof_chot_n;
-            if (cn > 512) cn = 512;
+            if (cn > GPROF_CHOT_MAX) cn = GPROF_CHOT_MAX;
             memcpy(csnap, gprof_chot_tab, cn * sizeof(csnap[0]));
             gprof_chot_n = 0;
             rn = gprof_rhot_n;
-            if (rn > 64) rn = 64;
+            if (rn > GPROF_RHOT_MAX) rn = GPROF_RHOT_MAX;
             memcpy(rsnap, gprof_rhot_tab, rn * sizeof(rsnap[0]));
             gprof_rhot_n = 0;
             os_unfair_lock_unlock(&gprof_hot_lock);
-            u64 top_c = (st >= 3) ? 12 : 6;
-            // Selection-sort top compute & top 5 render buckets.
+            u64 top_c = (st >= 3) ? 24 : 6;
+            u64 top_r = (st >= 3) ? 8 : 5;
+            double c_total_ms = 0.0;
+            for (u64 i = 0; i < cn; i++) c_total_ms += csnap[i].ticks * to_ms;
+            // Selection-sort the top compute and render buckets.
             for (u64 i = 0; i < cn && i < top_c; i++) {
                 u64 best = i;
                 for (u64 j = i + 1; j < cn; j++) if (csnap[j].ticks > csnap[best].ticks) best = j;
                 if (best != i) { struct gprof_chot tmp = csnap[i]; csnap[i] = csnap[best]; csnap[best] = tmp; }
             }
-            for (u64 i = 0; i < rn && i < 5; i++) {
+            for (u64 i = 0; i < rn && i < top_r; i++) {
                 u64 best = i;
                 for (u64 j = i + 1; j < rn; j++) if (rsnap[j].ticks > rsnap[best].ticks) best = j;
                 if (best != i) { struct gprof_rhot tmp = rsnap[i]; rsnap[i] = rsnap[best]; rsnap[best] = tmp; }
             }
-            fprintf(stderr, "macbox_metal: gpu_hot/frame: comp=[");
+            fprintf(stderr, "macbox_metal: gpu_hot/frame (uniq_c=%llu sum_c=%.2fms drop=%llue/%llud untimed_cb=%llu over=%llu): comp=[",
+                    cn, c_total_ms, dropped, dropped_disps, untimed_cbs, hot_over);
             for (u64 i = 0; i < cn && i < top_c; i++) {
                 if (i) fprintf(stderr, " ");
                 if (csnap[i].cpipe == ~0ull) {
-                    fprintf(stderr, "multi:%.2fms(%.1f)", csnap[i].ticks * to_ms, csnap[i].encs / f);
+                    fprintf(stderr, "multi:%.2fms(%.1fe/%.1fd)", csnap[i].ticks * to_ms, csnap[i].encs / f, csnap[i].disps / f);
                 } else {
                     u64 h = 0; uint32_t dl = 0; uint16_t tx = 0, ty = 0, tz = 0;
                     os_unfair_lock_lock(&gprof_hot_lock);
@@ -956,12 +998,12 @@ static void stats_maybe_report_locked(void)
                         }
                     }
                     os_unfair_lock_unlock(&gprof_hot_lock);
-                    fprintf(stderr, "%08llx(%ux%ux%u,%uB):%.2fms(%.1f)",
-                            h & 0xffffffffull, tx, ty, tz, dl, csnap[i].ticks * to_ms, csnap[i].encs / f);
+                    fprintf(stderr, "%08llx(%ux%ux%u,%uB):%.2fms(%.1fe/%.1fd)",
+                            h & 0xffffffffull, tx, ty, tz, dl, csnap[i].ticks * to_ms, csnap[i].encs / f, csnap[i].disps / f);
                 }
             }
             fprintf(stderr, "] rend=[");
-            for (u64 i = 0; i < rn && i < 5; i++) {
+            for (u64 i = 0; i < rn && i < top_r; i++) {
                 if (i) fprintf(stderr, " ");
                 fprintf(stderr, "%ux%u%c:%.2fms(%.1f)",
                         rsnap[i].w, rsnap[i].h, rsnap[i].depth_only ? 'd' : 'c',
@@ -4176,28 +4218,56 @@ static NTSTATUS submit(void *p)
         // Command buffers split across separate submissions always serialize at entry.
         if (rfence_armed) render_barrier_pending = 1;
         int gprof_slot = -1;
-        id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot) : nil;
+        u64 gprof_sb_cap = 0;
+        id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
+        // Encoder records, only while timing; the completion handler takes
+        // and frees them.
+        struct gprof_rec *gprof_recs = gprof_sb ? malloc(GPROF_MAX_RECS * sizeof(struct gprof_rec)) : NULL;
+        if (gprof_sb && !gprof_recs) {
+            atomic_store(&gprof_ring_busy[gprof_slot], 0);
+            gprof_slot = -1;
+            gprof_sb = nil;
+        }
         if (gprof_sb) {
             MTLTimestamp _c = 0;
             [device sampleTimestamps:&_c gpuTimestamp:&gprof_min_ts];
+        } else if (st_on >= 2 && gprof_ts_set) {
+            atomic_fetch_add(&gprof_untimed_cbs, 1);
         }
-        struct gprof_rec gprof_recs[GPROF_MAX_RECS];
         u64 gprof_rc = 0, gprof_nsamp = 0;
         int gprof_cur = -1;
 #define GPROF_TAG(bit) do { if (gprof_cur >= 0) gprof_recs[gprof_cur].flags |= (uint16_t)(bit); } while (0)
+#define GPROF_DISP(n) do { \
+            if (gprof_cur >= 0) gprof_recs[gprof_cur].disps += (uint32_t)(n); \
+            else if (gprof_sb) atomic_fetch_add(&gprof_dropped_disps, (n)); \
+        } while (0)
 #define GPROF_CPIPE(h) do { if (gprof_cur >= 0 && (h)) { \
             u64 _cp = gprof_recs[gprof_cur].cpipe; \
             if (_cp == 0) gprof_recs[gprof_cur].cpipe = (h); \
             else if (_cp != (h)) gprof_recs[gprof_cur].cpipe = ~0ull; \
         } } while (0)
+// Before title compute work with pipeline `pipe`: at MACBOX_METAL_STATS=3,
+// end a timed encoder that ran another pipeline or helper work (clamps,
+// MetalFX, depth sync, UAV clears), so each pipeline's time is its own;
+// with MACBOX_METAL_ERROR_INFO=2, end one that ran other work, so the
+// encoder names one pipeline.
+#define GPROF_SPLIT_COMPUTE(pipe) do { \
+            if (__builtin_expect(st_on >= 3, 0) && compute && gprof_cur >= 0 \
+                && ((gprof_recs[gprof_cur].cpipe && gprof_recs[gprof_cur].cpipe != (pipe)) \
+                    || (gprof_recs[gprof_cur].flags & 6) != 0)) { \
+                END_COMPUTE \
+            } else if (__builtin_expect(err_info >= 2, 0) && err_cenc_used && compute && cur_cpipe != (pipe)) { \
+                END_COMPUTE \
+            } \
+        } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
-            if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
+            if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
                 cpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb; \
@@ -4208,13 +4278,14 @@ static NTSTATUS submit(void *p)
                 gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 0, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
                 gprof_nsamp += 2; \
             } else { \
+                if (gprof_sb) atomic_fetch_add(&gprof_dropped, 1); \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
             [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) compute.label = [NSString stringWithFormat:@"compute#%llu", (unsigned long long)st_cenc]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
+            if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
                 bpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb; \
                 bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)gprof_nsamp; \
@@ -4224,14 +4295,23 @@ static NTSTATUS submit(void *p)
                 gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 2, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
                 gprof_nsamp += 2; \
             } else { \
+                if (gprof_sb) atomic_fetch_add(&gprof_dropped, 1); \
                 blit = [commands blitCommandEncoder]; \
                 gprof_cur = -1; \
             } \
             [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) blit.label = [NSString stringWithFormat:@"blit#%llu", (unsigned long long)st_benc]; }
-// MACBOX_METAL_ERROR_INFO: an internal helper's compute work, named `tag`: a
-// signpost in the compute encoder, or (2) an encoder of its own.
+// Before an internal helper's compute work, named `tag`. At
+// MACBOX_METAL_STATS=3, a timed encoder holding title work ends, so the
+// helper's time is not charged to the title pipeline before it.
+// MACBOX_METAL_ERROR_INFO: a signpost in the compute encoder, or (2) an
+// encoder of its own.
 #define ERR_AUX_COMPUTE(tag) do { \
+            if (__builtin_expect(st_on >= 3, 0) && compute && gprof_cur >= 0 \
+                && (gprof_recs[gprof_cur].flags & 1) != 0) { \
+                END_COMPUTE \
+                COMPUTE \
+            } \
             if (__builtin_expect(err_info > 0, 0)) { \
                 if (err_info >= 2 && compute && err_cenc_used) { END_COMPUTE } \
                 COMPUTE \
@@ -4436,7 +4516,8 @@ static NTSTATUS submit(void *p)
                             st_bc_imp++;
                             compute_dirty = 0;
                         }
-                        if (((st_on >= 3 && cur_cpipe) || (err_info >= 2 && err_cenc_used)) && compute && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
+                        GPROF_SPLIT_COMPUTE(o[8]);
+                        COMPUTE
                         st_icu1++;
                         if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; ERR_CPIPE(o[8], 2); }
                         err_cenc_used = 1;
@@ -4456,6 +4537,7 @@ static NTSTATUS submit(void *p)
                                                   threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
                         GPROF_TAG(1);
                         GPROF_CPIPE(o[8]);
+                        GPROF_DISP(1);
                         st_icc += 1;
                         compute_dirty = 1;
                         compute_wrote_since_enc = 1;
@@ -4540,7 +4622,8 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
-                    if (((st_on >= 3 && cur_cpipe) || (err_info >= 2 && err_cenc_used)) && compute && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
+                    GPROF_SPLIT_COMPUTE(o[8]);
+                    COMPUTE
                     if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         st_bc_imp++;
@@ -4566,6 +4649,7 @@ static NTSTATUS submit(void *p)
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
                     GPROF_TAG(1);
                     GPROF_CPIPE(o[8]);
+                    GPROF_DISP(records);
                     st_icc += records;
                     compute_dirty = 1;
                     compute_wrote_since_enc = 1;
@@ -4623,7 +4707,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
-                if (((st_on >= 3 && cur_cpipe) || (err_info >= 2 && err_cenc_used)) && compute && cur_cpipe != o[0]) { END_COMPUTE }
+                GPROF_SPLIT_COMPUTE(o[0]);
                 COMPUTE
                 if (compute_dirty && (serial_compute == 2 || serial_compute == 3) && cur_cpipe && cur_cpipe != o[0]) {
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -4648,6 +4732,7 @@ static NTSTATUS submit(void *p)
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 GPROF_TAG(1);
                 GPROF_CPIPE(o[0]);
+                GPROF_DISP(1);
                 st_disp++;
                 compute_dirty = 1;
                 compute_wrote_since_enc = 1;
@@ -4920,7 +5005,7 @@ static NTSTATUS submit(void *p)
                 for (int ci = 0; ci < 8; ci++) {
                     if (o[5 * ci]) { has_color_att = 1; break; }
                 }
-                if (gprof_sb && gprof_nsamp + 4 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) {
+                if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
                     pass.sampleBufferAttachments[0].endOfVertexSampleIndex = (NSUInteger)(gprof_nsamp + 1);
@@ -4935,6 +5020,7 @@ static NTSTATUS submit(void *p)
                     };
                     gprof_nsamp += 4;
                 } else {
+                    if (gprof_sb) atomic_fetch_add(&gprof_dropped, 1);
                     gprof_cur = -1;
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
@@ -6059,7 +6145,7 @@ static NTSTATUS submit(void *p)
                     rpd.colorAttachments[0].resolveSlice = target_slc;
                     rpd.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
                 }
-                if (gprof_sb && gprof_nsamp + 4 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) {
+                if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     rpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
                     rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
                     rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = (NSUInteger)(gprof_nsamp + 1);
@@ -6072,6 +6158,8 @@ static NTSTATUS submit(void *p)
                         .rw = (uint16_t)sw, .rh = (uint16_t)sh,
                     };
                     gprof_nsamp += 4;
+                } else if (gprof_sb) {
+                    atomic_fetch_add(&gprof_dropped, 1);
                 }
                 id<MTLRenderCommandEncoder> renc = [commands renderCommandEncoderWithDescriptor:rpd];
                 if (!renc) { ok = 0; break; }
@@ -6110,7 +6198,9 @@ static NTSTATUS submit(void *p)
         free(rect_offs);
 #undef ERR_AUX_COMPUTE
 #undef ERR_CPIPE
+#undef GPROF_SPLIT_COMPUTE
 #undef GPROF_CPIPE
+#undef GPROF_DISP
 #undef GPROF_TAG
 #undef RESET_COMPUTE_CACHE
 #undef RESET_RENDER_CACHE
@@ -6126,6 +6216,7 @@ static NTSTATUS submit(void *p)
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
             }
+            free(gprof_recs);
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
@@ -6174,9 +6265,10 @@ static NTSTATUS submit(void *p)
         if (depth_slot >= 0) depth_ring_serial[depth_slot] = serial;
         struct gprof_rec *recs_heap = NULL;
         if (gprof_sb && gprof_rc > 0 && gprof_nsamp > 0) {
-            recs_heap = malloc(gprof_rc * sizeof(struct gprof_rec));
-            if (recs_heap) memcpy(recs_heap, gprof_recs, gprof_rc * sizeof(struct gprof_rec));
+            recs_heap = gprof_recs;
+            gprof_recs = NULL;
         }
+        free(gprof_recs);
         if (gprof_slot >= 0 && !recs_heap) {
             atomic_store(&gprof_ring_busy[gprof_slot], 0);
             gprof_slot = -1;
@@ -6211,8 +6303,9 @@ static NTSTATUS submit(void *p)
                     if (resolved && resolved.length >= nsamp_cap * sizeof(MTLCounterResultTimestamp)) {
                         const MTLCounterResultTimestamp *ts = (const MTLCounterResultTimestamp *)resolved.bytes;
                         u64 loc[GPROF_BUCKETS] = {0};
-                        struct gprof_chot lchot[256];
-                        struct gprof_rhot lrhot[32];
+                        struct gprof_chot lchot[GPROF_LCHOT_MAX];
+                        struct gprof_rhot lrhot[GPROF_LRHOT_MAX];
+                        u64 over = 0;
                         u64 lcn = 0, lrn = 0;
                         for (u64 ri = 0; ri < recs_count; ri++) {
                             struct gprof_rec rec = recs_heap[ri];
@@ -6229,8 +6322,9 @@ static NTSTATUS submit(void *p)
                                     if (rec.cpipe) {
                                         u64 found = lcn;
                                         for (u64 ci = 0; ci < lcn; ci++) if (lchot[ci].cpipe == rec.cpipe) { found = ci; break; }
-                                        if (found < lcn) { lchot[found].ticks += dt; lchot[found].encs++; }
-                                        else if (lcn < 256) lchot[lcn++] = (struct gprof_chot){ rec.cpipe, dt, 1 };
+                                        if (found < lcn) { lchot[found].ticks += dt; lchot[found].encs++; lchot[found].disps += rec.disps; }
+                                        else if (lcn < GPROF_LCHOT_MAX) lchot[lcn++] = (struct gprof_chot){ rec.cpipe, dt, 1, rec.disps };
+                                        else over++;
                                     }
                                 }
                             } else if (rec.kind == 1) {
@@ -6259,7 +6353,8 @@ static NTSTATUS submit(void *p)
                                         }
                                     }
                                     if (found < lrn) { lrhot[found].ticks += span; lrhot[found].encs++; }
-                                    else if (lrn < 32) lrhot[lrn++] = (struct gprof_rhot){ rec.rw, rec.rh, d_only, span, 1 };
+                                    else if (lrn < GPROF_LRHOT_MAX) lrhot[lrn++] = (struct gprof_rhot){ rec.rw, rec.rh, d_only, span, 1 };
+                                    else over++;
                                 }
                             } else if (rec.kind == 2) {
                                 u64 a0 = ts[rec.s0].timestamp, a1 = ts[rec.s1].timestamp;
@@ -6277,8 +6372,12 @@ static NTSTATUS submit(void *p)
                             for (u64 ci = 0; ci < lcn; ci++) {
                                 u64 f2 = gprof_chot_n;
                                 for (u64 g = 0; g < gprof_chot_n; g++) if (gprof_chot_tab[g].cpipe == lchot[ci].cpipe) { f2 = g; break; }
-                                if (f2 < gprof_chot_n) { gprof_chot_tab[f2].ticks += lchot[ci].ticks; gprof_chot_tab[f2].encs += lchot[ci].encs; }
-                                else if (gprof_chot_n < 512) gprof_chot_tab[gprof_chot_n++] = lchot[ci];
+                                if (f2 < gprof_chot_n) {
+                                    gprof_chot_tab[f2].ticks += lchot[ci].ticks;
+                                    gprof_chot_tab[f2].encs += lchot[ci].encs;
+                                    gprof_chot_tab[f2].disps += lchot[ci].disps;
+                                } else if (gprof_chot_n < GPROF_CHOT_MAX) gprof_chot_tab[gprof_chot_n++] = lchot[ci];
+                                else over += lchot[ci].encs;
                             }
                             for (u64 ri2 = 0; ri2 < lrn; ri2++) {
                                 u64 f2 = gprof_rhot_n;
@@ -6288,10 +6387,12 @@ static NTSTATUS submit(void *p)
                                     }
                                 }
                                 if (f2 < gprof_rhot_n) { gprof_rhot_tab[f2].ticks += lrhot[ri2].ticks; gprof_rhot_tab[f2].encs += lrhot[ri2].encs; }
-                                else if (gprof_rhot_n < 64) gprof_rhot_tab[gprof_rhot_n++] = lrhot[ri2];
+                                else if (gprof_rhot_n < GPROF_RHOT_MAX) gprof_rhot_tab[gprof_rhot_n++] = lrhot[ri2];
+                                else over += lrhot[ri2].encs;
                             }
                             os_unfair_lock_unlock(&gprof_hot_lock);
                         }
+                        if (over) atomic_fetch_add(&gprof_hot_over, over);
                     }
                 }
                 free(recs_heap);
