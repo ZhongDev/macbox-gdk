@@ -1436,7 +1436,9 @@ fn staging_bytes(request: &Request) -> u64 {
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
-/// reads already running (they write title memory).
+/// reads already running (they write title memory) and for the queue's
+/// completions already due, which another thread may be firing unlocked
+/// (they write status entries and move fences).
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
@@ -1461,10 +1463,20 @@ fn close_lane(id: u64) {
     }
     // What came due as the last reads finished still completes.
     let due = lanes.take_due();
-    lanes.lanes.remove(&id);
+    let lane = lanes.lanes.remove(&id);
+    let firing = Arc::clone(&lanes.firing);
     scheduler.finished.notify_all();
     drop(lanes);
     fire(due);
+    // A worker (or a Submit) may have taken this queue's last completions
+    // and be firing them unlocked: they are done once the lane counts none
+    // (each batch's turn moves on after its completions).
+    if let Some(lane) = lane {
+        let mut turn = firing.turn.lock().unwrap_or_else(|e| e.into_inner());
+        while lane.completing.load(Ordering::Acquire) != 0 {
+            turn = firing.turned.wait(turn).unwrap_or_else(|e| e.into_inner());
+        }
+    }
     drop(dropped);
 }
 
@@ -3446,6 +3458,22 @@ mod tests {
         assert_eq!(fence.refs.load(Ordering::Acquire), 1);
     }
 
+    /// A fence whose signal takes 100 ms after counting itself.
+    extern "system" fn slow_signal(this: *const MockFence, value: u64) -> HRESULT {
+        // SAFETY: as above.
+        let fence = unsafe { &*this };
+        fence.signals.fetch_add(1, Ordering::AcqRel);
+        std::thread::sleep(Duration::from_millis(100));
+        fence.value.store(value, Ordering::Release);
+        S_OK
+    }
+
+    static SLOW_FENCE: Methods<11> = {
+        let mut slots = MOCK_FENCE.0;
+        slots[10] = slow_signal as *const ();
+        Methods(slots)
+    };
+
     fn enqueue_signal(queue: *mut c_void, fence: &MockFence, value: u64) {
         let f: extern "system" fn(*mut c_void, *mut c_void, u64) = call(queue, 0x28);
         f(queue, as_object(fence), value);
@@ -3481,6 +3509,42 @@ mod tests {
         assert_eq!(fence.refs.load(Ordering::Acquire), 1);
         assert_eq!(fence.value.load(Ordering::Acquire), 7);
         assert_eq!(fence.signals.load(Ordering::Acquire), 1);
+    }
+
+    /// Close returns only once the completions a worker took from the queue
+    /// are done: the fence has its value, the status entry behind it is
+    /// written and the fence's reference is back. Before, Close found
+    /// nothing running and nothing due and returned while the worker was
+    /// still signalling.
+    #[test]
+    fn close_waits_for_completions_being_fired() {
+        let contents = pattern(4096);
+        let (_dir, file) = file_with(&contents);
+        let mut fence = mock_fence();
+        fence.vtable = SLOW_FENCE.0.as_ptr();
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 64];
+        enqueue(
+            queue,
+            &request(0, out.as_mut_ptr().cast(), 64, file, 100, 64),
+        );
+        enqueue_signal(queue, &fence, 7);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        let start = Instant::now();
+        while fence.signals.load(Ordering::Acquire) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "never signalled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        void(queue, 0x40);
+        assert_eq!(
+            fence.value.load(Ordering::Acquire),
+            7,
+            "Close returned before the signal fired"
+        );
+        assert_eq!(result(array, 0), S_OK);
+        assert_eq!(fence.refs.load(Ordering::Acquire), 1);
+        assert_eq!(out, contents[100..164]);
     }
 
     fn read_tagged(l: &mut Lanes, id: u64, tag: u64) {
