@@ -197,7 +197,7 @@ fn with_lds(words: &[u32], reads: bool, race: bool, mac: Mac) -> Result<lower::L
         lower(stages, local, if lds_part { local } else { race })
     };
     if mac.walk
-        && let Some(exact) = walk::open(&native, start, mac.whole_wave, walked)
+        && let Some(exact) = walk::open(&native, start, mac.whole_wave, true, walked)
     {
         return Ok(exact);
     }

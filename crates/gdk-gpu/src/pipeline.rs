@@ -278,9 +278,11 @@ impl Shader {
                     self.reload_container(&mut container);
                     let _ = gdk_shader::emit::code_table_loads();
                     let _ = gdk_shader::emit::halves_order_sites();
+                    let _ = gdk_shader::emit::walk_stall_sites();
                     let done = translate(&container, self.options);
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
+                    note_walk_stalls(&self.hash, &done);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
@@ -423,6 +425,25 @@ fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<Translated, S
             unordered,
             translated = done.0.is_ok(),
             "UAV order across 32-lane halves: a load after another lane's store with no barrier between"
+        );
+    }
+}
+
+/// Mac (`gdk_shader::emit::walk_stall_sites`): a program whose halves walk
+/// met loops a lane outside the walked skip's EXEC never leaves is named
+/// once, when it is translated (not when its translation comes from the
+/// cache). `ending`: loops it leaves only by the iteration limit ending its
+/// program (that walk declined unless `MACBOX_WALK_STALL_GUARD=0`); `late`:
+/// loops the limit lets it leave, after 2^14 rounds.
+#[cfg(windows)]
+fn note_walk_stalls(hash: &impl std::fmt::Display, done: &(Result<Translated, String>, bool)) {
+    if let Some([ending, late]) = gdk_shader::emit::walk_stall_sites() {
+        tracing::info!(
+            hash = %hash,
+            ending,
+            late,
+            translated = done.0.is_ok(),
+            "halves walk: loops a lane outside EXEC leaves only at the iteration limit"
         );
     }
 }

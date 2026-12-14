@@ -262,6 +262,23 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
+/// Whether the halves walk (`MACBOX_HALVES_WALK`) walks a region even where
+/// a lane outside the EXEC its skip tested is held in a loop it leaves only
+/// by the iteration limit ending its program, as before
+/// (`gdk_shader::emit::Options::walk_keeps_stalls`):
+/// `MACBOX_WALK_STALL_GUARD=0`. By default such a form is declined and the
+/// program translated as without the walk. For an A/B.
+pub(crate) fn walk_keeps_stalls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !setting(std::env::var("MACBOX_WALK_STALL_GUARD").ok().as_deref().map(str::trim), true);
+        if on {
+            tracing::info!("MACBOX_WALK_STALL_GUARD=0: the halves walk keeps regions with loops a lane outside EXEC leaves only by ending, as before");
+        }
+        on
+    })
+}
+
 /// Whether a wave64 compute program no exact form takes runs each console
 /// wave in one 32-lane host wave, each host thread running console lanes
 /// `n` and `n + 32` (`gdk_shader::emit::Options::paired_waves`, after

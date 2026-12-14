@@ -1219,6 +1219,13 @@ pub struct Options {
     /// default). Trades exactness for registers. The shader cache keys on
     /// it.
     pub paired_max_vgprs: u16,
+    /// With [`Options::halves_walk`]: walk a region even where a lane
+    /// outside the EXEC its skip tested is held in a loop it leaves only by
+    /// the iteration limit ending its program (`emit::walk`, "Loops a lane
+    /// outside EXEC never leaves"), as before. By default such a form is
+    /// declined. For an A/B (`MACBOX_WALK_STALL_GUARD=0`); the shader cache
+    /// keys on it. Mac, after larp's walk guard.
+    pub walk_keeps_stalls: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1607,6 +1614,16 @@ pub fn code_table_loads() -> u32 {
 /// can. `None`: no such program.
 pub fn halves_order_sites() -> Option<[u32; 2]> {
     lower::take_halves_order()
+}
+
+/// Loops of walked regions (`Options::halves_walk`) that a lane outside
+/// the walked skip's EXEC never leaves, in the translations this thread
+/// made since the last call (`emit::walk`, mac): those it leaves only by
+/// the iteration limit ending its program (the walk declined, unless
+/// `Options::walk_keeps_stalls`), and those the limit lets it leave late.
+/// `None`: none.
+pub fn walk_stall_sites() -> Option<[u32; 2]> {
+    walk::take_stalls()
 }
 
 /// [`emit`] made as `options` say.

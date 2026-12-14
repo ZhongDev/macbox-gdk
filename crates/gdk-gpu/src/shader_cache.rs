@@ -681,6 +681,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And walked regions kept with loops a lane outside EXEC leaves only by
+    // ending (`MACBOX_WALK_STALL_GUARD=0`); declined (the default), nothing.
+    let key = if options.walk_keeps_stalls {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"walk keeps stalls");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And console waves paired in host waves (`MACBOX_PAIRED_WAVES=1`), with
     // the VGPR cap (`MACBOX_PAIRED_MAX_VGPRS`); off, nothing.
     let key = if options.paired_waves {
@@ -846,6 +856,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_fast_first: crate::mac_switches::fast_first(),
         paired_waves: crate::mac_switches::paired_waves(),
         paired_max_vgprs: crate::mac_switches::paired_max_vgprs(),
+        walk_keeps_stalls: crate::mac_switches::walk_keeps_stalls(),
         fast_flush: crate::mac_switches::fast_flush(),
         no_fast_min_max: crate::mac_switches::no_fast_min_max(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
@@ -1496,6 +1507,20 @@ mod tests {
         assert_ne!(translation_build(marked), translation_build(dropped));
         let same = gdk_shader::emit::Options { drop_read_miss_marks: false, ..marked };
         assert_eq!(translation_build(marked), translation_build(same));
+    }
+
+    /// Walked regions kept with loops a lane outside EXEC leaves only by
+    /// ending (`Options::walk_keeps_stalls`) change the translation, so the
+    /// cache keys on them; declined (the default), nothing changes.
+    #[test]
+    fn the_cache_keys_on_walk_keeps_stalls() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { walk_keeps_stalls: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options { walk_keeps_stalls: false, ..off })
+        );
     }
 
     /// Paired console waves (`Options::paired_waves`) and their VGPR cap

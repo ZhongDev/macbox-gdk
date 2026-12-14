@@ -92,15 +92,49 @@
 //! (`lower::lds_rounds::met_with`), and a first-lane read under a narrowed
 //! EXEC (the base the bin's atomic returned) by the console's EXEC as a
 //! ballot and that lane's value.
+//!
+//! # Loops a lane outside EXEC never leaves
+//!
+//! Mac (after larp's walk guard, 9a4287153 and 5cb448713). In the walked
+//! form a lane outside the tested EXEC goes through the region taking the
+//! empty-EXEC way at every branch on a lane mask: `s_cbranch_vccz` taken,
+//! `s_cbranch_vccnz` not, a mask operation's SCC clear. A loop of the
+//! region whose way out needs a lane in EXEC then holds that lane until
+//! `lower::LOOP_LIMIT` stops it ([`stalls`]). Where the loop goes back by
+//! a conditional branch the limit stops the branch being taken, and the
+//! lane goes on, late but doing what it did (a dispatch lasts as long as
+//! its slowest lane: 1 to 3 ms): such a loop is only counted. Where it goes
+//! back unconditionally (`s_branch` to the loop's head) the limit ends the
+//! lane's program: it misses the region's way out, the hand-overs after it
+//! and its own work past the join, which the console ran. So the walk
+//! declines that form, and the program is translated as without the walk,
+//! unless `Options::walk_keeps_stalls` (`MACBOX_WALK_STALL_GUARD=0`).
+//! Both are counted for the log ([`take_stalls`]).
 
 use super::*;
 use crate::gfx10::Fields;
 use crate::ir::walk::Skip;
 use crate::ir::{EXEC, Reg};
-use crate::structure::{Atom, Bool, Map, Set, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 /// How often a program is opened further before it is left as it was.
 const ROUNDS: usize = 4;
+
+thread_local! {
+    /// What the walks on this thread found since [`take_stalls`] last
+    /// asked: loops left by an unconditional back edge, by a conditional
+    /// one.
+    static STALLS: std::cell::Cell<Option<[u32; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// The loops a lane outside a walked skip's EXEC never leaves that the
+/// walks on this thread met since the last call (the module notes): those
+/// ending in an unconditional back edge (their form declined unless
+/// `Options::walk_keeps_stalls`) and those ending in a conditional one
+/// (kept). `None`: none.
+pub(crate) fn take_stalls() -> Option<[u32; 2]> {
+    STALLS.take()
+}
 
 /// A program in another form, with everything the emitter needs of it.
 pub(super) struct Form {
@@ -124,7 +158,8 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
     let start = (input.p, input.st, input.io, input.res);
-    open(native, start, options.halves_whole_wave, |(p, st, io, res), local| {
+    let guard = !options.walk_keeps_stalls;
+    open(native, start, options.halves_whole_wave, guard, |(p, st, io, res), local| {
         let form = EmitInput {
             c: input.c,
             native,
@@ -165,10 +200,14 @@ pub(super) type Stages<'a> = (
 ///
 /// With `whole_wave` (`Options::halves_whole_wave`) it also opens a region
 /// whose whole-wave code runs in lanes outside the tested EXEC ([`idle`]).
+/// With `guard` (unless `Options::walk_keeps_stalls`) it declines a form
+/// in which such a lane is held in a loop it can only leave by ending
+/// ([`stalls`]).
 pub(super) fn open<T>(
     native: &NativeProgram,
     start: Stages<'_>,
     whole_wave: bool,
+    guard: bool,
     mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
 ) -> Option<T> {
     let mut form: Option<Form> = None;
@@ -193,6 +232,14 @@ pub(super) fn open<T>(
             let (p, skips) = ir::walk::walked(cur.0, &around)?;
             let st = structure::structure(&p).ok()?;
             if !idle(&p, &st, cur.0, cur.1, &skips, whole_wave) {
+                return None;
+            }
+            let [ending, late] = stalls(&p, &st, &skips);
+            if ending + late > 0 {
+                let [e, l] = STALLS.take().unwrap_or_default();
+                STALLS.set(Some([e + ending, l + late]));
+            }
+            if guard && ending > 0 {
                 return None;
             }
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
@@ -411,6 +458,134 @@ pub(super) fn idle(
                 .iter()
                 .all(|&(x, e)| mask(e).is_some_and(|m| !outside(x, m)))
     })
+}
+
+/// The loops of the skips' regions in the walked program `p` that a lane
+/// outside the EXEC its skip tested enters and never leaves (the module
+/// notes): sets of blocks it goes round with no way out it can take, as
+/// far as `st.bools` can tell (where it cannot, a way counts as one).
+/// Counted as those it would leave by the iteration limit on an
+/// unconditional back edge (`s_branch` to a block before it, so ending the
+/// lane's program) and those with only conditional back edges.
+fn stalls(p: &ir::Program, st: &Structured, skips: &[Skip]) -> [u32; 2] {
+    let mask = |v| {
+        let known = st.masks.get(&v).or_else(|| st.other.get(&v));
+        known.or_else(|| st.joined.get(&v)).copied()
+    };
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rpo[b] = n;
+    }
+    let mut found = [0u32; 2];
+    for s in skips {
+        let Some(tested) = mask(s.exec) else {
+            continue;
+        };
+        let joins = inside(p, st, s, tested, &mask);
+        // The blocks a lane outside `tested` can go to from `x` (`None`:
+        // out of the program).
+        let ways = |x: usize| -> Vec<Option<usize>> {
+            let can = |when: Bool, holds: bool| {
+                let mut all = vec![(st.reach[x], true), (when, holds), (tested, false)];
+                all.extend(joins.iter().map(|j| (*j, false)));
+                st.bools.meet(&all)
+            };
+            match st.exits[x] {
+                LaneExit::Jump(t) => vec![Some(t)],
+                LaneExit::Branch {
+                    when,
+                    taken,
+                    not_taken,
+                } => [(true, taken), (false, not_taken)]
+                    .into_iter()
+                    .filter(|&(holds, _)| can(when, holds))
+                    .map(|(_, t)| Some(t))
+                    .collect(),
+                LaneExit::End | LaneExit::Indirect => vec![None],
+            }
+        };
+        // The region's blocks such a lane reaches from the skip.
+        let n = p.blocks.len();
+        let mut reached = vec![false; n];
+        let mut out: Vec<Vec<Option<usize>>> = vec![Vec::new(); n];
+        let mut stack: Vec<usize> = ways(s.at).into_iter().flatten().filter(|&t| s.inside[t]).collect();
+        while let Some(x) = stack.pop() {
+            if std::mem::replace(&mut reached[x], true) {
+                continue;
+            }
+            out[x] = ways(x);
+            stack.extend(out[x].iter().flatten().filter(|&&t| s.inside[t] && !reached[t]));
+        }
+        for c in components(&reached, &out) {
+            let held = c.iter().all(|&x| {
+                out[x].iter().all(|t| t.is_some_and(|t| c.contains(&t)))
+            });
+            let cycle = c.len() > 1 || out[c[0]].contains(&Some(c[0]));
+            if !(held && cycle) {
+                continue;
+            }
+            let ending = c.iter().any(|&x| {
+                matches!(st.exits[x], LaneExit::Jump(t) if c.contains(&t) && rpo[t] <= rpo[x])
+            });
+            found[usize::from(!ending)] += 1;
+        }
+    }
+    found
+}
+
+/// The strongly connected components of the blocks `reached`, over the
+/// ways `out` (a way out of the program, or to a block not reached, joins
+/// none), each as its blocks (Kosaraju's, without recursion).
+fn components(reached: &[bool], out: &[Vec<Option<usize>>]) -> Vec<Vec<usize>> {
+    let n = reached.len();
+    let next = |x: usize| out[x].iter().flatten().copied().filter(|&t| reached[t]);
+    // Finishing order of a depth-first search over the ways.
+    let mut seen = vec![false; n];
+    let mut finished = Vec::new();
+    for root in (0..n).filter(|&b| reached[b]) {
+        if std::mem::replace(&mut seen[root], true) {
+            continue;
+        }
+        let mut stack = vec![(root, next(root).collect::<Vec<_>>())];
+        while let Some((x, todo)) = stack.last_mut() {
+            if let Some(t) = todo.pop() {
+                if !std::mem::replace(&mut seen[t], true) {
+                    let ways = next(t).collect();
+                    stack.push((t, ways));
+                }
+            } else {
+                finished.push(*x);
+                stack.pop();
+            }
+        }
+    }
+    // Then over the ways reversed, latest finished first.
+    let mut back = vec![Vec::new(); n];
+    for x in (0..n).filter(|&b| reached[b]) {
+        for t in next(x) {
+            back[t].push(x);
+        }
+    }
+    let mut taken = vec![false; n];
+    let mut all = Vec::new();
+    for &root in finished.iter().rev() {
+        if std::mem::replace(&mut taken[root], true) {
+            continue;
+        }
+        let mut c = vec![root];
+        let mut stack = vec![root];
+        while let Some(x) = stack.pop() {
+            for &q in &back[x] {
+                if !std::mem::replace(&mut taken[q], true) {
+                    c.push(q);
+                    stack.push(q);
+                }
+            }
+        }
+        all.push(c);
+    }
+    all
 }
 
 /// The lane-mask joins in the region of `s` (each as its own mask, an

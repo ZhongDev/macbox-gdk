@@ -195,6 +195,11 @@ fn the_test_programs_are_what_their_comments_say() {
     }
 }
 
+thread_local! {
+    /// [`translated`] walks as with `Options::walk_keeps_stalls`.
+    static WALK_KEEPS_STALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `words` as a wave64 compute program of one row of `threads`, translated
 /// as `emit` does: with `mac.walk` through [`walk::open`], and as it is
 /// where that declines.
@@ -235,7 +240,7 @@ pub(super) fn translated(
     let start = (&p, &st, &io, &res);
     if mac.walk
         && host_wave32
-        && let Some(exact) = walk::open(&native, start, mac.whole_wave, lower)
+        && let Some(exact) = walk::open(&native, start, mac.whole_wave, !WALK_KEEPS_STALLS.get(), lower)
     {
         return Ok(exact);
     }
@@ -1278,4 +1283,149 @@ fn bench_translation() {
         let ms = t.elapsed().as_secs_f64() * 1e3 / f64::from(runs);
         println!("{what}: {ms:.2} ms per translation over {runs}: {out:?}");
     }
+}
+
+// ---- Loops a lane outside EXEC never leaves (`emit::walk`, mac) ----
+
+/// `s_add_u32 s20, s20, 1`, `v_mov_b32 v5, s20` and `v_add_nc_u32 v1, 1,
+/// v1`: a round of a loop on a scalar counter, seen by the lanes as a VGPR.
+const ROUND: [u32; 3] = [0x8014_8114, 0x7E0A_0214, 0x4A02_0281];
+
+/// Inside an `if` the lanes from 30 on take, the count of those above 40,
+/// then `rounds`, the loop: the lanes inside add 2 to the count.
+fn count_then_loop(rounds: &[u32]) -> Vec<u32> {
+    let mut w = start();
+    let body = 4 + rounds.len() as u32;
+    w.extend([SAVE, INSIDE, execz(body), ABOVE_40, COUNT, V1_IS_S12, S20_IS_0]);
+    w.extend(rounds);
+    w.push(RESTORE);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Back while no lane's counter is above 1 (`v_cmp_lt_u32 vcc, 1, v5`,
+/// `s_cbranch_vccz`): a lane outside EXEC sees VCC clear every round.
+fn back_on_vccz() -> Vec<u32> {
+    let mut w = ROUND.to_vec();
+    w.extend([0x7D82_0A81, 0xBF86_0000 | (0x1_0000 - 5)]);
+    count_then_loop(&w)
+}
+
+/// Back while some lane's counter is below 2 (`v_cmp_gt_u32 vcc, 2, v5`,
+/// `s_cbranch_vccnz`): a lane outside EXEC leaves at once.
+fn back_on_vccnz() -> Vec<u32> {
+    let mut w = ROUND.to_vec();
+    w.extend([0x7D88_0A82, 0xBF87_0000 | (0x1_0000 - 5)]);
+    count_then_loop(&w)
+}
+
+/// Back while no lane's counter is above 1, tested as a mask operation's
+/// SCC (`s_and_b64 s[8:9], vcc, exec`, `s_cbranch_scc0`).
+fn back_on_a_mask_scc() -> Vec<u32> {
+    let mut w = ROUND.to_vec();
+    w.extend([0x7D82_0A81, 0x8788_7E6A, scc0(0x1_0000 - 6)]);
+    count_then_loop(&w)
+}
+
+/// Tested at the top (out once some lane's counter is above 2,
+/// `s_cbranch_vccnz`) and back by `s_branch`: a lane outside EXEC never
+/// goes out, and the iteration limit ends its program.
+fn back_by_s_branch() -> Vec<u32> {
+    let w = [
+        ROUND[0],
+        ROUND[1],
+        0x7D82_0A82, // v_cmp_lt_u32 vcc, 2, v5
+        0xBF87_0002, // s_cbranch_vccnz out
+        ROUND[2],
+        0xBF82_0000 | (0x1_0000 - 6), // s_branch back
+    ];
+    count_then_loop(&w)
+}
+
+#[test]
+fn the_stall_programs_are_what_their_comments_say() {
+    let text = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        (gfx10::decode(&code).expect("decodes").iter())
+            .map(|i| i.text(true))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let head = "s_mov_b64 s[2:3], exec\nv_cmpx_lt_u32 exec, 29, v0\ns_cbranch_execz";
+    let count = "v_cmp_lt_u32 vcc, 40, v0\ns_bcnt1_i32_b64 s12, vcc\nv_mov_b32 v1, s12\ns_mov_b32 s20, 0\n\
+                 s_add_u32 s20, s20, 1\nv_mov_b32 v5, s20";
+    for (words, tail) in [
+        (back_on_vccz(), "v_add_nc_u32 v1, 1, v1\nv_cmp_lt_u32 vcc, 1, v5\ns_cbranch_vccz label_0040"),
+        (back_on_vccnz(), "v_add_nc_u32 v1, 1, v1\nv_cmp_gt_u32 vcc, 2, v5\ns_cbranch_vccnz label_0040"),
+        (
+            back_on_a_mask_scc(),
+            "v_add_nc_u32 v1, 1, v1\nv_cmp_lt_u32 vcc, 1, v5\ns_and_b64 s[8:9], vcc, exec\ns_cbranch_scc0 label_0040",
+        ),
+        (
+            back_by_s_branch(),
+            "v_cmp_lt_u32 vcc, 2, v5\ns_cbranch_vccnz label_0058\nv_add_nc_u32 v1, 1, v1\ns_branch label_0040\n\
+             s_mov_b64 exec, s[2:3]",
+        ),
+    ] {
+        let all = text(&words);
+        for want in [head, count, tail] {
+            assert!(all.contains(want), "{want:?} not in:\n{all}");
+        }
+    }
+}
+
+/// The count before a loop a lane outside the `if`'s EXEC leaves only by
+/// the iteration limit, back by `s_branch`: the walk declines the form
+/// (the limit would end that lane's program, the store after the `if`
+/// with it), so the program is refused, or half-local, as without the
+/// walk; with `Options::walk_keeps_stalls` it is walked as before. Each is
+/// counted for the log.
+#[test]
+fn the_walk_declines_a_loop_left_only_by_the_lanes_end() {
+    let words = back_by_s_branch();
+    let _ = walk::take_stalls();
+    let why = halves(&words, false, walking()).err().expect("declined");
+    assert!(why.to_string().contains(REFUSAL), "{why}");
+    assert!(walk::take_stalls().is_some_and(|[ending, _]| ending > 0));
+    let dxil = |mac| halves(&words, true, mac).expect("half-local").dxil;
+    assert_eq!(dxil(walking()), dxil(exchange()));
+    WALK_KEEPS_STALLS.set(true);
+    let kept = halves(&words, false, walking());
+    WALK_KEEPS_STALLS.set(false);
+    let kept = kept.expect("walked as before");
+    assert_eq!((kept.wave_size, kept.exchanges), (Some(32), 1));
+    assert!(walk::take_stalls().is_some_and(|[ending, _]| ending > 0));
+}
+
+/// Loops a lane outside EXEC leaves by a conditional back edge at the
+/// iteration limit (late, then on its way) are walked as before and only
+/// counted; one it leaves at once is not counted. The walk of a count in
+/// a loop on a scalar counter keeps its hand-over and barriers.
+#[test]
+fn loops_left_late_or_at_once_are_walked() {
+    for (what, words, late) in [
+        ("vccz", back_on_vccz(), true),
+        ("mask scc", back_on_a_mask_scc(), true),
+        ("vccnz", back_on_vccnz(), false),
+    ] {
+        let _ = walk::take_stalls();
+        let on = halves(&words, false, walking()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((on.wave_size, on.exchanges), (Some(32), 1), "{what}");
+        let found = walk::take_stalls();
+        if late {
+            assert!(found.is_some_and(|[ending, late]| ending == 0 && late > 0), "{what}: {found:?}");
+        } else {
+            assert_eq!(found, None, "{what}");
+        }
+        WALK_KEEPS_STALLS.set(true);
+        let kept = halves(&words, false, walking());
+        WALK_KEEPS_STALLS.set(false);
+        assert_eq!(kept.expect("walked").dxil, on.dxil, "{what}");
+    }
+    let _ = walk::take_stalls();
+    let words = in_a_loop_behind_an_early_out();
+    let on = halves(&words, false, walking()).expect("handed over");
+    assert_eq!((on.exchanges, on.barriers), (1, 2));
+    assert_eq!(walk::take_stalls(), None);
 }
