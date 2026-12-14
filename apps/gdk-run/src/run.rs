@@ -120,36 +120,14 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
-    // clwb faults under Rosetta, an exception per write-back loop.
-    // `MACBOX_NOP_CLWB=0` turns it off and `1` turns it on elsewhere.
+    // clzero is AMD-only, Intel CPUs before Ice Lake lack clwb, and Rosetta
+    // lacks both: their loops are made NOPs or translated before
+    // title threads start (`gdk_loader::amd`; title DLLs get the same as
+    // they are mapped). `MACBOX_NOP_CLWB=0|1` and `MACBOX_TRANSLATE_CLZERO=0|1`
+    // override the host's answer.
     #[cfg(windows)]
-    if match std::env::var("MACBOX_NOP_CLWB").ok().as_deref() {
-        Some("0") => false,
-        Some("1") => true,
-        _ => gdk_gpu::rosetta(),
-    } {
-        let (patched, refused) = gdk_loader::nop_clwb_loops(image.base() as u64, image.info());
-        println!(
-            "clwb loops     {patched} made NOPs ({refused} refused: not in a .pdata function)"
-        );
-    } else {
-        println!("clwb loops     left as they are");
-    }
-    // `clzero` is AMD-only (absent on Rosetta and Intel CPUs): translate standard
-    // 64-byte clearing loops into ordinary stores before title threads start.
-    // `MACBOX_TRANSLATE_CLZERO=0` leaves them to the exception handler.
-    #[cfg(windows)]
-    if match std::env::var("MACBOX_TRANSLATE_CLZERO").ok().as_deref() {
-        Some("0") => false,
-        Some("1") => true,
-        _ => !gdk_loader::host_supports_clzero(),
-    } {
-        println!(
-            "clzero loops   {} translated",
-            gdk_loader::translate_clear_loops_in_image(image.base(), image.info())
-        );
-    } else {
-        println!("clzero loops   left as they are");
+    for line in gdk_loader::amd::prepare(image.base(), image.info()).lines() {
+        println!("{line}");
     }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`MACBOX_FAULT_TRACKING=1`) can run under Rosetta.

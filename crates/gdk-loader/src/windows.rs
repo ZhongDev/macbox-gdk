@@ -98,6 +98,17 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             tracing::info!(image = %loaded.path.display(), n, refused, "wide stores of a title DLL split");
         }
     }
+    // A title DLL's clwb and clzero loops, as the executable's
+    // (`apps/gdk-run/src/run.rs`), before any of its code runs.
+    if loaded.info.is_dll() && crate::amd::dlls() {
+        let done = crate::amd::prepare(loaded.base(), &loaded.info);
+        tracing::info!(
+            image = %loaded.path.display(),
+            clwb = ?done.clwb,
+            clzero = ?done.clzero,
+            "AMD-only loops of a title DLL prepared (MACBOX_AMD_DLLS=0 leaves them to trap)"
+        );
+    }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),

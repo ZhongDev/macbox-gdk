@@ -42,6 +42,8 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod amd;
+#[cfg(windows)]
 mod clzero;
 #[cfg(windows)]
 pub use clzero::{host_supports_clzero, translate_clear_loops, translate_clear_loops_in_image};
