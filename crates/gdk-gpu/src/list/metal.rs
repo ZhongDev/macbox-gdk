@@ -3134,14 +3134,16 @@ impl Recording {
     }
 
     /// Which side of depth/stencil texture `t` holds its latest depth where
-    /// the segment is now: what the segment left newer, else what the
+    /// the segment is now: what the segment left newer; if it used `t`
+    /// without writing it, the side its first use needs (the submission
+    /// brings that side up to date, `twin_submitted`); else what the
     /// submitted work did (`MetalTexture::twin_newer`).
     fn depth_newer(&self, t: &Arc<MetalTexture>) -> u8 {
         use crate::metal::texture::DEPTH;
-        self.twin_uses
-            .get(&(Arc::as_ptr(t) as usize))
-            .and_then(|u| u.last)
-            .unwrap_or_else(|| t.twin_newer().map_or(DEPTH, |n| n.load(Ordering::Acquire)))
+        match self.twin_uses.get(&(Arc::as_ptr(t) as usize)) {
+            Some(u) => u.last.unwrap_or(u.first),
+            None => t.twin_newer().map_or(DEPTH, |n| n.load(Ordering::Acquire)),
+        }
     }
 
     /// `len` bytes of title memory at `va` as a dump part, copied on the GPU.
@@ -4904,6 +4906,35 @@ mod tests {
         assert!(weak.upgrade().expect("still held").ran(), "copied again into the live buffer");
         drop(r);
         assert!(weak.upgrade().is_none(), "released with its segment");
+    }
+
+    /// A pass dump of a depth texture its segment used without writing
+    /// (a read-only depth attachment) takes the side that use needs, which
+    /// the submission brings up to date, even though the twin was newer
+    /// when it was recorded; unused in the segment, the side the submitted
+    /// work left newer; written, the side written.
+    #[test]
+    fn a_depth_dump_after_a_read_only_use_takes_the_side_it_used() {
+        use crate::metal::texture::{BOTH, DEPTH, TWIN};
+        let name = "a_depth_dump_after_a_read_only_use_takes_the_side_it_used";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        // DXGI_FORMAT_D16_UNORM, a depth target.
+        let t = crate::metal::texture::texture(crate::resource::test_target(16, 16, 55, 2)).expect("depth texture");
+        assert!(t.depth_twin().is_some(), "a depth twin");
+        let newer = t.twin_newer().expect("a twin");
+        newer.store(TWIN, Ordering::Release);
+        let mut r = Recording::default();
+        assert_eq!(r.depth_newer(&t), TWIN, "unused in the segment");
+        r.use_depth_twin(&t, DEPTH, false);
+        assert_eq!(r.depth_newer(&t), DEPTH, "read as depth");
+        let u = &r.twin_uses[&(Arc::as_ptr(&t) as usize)];
+        assert_eq!(twin_submitted(u.first, u.late, u.last, TWIN), (Some(true), BOTH), "synced to the depth at submission");
+        r.use_depth_twin(&t, TWIN, true);
+        assert_eq!(r.depth_newer(&t), TWIN, "written through the twin");
+        newer.store(DEPTH, Ordering::Release);
     }
 
     /// What a pass dump finds of a pass's unordered-access views: a
