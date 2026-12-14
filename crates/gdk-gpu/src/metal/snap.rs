@@ -7,21 +7,33 @@
 //! BLAKE3 of its texels and per-channel range, mean and non-zero share.
 //! Then `go` is removed and `done` lists the files.
 //!
+//! With passes named (`MACBOX_SNAP_PASSES`, or the words `go` holds, which
+//! win: shader hashes or `*`, [`Filter`]), `go` instead arms the next
+//! frame: each draw or dispatch of a pipeline named that lists record from
+//! then on ends its render pass and copies, on the GPU right after it, its
+//! render target 0 and the unordered-access views its shaders declare
+//! (textures, and buffers' title memory) into a readback buffer its list
+//! segment holds ([`PassDump`]). At the next present they are saved with
+//! the presented image as `frame-<n>-pass<k>-<item>.png` (buffers `.bin`),
+//! a line each in `summary.txt`; a pass whose list did not run before that
+//! present is listed as such, not saved as zeros.
+//!
 //! The copies are encoded on the submit worker right before the present,
 //! so they follow the frame's work on the GPU; decoding, hashing and
 //! writing run on a thread of their own, so the present never waits for
 //! them. The folder is refused inside the source tree: the images are
-//! derived from the title. Unset, a present costs one `OnceLock` read.
+//! derived from the title. Unset, a present costs one `OnceLock` read, a
+//! draw or dispatch one atomic load.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::Metal;
 use super::stream::Stream;
 use super::texture::MetalTexture;
-use crate::snap_image::{self, Poll};
+use super::{Handle, Metal};
+use crate::snap_image::{self, Filter, Poll};
 
 /// Readback bytes one snapshot may hold in all.
 const BUDGET: usize = 1 << 30;
@@ -29,6 +41,17 @@ const BUDGET: usize = 1 << 30;
 const EVERY: Duration = Duration::from_millis(500);
 /// How long the writer waits for the copies.
 const WAIT: Duration = Duration::from_secs(10);
+/// Passes one snapshot dumps at most.
+const PASSES: u32 = 64;
+/// Slices (or depth layers) of one view dumped at most.
+const LAYERS: u32 = 16;
+/// Bytes of one buffer view dumped at most.
+const BUFFER_BYTES: u64 = 64 << 20;
+/// What a pass dump's last dword holds once the GPU ran its copies.
+const RAN: u32 = 0xa5a5_a5a5;
+/// How long the writer waits for passes' copies when no present copy
+/// follows them.
+const PASS_WAIT: Duration = Duration::from_secs(2);
 
 pub(crate) struct Snaps {
     dir: PathBuf,
@@ -111,19 +134,36 @@ impl Snaps {
         overlay: Option<&Arc<MetalTexture>>,
         now: Instant,
     ) -> Option<std::thread::JoinHandle<Vec<PathBuf>>> {
+        let shots = || -> Vec<Shot> {
+            [("present", texture), ("overlay", overlay)]
+                .into_iter()
+                .filter_map(|(name, t)| t.map(|t| Shot::of(name, t)))
+                .collect()
+        };
+        let finish = move |files: &[PathBuf]| self.finish(files);
+        // Passes armed at an earlier present: their frame is presented now.
+        if ARMED.load(Ordering::Acquire) {
+            let passes = disarm();
+            tracing::info!(frame, passes = passes.len(), "metal snapshot: the armed frame is presented");
+            let writer = take(m, &self.dir, frame, shots(), passes, finish);
+            if writer.is_none() {
+                self.finish(&[]);
+            }
+            return writer;
+        }
         if self.busy.load(Ordering::Acquire) || !self.poll.lock().unwrap_or_else(|e| e.into_inner()).due(now) {
             return None;
         }
-        // Opened rather than asked for its metadata (`crate::read_file`
-        // says why under Wine).
-        std::fs::File::open(self.dir.join("go")).ok()?;
+        // Read rather than asked for its metadata (`crate::read_file` says
+        // why under Wine).
+        let go = crate::read_file(&self.dir.join("go")).ok()?;
         self.busy.store(true, Ordering::Release);
-        let shots: Vec<Shot> = [("present", texture), ("overlay", overlay)]
-            .into_iter()
-            .filter_map(|(name, t)| t.map(|t| Shot::of(name, t)))
-            .collect();
-        let finish = move |files: &[PathBuf]| self.finish(files);
-        let writer = take(m, &self.dir, frame, shots, finish);
+        if let Some(filter) = Filter::parse(&String::from_utf8_lossy(&go)).or_else(|| passes().cloned()) {
+            tracing::info!(frame, ?filter, "metal snapshot: dumping the next frame's passes");
+            arm(filter);
+            return None;
+        }
+        let writer = take(m, &self.dir, frame, shots(), Vec::new(), finish);
         if writer.is_none() {
             tracing::warn!(frame, "metal snapshot: nothing presented could be copied");
             self.finish(&[]);
@@ -146,15 +186,16 @@ impl Snaps {
 }
 
 /// Copies `shots` on the GPU after the work submitted so far, then on a
-/// thread of its own waits for them and writes them as frame `frame` into
-/// `dir` (checked outside the source tree by the caller), then calls
-/// `then` with the files written. The thread, unless nothing could be
-/// copied.
+/// thread of its own waits for them and writes them, and the `passes`
+/// dumped in the frame, as frame `frame` into `dir` (checked outside the
+/// source tree by the caller), then calls `then` with the files written.
+/// The thread, unless there was nothing to save.
 pub(crate) fn take(
     m: &'static Metal,
     dir: &Path,
     frame: u64,
     shots: Vec<Shot>,
+    passes: Vec<Arc<PassDump>>,
     then: impl FnOnce(&[PathBuf]) + Send + 'static,
 ) -> Option<std::thread::JoinHandle<Vec<PathBuf>>> {
     let mut s = Stream::default();
@@ -183,17 +224,24 @@ pub(crate) fn take(
         s.download(shot.handle, 0, 0, [0; 3], [shot.width, shot.height, 1], buffer.handle, 0, row as u64, bytes as u64);
         copies.push((shot, buffer, row));
     }
-    if copies.is_empty() {
+    if copies.is_empty() && passes.is_empty() {
         return None;
     }
-    let serial = match m.submit(&mut s) {
-        Ok(serial) => serial,
-        Err(bad) => {
-            tracing::warn!(bad, "metal snapshot: the copies were refused");
-            for (_, buffer, _) in copies {
-                m.release(buffer.handle);
+    let serial = if copies.is_empty() {
+        None
+    } else {
+        match m.submit(&mut s) {
+            Ok(serial) => Some(serial),
+            Err(bad) => {
+                tracing::warn!(bad, "metal snapshot: the copies were refused");
+                for (_, buffer, _) in copies.drain(..) {
+                    m.release(buffer.handle);
+                }
+                if passes.is_empty() {
+                    return None;
+                }
+                None
             }
-            return None;
         }
     };
     let dir = dir.to_path_buf();
@@ -201,7 +249,9 @@ pub(crate) fn take(
         .name("macbox metal snapshot".into())
         .spawn(move || {
             let started = Instant::now();
-            if m.wait(serial, WAIT) < serial {
+            if let Some(serial) = serial
+                && m.wait(serial, WAIT) < serial
+            {
                 // The GPU may still write the buffers: they are left alone.
                 tracing::warn!(frame, "metal snapshot: the copies did not finish in 10 s; nothing saved");
                 then(&[]);
@@ -224,6 +274,18 @@ pub(crate) fn take(
                     Err(error) => tracing::warn!(%error, path = %path.display(), "metal snapshot: not saved"),
                 }
             }
+            // Without a present copy after them, the passes' own copies
+            // are waited for (a list not submitted never runs them).
+            if serial.is_none() {
+                let until = Instant::now() + PASS_WAIT;
+                while Instant::now() < until && !passes.iter().all(|p| p.ran()) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            for pass in &passes {
+                write_pass(&dir, frame, pass, &mut summary, &mut files);
+            }
+            drop(passes);
             let path = dir.join("summary.txt");
             match append(&path, summary.as_bytes()) {
                 Ok(()) => files.push(path),
@@ -240,6 +302,284 @@ pub(crate) fn take(
             files
         })
         .ok()
+}
+
+/// `MACBOX_SNAP_PASSES`: the passes `go` dumps when it names none.
+fn passes() -> Option<&'static Filter> {
+    static PASSES: OnceLock<Option<Filter>> = OnceLock::new();
+    PASSES.get_or_init(|| Filter::parse(&std::env::var("MACBOX_SNAP_PASSES").unwrap_or_default())).as_ref()
+}
+
+/// Lists record pass dumps (a snapshot is armed).
+static ARMED: AtomicBool = AtomicBool::new(false);
+/// The armed snapshot's passes.
+static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
+/// Bytes pass dumps hold in all (of [`BUDGET`]).
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+struct Capture {
+    filter: Filter,
+    dumps: Vec<Arc<PassDump>>,
+    /// Passes matched so far (dumped up to [`PASSES`]).
+    matched: u32,
+}
+
+/// Whether lists dump the passes they record: one atomic load.
+#[inline]
+pub(crate) fn armed() -> bool {
+    ARMED.load(Ordering::Relaxed)
+}
+
+/// Lists dump the passes `filter` names from now on.
+pub(crate) fn arm(filter: Filter) {
+    *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Capture { filter, dumps: Vec::new(), matched: 0 });
+    ARMED.store(true, Ordering::Release);
+}
+
+/// Lists stop dumping passes: the ones dumped since [`arm`].
+pub(crate) fn disarm() -> Vec<Arc<PassDump>> {
+    ARMED.store(false, Ordering::Release);
+    CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).take().map(|c| c.dumps).unwrap_or_default()
+}
+
+/// The number of a pass whose stages have shader hashes `hashes`, if the
+/// armed snapshot dumps it.
+pub(crate) fn claim<'a>(hashes: impl IntoIterator<Item = &'a str>) -> Option<u32> {
+    let mut c = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let c = c.as_mut()?;
+    if !c.filter.matches(hashes) {
+        return None;
+    }
+    c.matched += 1;
+    if c.matched > PASSES {
+        if c.matched == PASSES + 1 {
+            tracing::warn!("metal snapshot: more than {PASSES} passes matched; the rest are not dumped");
+        }
+        return None;
+    }
+    Some(c.matched - 1)
+}
+
+/// What a pass dump copies.
+pub(crate) enum Source {
+    /// Level `level` of a texture, slices (or, of a 3D one, depth layers)
+    /// `first..first + count`, decoded as `decode`.
+    Texture { texture: Arc<MetalTexture>, decode: u64, level: u32, first: u32, count: u32 },
+    /// `len` bytes of title memory at `va`, in buffer `handle` at `offset`.
+    Buffer { handle: Handle, offset: u64, va: u64, len: u64 },
+}
+
+/// Texture `t`'s format as dumped: an RGB9E5 texture (DXGI 67) backed by
+/// R32_UINT texels as RGB9E5.
+pub(crate) fn decode_format(t: &MetalTexture) -> u64 {
+    const DXGI_RGB9E5: u32 = 67;
+    if t.console_format == DXGI_RGB9E5 && t.format == super::format::mtl::R32_UINT {
+        snap_image::fmt::RGB9E5_FLOAT
+    } else {
+        t.format
+    }
+}
+
+enum Item {
+    Image { format: u64, width: u32, height: u32, row: usize },
+    Buffer { len: usize },
+}
+
+/// One pass's copies: a readback buffer its list segment holds (so a
+/// segment run again still writes into it) and the snapshot shares until
+/// it is written; its last dword says whether the GPU ran them.
+pub(crate) struct PassDump {
+    seq: u32,
+    label: String,
+    buffer: Handle,
+    cpu: usize,
+    bytes: usize,
+    ran_at: usize,
+    items: Vec<(String, usize, Item)>,
+    notes: Vec<String>,
+}
+
+// SAFETY: `cpu` is the shared buffer `buffer`'s memory, owned here.
+unsafe impl Send for PassDump {}
+// SAFETY: as above.
+unsafe impl Sync for PassDump {}
+
+impl Drop for PassDump {
+    fn drop(&mut self) {
+        if let Some(m) = super::metal() {
+            m.release(self.buffer);
+        }
+        HELD.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+impl PassDump {
+    /// Whether the GPU ran its copies.
+    pub(crate) fn ran(&self) -> bool {
+        // SAFETY: a dword inside the buffer; the GPU writes it at most once
+        // per run with the same value.
+        unsafe { ((self.cpu + self.ran_at) as *const u32).read_volatile() == RAN }
+    }
+
+    /// Its bytes at `offset`, `len` long.
+    fn bytes_at(&self, offset: usize, len: usize) -> &[u8] {
+        // SAFETY: inside the buffer, laid out by [`record`].
+        unsafe { std::slice::from_raw_parts((self.cpu + offset) as *const u8, len) }
+    }
+}
+
+#[cfg(test)]
+impl PassDump {
+    /// Item `k`'s bytes as read back.
+    pub(crate) fn item(&self, k: usize) -> &[u8] {
+        let (_, at, item) = &self.items[k];
+        let len = match *item {
+            Item::Image { height, row, .. } => row * height as usize,
+            Item::Buffer { len } => len,
+        };
+        self.bytes_at(*at, len)
+    }
+
+    /// Clears what says its copies ran (before it runs again).
+    pub(crate) fn not_run(&self) {
+        // SAFETY: the buffer's last dword; the GPU is done with it.
+        unsafe { ((self.cpu + self.ran_at) as *mut u32).write_volatile(0) };
+    }
+}
+
+/// Records pass `seq`'s (`label`) copies of `parts` into `stream`, after
+/// what it holds, into a readback buffer: the dump, also handed to the
+/// armed snapshot. `None` past the budget or without a buffer.
+pub(crate) fn record(
+    m: &Metal,
+    stream: &mut Stream,
+    seq: u32,
+    label: String,
+    parts: Vec<(String, Source)>,
+    mut notes: Vec<String>,
+) -> Option<Arc<PassDump>> {
+    enum Copy {
+        Texture { handle: Handle, level: u32, slice: u32, z: u32, size: [u32; 2], row: u64, image: u64, to: u64 },
+        Buffer { handle: Handle, offset: u64, va: u64, len: u64, to: u64 },
+    }
+    let mut items = Vec::new();
+    let mut copies = Vec::new();
+    let mut at = 0usize;
+    for (name, source) in parts {
+        match source {
+            Source::Texture { texture: t, decode, level, first, count } => {
+                let Some(tb) = snap_image::texel_bytes(decode) else {
+                    notes.push(format!("{name}: format {decode} not decoded here"));
+                    continue;
+                };
+                if t.samples > 1 || level >= t.mips.max(1) {
+                    notes.push(format!("{name}: multisampled or no level {level}"));
+                    continue;
+                }
+                let three = t.kind == super::texture::kind::THREE;
+                let (w, h) = ((t.width >> level).max(1), (t.height >> level).max(1));
+                let layers = if three { (t.depth_or_layers >> level).max(1) } else { t.depth_or_layers.max(1) };
+                let count = count.min(layers.saturating_sub(first));
+                if count > LAYERS {
+                    notes.push(format!("{name}: {count} slices, the first {LAYERS} dumped"));
+                }
+                let row = (w as usize * tb).next_multiple_of(256);
+                let image = row * h as usize;
+                for k in first..first + count.min(LAYERS) {
+                    let item = if count > 1 { format!("{name}-s{k}") } else { name.clone() };
+                    items.push((item, at, Item::Image { format: decode, width: w, height: h, row }));
+                    let (slice, z) = if three { (0, k) } else { (k, 0) };
+                    let (row, bytes, to) = (row as u64, image as u64, at as u64);
+                    copies.push(Copy::Texture { handle: t.handle, level, slice, z, size: [w, h], row, image: bytes, to });
+                    at = (at + image).next_multiple_of(256);
+                }
+            }
+            Source::Buffer { handle, offset, va, len } => {
+                if len > BUFFER_BYTES {
+                    notes.push(format!("{name}: {len} bytes, the first {BUFFER_BYTES} dumped"));
+                }
+                let len = len.min(BUFFER_BYTES);
+                if len == 0 {
+                    continue;
+                }
+                items.push((name, at, Item::Buffer { len: len as usize }));
+                copies.push(Copy::Buffer { handle, offset, va, len, to: at as u64 });
+                at = (at + len as usize).next_multiple_of(256);
+            }
+        }
+    }
+    let ran_at = at;
+    let bytes = (at + 4).next_multiple_of(256);
+    if HELD.fetch_add(bytes, Ordering::AcqRel) + bytes > BUDGET {
+        HELD.fetch_sub(bytes, Ordering::AcqRel);
+        tracing::warn!(seq, bytes, "metal snapshot: a pass over the 1 GiB budget; not dumped");
+        return None;
+    }
+    let Some(buffer) = m.new_buffer_unzeroed(bytes) else {
+        HELD.fetch_sub(bytes, Ordering::AcqRel);
+        tracing::warn!(seq, bytes, "metal snapshot: no readback buffer for a pass");
+        return None;
+    };
+    // SAFETY: the buffer's last dword, written before the GPU sees it.
+    unsafe { ((buffer.cpu + ran_at) as *mut u32).write_volatile(0) };
+    stream.barrier();
+    for c in copies {
+        match c {
+            Copy::Texture { handle, level, slice, z, size, row, image, to } => {
+                stream.download(handle, level, slice, [0, 0, z], [size[0], size[1], 1], buffer.handle, to, row, image);
+            }
+            Copy::Buffer { handle, offset, va, len, to } => {
+                stream.copy((handle, offset), (buffer.handle, to), len);
+                stream.fix_place(0, 1, va, len);
+            }
+        }
+    }
+    stream.fill(buffer.handle, ran_at as u64, 4, 0xa5);
+    stream.barrier();
+    let dump = Arc::new(PassDump { seq, label, buffer: buffer.handle, cpu: buffer.cpu, bytes, ran_at, items, notes });
+    if let Some(c) = CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        c.dumps.push(dump.clone());
+    }
+    Some(dump)
+}
+
+/// Writes pass dump `pass` of frame `frame` into `dir`: its lines into
+/// `summary`, its files into `files`.
+fn write_pass(dir: &Path, frame: u64, pass: &PassDump, summary: &mut String, files: &mut Vec<PathBuf>) {
+    let ran = pass.ran();
+    summary.push_str(&format!(
+        "frame {frame} pass {:03} {}{}\n",
+        pass.seq,
+        pass.label,
+        if ran { "" } else { " not run by the present (its list was submitted later or not at all): nothing saved" }
+    ));
+    for note in &pass.notes {
+        summary.push_str(&format!("  {note}\n"));
+    }
+    if !ran {
+        return;
+    }
+    for (name, offset, item) in &pass.items {
+        let stem = format!("frame-{frame}-pass{:03}-{name}", pass.seq);
+        let (path, bytes) = match *item {
+            Item::Image { format, width, height, row } => {
+                let Some(image) = snap_image::convert(format, width, height, row, pass.bytes_at(*offset, row * height as usize)) else {
+                    continue;
+                };
+                summary.push_str(&format!("  {}", snap_image::summary(name, &image)));
+                (dir.join(format!("{stem}.png")), snap_image::png(image.width, image.height, &image.rgb))
+            }
+            Item::Buffer { len } => {
+                let bytes = pass.bytes_at(*offset, len);
+                summary.push_str(&format!("  {}", snap_image::buffer_summary(name, bytes)));
+                (dir.join(format!("{stem}.bin")), bytes.to_vec())
+            }
+        };
+        match write(&path, &bytes) {
+            Ok(()) => files.push(path),
+            Err(error) => tracing::warn!(%error, path = %path.display(), "metal snapshot: not saved"),
+        }
+    }
 }
 
 // The files have fixed names in the folder checked at start, so they are

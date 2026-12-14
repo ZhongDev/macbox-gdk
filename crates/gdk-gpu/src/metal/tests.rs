@@ -1818,6 +1818,161 @@ fn a_snapshot_saves_the_presented_texture_once_go_is_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `MACBOX_SNAP_PASSES` dumps: unordered-access textures a pass wrote
+/// (here filled with `K_CLEAR_UAV`: an RGBA16 float one, three slices of
+/// an R32 uint array and an RGB9E5 one kept as R32 uint) are copied on the
+/// GPU after it and saved with their statistics, a PNG per slice, as the
+/// frame's pass; its copies are known to have run.
+#[test]
+fn a_pass_dump_saves_the_unordered_textures_and_slices_it_copied() {
+    use crate::resource::test_texture_flagged;
+    let Some(m) = bridge("a_pass_dump_saves_the_unordered_textures_and_slices_it_copied") else { return };
+    const UNORDERED: u32 = 4;
+    let (rgba16f, r32u, rgb9e5) = (10, 42, 67);
+    let a = texture::texture(test_texture_flagged(32, 8, rgba16f, 1, 1, 1, UNORDERED)).expect("rgba16f");
+    let b = texture::texture(test_texture_flagged(16, 16, r32u, 1, 3, 1, UNORDERED)).expect("r32u array");
+    let c = texture::texture(test_texture_flagged(8, 8, rgb9e5, 1, 1, 1, UNORDERED)).expect("rgb9e5");
+    assert_eq!(c.format, format::mtl::R32_UINT, "RGB9E5 kept as R32 uint");
+    let mut s = Stream::default();
+    let half = [0.5f32, 1.0, 0.25, 2.0].map(f32::to_bits);
+    s.clear_uav(1, a.handle, 0, 32 | (8 << 32), 1, half);
+    for slice in 0..3u32 {
+        let v = b.view((b.format, texture::kind::TWO_ARRAY, 0, 1, slice, 1, 0)).expect("slice view");
+        s.clear_uav(5, v.handle, 0, 16 | (16 << 32), 1, [10 * (slice + 1), 0, 0, 0]);
+    }
+    // 1.0, 0.5, 0: mantissas 256, 128, 0 at exponent 16.
+    let one_half_zero = 256u32 | (128 << 9) | (16 << 27);
+    s.clear_uav(2, c.handle, 0, 8 | (8 << 32), 1, [one_half_zero, 0, 0, 0]);
+    let parts = vec![
+        ("u0".to_owned(), snap::Source::Texture { decode: snap::decode_format(&a), level: 0, first: 0, count: 1, texture: a.clone() }),
+        ("u1".to_owned(), snap::Source::Texture { decode: snap::decode_format(&b), level: 0, first: 0, count: u32::MAX, texture: b.clone() }),
+        ("u2".to_owned(), snap::Source::Texture { decode: snap::decode_format(&c), level: 0, first: 0, count: 1, texture: c.clone() }),
+    ];
+    let dump = snap::record(m, &mut s, 3, "dispatch 0123456789abcdef".into(), parts, Vec::new()).expect("a dump");
+    assert!(!dump.ran(), "not run before it is submitted");
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    assert!(dump.ran());
+    let texel: Vec<u8> = [0x3800u16, 0x3c00, 0x3400, 0x4000].iter().flat_map(|h| h.to_le_bytes()).collect();
+    assert!(dump.item(0).chunks(256).all(|row| row[..32 * 8].chunks(8).all(|t| t == texel)), "RGBA16 float texels");
+    for slice in 0..3usize {
+        let want = (10 * (slice as u32 + 1)).to_le_bytes();
+        assert!(dump.item(1 + slice).chunks(256).all(|row| row[..64].chunks(4).all(|t| t == want)), "slice {slice}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("macbox-snap-pass-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("folder");
+    let writer = snap::take(m, &dir, 5, Vec::new(), vec![dump], |_| {}).expect("a writer");
+    let files = writer.join().expect("writer");
+    let names: Vec<String> = files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(
+        names,
+        [
+            "frame-5-pass003-u0.png",
+            "frame-5-pass003-u1-s0.png",
+            "frame-5-pass003-u1-s1.png",
+            "frame-5-pass003-u1-s2.png",
+            "frame-5-pass003-u2.png",
+            "summary.txt"
+        ]
+    );
+    let summary = std::fs::read_to_string(dir.join("summary.txt")).expect("summary");
+    let lines: Vec<&str> = summary.lines().collect();
+    assert_eq!(lines[0], "frame 5 pass 003 dispatch 0123456789abcdef", "{summary}");
+    assert!(lines[1].starts_with("  u0 32x8 rgba16f blake3="), "{summary}");
+    assert!(lines[1].contains(" r=[0.5000..0.5000 mean 0.5000 nz 100.0%] g=[1.0000..1.0000"), "{summary}");
+    assert!(lines[1].contains(" a=[2.0000..2.0000"), "{summary}");
+    assert!(lines[3].starts_with("  u1-s1 16x16 r32u ") && lines[3].contains(" r=[20.0000..20.0000"), "{summary}");
+    assert!(lines[5].starts_with("  u2 8x8 rgb9e5 ") && lines[5].contains(" r=[1.0000..1.0000") && lines[5].contains(" g=[0.5000..0.5000"), "{summary}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pass dump ends the render pass after a draw and copies its target:
+/// two blended draws with the pass split between them (the target loaded
+/// again) leave the same bits as in one pass, and the dump holds what the
+/// first draw alone left.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_pass_split_for_a_dump_draws_the_same_bits() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_pass_split_for_a_dump_draws_the_same_bits";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = format::mtl::RGBA8_UNORM;
+    // Added to what the target holds: the order of the draws and the
+    // load between them show in the bits.
+    targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    const RGBA8: u32 = 28;
+    let first = [0.125f32, 0.25, 0.0625, 0.25];
+    let second = [0.25f32, 0.0625, 0.375, 0.125];
+    let draw = |s: &mut Stream, colour: [f32; 4]| {
+        let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 64, 64]]);
+        s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+        s.draw(3, 0, 3, 1, 0);
+    };
+    let run = |split: bool| {
+        let t = texture::texture(crate::resource::test_target(64, 64, RGBA8, 1)).expect("target");
+        let mut s = Stream::default();
+        let clear = stream::Attachment { texture: t.handle, load: 1, ..Default::default() };
+        s.pass(&[(clear, [0.0; 4])], None, None, (64, 64), 1, 1);
+        draw(&mut s, first);
+        let mut dump = None;
+        if split {
+            s.end_pass();
+            let rt0 = snap::Source::Texture { decode: t.format, level: 0, first: 0, count: 1, texture: t.clone() };
+            dump = snap::record(m, &mut s, 0, "draw".into(), vec![("rt0".into(), rt0)], Vec::new());
+            let load = stream::Attachment { texture: t.handle, load: 0, ..Default::default() };
+            s.pass(&[(load, [0.0; 4])], None, None, (64, 64), 1, 1);
+        }
+        draw(&mut s, second);
+        s.end_pass();
+        // The target is private to the GPU: read back through a buffer.
+        let back = m.new_buffer(1 << 16).expect("readback");
+        s.download(t.handle, 0, 0, [0; 3], [64, 64, 1], back.handle, 0, 256, 1 << 14);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // SAFETY: the 64 rows of 256 bytes the GPU wrote; it is done.
+        let pixels = unsafe { std::slice::from_raw_parts(back.cpu as *const u8, 1 << 14) }.to_vec();
+        m.release(back.handle);
+        (pixels, dump)
+    };
+    let (whole, none) = run(false);
+    assert!(none.is_none());
+    let (split, dump) = run(true);
+    let want = |c: [f32; 4]| c.map(|v| (v * 255.0).round() as u8);
+    let sum: [f32; 4] = std::array::from_fn(|i| first[i] + second[i]);
+    let near = |p: &[u8], w: [u8; 4]| p.iter().zip(w).all(|(&a, b)| a.abs_diff(b) <= 1);
+    assert!(whole.chunks(4).all(|p| near(p, want(sum))), "both draws: {:?}", &whole[..4]);
+    assert_eq!(split, whole, "the split pass leaves the same bits");
+    let dump = dump.expect("a dump");
+    assert!(dump.ran());
+    let rows = dump.item(0);
+    assert!(rows.chunks(256).all(|r| r.chunks(4).all(|p| near(p, want(first)))), "the dump holds the first draw: {:?}", &rows[..4]);
+    m.release(pipeline.handle);
+}
+
 /// Wine implements `MEM_WRITE_WATCH` by mapping untouched pages Mach
 /// `VM_PROT_READ` even though `VirtualQuery` reports `PAGE_READWRITE`.
 /// Wrapping them without lifting Mach `VM_PROT_WRITE` faults on GPU stores;

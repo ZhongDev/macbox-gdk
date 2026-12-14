@@ -1,21 +1,39 @@
 //! mac: what Metal frame snapshots (`MACBOX_SNAP_DIR`, `metal::snap`)
-//! write: texels of the Metal pixel formats images are presented in,
-//! decoded to floats; per-channel statistics; an 8-bit RGB PNG; and the
-//! summary line. Also the PNG chunks `capture` writes. Plain std, so its
-//! tests run everywhere.
+//! write: texels of the Metal pixel formats images are presented in, and
+//! of the uncompressed ones passes write, decoded to floats; per-channel
+//! statistics; an 8-bit RGB PNG; the summary lines of images and buffers;
+//! and the pass filter (`MACBOX_SNAP_PASSES`). Also the PNG chunks
+//! `capture` writes. Plain std, so its tests run everywhere.
 
 /// `MTLPixelFormat` values decoded here.
 pub(crate) mod fmt {
+    pub(crate) const R8_UNORM: u64 = 10;
+    pub(crate) const R8_UINT: u64 = 13;
+    pub(crate) const R16_UNORM: u64 = 20;
+    pub(crate) const R16_UINT: u64 = 23;
+    pub(crate) const R16_FLOAT: u64 = 25;
+    pub(crate) const RG8_UNORM: u64 = 30;
+    pub(crate) const R32_UINT: u64 = 53;
+    pub(crate) const R32_SINT: u64 = 54;
     pub(crate) const R32_FLOAT: u64 = 55;
+    pub(crate) const RG16_UNORM: u64 = 60;
+    pub(crate) const RG16_UINT: u64 = 63;
+    pub(crate) const RG16_FLOAT: u64 = 65;
     pub(crate) const RGBA8_UNORM: u64 = 70;
     pub(crate) const RGBA8_UNORM_SRGB: u64 = 71;
     pub(crate) const BGRA8_UNORM: u64 = 80;
+    pub(crate) const RGBA8_UINT: u64 = 73;
     pub(crate) const BGRA8_UNORM_SRGB: u64 = 81;
     pub(crate) const RGB10A2_UNORM: u64 = 90;
     pub(crate) const RG11B10_FLOAT: u64 = 92;
     pub(crate) const RGB9E5_FLOAT: u64 = 93;
     pub(crate) const BGR10A2_UNORM: u64 = 94;
+    pub(crate) const RG32_UINT: u64 = 103;
+    pub(crate) const RG32_FLOAT: u64 = 105;
+    pub(crate) const RGBA16_UNORM: u64 = 110;
+    pub(crate) const RGBA16_UINT: u64 = 113;
     pub(crate) const RGBA16_FLOAT: u64 = 115;
+    pub(crate) const RGBA32_UINT: u64 = 123;
     pub(crate) const RGBA32_FLOAT: u64 = 125;
 }
 
@@ -23,19 +41,55 @@ pub(crate) mod fmt {
 pub(crate) fn texel_bytes(format: u64) -> Option<usize> {
     use fmt::*;
     match format {
-        RGBA8_UNORM | RGBA8_UNORM_SRGB | BGRA8_UNORM | BGRA8_UNORM_SRGB | RGB10A2_UNORM | BGR10A2_UNORM
-        | RG11B10_FLOAT | RGB9E5_FLOAT | R32_FLOAT => Some(4),
-        RGBA16_FLOAT => Some(8),
-        RGBA32_FLOAT => Some(16),
+        R8_UNORM | R8_UINT => Some(1),
+        R16_UNORM | R16_UINT | R16_FLOAT | RG8_UNORM => Some(2),
+        RGBA8_UNORM | RGBA8_UNORM_SRGB | RGBA8_UINT | BGRA8_UNORM | BGRA8_UNORM_SRGB | RGB10A2_UNORM | BGR10A2_UNORM
+        | RG11B10_FLOAT | RGB9E5_FLOAT | R32_UINT | R32_SINT | R32_FLOAT | RG16_UNORM | RG16_UINT | RG16_FLOAT => Some(4),
+        RG32_UINT | RG32_FLOAT | RGBA16_UNORM | RGBA16_UINT | RGBA16_FLOAT => Some(8),
+        RGBA32_UINT | RGBA32_FLOAT => Some(16),
         _ => None,
     }
+}
+
+/// Channels of `format` (a one-channel image is saved grey).
+fn channels(format: u64) -> usize {
+    use fmt::*;
+    match format {
+        R8_UNORM | R8_UINT | R16_UNORM | R16_UINT | R16_FLOAT | R32_UINT | R32_SINT | R32_FLOAT => 1,
+        RG8_UNORM | RG16_UNORM | RG16_UINT | RG16_FLOAT | RG32_UINT | RG32_FLOAT => 2,
+        _ => 4,
+    }
+}
+
+/// Whether `format`'s values have no 0..1 range of their own (integers):
+/// its PNG shows each channel scaled from its smallest to its largest value.
+fn scaled(format: u64) -> bool {
+    use fmt::*;
+    matches!(format, R8_UINT | R16_UINT | R32_UINT | R32_SINT | RG16_UINT | RGBA8_UINT | RG32_UINT | RGBA16_UINT | RGBA32_UINT)
 }
 
 /// A short name of `format` for the summary.
 pub(crate) fn format_name(format: u64) -> &'static str {
     use fmt::*;
     match format {
+        R8_UNORM => "r8",
+        R8_UINT => "r8u",
+        R16_UNORM => "r16",
+        R16_UINT => "r16u",
+        R16_FLOAT => "r16f",
+        RG8_UNORM => "rg8",
+        R32_UINT => "r32u",
+        R32_SINT => "r32i",
         R32_FLOAT => "r32f",
+        RG16_UNORM => "rg16",
+        RG16_UINT => "rg16u",
+        RG16_FLOAT => "rg16f",
+        RGBA8_UINT => "rgba8u",
+        RG32_UINT => "rg32u",
+        RG32_FLOAT => "rg32f",
+        RGBA16_UNORM => "rgba16",
+        RGBA16_UINT => "rgba16u",
+        RGBA32_UINT => "rgba32u",
         RGBA8_UNORM => "rgba8",
         RGBA8_UNORM_SRGB => "rgba8_srgb",
         BGRA8_UNORM => "bgra8",
@@ -85,7 +139,27 @@ fn small_float(bits: u32, man_bits: u32) -> f32 {
 pub(crate) fn decode(format: u64, t: &[u8]) -> [f32; 4] {
     use fmt::*;
     let unorm8 = |b: u8| f32::from(b) / 255.0;
+    let u16_at = |i: usize| u16::from_le_bytes([t[2 * i], t[2 * i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([t[4 * i], t[4 * i + 1], t[4 * i + 2], t[4 * i + 3]]);
+    let unorm16 = |i: usize| f32::from(u16_at(i)) / 65535.0;
     match format {
+        R8_UNORM => [unorm8(t[0]), 0.0, 0.0, 1.0],
+        R8_UINT => [f32::from(t[0]), 0.0, 0.0, 1.0],
+        R16_UNORM => [unorm16(0), 0.0, 0.0, 1.0],
+        R16_UINT => [f32::from(u16_at(0)), 0.0, 0.0, 1.0],
+        R16_FLOAT => [f16(u16_at(0)), 0.0, 0.0, 1.0],
+        RG8_UNORM => [unorm8(t[0]), unorm8(t[1]), 0.0, 1.0],
+        R32_UINT => [u32_at(0) as f32, 0.0, 0.0, 1.0],
+        R32_SINT => [u32_at(0) as i32 as f32, 0.0, 0.0, 1.0],
+        RG16_UNORM => [unorm16(0), unorm16(1), 0.0, 1.0],
+        RG16_UINT => [f32::from(u16_at(0)), f32::from(u16_at(1)), 0.0, 1.0],
+        RG16_FLOAT => [f16(u16_at(0)), f16(u16_at(1)), 0.0, 1.0],
+        RGBA8_UINT => [0, 1, 2, 3].map(|i| f32::from(t[i])),
+        RG32_UINT => [u32_at(0) as f32, u32_at(1) as f32, 0.0, 1.0],
+        RG32_FLOAT => [f32::from_bits(u32_at(0)), f32::from_bits(u32_at(1)), 0.0, 1.0],
+        RGBA16_UNORM => [unorm16(0), unorm16(1), unorm16(2), unorm16(3)],
+        RGBA16_UINT => [0, 1, 2, 3].map(|i| f32::from(u16_at(i))),
+        RGBA32_UINT => [0, 1, 2, 3].map(|i| u32_at(i) as f32),
         RGBA8_UNORM | RGBA8_UNORM_SRGB => [unorm8(t[0]), unorm8(t[1]), unorm8(t[2]), unorm8(t[3])],
         BGRA8_UNORM | BGRA8_UNORM_SRGB => [unorm8(t[2]), unorm8(t[1]), unorm8(t[0]), unorm8(t[3])],
         RGB10A2_UNORM | BGR10A2_UNORM => {
@@ -163,24 +237,41 @@ pub(crate) struct Image {
 
 /// `height` rows of `width` texels of `format`, `row` bytes apart in
 /// `bytes`, as an [`Image`]; floats go to 8 bits clamped to 0..=1, with no
-/// tone mapping.
+/// tone mapping; integers scaled from each channel's smallest value to its
+/// largest. One channel is saved grey.
 pub(crate) fn convert(format: u64, width: u32, height: u32, row: usize, bytes: &[u8]) -> Option<Image> {
     let tb = texel_bytes(format)?;
     let line = width as usize * tb;
     if width == 0 || height == 0 || row < line || bytes.len() < row * (height as usize - 1) + line {
         return None;
     }
-    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    let rows = || (0..height as usize).map(|y| &bytes[y * row..][..line]);
     let mut stats = Stats::new();
     let mut hasher = blake3::Hasher::new();
-    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-    for y in 0..height as usize {
-        let r = &bytes[y * row..][..line];
+    for r in rows() {
         hasher.update(r);
         for t in r.chunks_exact(tb) {
+            stats.add(decode(format, t));
+        }
+    }
+    // What 0 and 1 are in each channel of the PNG.
+    let (low, span) = if scaled(format) && stats.texels > stats.not_finite {
+        (stats.min, std::array::from_fn(|i| (stats.max[i] - stats.min[i]).max(f32::MIN_POSITIVE)))
+    } else {
+        ([0.0; 4], [1.0; 4])
+    };
+    let to8 = |v: f32, i: usize| (((v - low[i]) / span[i]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let grey = channels(format) == 1;
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for r in rows() {
+        for t in r.chunks_exact(tb) {
             let c = decode(format, t);
-            stats.add(c);
-            rgb.extend([to8(c[0]), to8(c[1]), to8(c[2])]);
+            if grey {
+                let v = to8(c[0], 0);
+                rgb.extend([v, v, v]);
+            } else {
+                rgb.extend([to8(c[0], 0), to8(c[1], 1), to8(c[2], 2)]);
+            }
         }
     }
     Some(Image { width, height, format, rgb, stats, hash: hasher.finalize() })
@@ -251,6 +342,51 @@ pub(crate) fn summary(name: &str, image: &Image) -> String {
     }
     line.push_str(&format!(" not_finite={}\n", s.not_finite));
     line
+}
+
+/// The summary line of buffer `name`, `bytes` as read back: its length,
+/// BLAKE3, the share of its dwords that are not 0 and its first dwords.
+pub(crate) fn buffer_summary(name: &str, bytes: &[u8]) -> String {
+    let dwords = bytes.as_chunks::<4>().0;
+    let set = dwords.iter().filter(|d| **d != [0; 4]).count();
+    let first: Vec<String> = dwords.iter().take(8).map(|&d| format!("{:08x}", u32::from_le_bytes(d))).collect();
+    format!(
+        "{name} buffer {} bytes blake3={} nz {:.1}% first [{}]\n",
+        bytes.len(),
+        blake3::hash(bytes).to_hex(),
+        set as f64 * 100.0 / dwords.len().max(1) as f64,
+        first.join(" ")
+    )
+}
+
+/// Which passes a snapshot dumps (`MACBOX_SNAP_PASSES`, or what `go`
+/// holds): `*` for every pass, else shader hashes as the log gives them
+/// (16 hex digits; a shorter prefix matches every hash it starts), comma-
+/// or space-separated. A pass matches when one of its stages does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Filter {
+    all: bool,
+    hashes: Vec<String>,
+}
+
+impl Filter {
+    /// `text` as a filter; `None` when it names nothing.
+    pub(crate) fn parse(text: &str) -> Option<Filter> {
+        let mut f = Filter::default();
+        for word in text.split([',', ' ', '\n', '\r', '\t']).map(str::trim).filter(|w| !w.is_empty()) {
+            if word == "*" {
+                f.all = true;
+            } else {
+                f.hashes.push(word.to_ascii_lowercase());
+            }
+        }
+        (f.all || !f.hashes.is_empty()).then_some(f)
+    }
+
+    /// Whether a pass whose stages have shader hashes `hashes` is dumped.
+    pub(crate) fn matches<'a>(&self, hashes: impl IntoIterator<Item = &'a str>) -> bool {
+        self.all || hashes.into_iter().any(|h| self.hashes.iter().any(|w| h.starts_with(w.as_str())))
+    }
 }
 
 /// When to look for the trigger file: at most every `every`.
@@ -367,6 +503,65 @@ mod tests {
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(crc32(b"IEND"), 0xae42_6082);
+    }
+
+    #[test]
+    fn texels_of_pass_formats_decode() {
+        use fmt::*;
+        assert_eq!(decode(R8_UNORM, &[51]), [0.2, 0.0, 0.0, 1.0]);
+        assert_eq!(decode(R16_UNORM, &[0xff, 0xff]), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(decode(R16_FLOAT, &0x3800u16.to_le_bytes()), [0.5, 0.0, 0.0, 1.0]);
+        assert_eq!(decode(R32_UINT, &7u32.to_le_bytes()), [7.0, 0.0, 0.0, 1.0]);
+        assert_eq!(decode(R32_SINT, &(-3i32).to_le_bytes()), [-3.0, 0.0, 0.0, 1.0]);
+        let rg: Vec<u8> = [0x3c00u16, 0xbc00].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(decode(RG16_FLOAT, &rg), [1.0, -1.0, 0.0, 1.0]);
+        assert_eq!(decode(RG16_UINT, &[2, 0, 1, 1]), [2.0, 257.0, 0.0, 1.0]);
+        assert_eq!(decode(RGBA8_UINT, &[1, 2, 3, 4]), [1.0, 2.0, 3.0, 4.0]);
+        let f: Vec<u8> = [0.25f32, -8.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(decode(RG32_FLOAT, &f), [0.25, -8.0, 0.0, 1.0]);
+        let u: Vec<u8> = [1u32, 2, 3, 0xffff_ffff].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(decode(RGBA32_UINT, &u), [1.0, 2.0, 3.0, 4_294_967_295.0]);
+        for f in [R8_UNORM, R16_FLOAT, R32_UINT, RG16_FLOAT, RGBA8_UINT, RG32_FLOAT, RGBA16_UINT, RGBA32_UINT] {
+            assert_ne!(format_name(f), "?", "{f}");
+        }
+        assert_eq!(texel_bytes(RG32_UINT), Some(8));
+    }
+
+    #[test]
+    fn integer_images_are_scaled_to_their_range_and_one_channel_is_grey() {
+        // R32_UINT 10, 20, 30: black, mid grey, white.
+        let bytes: Vec<u8> = [10u32, 20, 30].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let image = convert(fmt::R32_UINT, 3, 1, 12, &bytes).expect("decoded");
+        assert_eq!(image.rgb, [0, 0, 0, 128, 128, 128, 255, 255, 255]);
+        assert_eq!((image.stats.min[0], image.stats.max[0]), (10.0, 30.0));
+        // A constant image does not divide by 0.
+        let image = convert(fmt::R32_UINT, 1, 1, 4, &5u32.to_le_bytes()).expect("decoded");
+        assert_eq!(image.rgb, [0, 0, 0]);
+        // R16 unorm: grey, not scaled.
+        let image = convert(fmt::R16_UNORM, 1, 1, 2, &[0x00, 0x80]).expect("decoded");
+        assert_eq!(image.rgb, [128, 128, 128]);
+    }
+
+    #[test]
+    fn a_buffer_line_gives_its_length_hash_and_set_dwords() {
+        let bytes: Vec<u8> = [0u32, 0x1234, 0, 9].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let line = buffer_summary("uav0", &bytes);
+        assert_eq!(
+            line,
+            format!("uav0 buffer 16 bytes blake3={} nz 50.0% first [00000000 00001234 00000000 00000009]\n", blake3::hash(&bytes).to_hex())
+        );
+    }
+
+    #[test]
+    fn the_pass_filter_takes_hash_prefixes_or_every_pass() {
+        assert_eq!(Filter::parse(""), None);
+        assert_eq!(Filter::parse(" , \n"), None);
+        let f = Filter::parse("001122, 8899AA\n").expect("a filter");
+        assert!(f.matches(["11", "0011223344556677"]));
+        assert!(f.matches(["8899aabbccddeeff"]), "upper-case hex");
+        assert!(!f.matches(["00112", "0123456789abcdef"]), "a hash shorter than the prefix, or another");
+        let all = Filter::parse("*").expect("a filter");
+        assert!(all.matches(std::iter::empty::<&str>()));
     }
 
     #[test]

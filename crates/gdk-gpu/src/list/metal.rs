@@ -182,6 +182,9 @@ pub(crate) struct Segment {
     temp_buffers: Vec<TempBuffer>,
     /// List upload allocations (0x4a0) kept alive until this segment finishes on the GPU.
     uploads: Vec<Arc<super::Upload>>,
+    /// `MACBOX_SNAP_DIR` pass dumps it records: their readback buffers
+    /// live as long as it does, so running it again writes into them.
+    snaps: Vec<Arc<crate::metal::snap::PassDump>>,
     /// The wraps and spans its commands name, kept alive while it lives.
     pub(crate) pins: crate::metal::memory::Pins,
     /// `memory::epochs()` captured before the first command in this segment
@@ -542,6 +545,21 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     let mut pins = std::mem::take(&mut r.current.pins);
     crate::metal::memory::collecting_into(&mut pins, || f(&mut *r));
     r.current.pins = pins;
+}
+
+/// [`with`] for a draw or dispatch (`call`): while a frame snapshot is
+/// armed (`crate::metal::snap`), one that recorded something is then
+/// dumped if its pipeline is named. Otherwise one atomic load.
+fn with_snap(this: This, call: &'static str, f: impl FnOnce(&mut Recording)) {
+    with(this, |r| {
+        let mark = crate::metal::snap::armed().then(|| r.current.stream.words().len());
+        f(r);
+        if let Some(mark) = mark
+            && r.current.stream.words().len() != mark
+        {
+            r.snap_after_call(call);
+        }
+    });
 }
 
 /// The list's segments to submit: those it closed, in order.
@@ -2129,7 +2147,7 @@ impl Recording {
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
-    with(this, |r| {
+    with_snap(this, "draw", |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
@@ -2156,7 +2174,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
-    with(this, |r| {
+    with_snap(this, "draw_indexed", |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
@@ -2215,7 +2233,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
     }
-    with(this, |r| {
+    with_snap(this, "mesh", |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, 1, 1], p.threads);
         }
@@ -2351,7 +2369,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
-    with(this, |r| {
+    with_snap(this, "dispatch", |r| {
         if held_back(r.pipeline as This) {
             return;
         }
@@ -3007,9 +3025,118 @@ impl Recording {
     }
 }
 
+impl Recording {
+    /// `MACBOX_SNAP_DIR` pass dumps (`crate::metal::snap`): after draw or
+    /// dispatch `call` of a pipeline the armed snapshot names, ends the
+    /// render pass and records, held by the segment, copies of render
+    /// target 0 and of the unordered-access views its shaders declare
+    /// (through tables, the first view of each range, and root views).
+    fn snap_after_call(&mut self, call: &'static str) {
+        use crate::metal::snap::{self, Source};
+        let Some(m) = crate::metal::metal() else { return };
+        let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This) else { return };
+        let Some(seq) = snap::claim(p.stages.iter().map(|(s, _)| s.hash.as_str())) else { return };
+        let hashes: Vec<&str> = p.stages.iter().map(|(s, _)| s.hash.as_str()).collect();
+        let label = format!("{call} {}", hashes.join("+"));
+        let mut parts = Vec::new();
+        let mut notes = Vec::new();
+        if !p.compute
+            && let Some(r) = self.colors.first().copied().flatten()
+            && let Some((a, t, _, slices, _)) = attachment(&r, false)
+        {
+            let (level, first) = (u32::from(a.level), u32::from(a.slice));
+            parts.push(("rt0".to_owned(), Source::Texture { decode: snap::decode_format(&t), level, first, count: slices, texture: t.clone() }));
+            self.current.keep.push(t);
+        }
+        let roots = usize::from(p.compute);
+        for (stage, (shader, _)) in p.stages.iter().enumerate() {
+            let Some(translated) = shader.translated() else { continue };
+            let prefix = if p.compute { String::new() } else { format!("{}-", shader.stage) };
+            for u in translated.used.iter().filter(|u| u.kind == gdk_shader::native::ResourceType::Uav) {
+                let name = format!("{prefix}u{}", u.lower_bound);
+                if u.root != RootType::Table {
+                    continue;
+                }
+                let Some(&Root::Table(table)) = self.roots[roots].get(usize::from(u.slot)) else {
+                    notes.push(format!("{name}: no table set"));
+                    continue;
+                };
+                match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                    Some(view) => self.snap_view(&view, name, &mut parts, &mut notes),
+                    None => notes.push(format!("{name}: no view in its slot")),
+                }
+            }
+            for &(slot, _) in &p.layout.stages[stage].root_uavs {
+                let name = format!("{prefix}root{slot}");
+                let Some(&Root::View(address)) = self.roots[roots].get(usize::from(slot)).filter(|r| !matches!(r, Root::View(0))) else {
+                    notes.push(format!("{name}: no root view set"));
+                    continue;
+                };
+                let len = crate::shadow::buffer_holding(address, 1).map_or(1 << 20, |(start, len)| start + len - address);
+                self.snap_buffer(name, address, len, &mut parts, &mut notes);
+            }
+        }
+        self.end_pass();
+        if let Some(dump) = snap::record(m, &mut self.current.stream, seq, label, parts, notes) {
+            self.current.snaps.push(dump);
+        }
+    }
+
+    /// An unordered-access view's texture or buffer range as a dump part.
+    fn snap_view(
+        &mut self,
+        view: &crate::descriptor::View,
+        name: String,
+        parts: &mut Vec<(String, crate::metal::snap::Source)>,
+        notes: &mut Vec<String>,
+    ) {
+        use crate::descriptor::View;
+        use crate::metal::snap::{self, Source};
+        let placed = crate::descriptor::host::placed_texture(view);
+        let view = placed.as_ref().unwrap_or(view);
+        if let View::Unordered(resource, _, desc) = *view
+            && crate::resource::buffer_bytes(resource as This).is_none()
+        {
+            let Some(t) = crate::metal::texture::existing(resource as This) else {
+                notes.push(format!("{name}: its texture is not made"));
+                return;
+            };
+            if format::has_depth(t.format) {
+                notes.push(format!("{name}: a depth texture, not dumped"));
+                return;
+            }
+            // The view's level and slices (D3D12 UAV descriptions:
+            // 1D array, 2D array and 3D name a first slice and a count).
+            let (level, first, count) = match desc {
+                Some(d) if matches!(d[1], 3 | 5 | 8) => (d[2], d[3], d[4]),
+                Some(d) => (d[2], 0, 1),
+                None => (0, 0, u32::MAX),
+            };
+            parts.push((name, Source::Texture { decode: snap::decode_format(&t), level, first, count, texture: t.clone() }));
+            self.current.keep.push(t);
+            return;
+        }
+        match crate::descriptor::host::buffer_range(view) {
+            Some((va, len)) => self.snap_buffer(name, va, len, parts, notes),
+            None => notes.push(format!("{name}: neither a texture nor a buffer range")),
+        }
+    }
+
+    /// `len` bytes of title memory at `va` as a dump part, copied on the GPU.
+    fn snap_buffer(&mut self, name: String, va: u64, len: u64, parts: &mut Vec<(String, crate::metal::snap::Source)>, notes: &mut Vec<String>) {
+        match crate::metal::memory::translate(va, len.max(1)) {
+            Some(place) => {
+                let len = len.min(place.left as u64);
+                parts.push((name, crate::metal::snap::Source::Buffer { handle: place.handle, offset: place.offset, va, len }));
+            }
+            None => notes.push(format!("{name}: {va:#x} not in a wrap")),
+        }
+    }
+}
+
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
-    with(this, |r| {
+    with_snap(this, "indirect", |r| {
         if !r.indirect(signature, max, records, offset, count, count_offset) {
             DROPPED[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -4712,6 +4839,49 @@ mod tests {
         m.release(wrapped.handle);
         // SAFETY: the rows the GPU wrote; it is done.
         unsafe { std::slice::from_raw_parts(at.cast_const(), (row * rows) as usize) }.to_vec()
+    }
+
+    /// A segment holding a pass dump (`MACBOX_SNAP_DIR`) keeps its readback
+    /// buffer after the snapshot let the dump go: the title may run the
+    /// list again, and its copies then land in that live buffer. Released
+    /// with the segment.
+    #[test]
+    fn a_segment_run_again_after_its_snapshot_copies_into_a_live_dump() {
+        use crate::metal::snap::{self, Source};
+        let name = "a_segment_run_again_after_its_snapshot_copies_into_a_live_dump";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let errors = m.errors();
+        let t = crate::metal::texture::texture(test_texture(16, 16, 28, 1)).expect("texture");
+        snap::arm(crate::snap_image::Filter::parse("*").expect("a filter"));
+        let mut r = new_recording();
+        let rt0 = Source::Texture { decode: t.format, level: 0, first: 0, count: 1, texture: t.clone() };
+        let dump = snap::record(m, &mut r.current.stream, 0, "draw".into(), vec![("rt0".into(), rt0)], Vec::new()).expect("a dump");
+        r.current.snaps.push(dump.clone());
+        r.current.keep.push(t);
+        let weak = Arc::downgrade(&dump);
+        drop(dump);
+        r.close();
+        let submit = |r: &Recording| {
+            let serial = m.submit_words(r.done[0].stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        };
+        submit(&r);
+        assert!(weak.upgrade().expect("held").ran());
+        // The snapshot is written and lets its dumps go.
+        let taken = snap::disarm();
+        assert_eq!(taken.len(), 1, "the armed snapshot had it");
+        drop(taken);
+        let held = weak.upgrade().expect("the segment holds it");
+        held.not_run();
+        drop(held);
+        submit(&r);
+        assert_eq!(m.errors(), errors, "a command buffer ended in an error");
+        assert!(weak.upgrade().expect("still held").ran(), "copied again into the live buffer");
+        drop(r);
+        assert!(weak.upgrade().is_none(), "released with its segment");
     }
 
     /// Runs a list's segments on the GPU.

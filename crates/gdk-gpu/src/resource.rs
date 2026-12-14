@@ -3164,8 +3164,9 @@ pub(crate) fn test_target(width: u64, height: u32, format: u32, flags: u32) -> T
     test_texture_flagged(width, height, format, 1, 1, 1, flags)
 }
 
+/// [`test_texture_shape`] with resource `flags` (4: unordered access).
 #[cfg(all(test, windows))]
-fn test_texture_flagged(width: u64, height: u32, format: u32, layout: u32, layers: u16, mips: u16, flags: u32) -> This {
+pub(crate) fn test_texture_flagged(width: u64, height: u32, format: u32, layout: u32, layers: u16, mips: u16, flags: u32) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
