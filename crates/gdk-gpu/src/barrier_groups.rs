@@ -7,7 +7,9 @@
 //! `K_BARRIER`, which stops the bridge's indirect-argument clamp batches.
 //!
 //! `parse` reads the call's `D3D12_BARRIER_GROUP`s ([`analyze`]) and records
-//! what `ResourceBarrier` records for the same transitions:
+//! what `ResourceBarrier` records for the same transitions, except buffer
+//! entries: `ResourceBarrier` makes any buffer transition a full barrier,
+//! `parse` only one that may order indirect arguments (below).
 //! - Entries that order nothing emit nothing: read to read (COMMON access
 //!   counts as a write; a texture's read needs a defined layout), the begin
 //!   half of a split barrier (SyncAfter SPLIT; its end half emits) and an
@@ -50,7 +52,12 @@
 //! stop the clamp batches and, in compute, start a new encoder under
 //! `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE=2`), texture-only ones, calls that
 //! emitted none, render passes the calls ended, deferred clears they
-//! flushed, twin syncs and calls that could not be read.
+//! flushed, twin syncs and calls that could not be read. `full` and
+//! `no_ind` count calls that asked for that barrier, including one the
+//! stream folded into the barrier already at its end; `twin_syncs` counts
+//! twins the calls synced, including ones where nothing was copied in the
+//! list (on a twin's first use in a list the submission's prelude copies,
+//! if anything).
 //!
 //! Plain std, so its tests run everywhere.
 
@@ -68,7 +75,7 @@ pub(crate) fn parse() -> bool {
         let on = parse_setting(std::env::var("MACBOX_METAL_BARRIER_GROUPS").ok().as_deref());
         if on {
             tracing::info!(
-                "MACBOX_METAL_BARRIER_GROUPS=parse: enhanced barriers are read and recorded as ResourceBarrier records the same transitions"
+                "MACBOX_METAL_BARRIER_GROUPS=parse: enhanced barriers are read and recorded as ResourceBarrier records the same transitions (buffer entries full only where they may order indirect arguments)"
             );
         }
         on
@@ -397,9 +404,11 @@ pub(crate) fn analyze<T>(
 /// What one call did to the list's Metal stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Outcome {
-    /// A full barrier (may order indirect arguments).
+    /// A full barrier asked for (may order indirect arguments); the stream
+    /// may fold it into the barrier at its end.
     pub(crate) full: bool,
-    /// A texture-only barrier (`K_BARRIER_NO_IND`).
+    /// A texture-only barrier asked for (`K_BARRIER_NO_IND`); likewise
+    /// folded into one at the stream's end.
     pub(crate) no_indirect: bool,
     /// The call ended an open render pass.
     pub(crate) pass_ended: bool,
@@ -409,7 +418,9 @@ pub(crate) struct Outcome {
     pub(crate) entries: [u32; 3],
     /// Entries that emitted nothing.
     pub(crate) elided: u32,
-    /// Depth twins synced.
+    /// Depth twins synced: looked up on a move into or out of unordered
+    /// access from or to a defined layout. The copy may be left to the
+    /// submission's prelude, or not needed.
     pub(crate) twin_syncs: u32,
     /// The call could not be read.
     pub(crate) unread: bool,

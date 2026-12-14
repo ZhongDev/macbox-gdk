@@ -687,7 +687,9 @@ impl Recording {
 
     /// `MACBOX_METAL_BARRIER_GROUPS=parse`: what `count` barrier groups at
     /// `groups` ask for (`crate::barrier_groups::analyze`), recorded as
-    /// [`barrier`] records the same transitions.
+    /// [`barrier`] records the same transitions, except buffer entries:
+    /// texture-only (`K_BARRIER_NO_IND`) unless they may order indirect
+    /// arguments, where [`barrier`] makes any buffer transition full.
     fn barrier_groups(&mut self, count: u32, groups: *const u8) -> crate::barrier_groups::Outcome {
         let plan = crate::barrier_groups::analyze(
             count,
