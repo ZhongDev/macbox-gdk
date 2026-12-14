@@ -45,6 +45,10 @@
 #                      they are hidden (`MACBOX_HOST_PADS=0`) so the scripted
 #                      press reaches the stand-in pad, which only shows when no
 #                      host pad does
+#   --allow-sleep      let the display and the Mac sleep when idle; by default
+#                      `caffeinate -d -i` holds them awake from start to end,
+#                      between runs too (no host input reaches macOS in a
+#                      scripted run, so nothing else resets its idle timer)
 #   --out DIR          where logs and results.tsv go (default target/test-runs)
 #   --dry-run          print what a run would set and start, then stop before
 #                      starting it
@@ -68,7 +72,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 
-label="" press="" keys="" load="" measure=60 runs=1 keep_pads=0 summary=0 uncapped=0 dry_run=0
+label="" press="" keys="" load="" measure=60 runs=1 keep_pads=0 summary=0 uncapped=0 dry_run=0 awake=1
 auto=0 world_draws=500 max_taps=5 tap_every=10 world_by=300
 out="$ROOT/target/test-runs"
 whole() { # option value: a whole number, or stop
@@ -89,6 +93,7 @@ while [ $# -gt 0 ]; do
         --runs) runs="$2"; shift 2 ;;
         --keep-pads) keep_pads=1; shift ;;
         --uncapped) uncapped=1; shift ;;
+        --allow-sleep) awake=0; shift ;;
         --out) out="$2"; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
         --summary) summary=1; shift ;;
@@ -188,6 +193,7 @@ if [ "$dry_run" = 1 ]; then
     fi
     echo "timing: load ${load} s, measure ${measure} s, runs $runs"
     env | grep -E '^MACBOX_(HOST_PADS|FRAME_HZ)=' | sort | sed 's/^/set: /'
+    if [ "$awake" = 1 ]; then echo "awake: caffeinate -d -i -w $$, until this script ends"; else echo "awake: no (--allow-sleep)"; fi
     printf 'would start: %s %s%s\n' "${runner:-sh tools/macos/run.sh run --execute}" "$exe" "${*:+ $*}"
     exit 0
 fi
@@ -236,7 +242,24 @@ close_title() {
     fi
     wait "$pid" 2> /dev/null || true
 }
+# The display and the Mac stay awake until this script ends, however it
+# ends: the EXIT trap stops caffeinate, and `-w` ends it with this process
+# even if the script is killed outright.
+awake_pid=""
+stop_awake() {
+    [ -z "$awake_pid" ] || kill "$awake_pid" 2> /dev/null || true
+    awake_pid=""
+}
+trap 'stop_awake' EXIT
 trap 'close_title; exit 130' INT TERM
+if [ "$awake" = 1 ]; then
+    if command -v caffeinate > /dev/null 2>&1; then
+        caffeinate -d -i -w $$ &
+        awake_pid=$!
+    else
+        echo "no caffeinate: the display may sleep during the runs" >&2
+    fi
+fi
 
 run=1
 while [ "$run" -le "$runs" ]; do
