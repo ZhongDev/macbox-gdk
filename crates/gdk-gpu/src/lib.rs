@@ -313,6 +313,46 @@ pub fn title_memory_freed(at: usize, len: usize) -> Option<(usize, usize)> {
     Some((base, len))
 }
 
+/// What became of a photo asked for (`XAppCaptureTakeScreenshot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotoRequest {
+    /// The picture the title presents next is saved.
+    Taken,
+    /// An earlier photo is still to be saved: nothing is taken.
+    Busy,
+    /// No presenter here can take one (not the Metal backend).
+    Unavailable,
+}
+
+/// Asks the Metal presenter for a photo: the picture the title presents
+/// next, with its UI plane over it as the screen shows it, saved as a PNG
+/// in `folder` (which the caller checks is outside the source tree).
+#[cfg(windows)]
+pub fn photo_request(folder: std::path::PathBuf) -> PhotoRequest {
+    if !photos_possible() {
+        return PhotoRequest::Unavailable;
+    }
+    if metal::snap::photo_request(folder) {
+        PhotoRequest::Taken
+    } else {
+        PhotoRequest::Busy
+    }
+}
+
+/// No presenter off Windows.
+#[cfg(not(windows))]
+pub fn photo_request(_folder: std::path::PathBuf) -> PhotoRequest {
+    PhotoRequest::Unavailable
+}
+
+/// Whether [`photo_request`] can take photos: the Metal presenter is on.
+pub fn photos_possible() -> bool {
+    #[cfg(windows)]
+    return metal::on() && metal::metal().is_some();
+    #[cfg(not(windows))]
+    false
+}
+
 /// The title was given a fresh reservation `[at, at + len)`: any Metal wrap
 /// still over it is of memory freed without the runtime seeing, and goes.
 #[cfg(windows)]

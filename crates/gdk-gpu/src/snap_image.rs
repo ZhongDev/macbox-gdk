@@ -460,9 +460,251 @@ impl Poll {
     }
 }
 
+/// A plane read back: `height` rows of `width` texels of `format`, `row`
+/// bytes apart.
+pub(crate) struct Plane<'a> {
+    pub(crate) format: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) row: usize,
+    pub(crate) bytes: &'a [u8],
+}
+
+impl Plane<'_> {
+    /// Texel `(x, y)` as RGBA floats.
+    fn at(&self, x: u32, y: u32, tb: usize) -> [f32; 4] {
+        decode(self.format, &self.bytes[y as usize * self.row + x as usize * tb..][..tb])
+    }
+
+    /// Bytes per texel, if the plane is decoded here and big enough.
+    fn texel_bytes(&self) -> Option<usize> {
+        let tb = texel_bytes(self.format)?;
+        let line = self.width as usize * tb;
+        let fits = self.width > 0
+            && self.height > 0
+            && self.row >= line
+            && self.bytes.len() >= self.row * (self.height as usize - 1) + line;
+        fits.then_some(tb)
+    }
+}
+
+/// A photo (`XAppCaptureTakeScreenshot`): `base` as 8-bit RGB with
+/// `overlay` (the UI plane) over it by its alpha, sampled nearest in the
+/// base's pixels, as the presenter composites them (`composite.rs`, the
+/// bridge's overlay pass). Floats are clamped to 0..=1 with no tone
+/// mapping; sRGB planes are mixed as stored. `None` if a plane is not one
+/// decoded here.
+pub(crate) fn photo(base: &Plane, overlay: Option<&Plane>) -> Option<Vec<u8>> {
+    let tb = base.texel_bytes()?;
+    let over = match overlay {
+        Some(o) => Some((o, o.texel_bytes()?)),
+        None => None,
+    };
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let mut rgb = Vec::with_capacity(base.width as usize * base.height as usize * 3);
+    for y in 0..base.height {
+        for x in 0..base.width {
+            let mut p = base.at(x, y, tb);
+            if let Some((o, otb)) = over {
+                let ox = (u64::from(x) * u64::from(o.width) / u64::from(base.width)) as u32;
+                let oy = (u64::from(y) * u64::from(o.height) / u64::from(base.height)) as u32;
+                let c = o.at(ox, oy, otb);
+                let a = c[3].clamp(0.0, 1.0);
+                for i in 0..3 {
+                    p[i] += (c[i] - p[i]) * a;
+                }
+            }
+            rgb.extend([to8(p[0]), to8(p[1]), to8(p[2])]);
+        }
+    }
+    Some(rgb)
+}
+
+/// A photo's file name: `photo_<date>_<time>_<frame>.png` (UTC), from
+/// seconds since 1970.
+pub(crate) fn photo_name(unix_seconds: u64, frame: u64) -> String {
+    let days = (unix_seconds / 86_400) as i64;
+    let secs = unix_seconds % 86_400;
+    // Days to a civil date (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "photo_{year:04}{month:02}{day:02}_{:02}{:02}{:02}_{frame}.png",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// Presents a photo waits past its frame for a picture it can save
+/// before it is given up.
+pub(crate) const PHOTO_WAIT: u64 = 30;
+
+/// Where the one photo there can be at a time stands.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PhotoState {
+    /// None asked for: a request is taken.
+    Idle,
+    /// Asked for of frame `at` (or the first after it with a picture),
+    /// to be saved in `folder`.
+    Asked { at: u64, folder: std::path::PathBuf },
+    /// Its picture is being read back and written.
+    Writing,
+}
+
+/// The photo asked for, one at a time from the request to the end of its
+/// write (after larp's reviewed version): a request while another is
+/// waited for or written is refused, so the title is never told of a
+/// photo that is then lost, and one picture's bytes at most are alive.
+/// The frame and the folder are one value under one lock.
+pub(crate) struct PhotoSlot {
+    state: std::sync::Mutex<PhotoState>,
+    /// Not idle: what a present looks at first, one load.
+    busy: std::sync::atomic::AtomicBool,
+}
+
+impl PhotoSlot {
+    pub(crate) const fn new() -> PhotoSlot {
+        PhotoSlot {
+            state: std::sync::Mutex::new(PhotoState::Idle),
+            busy: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, PhotoState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a photo is asked for or being written: one atomic load.
+    pub(crate) fn busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Asks for a photo of frame `at` into `folder`; false, and nothing
+    /// changes, while another is waited for or written.
+    pub(crate) fn request(&self, at: u64, folder: std::path::PathBuf) -> bool {
+        let mut state = self.state();
+        if *state != PhotoState::Idle {
+            return false;
+        }
+        *state = PhotoState::Asked { at, folder };
+        self.busy.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// Frame `frame` is presented, with a picture or not: the folder of
+    /// the photo it is to be (the slot is then writing until [`done`]).
+    /// A request [`PHOTO_WAIT`] presents past its frame with no picture
+    /// is given up.
+    ///
+    /// [`done`]: PhotoSlot::done
+    pub(crate) fn claim(&self, frame: u64, picture: bool) -> Option<std::path::PathBuf> {
+        let mut state = self.state();
+        let PhotoState::Asked { at, .. } = *state else { return None };
+        if frame < at {
+            return None;
+        }
+        if !picture {
+            if frame - at > PHOTO_WAIT {
+                *state = PhotoState::Idle;
+                self.busy.store(false, std::sync::atomic::Ordering::Release);
+                tracing::warn!(frame, "photo: not taken, no picture presented in {PHOTO_WAIT} presents");
+            }
+            return None;
+        }
+        let PhotoState::Asked { folder, .. } = std::mem::replace(&mut *state, PhotoState::Writing) else {
+            return None;
+        };
+        Some(folder)
+    }
+
+    /// The photo claimed is written, or could not be: requests are taken
+    /// again.
+    pub(crate) fn done(&self) {
+        *self.state() = PhotoState::Idle;
+        self.busy.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_photo_is_asked_for_at_a_time_until_it_is_written() {
+        let slot = PhotoSlot::new();
+        assert!(!slot.busy());
+        assert!(slot.request(10, "a".into()));
+        assert!(slot.busy());
+        assert!(!slot.request(11, "b".into()), "busy while asked for");
+        assert_eq!(slot.claim(9, true), None, "before its frame");
+        assert_eq!(slot.claim(10, false), None, "no picture: waits");
+        assert_eq!(slot.claim(11, true), Some("a".into()), "its folder, the first frame with a picture");
+        assert_eq!(slot.claim(12, true), None, "claimed once");
+        assert!(!slot.request(13, "c".into()), "busy while written");
+        slot.done();
+        assert!(!slot.busy());
+        assert!(slot.request(14, "d".into()));
+        // No picture for longer than the wait: given up, free again.
+        assert_eq!(slot.claim(14 + PHOTO_WAIT, false), None);
+        assert!(slot.busy());
+        assert_eq!(slot.claim(15 + PHOTO_WAIT, false), None);
+        assert!(!slot.busy());
+        assert!(slot.request(50, "e".into()));
+    }
+
+    #[test]
+    fn a_photo_mixes_the_overlay_over_the_picture_by_its_alpha() {
+        use fmt::*;
+        // A 4x2 picture of grey 100, with a padded row pitch.
+        let row = 4 * 4 + 8;
+        let mut base = vec![0xeeu8; row * 2];
+        for y in 0..2 {
+            for x in 0..4 {
+                base[y * row + x * 4..][..4].copy_from_slice(&[100, 100, 100, 255]);
+            }
+        }
+        let picture = Plane { format: RGBA8_UNORM, width: 4, height: 2, row, bytes: &base };
+        assert_eq!(photo(&picture, None).unwrap(), vec![100; 4 * 2 * 3]);
+        // A 2x1 overlay (BGRA): white at alpha 0 on the left, red at alpha
+        // 255 on the right; scaled up nearest, each covers 2x2 pixels.
+        let over = [255, 255, 255, 0, 0, 0, 255, 255];
+        let overlay = Plane { format: BGRA8_UNORM, width: 2, height: 1, row: 8, bytes: &over };
+        let rgb = photo(&picture, Some(&overlay)).unwrap();
+        let px = |x: usize, y: usize| &rgb[(y * 4 + x) * 3..][..3];
+        for y in 0..2 {
+            assert_eq!(px(0, y), [100, 100, 100]);
+            assert_eq!(px(1, y), [100, 100, 100]);
+            assert_eq!(px(2, y), [255, 0, 0]);
+            assert_eq!(px(3, y), [255, 0, 0]);
+        }
+        // Half alpha: halfway (white over grey 100: 100 + 155 * 128/255).
+        let half = [255, 255, 255, 128];
+        let overlay = Plane { format: RGBA8_UNORM, width: 1, height: 1, row: 4, bytes: &half };
+        let rgb = photo(&picture, Some(&overlay)).unwrap();
+        assert!(rgb.iter().all(|&v| v == 178), "{rgb:?}");
+        // Formats not decoded here, or too few bytes: no photo.
+        let short = Plane { format: RGBA8_UNORM, width: 4, height: 2, row, bytes: &base[..row] };
+        assert!(photo(&short, None).is_none());
+        let odd = Plane { format: 999, width: 1, height: 1, row: 4, bytes: &half };
+        assert!(photo(&picture, Some(&odd)).is_none());
+    }
+
+    #[test]
+    fn photo_names_carry_the_utc_date_and_time() {
+        assert_eq!(photo_name(0, 1), "photo_19700101_000000_1.png");
+        // 2026-12-14 15:30:12 UTC.
+        assert_eq!(photo_name(1_797_262_212, 42), "photo_20261214_153012_42.png");
+        // 2024-02-29 23:59:59 UTC (a leap day).
+        assert_eq!(photo_name(1_709_251_199, 7), "photo_20240229_235959_7.png");
+    }
 
     #[test]
     fn texels_of_each_format_decode() {

@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_void};
 #[cfg(windows)]
 use super::xgameruntime::put;
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, text,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -152,13 +152,114 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `gdk_gpu::last_frame ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::info!("screenshot not taken");
-    NOT_SUPPORTED
+/// `XAppCaptureTakeScreenshot`: on the Metal backend the picture the
+/// title presents next, with its UI plane over it as the screen shows it,
+/// is saved as a PNG in [`photo_folder`] (`gdk_gpu::photo_request`); a
+/// title's photo mode takes its photos this way and, refused, says it
+/// could not save them. One at a time: while an earlier photo is still to
+/// be saved this fails with [`PHOTO_BUSY`] and takes nothing, so the
+/// title is never told of a photo that is then lost. The result names it
+/// ([`fill_result`], SDR). The title's own gallery does not see it:
+/// nothing here reads a screenshot back. `MACBOX_PHOTO=0`, another
+/// backend, or no folder: `NOT_SUPPORTED`, as before.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    if !photo_on() {
+        tracing::info!("screenshot not taken (MACBOX_PHOTO=0)");
+        return NOT_SUPPORTED;
+    }
+    if !gdk_gpu::photos_possible() {
+        tracing::info!("screenshot not taken: no Metal presenter");
+        return NOT_SUPPORTED;
+    }
+    let Some(folder) = photo_folder() else {
+        tracing::info!("screenshot not taken: no folder for photos");
+        return NOT_SUPPORTED;
+    };
+    match gdk_gpu::photo_request(folder.clone()) {
+        gdk_gpu::PhotoRequest::Taken => {
+            let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+            fill_result(result, &format!("macbox-photo-{n}"));
+            tracing::info!(n, folder = %folder.display(), "screenshot: the next picture presented is saved as a photo");
+            S_OK
+        }
+        gdk_gpu::PhotoRequest::Busy => {
+            tracing::warn!("screenshot not taken: an earlier one is still being saved");
+            PHOTO_BUSY
+        }
+        gdk_gpu::PhotoRequest::Unavailable => {
+            tracing::info!("screenshot not taken: no Metal presenter");
+            NOT_SUPPORTED
+        }
+    }
+}
+
+/// A screenshot asked for while an earlier one is still to be saved
+/// (`HRESULT_FROM_WIN32(ERROR_BUSY)`).
+const PHOTO_BUSY: HRESULT = 0x8007_00aa_u32 as i32;
+
+/// The local id's room in `XAppCaptureTakeScreenshotResult`, its NUL
+/// included.
+const LOCAL_ID: usize = 250;
+/// Where the result's formats (a `u32`) are.
+const FORMATS: usize = 252;
+/// The formats flag of an SDR picture.
+const SDR: u32 = 1;
+
+/// Writes `XAppCaptureTakeScreenshotResult` at `result` (skipped when
+/// null): `id` as the local id, cut to leave room for its NUL, which is
+/// always written, then SDR at byte 252. Nothing else is written.
+fn fill_result(result: *mut c_void, id: &str) {
+    if result.is_null() {
+        return;
+    }
+    let len = id.len().min(LOCAL_ID - 1);
+    // SAFETY: the title's result structure: the id's `LOCAL_ID` bytes,
+    // then the formats at `FORMATS`, maybe unaligned.
+    unsafe {
+        let out = result.cast::<u8>();
+        out.copy_from_nonoverlapping(id.as_ptr(), len);
+        out.add(len).write(0);
+        out.add(FORMATS).cast::<u32>().write_unaligned(SDR);
+    }
+}
+
+/// `MACBOX_PHOTO=0`: screenshots fail with `NOT_SUPPORTED`, as before.
+fn photo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| photo_switch(std::env::var("MACBOX_PHOTO").ok().as_deref()))
+}
+
+fn photo_switch(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// Where photos go: `MACBOX_PHOTO_DIR`, else `photos` in the data folder;
+/// refused inside the source tree (the pictures come from the title).
+fn photo_folder() -> Option<std::path::PathBuf> {
+    static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            let folder = match std::env::var_os("MACBOX_PHOTO_DIR").filter(|d| !d.is_empty()) {
+                Some(dir) => {
+                    let dir = std::path::PathBuf::from(dir);
+                    match gdk_core::ensure_outside_repo(&dir) {
+                        Ok(()) => std::fs::create_dir_all(&dir)
+                            .map(|()| dir)
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                None => gdk_core::Config::load()
+                    .and_then(|c| c.data_subdir("photos"))
+                    .map_err(|e| e.to_string()),
+            };
+            folder
+                .inspect_err(|error| tracing::warn!(%error, "photos off: no folder"))
+                .ok()
+        })
+        .clone()
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
@@ -186,18 +287,62 @@ static SHELL_VTABLE: Methods<4> = Methods([
     launch_uri as *const (),
 ]);
 
-static CAPTURE_VTABLE: Methods<6> = Methods([
+// The slots after 0x28 (a title that took a screenshot may go on to open
+// and read it, or record) are logged `E_NOTIMPL`s rather than whatever
+// follows the table.
+static CAPTURE_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     missing::<3> as *const (),    // 0x18 diagnostic screenshot
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
+    missing::<6> as *const (),
+    missing::<7> as *const (),
+    missing::<8> as *const (),
+    missing::<9> as *const (),
+    missing::<10> as *const (),
+    missing::<11> as *const (),
+    missing::<12> as *const (),
+    missing::<13> as *const (),
+    missing::<14> as *const (),
+    missing::<15> as *const (),
 ]);
 
 #[cfg(test)]
 mod hdr_tests {
-    use super::hdr_reply;
+    use super::{FORMATS, fill_result, hdr_reply, photo_switch};
+
+    #[test]
+    fn a_screenshot_result_is_an_id_and_its_formats_and_nothing_else() {
+        let mut buffer = [0xaau8; 300];
+        fill_result(buffer.as_mut_ptr().cast(), "macbox-photo-3");
+        assert_eq!(&buffer[..15], b"macbox-photo-3\0");
+        assert!(
+            buffer[15..FORMATS].iter().all(|&b| b == 0xaa),
+            "only the id and its NUL"
+        );
+        assert_eq!(
+            u32::from_le_bytes(buffer[252..256].try_into().unwrap()),
+            1,
+            "SDR"
+        );
+        assert!(buffer[256..].iter().all(|&b| b == 0xaa));
+        // A long id is cut, its NUL inside the 250 bytes.
+        let mut buffer = [0xaau8; 300];
+        fill_result(buffer.as_mut_ptr().cast(), &"x".repeat(260));
+        assert!(buffer[..249].iter().all(|&b| b == b'x'));
+        assert_eq!(buffer[249], 0);
+        assert_eq!(&buffer[250..252], [0xaa, 0xaa]);
+        assert!(buffer[256..].iter().all(|&b| b == 0xaa));
+        // Unaligned, and null.
+        let mut buffer = [0xaau8; 1 + 256];
+        fill_result(buffer[1..].as_mut_ptr().cast(), "a");
+        assert_eq!(u32::from_le_bytes(buffer[253..257].try_into().unwrap()), 1);
+        fill_result(std::ptr::null_mut(), "a");
+        assert!(photo_switch(None) && photo_switch(Some("1")));
+        assert!(!photo_switch(Some("0")));
+    }
 
     #[test]
     fn hdr_enabled_writes_three_floats_and_nothing_else() {
@@ -224,7 +369,33 @@ mod hdr_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use crate::modules::xgameruntime::{S_OK, method};
+    use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn capture_slots_past_the_screenshot_answer_not_implemented() {
+        type Slot = extern "system" fn(This) -> HRESULT;
+        for slot in (0x30..=0x78).step_by(8) {
+            assert_eq!(
+                method::<Slot>(&CAPTURE_OBJECT, slot)(&CAPTURE_OBJECT),
+                super::super::xasync::E_NOTIMPL,
+                "slot {slot:#x}"
+            );
+        }
+        // No Metal presenter in these tests (MACBOX_GPU unset): not
+        // supported, nothing written.
+        if gdk_gpu::photos_possible() {
+            return;
+        }
+        type Take = extern "system" fn(This, *const c_void, *mut c_void) -> HRESULT;
+        let mut result = [0xaau8; 256];
+        let hr = method::<Take>(&CAPTURE_OBJECT, 0x28)(
+            &CAPTURE_OBJECT,
+            std::ptr::null(),
+            result.as_mut_ptr().cast(),
+        );
+        assert_eq!(hr, NOT_SUPPORTED);
+        assert!(result.iter().all(|&b| b == 0xaa));
+    }
 
     #[test]
     fn sdr_and_display_deferrals() {

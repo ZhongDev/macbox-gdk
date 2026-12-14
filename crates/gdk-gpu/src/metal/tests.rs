@@ -1827,6 +1827,86 @@ fn a_snapshot_saves_the_presented_texture_once_go_is_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `XAppCaptureTakeScreenshot`'s photos: a request is taken at the next
+/// present whose frame it names, the picture and its UI plane are copied
+/// on the GPU and written, the UI mixed over the picture by its alpha and
+/// scaled up, as `photo_<date>_<time>_<frame>.png`; then the slot takes a
+/// request again.
+#[test]
+fn a_photo_saves_the_picture_with_its_ui_over_it() {
+    let Some(m) = bridge("a_photo_saves_the_picture_with_its_ui_over_it") else { return };
+    let _guard = snap::test_guard();
+    const RGBA8_UNORM: u32 = 28;
+    // Each texture's texels from `fill`, uploaded to Metal.
+    let texture = |w: u32, h: u32, fill: &dyn Fn(usize) -> u8| {
+        let resource = crate::resource::test_texture(u64::from(w), h, RGBA8_UNORM, 1);
+        let (memory, _) = crate::resource::texture_memory(resource).expect("title memory");
+        // SAFETY: the texture's w x h x 4 bytes, linear.
+        let texels = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), (w * h * 4) as usize) };
+        for (i, b) in texels.iter_mut().enumerate() {
+            *b = fill(i);
+        }
+        let t = texture::texture(resource).expect("Metal texture");
+        let mut s = Stream::default();
+        let staging = t.refresh(1, &mut s);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        drop(staging);
+        (t, texels.to_vec())
+    };
+    // Rows of 256 bytes and more, so the texels are packed in memory.
+    let (picture, picture_texels) = texture(128, 64, &|i| if i % 4 == 3 { 255 } else { (i * 7 % 251) as u8 });
+    // The UI at half size: opaque red on its left half, alpha 0 on its
+    // right, half alpha in its top rows.
+    let (ui, ui_texels) = texture(64, 32, &|i| {
+        let (x, y) = (i / 4 % 64, i / 4 / 64);
+        match (i % 4, x < 32, y < 4) {
+            (3, _, true) => 128,
+            (3, true, false) => 255,
+            (3, false, false) => 0,
+            (0, _, _) => 255,
+            _ => 0,
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("macbox-photo-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let slot: &'static crate::snap_image::PhotoSlot = Box::leak(Box::new(crate::snap_image::PhotoSlot::new()));
+    assert!(snap::photo_at_present(slot, m, 3, Some(&picture), Some(&ui)).is_none(), "none asked for");
+    assert!(slot.request(5, dir.clone()));
+    assert!(snap::photo_at_present(slot, m, 4, Some(&picture), Some(&ui)).is_none(), "not its frame yet");
+    assert!(!slot.request(6, dir.clone()), "one at a time");
+    let writer = snap::photo_at_present(slot, m, 5, Some(&picture), Some(&ui)).expect("a photo");
+    let path = writer.join().expect("writer").expect("saved");
+    assert_eq!(path.parent(), Some(dir.as_path()));
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("photo_") && name.ends_with("_5.png"), "{name}");
+    assert!(slot.request(9, dir.clone()), "free again once written");
+    slot.done();
+
+    let png = std::fs::read(&path).expect("png");
+    assert_eq!(&png[16..24], &[0, 0, 0, 128, 0, 0, 0, 64], "the picture's size");
+    let idat = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&png[41..41 + idat]).expect("zlib");
+    let width = 128;
+    let rgb: Vec<u8> = raw.chunks_exact(1 + 3 * width).flat_map(|r| r[1..].to_vec()).collect();
+    let plane = |width: u32, height, bytes| crate::snap_image::Plane {
+        format: crate::snap_image::fmt::RGBA8_UNORM,
+        width,
+        height,
+        row: width as usize * 4,
+        bytes,
+    };
+    let want = crate::snap_image::photo(&plane(128, 64, &picture_texels), Some(&plane(64, 32, &ui_texels))).unwrap();
+    assert_eq!(rgb, want, "the picture with the UI mixed over it");
+    // Spot checks: red where the UI is opaque, the picture where it is clear.
+    let px = |x: usize, y: usize| &rgb[(y * 128 + x) * 3..][..3];
+    assert_eq!(px(0, 20), [255, 0, 0]);
+    assert_eq!(px(100, 20), &picture_texels[(20 * 128 + 100) * 4..][..3]);
+    assert_eq!(m.errors(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `MACBOX_SNAP_PASSES` dumps: unordered-access textures a pass wrote
 /// (here filled with `K_CLEAR_UAV`: an RGBA16 float one, three slices of
 /// an R32 uint array and an RGB9E5 one kept as R32 uint) are copied on the

@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use super::stream::Stream;
 use super::texture::MetalTexture;
-use super::{Handle, Metal};
-use crate::snap_image::{self, Filter, Poll};
+use super::{Handle, Metal, SharedBuffer};
+use crate::snap_image::{self, Filter, PhotoSlot, Plane, Poll};
 
 /// Readback bytes one snapshot may hold in all.
 const BUDGET: usize = 1 << 30;
@@ -126,6 +126,7 @@ pub(crate) fn at_present(
     overlay: Option<&Arc<MetalTexture>>,
     due: Option<Due>,
 ) {
+    photo_at_present(&PHOTO, m, frame, texture, overlay);
     if let Some(due) = due
         && let Some(s) = snaps()
     {
@@ -239,31 +240,7 @@ pub(crate) fn take(
     then: impl FnOnce(&[PathBuf]) + Send + 'static,
 ) -> Option<std::thread::JoinHandle<Vec<PathBuf>>> {
     let mut s = Stream::default();
-    let mut copies = Vec::new();
-    let mut held = 0usize;
-    for shot in shots {
-        let Some(tb) = snap_image::texel_bytes(shot.format) else {
-            tracing::warn!(name = shot.name, format = shot.format, "metal snapshot: a format not decoded here; left out");
-            continue;
-        };
-        if shot.samples > 1 || shot.width == 0 || shot.height == 0 {
-            tracing::warn!(name = shot.name, samples = shot.samples, "metal snapshot: multisampled or empty; left out");
-            continue;
-        }
-        let row = (shot.width as usize * tb).next_multiple_of(256);
-        let bytes = row * shot.height as usize;
-        if held + bytes > BUDGET {
-            tracing::warn!(name = shot.name, bytes, "metal snapshot: over the 1 GiB budget; left out");
-            continue;
-        }
-        let Some(buffer) = m.new_buffer_unzeroed(bytes) else {
-            tracing::warn!(name = shot.name, bytes, "metal snapshot: no readback buffer; left out");
-            continue;
-        };
-        held += bytes;
-        s.download(shot.handle, 0, 0, [0; 3], [shot.width, shot.height, 1], buffer.handle, 0, row as u64, bytes as u64);
-        copies.push((shot, buffer, row));
-    }
+    let mut copies = copy_shots(m, &mut s, shots);
     if copies.is_empty() && passes.is_empty() {
         return None;
     }
@@ -340,6 +317,158 @@ pub(crate) fn take(
             );
             then(&files);
             files
+        })
+        .ok()
+}
+
+/// Records into `s` copies of `shots` into readback buffers, within
+/// [`BUDGET`]: each with its buffer and row pitch. Those that cannot be
+/// copied are left out, said in the log.
+fn copy_shots(m: &Metal, s: &mut Stream, shots: Vec<Shot>) -> Vec<(Shot, SharedBuffer, usize)> {
+    let mut copies = Vec::new();
+    let mut held = 0usize;
+    for shot in shots {
+        let Some(tb) = snap_image::texel_bytes(shot.format) else {
+            tracing::warn!(name = shot.name, format = shot.format, "metal snapshot: a format not decoded here; left out");
+            continue;
+        };
+        if shot.samples > 1 || shot.width == 0 || shot.height == 0 {
+            tracing::warn!(name = shot.name, samples = shot.samples, "metal snapshot: multisampled or empty; left out");
+            continue;
+        }
+        let row = (shot.width as usize * tb).next_multiple_of(256);
+        let bytes = row * shot.height as usize;
+        if held + bytes > BUDGET {
+            tracing::warn!(name = shot.name, bytes, "metal snapshot: over the 1 GiB budget; left out");
+            continue;
+        }
+        let Some(buffer) = m.new_buffer_unzeroed(bytes) else {
+            tracing::warn!(name = shot.name, bytes, "metal snapshot: no readback buffer; left out");
+            continue;
+        };
+        held += bytes;
+        s.download(shot.handle, 0, 0, [0; 3], [shot.width, shot.height, 1], buffer.handle, 0, row as u64, bytes as u64);
+        copies.push((shot, buffer, row));
+    }
+    copies
+}
+
+/// The photo `XAppCaptureTakeScreenshot` asks for ([`photo_request`]).
+static PHOTO: PhotoSlot = PhotoSlot::new();
+/// The frame a photo is of: the title's next present after its request.
+const PHOTO_AHEAD: u64 = 1;
+
+/// Asks for a photo of the picture the title presents next, saved into
+/// `folder` (checked outside the source tree by the caller): false while
+/// an earlier one is still to be saved.
+pub(crate) fn photo_request(folder: PathBuf) -> bool {
+    PHOTO.request(crate::queue::presented() + PHOTO_AHEAD, folder)
+}
+
+/// Lets `slot` take requests again when dropped, however the photo ended.
+struct PhotoDone(&'static PhotoSlot);
+
+impl Drop for PhotoDone {
+    fn drop(&mut self) {
+        self.0.done();
+    }
+}
+
+/// Frame `frame` is about to be presented with `texture` and `overlay`
+/// (as [`at_present`]): if it is the photo `slot` asks for, copies both
+/// on the GPU after the frame's work and, on a thread of its own, writes
+/// the picture with the overlay over it ([`snap_image::photo`]) as
+/// `photo_<date>_<time>_<frame>.png` in the request's folder. The thread
+/// (its file, if saved). Unasked, one atomic load.
+pub(crate) fn photo_at_present(
+    slot: &'static PhotoSlot,
+    m: &'static Metal,
+    frame: u64,
+    texture: Option<&Arc<MetalTexture>>,
+    overlay: Option<&Arc<MetalTexture>>,
+) -> Option<std::thread::JoinHandle<Option<PathBuf>>> {
+    if !slot.busy() {
+        return None;
+    }
+    let folder = slot.claim(frame, texture.is_some())?;
+    let done = PhotoDone(slot);
+    let shots = [("present", texture), ("overlay", overlay)]
+        .into_iter()
+        .filter_map(|(name, t)| t.map(|t| Shot::of(name, t)))
+        .collect();
+    let mut s = Stream::default();
+    let mut copies = copy_shots(m, &mut s, shots);
+    let release = |copies: Vec<(Shot, SharedBuffer, usize)>| {
+        for (_, buffer, _) in copies {
+            m.release(buffer.handle);
+        }
+    };
+    if copies.first().is_none_or(|c| c.0.name != "present") {
+        tracing::warn!(frame, "photo: not taken, the picture could not be copied");
+        release(copies);
+        return None;
+    }
+    if overlay.is_some() && copies.len() < 2 {
+        tracing::warn!(frame, "photo: the UI plane could not be copied; the picture alone is saved");
+    }
+    let serial = match m.submit(&mut s) {
+        Ok(serial) => serial,
+        Err(bad) => {
+            tracing::warn!(bad, frame, "photo: not taken, the copies were refused");
+            release(std::mem::take(&mut copies));
+            return None;
+        }
+    };
+    std::thread::Builder::new()
+        .name("macbox metal photo".into())
+        .spawn(move || {
+            let _done = done;
+            if m.wait(serial, WAIT) < serial {
+                // The GPU may still write the buffers: they are left alone.
+                tracing::warn!(frame, "photo: not taken, the copies did not finish in 10 s");
+                return None;
+            }
+            let planes: Vec<Plane> = copies
+                .iter()
+                .map(|(shot, buffer, row)| Plane {
+                    format: shot.format,
+                    width: shot.width,
+                    height: shot.height,
+                    row: *row,
+                    // SAFETY: a shared buffer of `row * height` bytes the
+                    // GPU finished writing; released below, after its use.
+                    bytes: unsafe {
+                        std::slice::from_raw_parts(buffer.cpu as *const u8, row * shot.height as usize)
+                    },
+                })
+                .collect();
+            let rgb = snap_image::photo(&planes[0], planes.get(1));
+            let (width, height) = (planes[0].width, planes[0].height);
+            drop(planes);
+            for (shot, buffer, _) in copies {
+                m.release(buffer.handle);
+                drop(shot.keep);
+            }
+            let Some(rgb) = rgb else {
+                tracing::warn!(frame, "photo: not taken, a plane's format is not decoded here");
+                return None;
+            };
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let path = folder.join(snap_image::photo_name(seconds, frame));
+            let written = std::fs::create_dir_all(&folder)
+                .and_then(|()| write(&path, &snap_image::png(width, height, &rgb)));
+            match written {
+                Ok(()) => {
+                    tracing::info!(frame, width, height, path = %path.display(), "photo saved");
+                    Some(path)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "photo: not saved");
+                    None
+                }
+            }
         })
         .ok()
 }
