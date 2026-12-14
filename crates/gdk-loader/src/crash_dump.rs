@@ -18,10 +18,13 @@
 //! with a bound (2 minutes for small, 20 for full; `MACBOX_CRASH_DUMP_WAIT_S`
 //! sets another): a dump that does not finish leaves a `.dmp.part` file and
 //! the process ends as before. While a dump is written, threads that start
-//! run no title code (`crate::threads`), and a second unhandled exception or
-//! the title's `exit`, `abort` or `TerminateProcess` of itself waits for the
-//! dump until the same bound, counted from the crash, runs out ([`wait`]),
-//! so a watchdog does not cut it off and nothing waits past it.
+//! or end get no title image's thread notices (TLS callbacks and `DllMain`,
+//! `crate::threads`; Wine's dump starts such a thread, and a thread the
+//! title starts meanwhile still runs its own start routine), and a second
+//! unhandled exception or the title's `exit`, `abort` or `TerminateProcess`
+//! of itself waits for the dump until the same bound, counted from the
+//! crash, runs out ([`wait`]), so a watchdog does not cut it off and nothing
+//! waits past it.
 //! [`prepare`] also initialises dbghelp for the process without loading
 //! every module's symbols, which Wine's dump would otherwise do at the
 //! crash.
@@ -402,8 +405,8 @@ fn millis(d: Duration) -> u32 {
     u32::try_from(d.as_millis()).unwrap_or(INFINITE - 1)
 }
 
-/// Whether a dump is being written: threads that start now run no title
-/// code.
+/// Whether a dump is being written: threads that start or end now get no
+/// title image's thread notices.
 pub(crate) fn writing() -> bool {
     STATE.load(Ordering::Relaxed) == WRITING
 }
