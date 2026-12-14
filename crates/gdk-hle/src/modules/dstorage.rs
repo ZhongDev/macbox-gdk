@@ -311,12 +311,18 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
     status_result(this, index) != E_PENDING
 }
 
-static STATUS_VTABLE: Methods<5> = Methods([
+/// Spare slots follow (defensive, as on the file): the interface titles ask
+/// for has the five above, but `create_status_array` hands this table out
+/// whatever interface is asked for.
+static STATUS_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<StatusArray> as *const (),
     release::<StatusArray> as *const (),
     is_complete as *const (),   // 0x18
     status_result as *const (), // 0x20
+    missing::<5> as *const (),  // 0x28
+    missing::<6> as *const (),  // 0x30
+    missing::<7> as *const (),  // 0x38
 ]);
 
 // Queues.
@@ -1569,8 +1575,12 @@ const LATE_LIST_TRIES: u32 = 8;
 static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
 /// Slots by the 2020 order, which the argument shapes at a console
-/// title\'s call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
+/// Spare slots follow, as on the factory: `create_queue` hands this table
+/// out for whatever queue interface the title asks for, and a method a
+/// newer interface adds logs its offset instead of jumping into whatever
+/// lies past the table.
+static QUEUE_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -1583,6 +1593,10 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
+    missing::<12> as *const (),   // 0x60
+    missing::<13> as *const (),   // 0x68
+    missing::<14> as *const (),   // 0x70
+    missing::<15> as *const (),   // 0x78
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1719,6 +1733,43 @@ mod tests {
 
     fn pattern(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    /// A table's slots from `first` on are non-null logging stubs, each its
+    /// own.
+    fn spares_are_distinct(table: &[*const ()], first: usize) {
+        let spares = &table[first..];
+        assert!(spares.iter().all(|f| !f.is_null()));
+        for (i, f) in spares.iter().enumerate() {
+            assert!(!spares[..i].contains(f), "spare slot {} repeats", first + i);
+        }
+    }
+
+    /// The queue's and the status array's tables have spare slots past the
+    /// known ones, so a method a newer interface adds never jumps past the
+    /// table.
+    #[test]
+    fn the_tables_have_room_after_their_last_method() {
+        assert!(QUEUE_VTABLE.0.len() >= 16, "{} queue slots", QUEUE_VTABLE.0.len());
+        spares_are_distinct(&QUEUE_VTABLE.0, 12);
+        assert!(STATUS_VTABLE.0.len() >= 8, "{} status slots", STATUS_VTABLE.0.len());
+        spares_are_distinct(&STATUS_VTABLE.0, 5);
+    }
+
+    /// A call to a spare slot returns `E_NOTIMPL` (and logs its offset).
+    #[test]
+    fn spare_slots_answer_not_implemented() {
+        assert!(QUEUE_VTABLE.0.len() >= 16 && STATUS_VTABLE.0.len() >= 8);
+        let (queue, array) = (new_queue(0), status_array(1));
+        for slot in [0x60, 0x68, 0x70, 0x78] {
+            let f: extern "system" fn(*mut c_void) -> HRESULT = call(queue, slot);
+            assert_eq!(f(queue), E_NOTIMPL, "queue slot {slot:#x}");
+        }
+        for slot in [0x28, 0x30, 0x38] {
+            let f: extern "system" fn(*mut c_void) -> HRESULT = call(array, slot);
+            assert_eq!(f(array), E_NOTIMPL, "status slot {slot:#x}");
+        }
+        void(queue, 0x40);
     }
 
     #[test]
