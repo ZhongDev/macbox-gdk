@@ -20,7 +20,10 @@
 //!   subresource; past that, hashed as before.
 //! - `micro` (from staged-copy macbox-texture-microtiles.patch): whole
 //!   256-byte micro tiles are detiled one at a time
-//!   (`gdk_formats::texture::set_microtiles`).
+//!   (`gdk_formats::texture::set_microtiles`), and tiled one at a time
+//!   (`gdk_formats::texture::set_microtile_tiling`: the copies landed back
+//!   in title memory, XG's copies into a subresource) unless
+//!   `MACBOX_MICROTILE_TILE=0`.
 //! - `evict` (from staged-copy's base, VItoriaBr 51448180 `host.rs` `sweep`,
 //!   once a second): the eviction pass gives up textures and copies at most
 //!   every [`evict_ms`] (`MACBOX_NMT_EVICT_MS`, default 1000), and every
@@ -90,7 +93,16 @@ fn mode() -> u8 {
         #[cfg(windows)]
         {
             let default_micro = !cfg!(test) && crate::metal::on() && var.is_none();
-            gdk_formats::texture::set_microtiles((mode & MICRO != 0) || default_micro);
+            let micro = (mode & MICRO != 0) || default_micro;
+            gdk_formats::texture::set_microtiles(micro);
+            // mac (from staged-copy 84d59a6): tiling by whole micro tiles
+            // too, the exact inverse; `MACBOX_MICROTILE_TILE=0` keeps the
+            // row walk for tiling.
+            let tiling = micro && tile_rule(std::env::var("MACBOX_MICROTILE_TILE").ok().as_deref());
+            gdk_formats::texture::set_microtile_tiling(tiling);
+            if micro && !tiling {
+                tracing::info!("MACBOX_MICROTILE_TILE=0: textures are tiled by the row walk");
+            }
         }
         if mode != 0 {
             tracing::info!(
@@ -103,6 +115,12 @@ fn mode() -> u8 {
         }
         mode
     })
+}
+
+/// `MACBOX_MICROTILE_TILE`'s rule: whole micro tiles tile too, unless `0`
+/// or `off`.
+fn tile_rule(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off"))
 }
 
 /// Reads the switch once, so that the detiler knows `micro` before the
@@ -291,24 +309,35 @@ pub(crate) fn changed(kept: &mut Option<Kept>, trusted: bool, bytes: &[u8]) -> O
     Some(true)
 }
 
-/// Subresources detiled by whole micro tiles since the last line
-/// (`micro`), from the detiler's count.
-fn micro_detiles() -> u64 {
+/// Subresources detiled and tiled by whole micro tiles since the last line
+/// (`micro`), from the detiler's counts.
+fn micro_counts() -> [u64; 2] {
     #[cfg(windows)]
     {
-        gdk_formats::texture::take_microtile_count()
+        [
+            gdk_formats::texture::take_microtile_count(),
+            gdk_formats::texture::take_microtile_tile_count(),
+        ]
     }
     #[cfg(not(windows))]
     {
-        0
+        [0; 2]
     }
 }
 
 /// The line: `texture_ms` and `texture_mb` are the frame line's textures
 /// (thread time and bytes read per frame), `n` the counts since the last
 /// line over `frames` frames, `kept` the bytes kept now, `micro` the
-/// subresources detiled by whole micro tiles.
-fn line(mode: u8, texture_ms: f64, texture_mb: f64, n: &[u64; N], kept: usize, micro: u64, frames: f64) -> String {
+/// subresources detiled and tiled by whole micro tiles.
+fn line(
+    mode: u8,
+    texture_ms: f64,
+    texture_mb: f64,
+    n: &[u64; N],
+    kept: usize,
+    micro: [u64; 2],
+    frames: f64,
+) -> String {
     let frames = frames.max(1.0);
     let f = |c: C| n[c as usize] as f64 / frames;
     let ms = |c: C| f(c) / 1e6;
@@ -318,7 +347,8 @@ fn line(mode: u8, texture_ms: f64, texture_mb: f64, n: &[u64; N], kept: usize, m
          frame ({:.2} ms/MB); of it, by the clock on the threads that refresh: read \
          {:.1} ms ({:.1} MB), hashed {:.1} ms ({:.1} MB), compared with kept bytes {:.1} ms ({:.1} MB: {:.0} equal, \
          {:.0} changed, {:.0} without room, hashed), untracked read and compared {:.1} ms ({:.1} MB), detiled {:.1} ms \
-         ({:.1} MB, {:.0} subresources by whole micro tiles); kept bytes now {:.0} MB",
+         ({:.1} MB, {:.0} subresources by whole micro tiles); {:.0} subresources tiled by whole micro tiles; kept \
+         bytes now {:.0} MB",
         name(mode),
         if texture_mb > 0.0 { texture_ms / texture_mb } else { 0.0 },
         ms(C::ReadNs),
@@ -334,7 +364,8 @@ fn line(mode: u8, texture_ms: f64, texture_mb: f64, n: &[u64; N], kept: usize, m
         mb(C::UntrackedBytes),
         ms(C::DetileNs),
         mb(C::DetileBytes),
-        micro as f64 / frames,
+        micro[0] as f64 / frames,
+        micro[1] as f64 / frames,
         kept as f64 / 1e6,
     );
     out += &format!(
@@ -367,7 +398,7 @@ pub(crate) fn log(frames: f64, texture_ms: f64, texture_mb: f64) {
         return;
     }
     let n: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    let micro = micro_detiles();
+    let micro = micro_counts();
     tracing::info!("{}", line(mode, texture_ms, texture_mb, &n, KEPT_BYTES.load(Relaxed), micro, frames));
 }
 
@@ -473,15 +504,27 @@ pub(crate) mod tests {
         n[C::GatherNs as usize] = 185_000_000;
         n[C::EvictFull as usize] = 1;
         n[C::EvictStamped as usize] = 4;
-        let l = line(COUNT | COMPARE, 52.0, 54.0, &n, 3_000_000, 10, 5.0);
+        let l = line(COUNT | COMPARE, 52.0, 54.0, &n, 3_000_000, [10, 15], 5.0);
         assert!(l.starts_with("textures (MACBOX_NMT_TEX=compare): refreshes 52.0 ms of thread time for 54.0 MB"), "{l}");
         assert!(l.contains("read 10.0 ms (50.0 MB), hashed 20.0 ms"), "{l}");
         assert!(l.contains("5 equal"), "{l}");
         assert!(l.contains("2 subresources by whole micro tiles"), "{l}");
+        assert!(
+            l.contains("3 subresources tiled by whole micro tiles"),
+            "{l}"
+        );
         assert!(l.contains("kept bytes now 3 MB"), "{l}");
         assert!(l.contains("gathering 37.0 ms"), "{l}");
         assert!(l.contains("0.20 full and 0.80 stamping only a frame"), "{l}");
         // No frames, no bytes: no division by zero.
-        assert!(line(COUNT, 0.0, 0.0, &[0; N], 0, 0, 0.0).contains("(0.00 ms/MB)"));
+        assert!(line(COUNT, 0.0, 0.0, &[0; N], 0, [0; 2], 0.0).contains("(0.00 ms/MB)"));
+    }
+
+    #[test]
+    fn tiling_by_whole_micro_tiles_is_on_unless_off() {
+        assert!(tile_rule(None));
+        assert!(tile_rule(Some("1")));
+        assert!(!tile_rule(Some("0")));
+        assert!(!tile_rule(Some(" off ")));
     }
 }

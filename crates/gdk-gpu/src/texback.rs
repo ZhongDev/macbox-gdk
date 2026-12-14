@@ -1059,6 +1059,42 @@ mod tests {
         assert!(matches!(tile_all(&layout, 3, &subs, short, &mut again), Err((Error::TooSmall, 2, 0))));
     }
 
+    /// mac (`MACBOX_MICROTILE_TILE`): with tiling by whole micro tiles on,
+    /// a landing writes the bytes the row walk writes, in each thin mode the
+    /// kinds take (below 64 KiB blocks mip 0 by whole micro tiles; in 64 KiB
+    /// blocks the three mips lie in the tail, walked).
+    #[test]
+    fn tiling_by_whole_micro_tiles_lands_the_same_bytes() {
+        for swizzle in [
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ] {
+            let layout = layout(swizzle);
+            let (subs, total) = footprints(64, 64, 8, 3);
+            let mapped: Vec<u8> = (0..total)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8)
+                .collect();
+            let landed = |micro: bool| {
+                gdk_formats::texture::set_microtile_tiling(micro);
+                let mut tiled = vec![0xcdu8; layout.size as usize];
+                tile_all(&layout, 3, &subs, &mapped, &mut tiled).unwrap();
+                gdk_formats::texture::set_microtile_tiling(false);
+                tiled
+            };
+            let walked = landed(false);
+            let _ = gdk_formats::texture::take_microtile_tile_count();
+            let tiles = landed(true);
+            assert!(walked == tiles, "{swizzle:?}");
+            let by_tiles = gdk_formats::texture::take_microtile_tile_count();
+            if swizzle.block_log2() < Some(16) {
+                assert!(by_tiles >= 1, "{swizzle:?}: by whole micro tiles");
+            }
+        }
+    }
+
     /// A pipe and bank XOR mode is not tiled (these are refused when
     /// noted, before any copy is made).
     #[test]
