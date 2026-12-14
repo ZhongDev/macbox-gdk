@@ -2540,7 +2540,7 @@ impl MetalTexture {
 
     /// Whether a GPU copy wrote level `level` of slice `slice` while not
     /// every subresource is copied ([`Self::gpu_wrote_sub`]).
-    fn sub_copied(&self, level: u32, slice: u32) -> bool {
+    pub(crate) fn sub_copied(&self, level: u32, slice: u32) -> bool {
         self.sub_shape()
             .and_then(|shape| copied_bit(self.kind == kind::THREE, shape, level, slice))
             .is_some_and(|bit| self.copied(bit))

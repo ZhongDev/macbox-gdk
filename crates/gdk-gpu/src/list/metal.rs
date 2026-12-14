@@ -3384,7 +3384,10 @@ impl Recording {
     /// apart (another block format, another level count), so the copy does
     /// not reach them by itself. A twin the GPU never wrote gets every level
     /// it shares, which also brings in what copies wrote before it was made;
-    /// from then on it counts as GPU-written too.
+    /// from then on it counts as GPU-written too. While `to` is copied into
+    /// only in part (`MetalTexture::gpu_wrote_sub`), such a twin gets only
+    /// the subresources copied into `to`, and only those are kept from its
+    /// uploads, as they are from `to`'s.
     fn copy_into_twins(
         &mut self,
         twins: Vec<(Arc<MetalTexture>, Vec<u32>)>,
@@ -3410,18 +3413,25 @@ impl Recording {
                 continue;
             }
             let before = copied;
+            // Neither is wholly the GPU's: only `to`'s copied subresources.
+            let partial = !twin.is_gpu_written() && !to.is_gpu_written();
             if twin.is_gpu_written() {
                 copied += u64::from(texture::copy_between(s, (to, level, slice, at), (twin, level, slice, at), size, &mut buffer));
             } else {
                 let slices = if to.kind == 7 { 1 } else { to.depth_or_layers.max(1) };
                 for &l in levels {
-                    for sl in 0..slices {
+                    for sl in (0..slices).filter(|&sl| !partial || to.sub_copied(l, sl)) {
                         let whole = level_size(to, l);
-                        copied += u64::from(texture::copy_between(s, (to, l, sl, [0; 3]), (twin, l, sl, [0; 3]), whole, &mut buffer));
+                        if texture::copy_between(s, (to, l, sl, [0; 3]), (twin, l, sl, [0; 3]), whole, &mut buffer) {
+                            copied += 1;
+                            if partial {
+                                twin.gpu_wrote_sub(l, sl);
+                            }
+                        }
                     }
                 }
             }
-            if copied > before {
+            if copied > before && !partial {
                 twin.gpu_wrote();
             }
         }
@@ -5296,6 +5306,9 @@ mod tests {
     /// texture's level 0 reaches the BC7 one's level 0, which a later
     /// refresh does not upload over, and leaves its level 1 alone. A BC7
     /// texture of three levels placed there after the copy starts from it.
+    /// As the BC3 texture's, only the BC7 one's level 0 is the GPU's
+    /// (`MACBOX_COPIED_LEVELS`): new blocks C in level 1's memory are
+    /// uploaded into its level 1, while its level 0 keeps blocks B.
     /// With `MACBOX_METAL_COPY_TWINS=0` the BC7 texture keeps blocks A.
     /// A title copy from a BC3 texture into a BC7 one runs (through a
     /// buffer) rather than being dropped, unless the switch is 0.
@@ -5323,6 +5336,10 @@ mod tests {
         }
         let b = b.to_vec();
         let footprint = PlacedFootprint { offset: 0, format: BC3, width: SIZE, height: SIZE, depth: 1, row_pitch: SIZE / 4 * 16 };
+        let finish = |stream: &mut crate::metal::Stream| {
+            let serial = m.submit(stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        };
         // A BC3 texture of three levels holding blocks A, a view of it at
         // its address in `format` with `mips` levels, and both uploaded.
         let placed = |bc3: This, format: u32, mips: u16| -> Arc<MetalTexture> {
@@ -5367,8 +5384,13 @@ mod tests {
         let (bc3, to, other, _, a1) = twins(true);
         assert!(read_level(m, &other, 0) == b, "the copy reached the BC7 texture");
         assert!(read_level(m, &other, 1) == a1, "the level it did not write is left alone");
-        assert!(other.is_gpu_written());
-        assert!(other.refresh(2, &mut crate::metal::Stream::default()).is_none(), "not uploaded over");
+        let per_level = crate::mac_switches::copied_levels();
+        assert!(other.is_gpu_written() != per_level, "wholly the GPU's only with MACBOX_COPIED_LEVELS=0");
+        let mut stream = crate::metal::Stream::default();
+        let staging = other.refresh(2, &mut stream);
+        finish(&mut stream);
+        drop(staging);
+        assert!(read_level(m, &other, 0) == b, "not uploaded over");
         // Placed after the copy: started from it at its first upload.
         let later = placed(bc3, BC7, 3);
         assert!(!Arc::ptr_eq(&later, &other) && !Arc::ptr_eq(&later, &to));
@@ -5381,6 +5403,27 @@ mod tests {
         texture::remove_slot(&later);
         assert!(read_level(m, &later, 0) == b, "a twin made after the copy starts from it");
         assert!(read_level(m, &later, 1) == a1);
+        if per_level {
+            // Blocks C into level 1's 32 x 32 blocks of 16 bytes, where
+            // the BC3 layout (the same bytes in both) puts them.
+            let (memory, desc) = texture_memory(bc3).expect("title memory");
+            let layout = crate::resource::texture_layout(&desc).expect("a layout").planes[0].layout.clone();
+            for (x, y) in (0..32).flat_map(|y| (0..32).map(move |x| (x, y))) {
+                let at = layout.offset(1, x, y, 0).expect("a block") as usize;
+                // SAFETY: inside the texture's title memory.
+                let block = unsafe { std::slice::from_raw_parts_mut((memory as usize + at) as *mut u8, 16) };
+                for (i, v) in block.iter_mut().enumerate() {
+                    *v = ((x * 16 + y * 512) as usize + i) as u8 ^ 0x5a;
+                }
+            }
+            let mut stream = crate::metal::Stream::default();
+            let staging = other.refresh_now(3, &mut stream);
+            assert!(staging.is_some(), "the twin's level 1 uploaded again");
+            finish(&mut stream);
+            drop(staging);
+            assert!(read_level(m, &other, 1) != a1, "level 1: blocks C");
+            assert!(read_level(m, &other, 0) == b, "level 0 still the copy's");
+        }
         crate::copy_twins::TEST_ON.set(Some(true));
 
         // Off: as before, the twin keeps what title memory held.
