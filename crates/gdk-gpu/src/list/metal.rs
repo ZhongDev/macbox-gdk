@@ -662,6 +662,88 @@ impl Recording {
         crate::barrier_groups::Outcome { full: true, pass_ended, clears, ..Default::default() }
     }
 
+    /// Whether the open pass draws to one of `resources` (the resource
+    /// itself, or its Metal texture, bound as a colour or depth target).
+    fn pass_draws_to_any(&self, resources: &[This]) -> bool {
+        self.pass.is_some()
+            && resources.iter().any(|&res| {
+                let direct = self.colors.iter().flatten().any(|c| c.resource == res)
+                    || self.depth.is_some_and(|d| d.resource == res);
+                if direct {
+                    return true;
+                }
+                let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                    return false;
+                };
+                self.colors
+                    .iter()
+                    .flatten()
+                    .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                    || self.depth.is_some_and(|d| {
+                        crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                    })
+            })
+    }
+
+    /// `MACBOX_METAL_BARRIER_GROUPS=parse`: what `count` barrier groups at
+    /// `groups` ask for (`crate::barrier_groups::analyze`), recorded as
+    /// [`barrier`] records the same transitions.
+    fn barrier_groups(&mut self, count: u32, groups: *const u8) -> crate::barrier_groups::Outcome {
+        let plan = crate::barrier_groups::analyze(
+            count,
+            groups,
+            // Into UNORDERED_ACCESS: the twin the title's UAV writes reach.
+            |res| {
+                let t = crate::metal::texture::texture(res as This)?;
+                (format::has_depth(t.format) && t.depth_twin().is_some()).then_some(t)
+            },
+            // Out of it: only a twin that exists (never made here).
+            |res| {
+                let t = crate::metal::texture::existing(res as This)?;
+                (format::has_depth(t.format) && t.twin_newer().is_some()).then_some(t)
+            },
+        );
+        let mut o = crate::barrier_groups::Outcome {
+            entries: plan.entries,
+            elided: plan.elided,
+            unread: plan.unread,
+            twin_syncs: plan.syncs.len() as u32,
+            ..Default::default()
+        };
+        if !plan.emit {
+            return o;
+        }
+        let had_pass = self.pass.is_some();
+        let clears = self.pending_clears.len();
+        if plan.global {
+            self.flush_pending_clears();
+            self.end_pass();
+        } else {
+            let touched: Vec<This> = plan.touched.iter().map(|&r| r as This).collect();
+            let hits_target = self.pass_draws_to_any(&touched);
+            for &res in &touched {
+                self.flush_clears_for(res);
+            }
+            if hits_target {
+                self.end_pass();
+            }
+        }
+        if plan.global || plan.indirect {
+            self.emit_indirect_barrier();
+            o.full = true;
+        } else {
+            self.current.stream.barrier_no_indirect();
+            o.no_indirect = true;
+        }
+        for (t, to_depth) in plan.syncs {
+            let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
+            self.use_depth_twin(&t, side, !to_depth);
+        }
+        o.pass_ended = had_pass && self.pass.is_none();
+        o.clears = clears.saturating_sub(self.pending_clears.len()) as u32;
+        o
+    }
+
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
@@ -2385,24 +2467,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             r.flush_pending_clears();
             r.end_pass();
         } else {
-            let hits_target = r.pass.is_some()
-                && touched.iter().any(|&res| {
-                    let direct = r.colors.iter().flatten().any(|c| c.resource == res)
-                        || r.depth.is_some_and(|d| d.resource == res);
-                    if direct {
-                        return true;
-                    }
-                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
-                        return false;
-                    };
-                    r.colors
-                        .iter()
-                        .flatten()
-                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
-                        || r.depth.is_some_and(|d| {
-                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
-                        })
-                });
+            let hits_target = r.pass_draws_to_any(&touched);
             for &res in &touched {
                 r.flush_clears_for(res);
             }
@@ -2425,12 +2490,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     0
 }
 
-/// `ID3D12GraphicsCommandList7::Barrier`: a full barrier, as
+/// `ID3D12GraphicsCommandList7::Barrier`: by default a full barrier, as
 /// [`barrier`] makes for no barriers (every deferred clear flushed, the
-/// pass ended), counted in the frame summary (`crate::barrier_groups`).
-extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
+/// pass ended); with `MACBOX_METAL_BARRIER_GROUPS=parse` the groups read
+/// ([`Recording::barrier_groups`]). Counted in the frame summary
+/// (`crate::barrier_groups`).
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let mut outcome = crate::barrier_groups::Outcome::default();
-    with_state(this, |r| outcome = r.barrier_all());
+    if crate::barrier_groups::parse() {
+        with_state(this, |r| outcome = r.barrier_groups(count, groups));
+    } else {
+        with_state(this, |r| outcome = r.barrier_all());
+    }
     crate::barrier_groups::COUNTS.note(&outcome);
 }
 
@@ -3907,6 +3978,244 @@ mod tests {
         assert_eq!(r.current.stream.words(), [Kind::EndPass as u64 | 1 << 16, Stream::BARRIER_WORD]);
         assert_eq!(r.barrier_all(), Outcome { full: true, ..Default::default() });
         assert_eq!(r.current.stream.words().len(), 2);
+    }
+
+    /// `MACBOX_METAL_BARRIER_GROUPS=parse` through a list, with a pass open
+    /// and another texture's clear deferred: a buffer's UAV -> SRV barrier
+    /// is texture-only and keeps both, and an indirect draw after it keeps
+    /// the pass; read-to-read entries add nothing; UAV -> INDIRECT_ARGUMENT
+    /// is a full barrier that keeps the pass until the next indirect draw
+    /// ends it; a transition of the cleared texture flushes its clear; a
+    /// release and an acquire over shared memory are one full barrier; a
+    /// global barrier ends the pass and flushes every clear.
+    #[test]
+    fn parsed_enhanced_barriers_keep_passes_and_clears_they_do_not_order() {
+        use crate::barrier_groups::{self as bg, BufferRecord, Group, Outcome, TextureRecord, access, layout, sync};
+        use crate::metal::stream::Kind;
+        let name = "parsed_enhanced_barriers_keep_passes_and_clears_they_do_not_order";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::super::create_allocator(null, 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), crate::object::S_OK);
+        let mut list = null;
+        assert_eq!(super::super::create_list(null, 0, 0, allocator, null, &super::super::LIST_IIDS[1], &mut list), crate::object::S_OK);
+        let records = test_buffer(1 << 16);
+        let (memory, len) = buffer_bytes(records).expect("buffer memory");
+        crate::metal::memory::wrap(memory as usize, len as usize);
+        let cleared = crate::resource::test_target(8, 8, 28, 1);
+        let tex = crate::metal::texture::texture(cleared).expect("colour target");
+        let signature = crate::signature::test_signature(16, 0);
+        let words = |list: This| {
+            // SAFETY: the list made above.
+            let l = unsafe { &*list.cast::<List>() };
+            let r = l.metal.lock().unwrap();
+            r.as_ref().map(|r| r.current.stream.words().to_vec()).unwrap_or_default()
+        };
+        let open_pass = |list: This| {
+            with_state(list, |r| r.pass = Some(PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) }));
+        };
+        let pass_open = |list: This| {
+            // SAFETY: the list made above.
+            let l = unsafe { &*list.cast::<List>() };
+            l.metal.lock().unwrap().as_ref().is_some_and(|r| r.pass.is_some())
+        };
+        let defer_clear = |list: This| {
+            let a = Attachment { texture: tex.handle, ..Default::default() };
+            with_state(list, |r| {
+                r.pending_clears.push(PendingClear {
+                    resource: cleared,
+                    a,
+                    tex: tex.clone(),
+                    size: (8, 8),
+                    slice_count: 1,
+                    view_format: tex.format,
+                    depth: false,
+                    flags: 0,
+                    color: [0.0; 4],
+                    dval: 1.0,
+                    sval: 0,
+                });
+            });
+        };
+        let pending = |list: This| {
+            let mut n = 0;
+            with_state(list, |r| n = r.pending_clears.len());
+            n
+        };
+        let call = |list: This, groups: &[Group]| {
+            let mut o = Outcome::default();
+            with_state(list, |r| o = r.barrier_groups(groups.len() as u32, groups.as_ptr().cast()));
+            o
+        };
+        let buffers = |b: &[BufferRecord]| Group { kind: bg::BUFFER, count: b.len() as u32, records: b.as_ptr().cast() };
+        let textures = |t: &[TextureRecord]| Group { kind: bg::TEXTURE, count: t.len() as u32, records: t.as_ptr().cast() };
+        let buffer = |sync: [u32; 2], access: [u32; 2]| BufferRecord { sync, access, resource: records as usize, offset: 0, size: u64::MAX };
+        let texture = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| TextureRecord {
+            sync,
+            access,
+            layout,
+            resource: cleared as usize,
+            subresources: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 0,
+        };
+        let draw = |list: This| with(list, |r| assert!(r.indirect(signature, 1, records, 0, null, 0)));
+        const END_PASS: u64 = Kind::EndPass as u64 | 1 << 16;
+        const BARRIER: u64 = Stream::BARRIER_WORD;
+        const NO_IND: u64 = Stream::BARRIER_NO_INDIRECT_WORD;
+        const UAV: u32 = access::UNORDERED_ACCESS;
+        const SRV: u32 = 0x80;
+        const RT: u32 = 0x8;
+        const COMPUTE: u32 = 0x80;
+        const PIXEL: u32 = 0x10;
+        const L_RT: u32 = 2;
+        const L_SRV: u32 = 6;
+
+        // UAV -> SRV on a buffer, inside the pass.
+        open_pass(list);
+        defer_clear(list);
+        let b = [buffer([COMPUTE, PIXEL], [UAV, SRV])];
+        assert_eq!(call(list, &[buffers(&b)]), Outcome { no_indirect: true, entries: [0, 0, 1], ..Default::default() });
+        assert!(pass_open(list), "a texture-only barrier keeps the pass");
+        assert_eq!(pending(list), 1, "and the other texture's clear");
+        assert_eq!(words(list).last(), Some(&NO_IND));
+        let at = words(list).len();
+        // Read to read adds nothing.
+        let t = [texture([PIXEL, COMPUTE], [SRV, SRV], [L_SRV, L_SRV])];
+        let b = [buffer([PIXEL, COMPUTE], [SRV, SRV | 0x2])];
+        assert_eq!(call(list, &[textures(&t), buffers(&b)]), Outcome { entries: [0, 1, 1], elided: 2, ..Default::default() });
+        assert_eq!(words(list).len(), at);
+        draw(list);
+        assert!(pass_open(list), "an indirect draw after a texture-only barrier keeps the pass");
+        assert!(!words(list)[at..].contains(&END_PASS));
+
+        // UAV -> INDIRECT_ARGUMENT on the records' buffer.
+        let b = [buffer([COMPUTE, sync::EXECUTE_INDIRECT], [UAV, access::INDIRECT_ARGUMENT])];
+        assert_eq!(call(list, &[buffers(&b)]), Outcome { full: true, entries: [0, 0, 1], ..Default::default() });
+        assert!(pass_open(list), "the barrier alone keeps the pass");
+        assert_eq!(pending(list), 1);
+        assert_eq!(words(list).last(), Some(&BARRIER));
+        let at = words(list).len();
+        draw(list);
+        assert!(!pass_open(list), "the indirect draw ends the pass");
+        assert_eq!(words(list)[at - 1..at + 1], [BARRIER, END_PASS]);
+
+        // RENDER_TARGET -> SHADER_RESOURCE on the cleared texture: its clear
+        // runs (ending the pass first), and the barrier is texture-only.
+        open_pass(list);
+        let t = [texture([0x40, PIXEL], [RT, SRV], [L_RT, L_SRV])];
+        assert_eq!(
+            call(list, &[textures(&t)]),
+            Outcome { no_indirect: true, pass_ended: true, clears: 1, entries: [0, 1, 0], ..Default::default() }
+        );
+        assert_eq!(pending(list), 0);
+        assert_eq!(words(list).last(), Some(&NO_IND));
+
+        // A release on the buffer and an acquire on the texture over the
+        // same memory: one full barrier, the acquire adds nothing.
+        let at = words(list).len();
+        let b = [buffer([COMPUTE, sync::NONE], [UAV, access::NO_ACCESS])];
+        let t = [texture([sync::NONE, COMPUTE], [access::NO_ACCESS, UAV], [layout::UNDEFINED, layout::UNORDERED_ACCESS])];
+        assert_eq!(call(list, &[buffers(&b), textures(&t)]), Outcome { full: true, entries: [0, 1, 1], elided: 1, ..Default::default() });
+        assert_eq!(words(list).len(), at, "the texture-only barrier before it becomes full");
+        assert_eq!(words(list).last(), Some(&BARRIER));
+
+        // A global barrier: the pass ends, every clear runs.
+        open_pass(list);
+        defer_clear(list);
+        let g = [bg::GlobalRecord { sync: [COMPUTE, COMPUTE], access: [UAV, SRV] }];
+        let globals = Group { kind: bg::GLOBAL, count: 1, records: g.as_ptr().cast() };
+        assert_eq!(
+            call(list, &[globals]),
+            Outcome { full: true, pass_ended: true, clears: 1, entries: [1, 0, 0], ..Default::default() }
+        );
+        assert!(!pass_open(list));
+        assert_eq!(pending(list), 0);
+
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        release(list);
+        release(allocator);
+        crate::metal::memory::unwrap(memory as usize, 0);
+    }
+
+    /// `MACBOX_METAL_BARRIER_GROUPS=parse` keeps a depth texture and its
+    /// writable twin in step: SHADER_RESOURCE -> UNORDERED_ACCESS makes the
+    /// twin, and what is written to it (a UAV clear standing in for a
+    /// shader) reaches the depth texture at UNORDERED_ACCESS ->
+    /// SHADER_RESOURCE, read back on the GPU. A depth-write ->
+    /// shader-resource barrier, and a move out of unordered access on a
+    /// texture without a twin, make none.
+    #[test]
+    fn parsed_enhanced_barriers_keep_depth_twins_in_step() {
+        use crate::barrier_groups::{self as bg, Group, Outcome, TextureRecord};
+        let name = "parsed_enhanced_barriers_keep_depth_twins_in_step";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let call = |r: &mut Recording, access: [u32; 2], layout: [u32; 2], resource: This| {
+            let t = [TextureRecord {
+                sync: [0x80 | 0x10, 0x80 | 0x10],
+                access,
+                layout,
+                resource: resource as usize,
+                subresources: [u32::MAX, 0, 0, 0, 0, 0],
+                flags: 0,
+            }];
+            let g = [Group { kind: bg::TEXTURE, count: 1, records: t.as_ptr().cast() }];
+            r.barrier_groups(1, g.as_ptr().cast())
+        };
+        const UAV: u32 = 0x10;
+        const SRV: u32 = 0x80;
+        const DS_WRITE: u32 = 0x20;
+        const L_UAV: u32 = 3;
+        const L_DS_WRITE: u32 = 4;
+        const L_SRV: u32 = 6;
+        let synced = Outcome { full: true, entries: [0, 1, 0], twin_syncs: 1, ..Default::default() };
+
+        // DXGI D16_UNORM.
+        let res = test_texture(16, 16, 55, 1);
+        let mt = crate::metal::texture::texture(res).expect("depth texture");
+        assert!(mt.twin_newer().is_none());
+        let mut r = Recording::default();
+        assert_eq!(call(&mut r, [SRV, UAV], [L_SRV, L_UAV], res), synced);
+        assert!(mt.twin_newer().is_some(), "the move in makes the twin");
+        let twin = mt.depth_twin().expect("depth twin");
+        let p0 = &twin.planes[0];
+        let v0 = p0.view((p0.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("twin view");
+        r.current.stream.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [0x7fff, 0, 0, 0]);
+        assert_eq!(call(&mut r, [UAV, SRV], [L_UAV, L_SRV], res), synced);
+        run(m, r);
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+
+        // The depth texture, read back through the twin: zero the twin,
+        // copy depth -> twin, download it.
+        let out = m.new_buffer(65536).expect("readback");
+        let mut s = Stream::default();
+        s.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [0, 0, 0, 0]);
+        s.barrier();
+        assert!(mt.record_twin_sync(false, &mut s));
+        s.barrier();
+        s.download(p0.handle, 0, 0, [0, 0, 0], [16, 16, 1], out.handle, 0, 256, 256 * 16);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0);
+        // SAFETY: the GPU is done; 16 rows of 256 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 256 * 16) };
+        for row in [0usize, 15] {
+            assert_eq!(u16::from_le_bytes([bytes[row * 256], bytes[row * 256 + 1]]), 0x7fff, "depth, row {row}");
+        }
+        m.release(out.handle);
+
+        // No twin from a depth-write barrier or a move out without one.
+        let res = test_texture(16, 16, 55, 1);
+        let mut r = Recording::default();
+        assert_eq!(call(&mut r, [DS_WRITE, SRV], [L_DS_WRITE, L_SRV], res), Outcome { no_indirect: true, entries: [0, 1, 0], ..Default::default() });
+        assert_eq!(call(&mut r, [UAV, SRV], [L_UAV, L_SRV], res).twin_syncs, 0);
+        let mt = crate::metal::texture::texture(res).expect("depth texture");
+        assert!(mt.twin_newer().is_none(), "no twin made");
     }
 
     /// The same through the list's `ResourceBarrier` and `ExecuteIndirect`
