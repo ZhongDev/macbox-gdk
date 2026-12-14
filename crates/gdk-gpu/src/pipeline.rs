@@ -290,14 +290,16 @@ impl Shader {
                                     .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
                     });
                     // mac: a title pixel shader's container makes its quad
-                    // mask form later (`crate::quad_mask`); that form's own
-                    // is never linked, so it goes.
+                    // mask form later (`crate::quad_mask`), unless it is
+                    // spilled (made from the spill file then) or stores (it
+                    // has none); that form's own is never linked, so it goes.
                     let keep = (keep && !self.quad_masked())
                         || (self.stage == "pixel"
                             && self.options.is_none()
+                            && self.spilled.get().is_none()
                             && crate::metal::on()
                             && crate::quad_mask::on()
-                            && done.0.is_ok());
+                            && done.0.as_ref().is_ok_and(|t| !stores(&t.host)));
                     let need_counted_source = self.stage == "compute"
                         && self.options.is_none() && self.counted.get().is_none()
                         && self.spilled.get().is_none()
