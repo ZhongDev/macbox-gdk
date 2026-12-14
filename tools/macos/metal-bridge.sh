@@ -486,6 +486,15 @@ static _Atomic u64 gstats_gpu_gap_max_ns;
 static double gstats_last_gpu_end;
 static os_unfair_lock gstats_gap_lock = OS_UNFAIR_LOCK_INIT;
 
+// Residency churn for the stats line: allocations added to and removed from
+// the residency set since the last report, by kind (wrap, other buffer,
+// texture, heap); each add is memory the kernel wires before the GPU uses it.
+static _Atomic u64 churn_n[2][4], churn_b[2][4];
+
+// Used and allocated bytes of the private texture, render-target and buffer
+// heap pools, for the stats line (defined with the pools).
+static void heap_pool_usage(u64 used[3], u64 size[3]);
+
 // Host time of the last commit of title work, under `submit_lock`.
 static double last_commit_at;
 
@@ -513,16 +522,23 @@ static double stats_note_gpu_span(double gpu_start, double gpu_end)
 
 // `stats_note_gpu_span` for `done`. A gap past 100 ms is written at once with
 // when `done` was committed: late after the commit before it, the CPU held the
-// work back; late after its own commit, the GPU did.
+// work back; late after its own commit, the GPU did. The driver's span
+// (`kernelStartTime` to `kernelEndTime`, where residency is made) splits the
+// latter: `driver` waited before the driver took the buffer, `in driver` is
+// the driver's own time, `then` the wait for the GPU after it.
 static void note_gpu_gap(id<MTLCommandBuffer> done, const char *what, u64 serial, double committed, double prev_committed)
 {
     double gap = stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
-    if (gap > 0.1 && gap < 1.0)
+    if (gap > 0.1 && gap < 1.0) {
+        double ks = done.kernelStartTime, ke = done.kernelEndTime;
+        int k = ks > 0.0 && ke >= ks;
         fprintf(stderr,
                 "macbox_metal: GPU idle %.0f ms before %s %llu: committed %.0f ms after the commit before, "
-                "started %.0f ms after its own commit, ran %.1f ms\n",
+                "started %.0f ms after its own commit (driver after %.0f ms, in driver %.1f ms, then %.0f ms), ran %.1f ms\n",
                 gap * 1e3, what, serial, (committed - prev_committed) * 1e3, (done.GPUStartTime - committed) * 1e3,
+                k ? (ks - committed) * 1e3 : -1.0, k ? (ke - ks) * 1e3 : -1.0, k ? (done.GPUStartTime - ke) * 1e3 : -1.0,
                 (done.GPUEndTime - done.GPUStartTime) * 1e3);
+    }
 }
 
 enum {
@@ -856,6 +872,24 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
             atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures),
             atomic_load(&archive_dropped));
+    {
+        u64 n[2][4], b[2][4];
+        for (int r = 0; r < 2; r++)
+            for (int k = 0; k < 4; k++) {
+                n[r][k] = atomic_exchange(&churn_n[r][k], 0);
+                b[r][k] = atomic_exchange(&churn_b[r][k], 0);
+            }
+        const double m = 1.0 / 1048576.0;
+        u64 hu[3], hs[3];
+        heap_pool_usage(hu, hs);
+        fprintf(stderr,
+                "macbox_metal: residency churn (%.1fs): added wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM; "
+                "removed wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM; "
+                "heaps used tex=%.0f/%.0fM rt=%.0f/%.0fM buf=%.0f/%.0fM\n",
+                dt_ns * 1e-9, n[0][0], b[0][0] * m, n[0][1], b[0][1] * m, n[0][2], b[0][2] * m, n[0][3], b[0][3] * m,
+                n[1][0], b[1][0] * m, n[1][1], b[1][1] * m, n[1][2], b[1][2] * m, n[1][3], b[1][3] * m,
+                hu[0] * m, hs[0] * m, hu[1] * m, hs[1] * m, hu[2] * m, hs[2] * m);
+    }
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
@@ -1006,8 +1040,20 @@ static void say_memory(const char *when)
             host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
 }
 
+static void note_churn(id<MTLAllocation> allocation, int removed)
+{
+    if (!allocation || !stats_enabled()) return;
+    int kind;
+    if ([allocation conformsToProtocol:@protocol(MTLHeap)]) kind = 3;
+    else if ([allocation conformsToProtocol:@protocol(MTLTexture)]) kind = 2;
+    else kind = [(id<MTLBuffer>)allocation label] == WRAP_LABEL ? 0 : 1;
+    atomic_fetch_add(&churn_n[removed][kind], 1);
+    atomic_fetch_add(&churn_b[removed][kind], (u64)allocation.allocatedSize);
+}
+
 static void make_resident(id<MTLAllocation> allocation)
 {
+    note_churn(allocation, 0);
     os_unfair_lock_lock(&residency_lock);
     [residency addAllocation:allocation];
     residency_added = 1;
@@ -1719,6 +1765,7 @@ static id<MTLTexture> mfx_ensure_private_tex(
     }
     if (*slot) {
         if (cb_retain) [cb_retain addObject:*slot];
+        note_churn(*slot, 1);
         os_unfair_lock_lock(&residency_lock);
         [residency removeAllocation:*slot];
         residency_removed++;
@@ -2345,6 +2392,7 @@ static NTSTATUS release_handle(void *p)
                     atomic_fetch_sub(&res_sbuf_bytes, sz);
                 }
             }
+            note_churn(object, 1);
             os_unfair_lock_lock(&residency_lock);
             [residency removeAllocation:object];
             residency_removed++;
@@ -3696,6 +3744,7 @@ static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage
     if (mfx_out && mfx_out_w == w && mfx_out_h == h && (mfx_out_usage & need) == need) return mfx_out;
     if (mfx_out) {
         [cb_retain addObject:mfx_out];
+        note_churn(mfx_out, 1);
         os_unfair_lock_lock(&residency_lock);
         [residency removeAllocation:mfx_out];
         residency_removed++;
@@ -6295,6 +6344,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             u64 sz = (u64)eh.allocatedSize;
             atomic_fetch_sub(cnt_p, 1);
             atomic_fetch_sub(bytes_p, sz);
+            note_churn(eh, 1);
             os_unfair_lock_lock(&residency_lock);
             [residency removeAllocation:eh];
             residency_removed++;
@@ -6302,6 +6352,27 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             [pool removeObjectAtIndex:(NSUInteger)k];
         }
     }
+}
+
+static void heap_pool_usage(u64 used[3], u64 size[3])
+{
+    NSMutableArray<id<MTLHeap>> *pools[3];
+    for (int k = 0; k < 3; k++) used[k] = size[k] = 0;
+    os_unfair_lock_lock(&tex_heap_lock);
+    pools[0] = tex_heaps;
+    pools[1] = rt_heaps;
+    for (int k = 0; k < 2; k++)
+        for (id<MTLHeap> h in pools[k]) {
+            used[k] += (u64)h.usedSize;
+            size[k] += (u64)h.allocatedSize;
+        }
+    os_unfair_lock_unlock(&tex_heap_lock);
+    os_unfair_lock_lock(&buf_heap_lock);
+    for (id<MTLHeap> h in buf_heaps) {
+        used[2] += (u64)h.usedSize;
+        size[2] += (u64)h.allocatedSize;
+    }
+    os_unfair_lock_unlock(&buf_heap_lock);
 }
 
 static void prune_empty_tex_heaps(void)

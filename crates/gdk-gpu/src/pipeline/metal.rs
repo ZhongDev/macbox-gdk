@@ -341,6 +341,13 @@ impl MetalPipeline {
                 }
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
+            if super::profile_id::on() {
+                tracing::info!(
+                    profile_id = format_args!("{:08x}", super::profile_id::id(&c)),
+                    shader = %stages[0].0.hash,
+                    "metal: compute pipeline profile id (the id gpu_hot/frame lists)"
+                );
+            }
             return match m.compute_pipeline(&c, bounds_checked(&stages[0].0.hash)) {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
