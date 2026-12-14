@@ -27,8 +27,8 @@ use crate::{HleExport, HleModule};
 mod mac;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
-/// buttons).
-#[cfg(windows)]
+/// buttons). Also `MACBOX_KEYS_FILE`'s.
+#[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
     Some(match name.trim() {
         "Enter" => 0x0D,
@@ -1467,6 +1467,8 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `MACBOX_PAD_REARM`.
         rearm: super::mac::PadRearm,
+        /// macOS port: `MACBOX_KEYS_FILE`.
+        keys_file: super::mac::KeysFile,
         /// macOS port: `MACBOX_RUMBLE_RESEND`, the re-arms it has seen, and
         /// whether our window had the focus at the last poll.
         hold: super::mac::RumbleHold,
@@ -1538,7 +1540,7 @@ mod host {
         fn keys(&mut self) -> Vec<KeyState> {
             // macOS port: scripted keys also in the normal build, so a test
             // run needs nobody at the keyboard (empty unless MACBOX_KEYS is set).
-            let mut down = scripted();
+            let mut down = self.scripted();
             let scripted = down.len();
             let focused = focused();
             let mut held = Vec::new();
@@ -1566,7 +1568,7 @@ mod host {
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
             {
-                scripted().into_iter().map(scripted_state).collect()
+                self.scripted().into_iter().map(scripted_state).collect()
             }
             #[cfg(not(feature = "diagnostics"))]
             {
@@ -1596,6 +1598,18 @@ mod host {
     }
 
     impl Host {
+        /// The scripted keys down now: `MACBOX_KEYS`'s and, macOS port,
+        /// `MACBOX_KEYS_FILE`'s.
+        fn scripted(&mut self) -> Vec<u8> {
+            let mut down = scripted();
+            for vk in self.keys_file.keys(now()) {
+                if !down.contains(&vk) {
+                    down.push(vk);
+                }
+            }
+            down
+        }
+
         /// macOS port: `MACBOX_RUMBLE_RESEND`: sends the level the title
         /// holds on `slot` again when it is due, while our window has the
         /// focus. Called after XInput answered for the slot, so not while a
@@ -1668,6 +1682,25 @@ mod host {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    /// `MACBOX_KEYS_FILE`: the keys a file names are down in the host's
+    /// keys, with or without the focus, until the file goes.
+    #[test]
+    fn a_keys_file_holds_keys_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        std::fs::write(&path, "Enter\n").unwrap();
+        let mut host = Host {
+            keys_file: super::mac::KeysFile::at(path.clone()),
+            ..Host::default()
+        };
+        let enter = host.keys().into_iter().find(|k| k.virtual_key == 0x0D);
+        assert!(enter.is_some(), "Enter is down");
+        assert_eq!(fallback(&host.keys(), false).buttons & A, A);
+        std::fs::remove_file(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!host.keys().iter().any(|k| k.virtual_key == 0x0D));
     }
 
     /// Scripted letters and digits have their US place's scan code;

@@ -84,6 +84,20 @@
 //! and the title showed "CONTROLLER DISCONNECTED" until the pad was off again
 //! (queue89, 4:21 into the run). The title's rumble goes to every host pad.
 //!
+//! `MACBOX_KEYS_FILE=<path>` (a POSIX path through `tools/macos/run.sh`, or
+//! a Wine path): keys held from outside while the title runs, for
+//! unattended runs that tap A until a start screen goes. The input poll
+//! reads the file at most every `KEYS_FILE_LOOK` (its first `KEYS_FILE_BYTES`)
+//! and holds the keys it names for as long as it names them: `MACBOX_KEYS`'s
+//! names (a letter, a digit, `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
+//! `Left`, `Right`), separated by spaces, commas or lines; unknown names are
+//! left out. A missing or empty file holds nothing. To tap A, write `Enter`
+//! to a file beside it and rename it into place (so the file is never read
+//! half written), then delete it 0.4 s later. Like `MACBOX_KEYS` the keys
+//! reach the title with or without the focus: the keyboard stand-in pad (A
+//! for `Enter`, or the one pad's with `MACBOX_ONE_PAD`). A line (`input
+//! file: keys ...`) logs each change with the frames presented so far.
+//!
 //! `MACBOX_RUMBLE_THREAD=0`: the title's rumble is sent on the title's own
 //! thread, as before. By default `SetRumbleState` stores the level and wakes
 //! a thread of ours (`gameinput rumble`), which sends it: Wine's
@@ -1106,6 +1120,95 @@ pub(super) fn rumble_resend_on() -> bool {
     })
 }
 
+/// `MACBOX_KEYS_FILE`: how often the file is read (µs), well inside a
+/// 0.4 s tap.
+#[cfg(any(windows, test))]
+const KEYS_FILE_LOOK: u64 = 25_000;
+/// The most of the file read.
+#[cfg(any(windows, test))]
+const KEYS_FILE_BYTES: u64 = 256;
+
+/// `MACBOX_KEYS_FILE`: keys held while a file names them; see the module
+/// notes.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(super) struct KeysFile {
+    /// `None` until the environment was read; then the file, if any.
+    path: Option<Option<std::path::PathBuf>>,
+    /// When to read the file next (µs).
+    look: u64,
+    /// The keys it named when last read.
+    held: Vec<u8>,
+}
+
+/// The keys a keys file names (virtual keys, each once).
+#[cfg(any(windows, test))]
+fn file_keys(text: &str) -> Vec<u8> {
+    let mut keys = Vec::new();
+    for vk in text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(super::virtual_key)
+    {
+        if !keys.contains(&vk) {
+            keys.push(vk);
+        }
+    }
+    keys
+}
+
+#[cfg(any(windows, test))]
+impl KeysFile {
+    #[cfg(test)]
+    pub(super) fn at(path: std::path::PathBuf) -> KeysFile {
+        KeysFile {
+            path: Some(Some(path)),
+            ..KeysFile::default()
+        }
+    }
+
+    /// The keys the file holds down at `now` (µs).
+    pub(super) fn keys(&mut self, now: u64) -> Vec<u8> {
+        let path = self.path.get_or_insert_with(|| {
+            let path = std::env::var_os("MACBOX_KEYS_FILE")
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from);
+            if let Some(p) = &path {
+                tracing::info!(
+                    path = %p.display(),
+                    "input file: keys held while this file names them (MACBOX_KEYS_FILE)"
+                );
+            }
+            path
+        });
+        let Some(path) = path.as_deref() else {
+            return Vec::new();
+        };
+        if now >= self.look {
+            self.look = now + KEYS_FILE_LOOK;
+            let keys = read_head(path).map_or_else(Vec::new, |text| file_keys(&text));
+            if keys != self.held {
+                let (frames, _) = gdk_gpu::queue::last_presented();
+                tracing::info!(keys = ?keys, frames, "input file: keys (MACBOX_KEYS_FILE)");
+                self.held = keys;
+            }
+        }
+        self.held.clone()
+    }
+}
+
+/// The first `KEYS_FILE_BYTES` of a file, `None` when it cannot be read.
+#[cfg(any(windows, test))]
+fn read_head(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(KEYS_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The switches and what they keep; `Default` is all off.
 #[derive(Debug, Default)]
 pub(super) struct Mac {
@@ -1861,6 +1964,66 @@ mod tests {
     fn rumble_is_resent_unless_asked() {
         assert!(rumble_resend(None) && rumble_resend(Some("1")));
         assert!(!rumble_resend(Some("0")) && !rumble_resend(Some("off")));
+    }
+
+    #[test]
+    fn a_keys_file_names_keys() {
+        assert!(file_keys("").is_empty());
+        assert!(file_keys(" \n").is_empty());
+        assert_eq!(file_keys("Enter\n"), [0x0D]);
+        assert_eq!(
+            file_keys("Enter W,x\nEnter nope Esc"),
+            [0x0D, b'W', b'X', 0x1B]
+        );
+        assert!(file_keys("nope").is_empty());
+    }
+
+    /// Keys are held while the file names them, read at most every
+    /// `KEYS_FILE_LOOK`: a tap as the test-run script makes it (written
+    /// beside, renamed into place, deleted 0.4 s later) holds Enter for it.
+    #[test]
+    fn a_keys_file_holds_its_keys_while_it_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        let mut file = KeysFile::at(path.clone());
+        assert!(file.keys(0).is_empty(), "no file, no keys");
+        let new = dir.path().join("keys.new");
+        std::fs::write(&new, "Enter\n").unwrap();
+        assert!(
+            file.keys(KEYS_FILE_LOOK).is_empty(),
+            "the file beside is not read"
+        );
+        std::fs::rename(&new, &path).unwrap();
+        // Not read again before `KEYS_FILE_LOOK`.
+        assert!(file.keys(2 * KEYS_FILE_LOOK - 1).is_empty());
+        let t = 2 * KEYS_FILE_LOOK;
+        assert_eq!(file.keys(t), [0x0D]);
+        // Held across reads while it names them, 8 ms polls for 0.4 s.
+        for now in (t..t + 400_000).step_by(8_000) {
+            assert_eq!(file.keys(now), [0x0D]);
+        }
+        assert!(path.exists(), "the file is left alone");
+        std::fs::remove_file(&path).unwrap();
+        let up = t + 400_000 + KEYS_FILE_LOOK;
+        assert!(file.keys(up).is_empty(), "released");
+        // Changed in place: the new set; emptied: nothing.
+        std::fs::write(&path, "W X").unwrap();
+        assert_eq!(file.keys(up + KEYS_FILE_LOOK), [b'W', b'X']);
+        std::fs::write(&path, "").unwrap();
+        assert!(file.keys(up + 2 * KEYS_FILE_LOOK).is_empty());
+        // Only the first `KEYS_FILE_BYTES` are read.
+        let long = format!("{}Enter", " ".repeat(KEYS_FILE_BYTES as usize));
+        std::fs::write(&path, long).unwrap();
+        assert!(file.keys(up + 3 * KEYS_FILE_LOOK).is_empty());
+    }
+
+    #[test]
+    fn without_a_keys_file_nothing_is_held() {
+        let mut file = KeysFile {
+            path: Some(None),
+            ..KeysFile::default()
+        };
+        assert!(file.keys(10 * KEYS_FILE_LOOK).is_empty());
     }
 
     #[test]
