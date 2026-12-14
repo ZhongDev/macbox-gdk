@@ -1438,6 +1438,11 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `MACBOX_PAD_REARM`.
         rearm: super::mac::PadRearm,
+        /// macOS port: `MACBOX_RUMBLE_RESEND`, the re-arms it has seen, and
+        /// whether our window had the focus at the last poll.
+        hold: super::mac::RumbleHold,
+        rearms: u64,
+        focused: bool,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1475,9 +1480,11 @@ mod host {
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 self.watch.pad(slot, None, now());
+                self.hold.forget(slot);
                 return self.rearm.pad(slot, Some(None), now());
             }
             self.empty_until[slot] = None;
+            self.resend_rumble(slot);
             let pad = convert(&state.Gamepad);
             let packet = state.dwPacketNumber;
             self.watch.pad(slot, Some((pad, packet)), now());
@@ -1499,6 +1506,7 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
             }
+            self.focused = focused;
             self.refocus.filter(focused, &mut held);
             down.extend(held);
             self.watch.keys(&down, now());
@@ -1533,7 +1541,37 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+            self.hold.sent(slot, low, high, now());
             true
+        }
+    }
+
+    impl Host {
+        /// macOS port: `MACBOX_RUMBLE_RESEND`: sends the level the title
+        /// holds on `slot` again when it is due, while our window has the
+        /// focus. Called after XInput answered for the slot, so not while a
+        /// re-arm runs.
+        fn resend_rumble(&mut self, slot: usize) {
+            if !super::mac::rumble_resend_on() || super::mac::rumble_dropped() {
+                return;
+            }
+            let rearms = self.rearm.rearms_finished();
+            if rearms != self.rearms {
+                self.rearms = rearms;
+                self.hold.zeroed();
+            }
+            if !self.focused {
+                return;
+            }
+            if let Some((low, high)) = self.hold.due(slot, now()) {
+                self.watch.resent(slot);
+                let speeds = XINPUT_VIBRATION {
+                    wLeftMotorSpeed: low,
+                    wRightMotorSpeed: high,
+                };
+                // SAFETY: a valid vibration.
+                unsafe { XInputSetState(slot as u32, &speeds) };
+            }
         }
     }
 

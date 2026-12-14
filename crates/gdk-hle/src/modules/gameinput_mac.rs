@@ -95,6 +95,25 @@
 //! XInput is sent once the re-arm is done (before, it was dropped). The
 //! thread sends under the source lock, so the re-arm's gate and the send
 //! stay one step, as before.
+//!
+//! `MACBOX_RUMBLE_RESEND=0`: a rumble level the title holds is sent once, as
+//! before. On the SDL path a level stops a second after the last report that
+//! reached the pad: winebus gives every non-zero report a duration of its
+//! cutoff, 1000 ms (`winebus.sys/hid.c`, `cutoff_time_ms`), SDL stops the
+//! motors when that runs out (`SDL_JoystickRumble`'s expiry,
+//! `SDL_joystick.c`), and XInput drops a call whose level equals the one it
+//! stored (`HID_set_state`, `xinput1_3/main.c`), so the title calling again
+//! with the same level never reaches the bus. On the console a level holds
+//! until the title changes it. So while the title holds a non-zero level,
+//! the poll sends it again every `RUMBLE_RESEND`, alternating it with the
+//! same level one step off on its stronger motor (never 0, 0), so that
+//! XInput passes each on. Not while our window is in the background (a
+//! level left set would keep buzzing there; the motors stop within a second)
+//! nor while `MACBOX_PAD_REARM` re-arms XInput; after a re-arm, which zeroes
+//! XInput's stored level and stops the motors, the level goes out again at
+//! once. Each resend is a real HID write (about 1.7 a second while a level
+//! is held); `MACBOX_PAD_RUMBLE=0` stops them with the rest. The cutoff is
+//! read from the sources we build, not measured on a pad.
 
 use super::{FALLBACK, PADS, PadState};
 
@@ -234,6 +253,8 @@ struct WatchedRumble {
     /// Calls since the last line, and the last one (µs).
     calls: u32,
     last: u64,
+    /// Levels sent again since the last line (`MACBOX_RUMBLE_RESEND`).
+    resends: u32,
 }
 
 /// The input watch; see the module notes.
@@ -305,7 +326,18 @@ impl Watch {
                 high,
                 calls,
                 last: now,
+                resends: r.map_or(0, |r| r.resends),
             });
+        }
+    }
+
+    /// Host slot `slot`'s level was sent again (`MACBOX_RUMBLE_RESEND`).
+    pub(super) fn resent(&mut self, slot: usize) {
+        if !self.on() {
+            return;
+        }
+        if let Some(Some(r)) = self.rumble.get_mut(slot) {
+            r.resends += 1;
         }
     }
 
@@ -369,6 +401,7 @@ impl Watch {
         }
         for r in self.rumble.iter_mut().flatten() {
             r.calls = 0;
+            r.resends = 0;
         }
         self.logged = now;
         tracing::info!("input watch: {line}");
@@ -792,6 +825,12 @@ impl PadRearm {
         self.rearm.may_ask(finished, now)
     }
 
+    /// Re-arms done so far (0 while off): each zeroed XInput's stored
+    /// rumble levels.
+    pub(super) fn rearms_finished(&self) -> u64 {
+        self.helper.as_ref().map_or(0, helper::Helper::finished)
+    }
+
     /// The title set slot `slot`'s rumble; whether XInput may be told now.
     pub(super) fn rumble(&mut self, slot: usize, low: u16, high: u16, now: u64) -> bool {
         if self.on() {
@@ -944,12 +983,127 @@ mod helper {
 /// The watch line's rumble part for one slot.
 #[cfg(any(windows, test))]
 fn rumble_part(slot: usize, r: WatchedRumble, ago: f64) -> String {
+    let resends = if r.resends > 0 {
+        format!(", {} resends", r.resends)
+    } else {
+        String::new()
+    };
     format!(
-        "rumble {slot}: {:.2} {:.2}, {} calls since the last line, last {ago:.1} s ago; ",
+        "rumble {slot}: {:.2} {:.2}, {} calls since the last line, last {ago:.1} s ago{resends}; ",
         f32::from(r.low) / 65535.0,
         f32::from(r.high) / 65535.0,
         r.calls
     )
+}
+
+/// `MACBOX_RUMBLE_RESEND`: a held level is sent again this often (µs),
+/// well inside winebus's 1 s cutoff.
+#[cfg(any(windows, test))]
+const RUMBLE_RESEND: u64 = 600_000;
+
+/// One host slot's rumble for `RumbleHold`.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default)]
+struct HeldRumble {
+    /// The title's level.
+    title: (u16, u16),
+    /// The last level given to `XInputSetState`: XInput's stored level.
+    sent: (u16, u16),
+    /// When XInput last passed a level on (µs), `None` for now: the bus
+    /// stops the motors a second after.
+    at: Option<u64>,
+}
+
+/// `MACBOX_RUMBLE_RESEND`: a level the title holds, sent again before the
+/// bus's cutoff; see the module notes.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(super) struct RumbleHold {
+    slots: [HeldRumble; PADS],
+}
+
+/// A level one step off on its stronger motor: never 0, 0, and never the
+/// level itself.
+#[cfg(any(windows, test))]
+fn nudged((low, high): (u16, u16)) -> (u16, u16) {
+    let step = |v: u16| if v == 1 { 2 } else { v ^ 1 };
+    if low >= high {
+        (step(low), high)
+    } else {
+        (low, step(high))
+    }
+}
+
+#[cfg(any(windows, test))]
+impl RumbleHold {
+    /// The title's level for `slot` went to `XInputSetState` at `now`.
+    /// XInput passes it on only if it differs from the one it stored.
+    pub(super) fn sent(&mut self, slot: usize, low: u16, high: u16, now: u64) {
+        let Some(s) = self.slots.get_mut(slot) else {
+            return;
+        };
+        s.title = (low, high);
+        if s.sent != (low, high) {
+            s.sent = (low, high);
+            s.at = Some(now);
+        }
+    }
+
+    /// The level to send `slot` again at `now`, if one is due; it is
+    /// counted as sent.
+    pub(super) fn due(&mut self, slot: usize, now: u64) -> Option<(u16, u16)> {
+        let s = self.slots.get_mut(slot)?;
+        if s.title == (0, 0)
+            || s.at
+                .is_some_and(|at| now.saturating_sub(at) < RUMBLE_RESEND)
+        {
+            return None;
+        }
+        let level = if s.sent == s.title {
+            nudged(s.title)
+        } else {
+            s.title
+        };
+        s.sent = level;
+        s.at = Some(now);
+        Some(level)
+    }
+
+    /// The slot is empty or its pad went: nothing to hold.
+    pub(super) fn forget(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            *s = HeldRumble::default();
+        }
+    }
+
+    /// XInput's stored levels were zeroed and the motors stopped (a re-arm,
+    /// `XInputEnable(FALSE)`): each held level is due at once.
+    pub(super) fn zeroed(&mut self) {
+        for s in &mut self.slots {
+            s.sent = (0, 0);
+            s.at = None;
+        }
+    }
+}
+
+/// `MACBOX_RUMBLE_RESEND` (its value): only `0` or `off` turns it off.
+#[cfg(any(windows, test))]
+fn rumble_resend(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off"))
+}
+
+/// Whether held rumble levels are sent again (`MACBOX_RUMBLE_RESEND`, on
+/// unless `0`); see the module notes.
+#[cfg(windows)]
+pub(super) fn rumble_resend_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rumble_resend(std::env::var("MACBOX_RUMBLE_RESEND").ok().as_deref());
+        if !on {
+            tracing::info!("pad rumble: a held level is sent once (MACBOX_RUMBLE_RESEND=0)");
+        }
+        on
+    })
 }
 
 /// The switches and what they keep; `Default` is all off.
@@ -1551,6 +1705,134 @@ mod tests {
             Probe::Off,
         );
         assert_eq!(asked, 0, "a new connection starts a new spell");
+    }
+
+    #[test]
+    fn a_held_rumble_level_is_sent_again_before_the_cutoff() {
+        for level in [
+            (1, 0),
+            (0x8000, 0x4000),
+            (0, u16::MAX),
+            (u16::MAX, u16::MAX),
+        ] {
+            let mut hold = RumbleHold::default();
+            hold.sent(2, level.0, level.1, 1_000);
+            assert_eq!(hold.due(2, 1_000 + RUMBLE_RESEND - 1), None, "not yet");
+            // The level one step off, then the title's own, a resend apart.
+            let first = hold.due(2, 1_000 + RUMBLE_RESEND).unwrap();
+            assert_ne!(first, level);
+            assert_ne!(first, (0, 0));
+            assert!(first.0.abs_diff(level.0) + first.1.abs_diff(level.1) == 1 || level.0 == 1);
+            assert_eq!(hold.due(2, 1_000 + 2 * RUMBLE_RESEND - 1), None);
+            assert_eq!(hold.due(2, 1_000 + 2 * RUMBLE_RESEND), Some(level));
+            assert_eq!(hold.due(2, 1_000 + 3 * RUMBLE_RESEND), Some(first));
+            // Other slots hold nothing.
+            assert_eq!(hold.due(1, 10 * RUMBLE_RESEND), None);
+        }
+        assert_eq!(nudged((1, 0)), (2, 0));
+        assert_eq!(nudged((u16::MAX, 1)), (u16::MAX - 1, 1));
+    }
+
+    #[test]
+    fn only_a_new_rumble_level_restarts_the_clock() {
+        let mut hold = RumbleHold::default();
+        hold.sent(0, 0x8000, 0, 0);
+        // The same level again: XInput drops it, the bus's clock runs on.
+        hold.sent(0, 0x8000, 0, 500_000);
+        assert!(hold.due(0, RUMBLE_RESEND).is_some());
+        // A new level is a report: the clock starts over.
+        hold.sent(0, 0x9000, 0, 2 * RUMBLE_RESEND);
+        assert_eq!(hold.due(0, 3 * RUMBLE_RESEND - 1), None);
+        assert!(hold.due(0, 3 * RUMBLE_RESEND).is_some());
+        // Off, or a pad gone: nothing is held.
+        hold.sent(0, 0, 0, 4 * RUMBLE_RESEND);
+        assert_eq!(hold.due(0, 9 * RUMBLE_RESEND), None);
+        hold.sent(0, 0x9000, 0, 10 * RUMBLE_RESEND);
+        hold.forget(0);
+        assert_eq!(hold.due(0, 20 * RUMBLE_RESEND), None);
+        // A re-arm zeroed XInput's level: the title's own goes out at once.
+        hold.sent(3, 7, 9, 21 * RUMBLE_RESEND);
+        hold.zeroed();
+        assert_eq!(hold.due(3, 21 * RUMBLE_RESEND + 8_000), Some((7, 9)));
+        assert_eq!(hold.due(3, 21 * RUMBLE_RESEND + 16_000), None);
+    }
+
+    /// The chain on macOS, as read in the sources we build: XInput drops a
+    /// level equal to the one it stored, and the bus stops the motors 1 s
+    /// after the last report it got. The title sets a level once (or each
+    /// frame, the same), and 0, 0 at 4 s; the poll runs every 8 ms.
+    #[test]
+    fn a_held_rumble_level_outlasts_the_bus_cutoff() {
+        struct Chain {
+            stored: (u16, u16),
+            level: (u16, u16),
+            reported: u64,
+        }
+        impl Chain {
+            fn set_state(&mut self, level: (u16, u16), now: u64) {
+                if level != self.stored {
+                    (self.stored, self.level, self.reported) = (level, level, now);
+                }
+            }
+            fn motors_on(&self, now: u64) -> bool {
+                self.level != (0, 0) && now - self.reported < 1_000_000
+            }
+        }
+        let run = |every_frame: bool, resend: bool| {
+            let mut chain = Chain {
+                stored: (0, 0),
+                level: (0, 0),
+                reported: 0,
+            };
+            let mut hold = RumbleHold::default();
+            let mut on = Vec::new();
+            for now in (0..5_000_000).step_by(8_000) {
+                let call = match now {
+                    0 => Some((0x8000, 0x4000)),
+                    4_000_000 => Some((0, 0)),
+                    t if every_frame && t < 4_000_000 && t % 32_000 == 0 => Some((0x8000, 0x4000)),
+                    _ => None,
+                };
+                if let Some(level) = call {
+                    chain.set_state(level, now);
+                    hold.sent(0, level.0, level.1, now);
+                }
+                if resend && let Some(level) = hold.due(0, now) {
+                    chain.set_state(level, now);
+                }
+                on.push((now, chain.motors_on(now)));
+            }
+            on
+        };
+        for every_frame in [false, true] {
+            let on = run(every_frame, true);
+            assert!(on.iter().all(|&(t, on)| on == (t < 4_000_000)));
+            // Without the resends the motors stop after a second.
+            let without = run(every_frame, false);
+            assert!(without.iter().all(|&(t, on)| on == (t < 1_000_000)));
+        }
+    }
+
+    #[test]
+    fn the_watch_counts_resends_apart() {
+        let mut watch = Watch {
+            on: Some(true),
+            ..Watch::default()
+        };
+        watch.rumble(1, 0x8000, 0, 1, 100_000);
+        watch.resent(1);
+        watch.resent(1);
+        let line = watch.keys(&[], 1_000_000).unwrap();
+        assert_eq!(
+            line,
+            "rumble 1: 0.50 0.00, 1 calls since the last line, last 0.9 s ago, 2 resends; "
+        );
+    }
+
+    #[test]
+    fn rumble_is_resent_unless_asked() {
+        assert!(rumble_resend(None) && rumble_resend(Some("1")));
+        assert!(!rumble_resend(Some("0")) && !rumble_resend(Some("off")));
     }
 
     #[test]
