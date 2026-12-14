@@ -1889,6 +1889,52 @@ fn a_pass_dump_saves_the_unordered_textures_and_slices_it_copied() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Pass dumps of depth targets (D16, D32 and D32 with stencil) take the
+/// side holding the latest depth: the depth texture after a pass cleared
+/// it to 0.75, then its writable twin once that is newer (filled with 0.25
+/// as unordered views would, not synced back).
+#[test]
+fn a_pass_dump_takes_depth_from_the_newer_side() {
+    let Some(m) = bridge("a_pass_dump_takes_depth_from_the_newer_side") else { return };
+    let (d16, d32, d32s8) = (55, 40, 20);
+    for dxgi in [d16, d32, d32s8] {
+        let t = texture::texture(crate::resource::test_target(16, 16, dxgi, 2)).expect("depth texture");
+        let twin = t.depth_twin().expect("a twin");
+        let newer = t.twin_newer().expect("a twin");
+        let dump = |s: &mut Stream, side: u8| {
+            let (texture, decode) = snap::depth_source(&t, side);
+            let part = snap::Source::Texture { texture, decode, level: 0, first: 0, count: 1 };
+            snap::record(m, s, 0, "draw".into(), vec![("depth".into(), part)], Vec::new()).expect("a dump")
+        };
+        let mut s = Stream::default();
+        let clear = stream::Attachment { texture: t.handle, load: 1, ..Default::default() };
+        let stencil = format::has_stencil(t.format).then_some((clear, 0));
+        s.pass(&[], Some((clear, 0.75)), stencil, (16, 16), 1, 1);
+        s.end_pass();
+        assert_eq!(newer.load(std::sync::atomic::Ordering::Acquire), texture::DEPTH);
+        let from_depth = dump(&mut s, newer.load(std::sync::atomic::Ordering::Acquire));
+        let plane = &twin.planes[0];
+        let v = plane.view((plane.format, texture::kind::TWO, 0, 1, 0, 1, 0)).expect("twin view");
+        let quarter = if twin.is_u16 { 0x4000 } else { 0.25f32.to_bits() };
+        s.clear_uav(2, v.handle, 0, 16 | (16 << 32), 1, [quarter, 0, 0, 0]);
+        newer.store(texture::TWIN, std::sync::atomic::Ordering::Release);
+        let from_twin = dump(&mut s, newer.load(std::sync::atomic::Ordering::Acquire));
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "DXGI {dxgi}");
+        newer.store(texture::DEPTH, std::sync::atomic::Ordering::Release);
+        let range = |d: &snap::PassDump, format: u64| {
+            let image = crate::snap_image::convert(format, 16, 16, 256, d.item(0)).expect("decoded");
+            (image.stats.min[0], image.stats.max[0])
+        };
+        let (depth_format, twin_format) = (snap::depth_source(&t, texture::DEPTH).1, snap::depth_source(&t, texture::TWIN).1);
+        let (lo, hi) = range(&from_depth, depth_format);
+        assert!((lo - 0.75).abs() < 1e-4 && (hi - 0.75).abs() < 1e-4, "DXGI {dxgi}: depth side {lo}..{hi}");
+        let (lo, hi) = range(&from_twin, twin_format);
+        assert!((lo - 0.25).abs() < 1e-4 && (hi - 0.25).abs() < 1e-4, "DXGI {dxgi}: twin side {lo}..{hi}");
+    }
+}
+
 /// A pass dump ends the render pass after a draw and copies its target:
 /// two blended draws with the pass split between them (the target loaded
 /// again) leave the same bits as in one pass, and the dump holds what the

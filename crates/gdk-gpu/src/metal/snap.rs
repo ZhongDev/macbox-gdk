@@ -11,7 +11,8 @@
 //! win: shader hashes or `*`, [`Filter`]), `go` instead arms the next
 //! frame: each draw or dispatch of a pipeline named that lists record from
 //! then on ends its render pass and copies, on the GPU right after it, its
-//! render target 0 and the unordered-access views its shaders declare
+//! render target 0, its depth target (from whichever side, the texture or
+//! its writable twin, is newer) and the unordered-access views its shaders declare
 //! (textures, and buffers' title memory) into a readback buffer its list
 //! segment holds ([`PassDump`]). At the next present they are saved with
 //! the presented image as `frame-<n>-pass<k>-<item>.png` (buffers `.bin`),
@@ -378,6 +379,22 @@ pub(crate) fn decode_format(t: &MetalTexture) -> u64 {
     } else {
         t.format
     }
+}
+
+/// What a dump copies of depth/stencil texture `t` when side `newer`
+/// (`texture::DEPTH`, `TWIN` or `BOTH`) holds its latest depth: the
+/// texture's depth plane, or its writable twin's first plane (the raw
+/// depth bits unordered views wrote, not yet synced back), with the format
+/// to decode it as.
+pub(crate) fn depth_source(t: &Arc<MetalTexture>, newer: u8) -> (Arc<MetalTexture>, u64) {
+    use snap_image::fmt::{DEPTH16_UNORM, DEPTH32_FLOAT};
+    if newer == super::texture::TWIN
+        && let Some(twin) = t.depth_twin()
+        && let Some(plane) = twin.planes.first()
+    {
+        return (plane.clone(), if twin.is_u16 { DEPTH16_UNORM } else { DEPTH32_FLOAT });
+    }
+    (t.clone(), t.format)
 }
 
 enum Item {

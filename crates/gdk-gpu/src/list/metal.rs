@@ -3029,7 +3029,7 @@ impl Recording {
     /// `MACBOX_SNAP_DIR` pass dumps (`crate::metal::snap`): after draw or
     /// dispatch `call` of a pipeline the armed snapshot names, ends the
     /// render pass and records, held by the segment, copies of render
-    /// target 0 and of the unordered-access views its shaders declare
+    /// target 0, the depth target and the unordered-access views its shaders declare
     /// (through tables, the first view of each range, and root views).
     fn snap_after_call(&mut self, call: &'static str) {
         use crate::metal::snap::{self, Source};
@@ -3046,6 +3046,15 @@ impl Recording {
         {
             let (level, first) = (u32::from(a.level), u32::from(a.slice));
             parts.push(("rt0".to_owned(), Source::Texture { decode: snap::decode_format(&t), level, first, count: slices, texture: t.clone() }));
+            self.current.keep.push(t);
+        }
+        if !p.compute
+            && let Some(r) = self.depth
+            && let Some((a, t, _, slices, _)) = attachment(&r, true)
+        {
+            let (level, first) = (u32::from(a.level), u32::from(a.slice));
+            let (texture, decode) = snap::depth_source(&t, self.depth_newer(&t));
+            parts.push(("depth".to_owned(), Source::Texture { decode, level, first, count: slices, texture }));
             self.current.keep.push(t);
         }
         let roots = usize::from(p.compute);
@@ -3101,10 +3110,6 @@ impl Recording {
                 notes.push(format!("{name}: its texture is not made"));
                 return;
             };
-            if format::has_depth(t.format) {
-                notes.push(format!("{name}: a depth texture, not dumped"));
-                return;
-            }
             // The view's level and slices (D3D12 UAV descriptions:
             // 1D array, 2D array and 3D name a first slice and a count).
             let (level, first, count) = match desc {
@@ -3112,7 +3117,14 @@ impl Recording {
                 Some(d) => (d[2], 0, 1),
                 None => (0, 0, u32::MAX),
             };
-            parts.push((name, Source::Texture { decode: snap::decode_format(&t), level, first, count, texture: t.clone() }));
+            // A depth texture written through unordered views: its twin,
+            // unless the depth side is newer.
+            let (texture, decode) = if format::has_depth(t.format) {
+                snap::depth_source(&t, self.depth_newer(&t))
+            } else {
+                (t.clone(), snap::decode_format(&t))
+            };
+            parts.push((name, Source::Texture { decode, level, first, count, texture }));
             self.current.keep.push(t);
             return;
         }
@@ -3120,6 +3132,17 @@ impl Recording {
             Some((va, len)) => self.snap_buffer(name, va, len, parts, notes),
             None => notes.push(format!("{name}: neither a texture nor a buffer range")),
         }
+    }
+
+    /// Which side of depth/stencil texture `t` holds its latest depth where
+    /// the segment is now: what the segment left newer, else what the
+    /// submitted work did (`MetalTexture::twin_newer`).
+    fn depth_newer(&self, t: &Arc<MetalTexture>) -> u8 {
+        use crate::metal::texture::DEPTH;
+        self.twin_uses
+            .get(&(Arc::as_ptr(t) as usize))
+            .and_then(|u| u.last)
+            .unwrap_or_else(|| t.twin_newer().map_or(DEPTH, |n| n.load(Ordering::Acquire)))
     }
 
     /// `len` bytes of title memory at `va` as a dump part, copied on the GPU.

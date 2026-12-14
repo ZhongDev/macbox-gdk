@@ -35,6 +35,10 @@ pub(crate) mod fmt {
     pub(crate) const RGBA16_FLOAT: u64 = 115;
     pub(crate) const RGBA32_UINT: u64 = 123;
     pub(crate) const RGBA32_FLOAT: u64 = 125;
+    pub(crate) const DEPTH16_UNORM: u64 = 250;
+    pub(crate) const DEPTH32_FLOAT: u64 = 252;
+    /// Its depth plane, as a blit copies it out: 32-bit floats.
+    pub(crate) const DEPTH32_FLOAT_STENCIL8: u64 = 260;
 }
 
 /// Bytes per texel of `format`, if it is one decoded here.
@@ -42,7 +46,8 @@ pub(crate) fn texel_bytes(format: u64) -> Option<usize> {
     use fmt::*;
     match format {
         R8_UNORM | R8_UINT => Some(1),
-        R16_UNORM | R16_UINT | R16_FLOAT | RG8_UNORM => Some(2),
+        R16_UNORM | R16_UINT | R16_FLOAT | RG8_UNORM | DEPTH16_UNORM => Some(2),
+        DEPTH32_FLOAT | DEPTH32_FLOAT_STENCIL8 => Some(4),
         RGBA8_UNORM | RGBA8_UNORM_SRGB | RGBA8_UINT | BGRA8_UNORM | BGRA8_UNORM_SRGB | RGB10A2_UNORM | BGR10A2_UNORM
         | RG11B10_FLOAT | RGB9E5_FLOAT | R32_UINT | R32_SINT | R32_FLOAT | RG16_UNORM | RG16_UINT | RG16_FLOAT => Some(4),
         RG32_UINT | RG32_FLOAT | RGBA16_UNORM | RGBA16_UINT | RGBA16_FLOAT => Some(8),
@@ -55,17 +60,23 @@ pub(crate) fn texel_bytes(format: u64) -> Option<usize> {
 fn channels(format: u64) -> usize {
     use fmt::*;
     match format {
-        R8_UNORM | R8_UINT | R16_UNORM | R16_UINT | R16_FLOAT | R32_UINT | R32_SINT | R32_FLOAT => 1,
+        R8_UNORM | R8_UINT | R16_UNORM | R16_UINT | R16_FLOAT | R32_UINT | R32_SINT | R32_FLOAT | DEPTH16_UNORM
+        | DEPTH32_FLOAT | DEPTH32_FLOAT_STENCIL8 => 1,
         RG8_UNORM | RG16_UNORM | RG16_UINT | RG16_FLOAT | RG32_UINT | RG32_FLOAT => 2,
         _ => 4,
     }
 }
 
-/// Whether `format`'s values have no 0..1 range of their own (integers):
-/// its PNG shows each channel scaled from its smallest to its largest value.
+/// Whether `format`'s values have no 0..1 range of their own (integers)
+/// or crowd a corner of it (depth): its PNG shows each channel scaled from
+/// its smallest to its largest value.
 fn scaled(format: u64) -> bool {
     use fmt::*;
-    matches!(format, R8_UINT | R16_UINT | R32_UINT | R32_SINT | RG16_UINT | RGBA8_UINT | RG32_UINT | RGBA16_UINT | RGBA32_UINT)
+    matches!(
+        format,
+        R8_UINT | R16_UINT | R32_UINT | R32_SINT | RG16_UINT | RGBA8_UINT | RG32_UINT | RGBA16_UINT | RGBA32_UINT
+            | DEPTH16_UNORM | DEPTH32_FLOAT | DEPTH32_FLOAT_STENCIL8
+    )
 }
 
 /// A short name of `format` for the summary.
@@ -90,6 +101,9 @@ pub(crate) fn format_name(format: u64) -> &'static str {
         RGBA16_UNORM => "rgba16",
         RGBA16_UINT => "rgba16u",
         RGBA32_UINT => "rgba32u",
+        DEPTH16_UNORM => "d16",
+        DEPTH32_FLOAT => "d32f",
+        DEPTH32_FLOAT_STENCIL8 => "d32f_s8",
         RGBA8_UNORM => "rgba8",
         RGBA8_UNORM_SRGB => "rgba8_srgb",
         BGRA8_UNORM => "bgra8",
@@ -145,7 +159,8 @@ pub(crate) fn decode(format: u64, t: &[u8]) -> [f32; 4] {
     match format {
         R8_UNORM => [unorm8(t[0]), 0.0, 0.0, 1.0],
         R8_UINT => [f32::from(t[0]), 0.0, 0.0, 1.0],
-        R16_UNORM => [unorm16(0), 0.0, 0.0, 1.0],
+        R16_UNORM | DEPTH16_UNORM => [unorm16(0), 0.0, 0.0, 1.0],
+        DEPTH32_FLOAT | DEPTH32_FLOAT_STENCIL8 => [f32::from_bits(u32_at(0)), 0.0, 0.0, 1.0],
         R16_UINT => [f32::from(u16_at(0)), 0.0, 0.0, 1.0],
         R16_FLOAT => [f16(u16_at(0)), 0.0, 0.0, 1.0],
         RG8_UNORM => [unorm8(t[0]), unorm8(t[1]), 0.0, 1.0],
@@ -540,6 +555,20 @@ mod tests {
         // R16 unorm: grey, not scaled.
         let image = convert(fmt::R16_UNORM, 1, 1, 2, &[0x00, 0x80]).expect("decoded");
         assert_eq!(image.rgb, [128, 128, 128]);
+    }
+
+    #[test]
+    fn depth_decodes_as_its_plane_and_is_scaled_to_its_range() {
+        use fmt::*;
+        assert_eq!(decode(DEPTH16_UNORM, &[0xff, 0xff]), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(decode(DEPTH32_FLOAT, &0.75f32.to_le_bytes()), [0.75, 0.0, 0.0, 1.0]);
+        assert_eq!(decode(DEPTH32_FLOAT_STENCIL8, &0.5f32.to_le_bytes()), [0.5, 0.0, 0.0, 1.0]);
+        assert_eq!((texel_bytes(DEPTH16_UNORM), texel_bytes(DEPTH32_FLOAT_STENCIL8)), (Some(2), Some(4)));
+        // Depth near 1 spreads to black and white.
+        let bytes: Vec<u8> = [0.99f32, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let image = convert(DEPTH32_FLOAT, 2, 1, 8, &bytes).expect("decoded");
+        assert_eq!(image.rgb, [0, 0, 0, 255, 255, 255]);
+        assert!(summary("depth", &image).starts_with("depth 2x1 d32f blake3="));
     }
 
     #[test]
