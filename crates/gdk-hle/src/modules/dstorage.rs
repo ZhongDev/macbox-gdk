@@ -1361,6 +1361,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             intermediate_size = request.intermediate_size,
             tag = request.tag,
             name = text(request.name).unwrap_or_default(),
+            file = file_name(request),
             hr = format_args!("{:#010x}", hr as u32),
             "dstorage: request failed: {why}"
         );
@@ -1405,12 +1406,16 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    match tables {
+        Some(tables) => into_destination(request, size, |out| {
+            bcpack::decode(bc, source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        })?,
+        None => inflate_into(request, source, size, inflate, zlib_retry_on(), |hr| {
+            fail(hr, "zlib")
+        })?,
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1429,6 +1434,77 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             tracing::debug!(?status, "dstorage: zlib stream");
             INVALID_DATA
         })
+}
+
+/// Whether a zlib stream whose inflate into its destination fails is
+/// inflated again beside it: the default. `MACBOX_DSTORAGE_ZLIB_RETRY=0`
+/// fails the request at once, as before.
+fn zlib_retry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("MACBOX_DSTORAGE_ZLIB_RETRY").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("MACBOX_DSTORAGE_ZLIB_RETRY=0: a failed zlib inflate is not retried");
+        }
+        on
+    })
+}
+
+/// Zlib streams that failed in place and inflated beside (diagnostics).
+static ZLIB_RETRIES: AtomicU32 = AtomicU32::new(0);
+
+/// Inflates a zlib-only request's `source` into its destination, in place.
+/// The inflate reads its matches back out of the destination and checks
+/// the stream's checksum over it at the end, so a byte written there from
+/// elsewhere meanwhile (or a memory source that changed under it) fails
+/// the stream, and the damage stays. With `retry`, a stream that fails in
+/// place is inflated again into a buffer of ours: if that passes, exactly
+/// the bytes it produced are copied in, and the hit is logged; if not, the
+/// first failure stands, with the bytes inflated in place left as they
+/// are. A stream that inflates in place costs nothing more. `failed` sees
+/// the inflate's failure (not the destination's, which logs its own).
+fn inflate_into(
+    request: &Request,
+    source: &[u8],
+    size: usize,
+    decode: fn(&[u8], &mut [u8]) -> Result<usize, HRESULT>,
+    retry: bool,
+    failed: impl Fn(HRESULT) -> HRESULT,
+) -> Result<(), HRESULT> {
+    let mut inflated = None;
+    let first = into_destination(request, size, |out| {
+        let result = decode(source, out);
+        inflated = Some(result.is_ok());
+        result
+    });
+    if inflated != Some(false) {
+        return first;
+    }
+    if !retry {
+        return first.map_err(failed);
+    }
+    let mut beside = Scratch::new(size);
+    let Ok(n) = decode(source, &mut beside) else {
+        return first.map_err(failed);
+    };
+    into_destination(request, n, |out| {
+        out.copy_from_slice(&beside[..n]);
+        Ok(n)
+    })?;
+    let retries = ZLIB_RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::warn!(
+        retries,
+        options = format_args!("{:#x}", request.options),
+        destination = format_args!("{:#x}", request.destination as usize),
+        page_offset = request.page_offset & 0xffff,
+        size,
+        written = n,
+        file = file_name(request),
+        offset = request.offset,
+        "dstorage: a zlib stream failed in place and inflated beside it: its destination \
+         (or memory source) changed during the inflate; copied in"
+    );
+    Ok(())
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -2484,6 +2560,105 @@ mod tests {
             named(ZLIB, file)
         );
         drop(dir);
+    }
+
+    /// An inflate that writes a byte of its own into its output once (a
+    /// write from elsewhere landing mid-inflate) and then fails, as the
+    /// checksum would; every later call inflates.
+    fn inflate_hit_once(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+        static HIT: AtomicBool = AtomicBool::new(false);
+        let n = inflate(source, out)?;
+        if !HIT.swap(true, Ordering::Relaxed) {
+            out[0] ^= 0xff;
+            return Err(INVALID_DATA);
+        }
+        Ok(n)
+    }
+
+    /// A zlib request into `out` from memory.
+    fn zlib_from(packed: &[u8], out: &mut [u8]) -> Request {
+        request(
+            ZLIB | MEMORY_SOURCE,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            packed.as_ptr().cast(),
+            0,
+            packed.len(),
+        )
+    }
+
+    /// A stream whose inflate in place was hit is inflated again beside and
+    /// copied in, exactly what it produced: a destination longer than the
+    /// stream keeps its tail, though the pool's buffers hold old bytes.
+    /// Without the retry the request fails with the damaged byte in place.
+    #[test]
+    fn a_zlib_stream_hit_in_place_is_inflated_beside() {
+        // Dirty the pool with a buffer of the destination's size.
+        let plain = pattern(5000);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut out = vec![0xaau8; 6000];
+        drop({
+            let mut dirty = Scratch::new(out.len());
+            dirty.fill(0xcc);
+            dirty
+        });
+        let before = ZLIB_RETRIES.load(Ordering::Relaxed);
+        let r = zlib_from(&packed, &mut out);
+        assert_eq!(
+            inflate_into(&r, &packed, out.len(), inflate_hit_once, true, |hr| hr),
+            Ok(())
+        );
+        assert_eq!(out[..plain.len()], plain);
+        assert!(
+            out[plain.len()..].iter().all(|&b| b == 0xaa),
+            "the tail was written"
+        );
+        assert!(ZLIB_RETRIES.load(Ordering::Relaxed) > before);
+
+        // As before: the first failure stands.
+        let mut out = vec![0u8; plain.len()];
+        let r = zlib_from(&packed, &mut out);
+        let hit_twice = |source: &[u8], out: &mut [u8]| -> Result<usize, HRESULT> {
+            inflate(source, out)?;
+            out[0] ^= 0xff;
+            Err(INVALID_DATA)
+        };
+        assert_eq!(
+            inflate_into(&r, &packed, out.len(), hit_twice, false, |hr| hr),
+            Err(INVALID_DATA)
+        );
+        assert_eq!(out[0], plain[0] ^ 0xff);
+        assert_eq!(out[1..], plain[1..]);
+    }
+
+    /// A stream that is bad in itself (its checksum flipped) fails with or
+    /// without the retry, and what inflated in place stays there.
+    #[test]
+    fn a_bad_zlib_stream_fails_with_its_bytes_in_place() {
+        let plain = pattern(3000);
+        let mut packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let len = packed.len();
+        for b in &mut packed[len - 4..] {
+            *b ^= 0xff;
+        }
+        for retry in [true, false] {
+            let mut out = vec![0u8; plain.len()];
+            let r = zlib_from(&packed, &mut out);
+            assert_eq!(
+                inflate_into(&r, &packed, out.len(), inflate, retry, |hr| hr),
+                Err(INVALID_DATA)
+            );
+            assert_eq!(out, plain);
+        }
+    }
+
+    /// A file request without a source fails, and logging it does not
+    /// read through the null source.
+    #[test]
+    fn a_request_without_a_source_fails_cleanly() {
+        let mut out = [0u8; 16];
+        let r = request(ZLIB, out.as_mut_ptr().cast(), 16, std::ptr::null(), 0, 16);
+        assert_eq!(execute(&r), Err(E_INVALIDARG));
     }
 
     #[test]
