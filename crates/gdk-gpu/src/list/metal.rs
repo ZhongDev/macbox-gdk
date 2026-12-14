@@ -1925,6 +1925,10 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // SAFETY: called from the list's own methods.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    // mac: `MACBOX_MASK_COUNT=1` (`crate::mask_count`).
+    if crate::mask_count::on() {
+        crate::mask_count::reset(this, pipeline);
+    }
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
@@ -1945,6 +1949,10 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 }
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    // mac: `MACBOX_MASK_COUNT=1` (`crate::mask_count`).
+    if crate::mask_count::on() {
+        crate::mask_count::pipeline(this, pipeline);
+    }
     with_state(this, |r| r.pipeline = pipeline as usize);
 }
 
@@ -2147,6 +2155,7 @@ impl Recording {
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with_snap(this, "draw", |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
@@ -2174,6 +2183,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with_snap(this, "draw_indexed", |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
@@ -2229,6 +2239,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 /// it runs (x, 1, 1), as the D3D12 path does (`list::dispatch_mesh`).
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
+    super::count_masked(this);
     if y.wrapping_mul(z) != 1 {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
@@ -3167,6 +3178,13 @@ impl Recording {
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
+    // A draw or mesh signature is one draw under the mask, as on the D3D12
+    // path (`list::run_indirect`); dispatches (2, the console's 105) are none.
+    if let Some((_, [[kind, ..]])) = crate::signature::layout(signature)
+        && !matches!(kind, 2 | 105)
+    {
+        super::count_masked(this);
+    }
     with_snap(this, "indirect", |r| {
         if !r.indirect(signature, max, records, offset, count, count_offset) {
             DROPPED[0].fetch_add(1, Ordering::Relaxed);

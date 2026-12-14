@@ -15,8 +15,16 @@
 //! counted as full and also on their own, in case the title's mask does carry
 //! over. Nothing else changes; off, each hook is one cached load.
 //!
+//! How long a mask lasts is not known (other hosts that apply it clear it at
+//! each `SetPipelineState`), so the line also says, per
+//! frame: the draws under a mask of all zeros (no pixel written), the draws
+//! under a non-full mask whose list set a pipeline after that mask's 0x470
+//! (drawn whole if a pipeline set clears the mask), and the non-full masks a
+//! pipeline set followed before any draw used them (lost entirely under that
+//! rule), and of the draws under non-full masks those with no pixel shader.
+//!
 //! Draws are what the title records: direct, indexed and mesh draws, and an
-//! indirect execution of a draw or mesh signature as one.
+//! indirect execution of a draw or mesh signature as one, on either backend.
 
 // Draws reach it from the host build's lists only.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -56,6 +64,10 @@ struct Track {
     mask: Option<u64>,
     /// The title pipeline bound (its address).
     pipeline: usize,
+    /// A pipeline was set since the last 0x470.
+    piped: bool,
+    /// The last 0x470 was non-full and no draw has used it yet.
+    unused: bool,
 }
 
 /// The counts since the last line.
@@ -73,6 +85,12 @@ struct Window {
     /// Per (pixel, vertex or mesh) shader hash, 0 for none: draws under a
     /// non-full mask.
     pipelines: HashMap<(u64, u64), u64>,
+    /// Draws under a mask of all zeros.
+    zero: u64,
+    /// Draws under a non-full mask set before their list's last pipeline set.
+    piped: u64,
+    /// Non-full masks a pipeline set followed before any draw used them.
+    unused: u64,
 }
 
 impl Window {
@@ -80,9 +98,10 @@ impl Window {
         self.masks.entry(mask).or_default()[0] += 1;
     }
 
-    /// A draw under `mask`; `shaders` names its pipeline, asked only when
-    /// the mask is not full.
-    fn draw(&mut self, mask: Option<u64>, shaders: impl FnOnce() -> (u64, u64)) {
+    /// A draw under `mask`, `piped` if its list set a pipeline since the
+    /// mask's 0x470; `shaders` names its pipeline, asked only when the mask
+    /// is not full.
+    fn draw(&mut self, mask: Option<u64>, piped: bool, shaders: impl FnOnce() -> (u64, u64)) {
         self.draws += 1;
         if mask.is_none() {
             self.unset += 1;
@@ -91,6 +110,8 @@ impl Window {
         self.masks.entry(mask).or_default()[1] += 1;
         if mask != FULL {
             self.masked += 1;
+            self.zero += u64::from(mask == 0);
+            self.piped += u64::from(piped);
             *self.pipelines.entry(shaders()).or_default() += 1;
         }
     }
@@ -124,14 +145,21 @@ impl Window {
             .map(|((ps, vs), n)| format!("{}/{} {:.1}", hash(*ps), hash(*vs), per(**n)))
             .collect::<Vec<_>>()
             .join(", ");
+        let depth_only: u64 = self.pipelines.iter().filter(|((ps, _), _)| *ps == 0).map(|(_, n)| n).sum();
         format!(
             "{NAME}: 0x470 {:.1} calls/frame, {called} values ({masks}); {:.1} of {:.1} draws/frame \
-             under non-full masks, {:.1} before their list's first 0x470; {} pipelines, top PS/VS by \
-             draws/frame under non-full masks: {top}",
+             under non-full masks, {:.1} before their list's first 0x470; under non-full masks {:.1} \
+             all-zero, {:.1} after a pipeline set, {:.1} with no pixel shader; {:.1} non-full masks/frame \
+             a pipeline set followed unused; {} pipelines, top PS/VS by draws/frame under non-full \
+             masks: {top}",
             per(calls),
             per(self.masked),
             per(self.draws),
             per(self.unset),
+            per(self.zero),
+            per(self.piped),
+            per(depth_only),
+            per(self.unused),
             self.pipelines.len(),
         )
     }
@@ -154,25 +182,35 @@ impl Counter {
         self.lists.insert(
             list,
             Track {
-                mask: None,
                 pipeline,
+                ..Track::default()
             },
         );
     }
 
     fn pipeline(&mut self, list: usize, pipeline: usize) {
-        self.lists.entry(list).or_default().pipeline = pipeline;
+        let track = self.lists.entry(list).or_default();
+        track.pipeline = pipeline;
+        track.piped |= track.mask.is_some();
+        if std::mem::take(&mut track.unused) {
+            self.window.unused += 1;
+        }
     }
 
     fn mask(&mut self, list: usize, mask: u64) {
-        self.lists.entry(list).or_default().mask = Some(mask);
+        let track = self.lists.entry(list).or_default();
+        track.mask = Some(mask);
+        track.piped = false;
+        track.unused = mask != FULL;
         self.window.call(mask);
     }
 
     /// A draw into `list`; `shaders` names a pipeline (by address).
     fn draw(&mut self, list: usize, shaders: impl FnOnce(usize) -> (u64, u64)) {
-        let track = self.lists.get(&list).copied().unwrap_or_default();
-        self.window.draw(track.mask, || shaders(track.pipeline));
+        let track = self.lists.entry(list).or_default();
+        track.unused = false;
+        let track = *track;
+        self.window.draw(track.mask, track.piped, || shaders(track.pipeline));
     }
 }
 
@@ -229,16 +267,16 @@ mod tests {
     fn draws_count_under_the_mask_set() {
         let mut w = Window::default();
         let mut asked = 0;
-        w.draw(None, || {
+        w.draw(None, false, || {
             asked += 1;
             (1, 2)
         });
         w.call(HALF);
-        w.draw(Some(HALF), || (0xa, 0xb));
-        w.draw(Some(HALF), || (0xa, 0xb));
-        w.draw(Some(QUARTER), || (0xc, 0));
+        w.draw(Some(HALF), false, || (0xa, 0xb));
+        w.draw(Some(HALF), false, || (0xa, 0xb));
+        w.draw(Some(QUARTER), false, || (0xc, 0));
         w.call(FULL);
-        w.draw(Some(FULL), || {
+        w.draw(Some(FULL), false, || {
             asked += 1;
             (1, 2)
         });
@@ -262,16 +300,18 @@ mod tests {
         w.call(HALF);
         w.call(HALF);
         for _ in 0..6 {
-            w.draw(Some(HALF), || (0x0123456789abcdef, 0xfedcba9876543210));
+            w.draw(Some(HALF), false, || (0x0123456789abcdef, 0xfedcba9876543210));
         }
-        w.draw(Some(HALF), || (0x12, 0));
-        w.draw(Some(FULL), || unreachable!());
+        w.draw(Some(HALF), false, || (0x12, 0));
+        w.draw(Some(FULL), false, || unreachable!());
         assert_eq!(
             w.line(2.0),
             "MACBOX_MASK_COUNT: 0x470 3.0 calls/frame, 2 values (0xffffffffffffffff 2.0 calls 0.5 draws; \
              0xffff00000000ffff 1.0 calls 3.5 draws); 3.5 of 4.0 draws/frame under non-full masks, 0.0 \
-             before their list's first 0x470; 2 pipelines, top PS/VS by draws/frame under non-full masks: \
-             0123456789abcdef/fedcba9876543210 3.0, 0000000000000012/- 0.5"
+             before their list's first 0x470; under non-full masks 0.0 all-zero, 0.0 after a pipeline \
+             set, 0.0 with no pixel shader; 0.0 non-full masks/frame a pipeline set followed unused; 2 \
+             pipelines, top PS/VS by draws/frame under non-full masks: 0123456789abcdef/fedcba9876543210 \
+             3.0, 0000000000000012/- 0.5"
         );
     }
 
@@ -279,9 +319,9 @@ mod tests {
     fn at_most_ten_pipelines_and_ties_by_hash() {
         let mut w = Window::default();
         for ps in 1..=12u64 {
-            w.draw(Some(HALF), || (ps, 0));
+            w.draw(Some(HALF), false, || (ps, 0));
         }
-        w.draw(Some(HALF), || (7, 0));
+        w.draw(Some(HALF), false, || (7, 0));
         let line = w.line(1.0);
         let top = line.split("masks: ").nth(1).unwrap();
         let named: Vec<&str> = top.split(", ").collect();
@@ -296,8 +336,9 @@ mod tests {
         assert_eq!(
             Window::default().line(0.0),
             "MACBOX_MASK_COUNT: 0x470 0.0 calls/frame, 0 values (); 0.0 of 0.0 draws/frame under \
-             non-full masks, 0.0 before their list's first 0x470; 0 pipelines, top PS/VS by draws/frame \
-             under non-full masks: "
+             non-full masks, 0.0 before their list's first 0x470; under non-full masks 0.0 all-zero, 0.0 \
+             after a pipeline set, 0.0 with no pixel shader; 0.0 non-full masks/frame a pipeline set \
+             followed unused; 0 pipelines, top PS/VS by draws/frame under non-full masks: "
         );
     }
 
@@ -325,5 +366,52 @@ mod tests {
         c.mask(0x3000, QUARTER);
         c.draw(0x3000, named);
         assert_eq!(c.window.pipelines[&(0, 0)], 1);
+    }
+
+    /// The lifetime counters: masks a pipeline set followed unused, draws
+    /// under a mask set before the list's last pipeline set, all-zero masks
+    /// and masked draws without a pixel shader.
+    #[test]
+    fn the_counts_that_tell_how_long_a_mask_lasts() {
+        let mut c = Counter::default();
+        let a = 0x1000;
+        // A pixel shader for pipelines 5 and 6, none for 7 (depth only).
+        let named = |p: usize| (if p == 7 { 0 } else { 0x100 + p as u64 }, 0x200);
+        c.reset(a, 5);
+        // Set, then a pipeline set before any draw: unused once.
+        c.mask(a, HALF);
+        c.pipeline(a, 6);
+        c.pipeline(a, 6);
+        assert_eq!(c.window.unused, 1);
+        // The draw after it is under a mask set before that pipeline set.
+        c.draw(a, named);
+        assert_eq!(c.window.piped, 1);
+        // A new mask, drawn under at once: not piped, then piped.
+        c.mask(a, QUARTER);
+        c.draw(a, named);
+        assert_eq!(c.window.piped, 1);
+        c.pipeline(a, 7);
+        c.draw(a, named);
+        assert_eq!(c.window.piped, 2);
+        assert_eq!(c.window.unused, 1, "a used mask is not counted unused");
+        // All zeros.
+        c.mask(a, 0);
+        c.draw(a, named);
+        assert_eq!(c.window.zero, 1);
+        // Full masks count in none of these.
+        c.mask(a, FULL);
+        c.pipeline(a, 5);
+        c.draw(a, named);
+        assert_eq!((c.window.unused, c.window.piped, c.window.zero), (1, 2, 1));
+        // A reset forgets the pending mask.
+        c.mask(a, HALF);
+        c.reset(a, 5);
+        c.pipeline(a, 6);
+        assert_eq!(c.window.unused, 1);
+        let line = c.window.line(1.0);
+        assert!(
+            line.contains("under non-full masks 1.0 all-zero, 2.0 after a pipeline set, 2.0 with no pixel shader; 1.0 non-full masks/frame a pipeline set followed unused"),
+            "{line}"
+        );
     }
 }
