@@ -561,8 +561,8 @@ pub(crate) enum PhotoState {
 
 /// The photo asked for, one at a time from the request to the end of its
 /// write (after larp's reviewed version): a request while another is
-/// waited for or written is refused, so the title is never told of a
-/// photo that is then lost, and one picture's bytes at most are alive.
+/// waited for or written is refused, so one request never overwrites
+/// another, and one picture's bytes at most are alive.
 /// The frame and the folder are one value under one lock.
 pub(crate) struct PhotoSlot {
     state: std::sync::Mutex<PhotoState>,

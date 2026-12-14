@@ -157,8 +157,10 @@ fn last_error() -> HRESULT {
 /// is saved as a PNG in [`photo_folder`] (`gdk_gpu::photo_request`); a
 /// title's photo mode takes its photos this way and, refused, says it
 /// could not save them. One at a time: while an earlier photo is still to
-/// be saved this fails with [`PHOTO_BUSY`] and takes nothing, so the
-/// title is never told of a photo that is then lost. The result names it
+/// be saved this fails with [`PHOTO_BUSY`] and takes nothing, so one
+/// request never overwrites another. `S_OK` does not promise the file:
+/// no picture within the wait, a format the copy does not decode or a
+/// failed write only logs a warning. The result names it
 /// ([`fill_result`], SDR). The title's own gallery does not see it:
 /// nothing here reads a screenshot back. `MACBOX_PHOTO=0`, another
 /// backend, or no folder: `NOT_SUPPORTED`, as before.
