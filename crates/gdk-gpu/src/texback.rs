@@ -68,7 +68,9 @@
 //!
 //! With the frame line ([`log`]): textures landed per frame, their
 //! megabytes and milliseconds (part of the frame line's "copying back"
-//! time), the copies recorded and the landings skipped.
+//! time), the copies recorded and the landings skipped; with
+//! `MACBOX_NAN_CENSUS=1` ([`census`]), the NaN and infinite float channels
+//! in what was read back.
 
 // The host side is Windows-only; the rules are plain std, so that their
 // tests run everywhere.
@@ -186,10 +188,11 @@ fn copied_back(kind: Kind) -> bool {
 }
 
 /// A pending landing's claim on title memory: whose texture it is (the
-/// title resource object's address), the bytes it lands in, and whether
-/// they are still that texture's.
+/// title resource object's address) and its DXGI format, the bytes it
+/// lands in, and whether they are still that texture's.
 pub(crate) struct Ticket {
     owner: usize,
+    format: u32,
     at: usize,
     end: usize,
     valid: AtomicBool,
@@ -216,8 +219,8 @@ impl Tickets {
         Tickets { held: Mutex::new(Vec::new()), any: AtomicBool::new(false) }
     }
 
-    fn track(&self, owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-        let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    fn track(&self, owner: usize, format: u32, at: usize, end: usize) -> Arc<Ticket> {
+        let ticket = Arc::new(Ticket { owner, format, at, end, valid: AtomicBool::new(true) });
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.retain(|t| t.strong_count() > 0);
         held.push(Arc::downgrade(&ticket));
@@ -289,8 +292,9 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// Since the last frame line: copies recorded; textures landed, their
 /// bytes and the microseconds landing took; landings left to a later copy
 /// of the same texture in the submission; skipped as the memory changed
-/// hands, as it was not all committed, as it could not be tiled.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// hands, as it was not all committed, as it could not be tiled; with
+/// [`census`], the NaN and the infinite float channels found.
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const RECORDED: usize = 0;
 const LANDED: usize = 1;
 const BYTES: usize = 2;
@@ -299,20 +303,32 @@ const LATER: usize = 4;
 const STALE: usize = 5;
 const UNCOMMITTED: usize = 6;
 const UNTILED: usize = 7;
+const NANS: usize = 8;
+const INFINITIES: usize = 9;
 
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Ordering::Relaxed);
 }
 
 /// The line logged with the frame line, `n` the counts over `frames`
-/// frames.
-fn frame_line(n: [u64; 8], frames: f64) -> String {
+/// frames; with `census` ([`census`]), the float channels found.
+fn frame_line(n: [u64; 10], frames: f64, census: bool) -> String {
     let per = |i: usize| n[i] as f64 / frames.max(1.0);
+    let census = if census {
+        format!(
+            "; census (MACBOX_NAN_CENSUS): per frame {:.1} NaN and {:.1} infinite float channels \
+             in the textures read back",
+            per(NANS),
+            per(INFINITIES),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "texture copy-back (MACBOX_TEXTURE_BACK): {:.1} textures/frame landed in title memory, \
          {:.2} MB/frame in {:.1} ms/frame (part of the copying back); {:.1}/frame copied on the GPU; \
          per frame {:.1} left to a later copy in the same submission, {:.1} skipped as the title \
-         freed, replaced or remapped the memory, {:.1} as it was not all committed, {:.1} not tiled",
+         freed, replaced or remapped the memory, {:.1} as it was not all committed, {:.1} not tiled{census}",
         per(LANDED),
         per(BYTES) / 1e6,
         per(MICROS) / 1e3,
@@ -331,7 +347,99 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let n = COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    tracing::info!("{}", frame_line(n, frames));
+    tracing::info!("{}", frame_line(n, frames, census()));
+}
+
+/// mac (`MACBOX_NAN_CENSUS=1`, off by default; a diagnostic): textures
+/// copied back count the NaN and infinite channels of their float formats
+/// before they are tiled ([`census_subs`]), for the frame line. What lands
+/// is not changed. Needs `MACBOX_TEXTURE_BACK`.
+fn census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_NAN_CENSUS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "MACBOX_NAN_CENSUS: textures copied back count their NaN and infinite float channels (frame line)"
+            );
+        }
+        on
+    })
+}
+
+/// The bytes of one channel of DXGI format `format` if all its channels
+/// are floats (32 or 16 bits), else None (integer, normalised, typeless
+/// and packed formats).
+fn float_channel(format: u32) -> Option<usize> {
+    match format {
+        // R32G32B32A32, R32G32B32, R32G32 and R32 FLOAT.
+        2 | 6 | 16 | 41 => Some(4),
+        // R16G16B16A16, R16G16 and R16 FLOAT.
+        10 | 34 | 54 => Some(2),
+        _ => None,
+    }
+}
+
+/// The NaN and the infinite channels in `bytes`, texels of DXGI format
+/// `format` (none for a format not of float channels): those whose
+/// exponent bits are all ones, with a mantissa (NaN) or without.
+fn float_census(format: u32, bytes: &[u8]) -> [u64; 2] {
+    let mut n = [0u64; 2];
+    match float_channel(format) {
+        Some(4) => {
+            for &c in bytes.as_chunks::<4>().0 {
+                let bits = u32::from_le_bytes(c);
+                if bits & 0x7f80_0000 == 0x7f80_0000 {
+                    n[usize::from(bits & 0x007f_ffff == 0)] += 1;
+                }
+            }
+        }
+        Some(2) => {
+            for &c in bytes.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(c);
+                if bits & 0x7c00 == 0x7c00 {
+                    n[usize::from(bits & 0x03ff == 0)] += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    n
+}
+
+/// [`float_census`] of the subresources `subs` (in subresource order,
+/// `mips` per array slice) of read-back buffer `mapped`, as `layout` sizes
+/// them: their rows' texels only, not the padding after them.
+fn census_subs(
+    format: u32,
+    layout: &gdk_formats::texture::Layout,
+    mips: u32,
+    subs: &[Sub],
+    mapped: &[u8],
+) -> [u64; 2] {
+    let mut n = [0u64; 2];
+    if float_channel(format).is_none() {
+        return n;
+    }
+    let mips = mips.max(1) as usize;
+    let element = layout.desc.element_bytes as usize;
+    for (i, s) in subs.iter().enumerate() {
+        let Some(mip) = layout.mips.get(i % mips) else {
+            continue;
+        };
+        let pitch = s.pitch as usize;
+        let row = (mip.width as usize).saturating_mul(element).min(pitch);
+        for r in 0..(s.rows as usize).saturating_mul(s.depth as usize) {
+            let at = usize::try_from(s.offset).unwrap_or(usize::MAX).saturating_add(r.saturating_mul(pitch));
+            let Some(texels) = mapped.get(at..at.saturating_add(row)) else {
+                break;
+            };
+            let [nan, inf] = float_census(format, texels);
+            n[0] += nan;
+            n[1] += inf;
+        }
+    }
+    n
 }
 
 /// Where a subresource lies in a read-back buffer, as the host's copyable
@@ -445,7 +553,7 @@ impl Target {
                 "the first texture of a kind copied back written through a bound view"
             );
         }
-        Some(Target { copy, layout, ticket: TICKETS.track(resource as usize, at, end) })
+        Some(Target { copy, layout, ticket: TICKETS.track(resource as usize, kind.2, at, end) })
     }
 
     /// The title texture it is of (its object's address).
@@ -672,6 +780,11 @@ fn land_raw(
     // SAFETY: the read-back buffer's persistent mapping, `bytes` long,
     // which the list that has run copied into; the buffer lives with its owner.
     let mapped = unsafe { std::slice::from_raw_parts(data as *const u8, bytes) };
+    if census() {
+        let [nan, inf] = census_subs(ticket.format, layout, mips, subs, mapped);
+        count(NANS, nan);
+        count(INFINITIES, inf);
+    }
     if let Err((e, mip, slice)) = tile_all(layout, mips, subs, mapped, &mut tiled) {
         count(UNTILED, 1);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -740,7 +853,7 @@ impl MetalTarget {
                 "the first texture of a kind copied back written through a bound view (Metal)"
             );
         }
-        Some(MetalTarget { texture, layout, ticket: TICKETS.track(resource as usize, at, end) })
+        Some(MetalTarget { texture, layout, ticket: TICKETS.track(resource as usize, kind.2, at, end) })
     }
 
     pub(crate) fn owner(&self) -> usize {
@@ -942,9 +1055,9 @@ mod tests {
     #[test]
     fn only_landings_whose_memory_changed_hands_are_off() {
         let tickets = Tickets::new();
-        let first = tickets.track(91, 0x1000, 0x2000);
-        let next = tickets.track(92, 0x2000, 0x3000);
-        let far = tickets.track(93, 0x4000, 0x5000);
+        let first = tickets.track(91, 0, 0x1000, 0x2000);
+        let next = tickets.track(92, 0, 0x2000, 0x3000);
+        let far = tickets.track(93, 0, 0x4000, 0x5000);
         tickets.remapped(0x0f00, 0x200);
         assert!(!first.valid() && next.valid() && far.valid(), "a mapping over the first");
         tickets.remapped(0x3000, 0x1000);
@@ -953,10 +1066,10 @@ mod tests {
         assert!(!next.valid() && far.valid(), "a texture made where the next lies");
         tickets.released(93);
         assert!(!far.valid(), "the far one's texture released");
-        assert!(tickets.track(94, 0x2000, 0x3000).valid());
+        assert!(tickets.track(94, 0, 0x2000, 0x3000).valid());
         assert!(!tickets.while_valid(&far, || panic!("a landing whose memory changed hands")));
         let mut wrote = false;
-        assert!(tickets.while_valid(&tickets.track(95, 0x6000, 0x7000), || wrote = true));
+        assert!(tickets.while_valid(&tickets.track(95, 0, 0x6000, 0x7000), || wrote = true));
         assert!(wrote);
     }
 
@@ -966,7 +1079,7 @@ mod tests {
     fn a_release_waits_for_the_landing_under_way() {
         use std::time::{Duration, Instant};
         let tickets = Arc::new(Tickets::new());
-        let ticket = tickets.track(7, 0x1000, 0x2000);
+        let ticket = tickets.track(7, 0, 0x1000, 0x2000);
         let (started, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
         let writer = {
             let (tickets, ticket, started, ended) = (tickets.clone(), ticket.clone(), started.clone(), ended.clone());
@@ -1120,12 +1233,80 @@ mod tests {
 
     #[test]
     fn the_frame_line_counts_per_frame() {
-        let line = frame_line([8, 4, 2_000_000, 30_000, 2, 1, 0, 0], 2.0);
+        let line = frame_line([8, 4, 2_000_000, 30_000, 2, 1, 0, 0, 6, 2], 2.0, false);
         assert!(line.contains("2.0 textures/frame landed"), "{line}");
         assert!(line.contains("1.00 MB/frame in 15.0 ms/frame"), "{line}");
         assert!(line.contains("4.0/frame copied on the GPU"), "{line}");
         assert!(line.contains("1.0 left to a later copy"), "{line}");
         assert!(line.contains("0.5 skipped as the title"), "{line}");
+        assert!(!line.contains("census"), "{line}");
+        let line = frame_line([8, 4, 2_000_000, 30_000, 2, 1, 0, 0, 6, 2], 2.0, true);
+        assert!(line.ends_with("per frame 3.0 NaN and 1.0 infinite float channels in the textures read back"), "{line}");
+    }
+
+    /// The census counts float channels whose exponent bits are all ones:
+    /// NaN with a mantissa, infinite without; never integer formats.
+    #[test]
+    fn the_census_counts_nan_and_infinite_float_channels() {
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let halves = |h: &[u16]| h.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
+        // R32_FLOAT: quiet and signalling NaN, a negative NaN, +/-inf, a
+        // denormal, the largest finite value, 1.0 and -0.
+        let r32 = words(&[
+            0x7fc0_0000,
+            0x7f80_0001,
+            0xffc0_0001,
+            0x7f80_0000,
+            0xff80_0000,
+            0x0000_0001,
+            0x7f7f_ffff,
+            0x3f80_0000,
+            0x8000_0000,
+        ]);
+        assert_eq!(float_census(41, &r32), [3, 2]);
+        assert_eq!(float_census(2, &r32[..8]), [2, 0], "R32G32B32A32_FLOAT, a partial texel counted by channel");
+        // R16G16B16A16_FLOAT: +inf, -inf, a NaN, the largest finite half,
+        // a denormal half, 1.0.
+        let r16 = halves(&[0x7c00, 0xfc00, 0x7e00, 0x7bff, 0x0001, 0x3c00, 0xfe01, 0]);
+        assert_eq!(float_census(10, &r16), [2, 2]);
+        assert_eq!(float_census(34, &r16), [2, 2], "R16G16_FLOAT");
+        // Integer and normalised formats count nothing, whatever the bits.
+        let ints = halves(&[0x7f80, 0x7c00, 0xffff, 0x7e00]);
+        for format in [36, 35, 37, 42, 28, 24, 1, 39] {
+            assert_eq!(float_census(format, &ints), [0, 0], "format {format}");
+            assert_eq!(float_census(format, &r32), [0, 0], "format {format}");
+        }
+    }
+
+    /// A read-back buffer's rows are counted to their last texel, not into
+    /// the padding the host's pitch leaves after them; every mip counts.
+    #[test]
+    fn the_census_reads_texels_not_row_padding() {
+        let layout = layout(Swizzle::SW_4KB_S);
+        let (subs, total) = footprints(64, 64, 8, 3);
+        // Padding of NaNs everywhere, then each texel one NaN and one inf
+        // channel in the first two rows of each mip.
+        let mut mapped = words_of(0x7fc0_0000, total);
+        let mut texels = 0;
+        for (mip, s) in subs.iter().enumerate() {
+            for y in 0..s.rows {
+                for x in 0..(64u32 >> mip) {
+                    let at = s.offset as usize + (y * s.pitch + x * 8) as usize;
+                    let (a, b) = if y < 2 { (0x7fc0_0000u32, 0xff80_0000u32) } else { (0x3f80_0000, 0) };
+                    mapped[at..at + 4].copy_from_slice(&a.to_le_bytes());
+                    mapped[at + 4..at + 8].copy_from_slice(&b.to_le_bytes());
+                    texels += u64::from(y < 2);
+                }
+            }
+        }
+        assert_eq!(texels, 2 * (64 + 32 + 16));
+        assert_eq!(census_subs(16, &layout, 3, &subs, &mapped), [texels, texels]);
+        assert_eq!(census_subs(36, &layout, 3, &subs, &mapped), [0, 0], "not a float format");
+    }
+
+    /// `n` bytes of the little-endian word `w` repeated.
+    fn words_of(w: u32, n: usize) -> Vec<u8> {
+        w.to_le_bytes().iter().copied().cycle().take(n).collect()
     }
 
     /// A landing writes through pages a copy of the memory guards (the
