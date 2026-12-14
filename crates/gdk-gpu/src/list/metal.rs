@@ -3035,9 +3035,8 @@ impl Recording {
         use crate::metal::snap::{self, Source};
         let Some(m) = crate::metal::metal() else { return };
         let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This) else { return };
-        let Some(seq) = snap::claim(p.stages.iter().map(|(s, _)| s.hash.as_str())) else { return };
         let hashes: Vec<&str> = p.stages.iter().map(|(s, _)| s.hash.as_str()).collect();
-        let label = format!("{call} {}", hashes.join("+"));
+        let Some((seq, label)) = snap::claim(call, &hashes) else { return };
         let mut parts = Vec::new();
         let mut notes = Vec::new();
         if !p.compute

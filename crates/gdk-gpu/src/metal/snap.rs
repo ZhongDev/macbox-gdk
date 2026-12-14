@@ -8,7 +8,8 @@
 //! Then `go` is removed and `done` lists the files.
 //!
 //! With passes named (`MACBOX_SNAP_PASSES`, or the words `go` holds, which
-//! win: shader hashes or `*`, [`Filter`]), `go` instead arms the next
+//! win: shader hashes, `name:<text>` for the debug names shader containers
+//! may carry, or `*`, [`Filter`]), `go` instead arms the next
 //! frame: each draw or dispatch of a pipeline named that lists record from
 //! then on ends its render pass and copies, on the GPU right after it, its
 //! render target 0, its depth target (from whichever side, the texture or
@@ -160,6 +161,9 @@ impl Snaps {
         let go = crate::read_file(&self.dir.join("go")).ok()?;
         self.busy.store(true, Ordering::Release);
         if let Some(filter) = Filter::parse(&String::from_utf8_lossy(&go)).or_else(|| passes().cloned()) {
+            if filter.by_name() && NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|n| n.is_empty()) {
+                tracing::warn!("metal snapshot: passes named by debug name, but no shader made so far carries one");
+            }
             tracing::info!(frame, ?filter, "metal snapshot: dumping the next frame's passes");
             arm(filter);
             return None;
@@ -343,12 +347,40 @@ pub(crate) fn disarm() -> Vec<Arc<PassDump>> {
     CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).take().map(|c| c.dumps).unwrap_or_default()
 }
 
-/// The number of a pass whose stages have shader hashes `hashes`, if the
-/// armed snapshot dumps it.
-pub(crate) fn claim<'a>(hashes: impl IntoIterator<Item = &'a str>) -> Option<u32> {
+/// Debug names of the shaders made while snapshots are on, by hash
+/// ([`note_shader`]).
+static NAMES: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+
+/// A shader with hash `hash` (16 hex digits, as logged) was made from
+/// `container`: its debug name is kept for the pass filter and the
+/// summary, if snapshots are on. Otherwise one `OnceLock` read.
+pub(crate) fn note_shader(hash: &str, container: &[u8]) {
+    if snaps().is_some() {
+        keep_name(hash, container);
+    }
+}
+
+/// Keeps the debug name of shader `hash`'s `container`, if it has one.
+fn keep_name(hash: &str, container: &[u8]) {
+    if let Some(name) = snap_image::debug_name(container) {
+        NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(hash.to_owned(), name);
+    }
+}
+
+/// The debug names of shaders with hashes `hashes`, where known.
+fn names_of(hashes: &[&str]) -> Vec<String> {
+    let names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    hashes.iter().filter_map(|h| names.as_ref()?.get(*h).cloned()).collect()
+}
+
+/// The number and summary label of pass `call` of a pipeline whose stages
+/// have shader hashes `hashes`, if the armed snapshot dumps it: the call,
+/// the hashes and the debug names known.
+pub(crate) fn claim(call: &str, hashes: &[&str]) -> Option<(u32, String)> {
     let mut c = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     let c = c.as_mut()?;
-    if !c.filter.matches(hashes) {
+    let names = names_of(hashes);
+    if !c.filter.matches(hashes.iter().copied(), names.iter().map(String::as_str)) {
         return None;
     }
     c.matched += 1;
@@ -358,7 +390,11 @@ pub(crate) fn claim<'a>(hashes: impl IntoIterator<Item = &'a str>) -> Option<u32
         }
         return None;
     }
-    Some(c.matched - 1)
+    let mut label = format!("{call} {}", hashes.join("+"));
+    if !names.is_empty() {
+        label.push_str(&format!(" ({})", names.join(", ")));
+    }
+    Some((c.matched - 1, label))
 }
 
 /// What a pass dump copies.
@@ -608,4 +644,39 @@ fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pass is claimed by the debug name one of its shaders carries
+    /// (`name:` in the filter), numbered in order, and labelled with its
+    /// call, hashes and names; passes of other shaders are not, nor any
+    /// once the snapshot is disarmed.
+    #[test]
+    fn passes_are_claimed_by_debug_name_and_labelled_with_it() {
+        let mut ildn = vec![0, 0, 10, 0];
+        ildn.extend(b"blur_h.pdb\0\0");
+        let mut container = b"DXBC".to_vec();
+        container.extend([0; 16]);
+        container.extend(1u32.to_le_bytes());
+        container.extend((36 + 8 + ildn.len() as u32).to_le_bytes());
+        container.extend(1u32.to_le_bytes());
+        container.extend(36u32.to_le_bytes());
+        container.extend(b"ILDN");
+        container.extend((ildn.len() as u32).to_le_bytes());
+        container.extend(&ildn);
+        keep_name("fedcba9876543210", &container);
+        arm(Filter::parse("name:BLUR").expect("a filter"));
+        assert_eq!(claim("draw", &["0123456789abcdef"]), None, "a shader without the name");
+        assert_eq!(
+            claim("draw", &["0123456789abcdef", "fedcba9876543210"]),
+            Some((0, "draw 0123456789abcdef+fedcba9876543210 (blur_h.pdb)".to_owned()))
+        );
+        assert_eq!(claim("dispatch", &["fedcba9876543210"]).map(|(seq, _)| seq), Some(1));
+        assert!(disarm().is_empty(), "nothing recorded");
+        assert!(!armed());
+        assert_eq!(claim("draw", &["fedcba9876543210"]), None, "disarmed");
+    }
 }

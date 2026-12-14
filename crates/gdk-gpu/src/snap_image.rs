@@ -375,13 +375,16 @@ pub(crate) fn buffer_summary(name: &str, bytes: &[u8]) -> String {
 }
 
 /// Which passes a snapshot dumps (`MACBOX_SNAP_PASSES`, or what `go`
-/// holds): `*` for every pass, else shader hashes as the log gives them
-/// (16 hex digits; a shorter prefix matches every hash it starts), comma-
-/// or space-separated. A pass matches when one of its stages does.
+/// holds): `*` for every pass, shader hashes as the log gives them (16 hex
+/// digits; a shorter prefix matches every hash it starts), or
+/// `name:<text>` for shaders whose debug name ([`debug_name`]) holds that
+/// text (any case); comma- or space-separated. A pass matches when one of
+/// its stages does.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Filter {
     all: bool,
     hashes: Vec<String>,
+    names: Vec<String>,
 }
 
 impl Filter {
@@ -391,17 +394,46 @@ impl Filter {
         for word in text.split([',', ' ', '\n', '\r', '\t']).map(str::trim).filter(|w| !w.is_empty()) {
             if word == "*" {
                 f.all = true;
+            } else if let Some(name) = word.strip_prefix("name:") {
+                if !name.is_empty() {
+                    f.names.push(name.to_lowercase());
+                }
             } else {
                 f.hashes.push(word.to_ascii_lowercase());
             }
         }
-        (f.all || !f.hashes.is_empty()).then_some(f)
+        (f.all || !f.hashes.is_empty() || !f.names.is_empty()).then_some(f)
     }
 
-    /// Whether a pass whose stages have shader hashes `hashes` is dumped.
-    pub(crate) fn matches<'a>(&self, hashes: impl IntoIterator<Item = &'a str>) -> bool {
-        self.all || hashes.into_iter().any(|h| self.hashes.iter().any(|w| h.starts_with(w.as_str())))
+    /// Whether a pass whose stages have shader hashes `hashes` and, those
+    /// that carry one, debug names `names` is dumped.
+    pub(crate) fn matches<'a>(&self, hashes: impl IntoIterator<Item = &'a str>, names: impl IntoIterator<Item = &'a str>) -> bool {
+        self.all
+            || hashes.into_iter().any(|h| self.hashes.iter().any(|w| h.starts_with(w.as_str())))
+            || (!self.names.is_empty()
+                && names.into_iter().any(|n| {
+                    let n = n.to_lowercase();
+                    self.names.iter().any(|w| n.contains(w.as_str()))
+                }))
     }
+
+    /// Whether it names passes by debug name.
+    pub(crate) fn by_name(&self) -> bool {
+        !self.names.is_empty()
+    }
+}
+
+/// The debug name a shader container carries, if any: its `ILDN` part
+/// (flags, name length, then the name, as the compiler writes it for
+/// `/Fd` or an embedded PDB name), without folders.
+pub(crate) fn debug_name(container: &[u8]) -> Option<String> {
+    use gdk_shader::dxbc::{Container, FourCC};
+    let c = Container::parse(container).ok()?;
+    let data = c.part(FourCC(*b"ILDN"))?.data;
+    let len = usize::from(u16::from_le_bytes(data.get(2..4)?.try_into().ok()?));
+    let name = std::str::from_utf8(data.get(4..4 + len)?).ok()?.trim_end_matches('\0');
+    let name = name.rsplit(['/', '\\']).next()?.trim();
+    (!name.is_empty() && name.chars().all(|c| !c.is_control())).then(|| name.to_owned())
 }
 
 /// When to look for the trigger file: at most every `every`.
@@ -586,11 +618,58 @@ mod tests {
         assert_eq!(Filter::parse(""), None);
         assert_eq!(Filter::parse(" , \n"), None);
         let f = Filter::parse("001122, 8899AA\n").expect("a filter");
-        assert!(f.matches(["11", "0011223344556677"]));
-        assert!(f.matches(["8899aabbccddeeff"]), "upper-case hex");
-        assert!(!f.matches(["00112", "0123456789abcdef"]), "a hash shorter than the prefix, or another");
+        let none = std::iter::empty::<&str>;
+        assert!(f.matches(["11", "0011223344556677"], none()));
+        assert!(f.matches(["8899aabbccddeeff"], none()), "upper-case hex");
+        assert!(!f.matches(["00112", "0123456789abcdef"], none()), "a hash shorter than the prefix, or another");
         let all = Filter::parse("*").expect("a filter");
-        assert!(all.matches(std::iter::empty::<&str>()));
+        assert!(all.matches(none(), none()));
+        let named = Filter::parse("name:Blur").expect("a filter");
+        assert!(named.by_name() && !f.by_name());
+        assert!(named.matches(["0011223344556677"], ["SceneBlurH"]), "any case, inside the name");
+        assert!(!named.matches(["0011223344556677"], ["Tonemap"]));
+        assert_eq!(Filter::parse("name:"), None, "an empty name names nothing");
+    }
+
+    /// A container of `parts`, as the compiler lays one out.
+    fn container(parts: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let header = 32 + 4 * parts.len();
+        let mut body = Vec::new();
+        let mut offsets = Vec::new();
+        for (kind, data) in parts {
+            offsets.push((header + body.len()) as u32);
+            body.extend_from_slice(*kind);
+            body.extend((data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        let mut out = b"DXBC".to_vec();
+        out.extend([0; 16]);
+        out.extend(1u32.to_le_bytes());
+        out.extend(((header + body.len()) as u32).to_le_bytes());
+        out.extend((parts.len() as u32).to_le_bytes());
+        for o in offsets {
+            out.extend(o.to_le_bytes());
+        }
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn a_debug_name_is_read_from_the_ildn_part() {
+        let ildn = |name: &str| {
+            let mut d = vec![0, 0];
+            d.extend((name.len() as u16).to_le_bytes());
+            d.extend(name.as_bytes());
+            d.push(0);
+            d.resize(d.len().next_multiple_of(4), 0);
+            d
+        };
+        let c = container(&[(b"SFI0", vec![0; 8]), (b"ILDN", ildn("shaders\\blur_h.pdb"))]);
+        assert_eq!(debug_name(&c).as_deref(), Some("blur_h.pdb"), "without folders");
+        assert_eq!(debug_name(&container(&[(b"ILDN", ildn("cs_main"))])).as_deref(), Some("cs_main"));
+        assert_eq!(debug_name(&container(&[(b"SFI0", vec![0; 8])])), None, "no ILDN part");
+        assert_eq!(debug_name(&container(&[(b"ILDN", vec![0, 0, 40, 0, b'a'])])), None, "a length past the part");
+        assert_eq!(debug_name(b"not a container"), None);
     }
 
     #[test]

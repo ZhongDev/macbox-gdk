@@ -119,6 +119,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         // container is kept beside its captures, so that a replay can
         // translate it again (one look at a flag without it).
         crate::replay::record::container(&full.to_hex()[..16], bytes);
+        // mac: its debug name for Metal frame snapshots' pass filter
+        // (`MACBOX_SNAP_DIR`; one `OnceLock` read while they are off).
+        crate::metal::snap::note_shader(&full.to_hex()[..16], bytes);
         spill(&shader, full.as_bytes());
     }
     #[cfg(not(windows))]
