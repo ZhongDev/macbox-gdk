@@ -23,6 +23,33 @@ fn mode() -> UpscaleMode {
     *MODE.get_or_init(|| mode_for(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref()))
 }
 
+/// Upscale flag bit 20: MetalFX temporal scaling takes a constant 1.0
+/// exposure texture instead of its auto exposure where the title asked for
+/// auto or passed no exposure texture.
+const UNIT_EXPOSURE: u64 = 1 << 20;
+
+/// [`unit_exposure`]'s rule: `unit` turns it on; anything else is `auto`.
+fn unit_exposure_for(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("unit")
+}
+
+/// `MACBOX_METALFX_EXPOSURE=unit`: a fixed exposure of 1.0 for MetalFX
+/// temporal scaling. Auto exposure reduces the whole colour input to one
+/// value, so a single +Inf or NaN texel can black out a whole frame; with a
+/// fixed exposure the damage stays at that texel. Opt-in: a fixed exposure
+/// does not follow the scene, which can show as ghosting or flicker on
+/// bright HDR content, so the default stays `auto`.
+fn unit_exposure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = unit_exposure_for(std::env::var("MACBOX_METALFX_EXPOSURE").ok().as_deref());
+        if on {
+            tracing::info!("MACBOX_METALFX_EXPOSURE=unit: MetalFX temporal scaling uses a fixed exposure of 1.0 instead of auto");
+        }
+        on
+    })
+}
+
 fn selected_for(gpu: Option<&str>, spatial: Option<&str>) -> bool {
     gpu == Some("metal") && spatial.map(str::trim) != Some("0")
 }
@@ -277,7 +304,8 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let flags = u64::from(ctx.flags & 0xffff)
             | (u64::from(reset) << 16)
             | (u64::from(sharpen) << 17)
-            | ((m as u64) << 18);
+            | ((m as u64) << 18)
+            | if unit_exposure() { UNIT_EXPOSURE } else { 0 };
         let udesc = gdk_gpu::external::TemporalUpscale {
             color: d.resources[0].resource.cast(),
             depth: d.resources[1].resource.cast(),
@@ -313,7 +341,7 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, ratio_for, render_size, scale_for, selected_for};
+    use super::{UNIT_EXPOSURE, UpscaleMode, jitter_offset, jitter_phases, mode_for, ratio_for, render_size, scale_for, selected_for, unit_exposure_for};
 
     const TABLE: [f32; 5] = [1.0, 1.5, 1.7, 2.0, 3.0];
 
@@ -360,6 +388,20 @@ mod tests {
         assert_eq!(scale_for(Some(" 0.75 ")), 0.75);
         assert_eq!(scale_for(Some("2")), 1.0, "never above the mode's own size");
         assert_eq!(scale_for(Some("0.2")), 0.35);
+    }
+
+    /// The exposure switch is `auto` unless set to `unit`, and its flag sits
+    /// above the reset, sharpen and mode bits (16 to 19).
+    #[test]
+    fn the_exposure_switch_is_auto_unless_unit() {
+        assert!(!unit_exposure_for(None));
+        assert!(!unit_exposure_for(Some("")));
+        assert!(!unit_exposure_for(Some("auto")));
+        assert!(!unit_exposure_for(Some("1")));
+        assert!(unit_exposure_for(Some("unit")));
+        assert!(unit_exposure_for(Some(" unit ")));
+        assert_eq!(UNIT_EXPOSURE, 1 << 20);
+        assert_eq!(UNIT_EXPOSURE & (0xffff | (1 << 16) | (1 << 17) | (3 << 18)), 0);
     }
 
     #[test]
