@@ -13,7 +13,9 @@
 //! destination (an address, or physical pages). Completion is what stays
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
-//! since the previous status entry, or success.
+//! since the previous status entry, or success. Fence signals enqueued on
+//! a queue complete in the same order, fired once the scheduler is
+//! unlocked; a queue's failures also set its error event.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -22,12 +24,17 @@ use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use gdk_core::memory_trace::{self, Kind};
 use gdk_formats::bcpack::{self, Tables};
 
-use super::xasync::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
+use super::xasync::{
+    E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING, E_POINTER,
+};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
 use crate::{HleModule, hle_export};
 
@@ -38,6 +45,8 @@ const FACTORY: Guid = Guid::new(
     0x4884,
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
+/// COM's `IUnknown`, which every object answers.
+const IUNKNOWN: Guid = Guid::new(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -46,6 +55,26 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 const WORKER_PANICKED: HRESULT = E_FAIL;
 
 type Out = *mut *mut c_void;
+
+/// Whether the methods past the ones a console title was seen to call are
+/// implemented: `QueryInterface` on every object, the factory's older
+/// `CreateQueue` (0x18), CPU affinity (0x30) and debug flags (0x38), and
+/// the queue's `EnqueueSignal` (0x28), `CancelRequestsWithTag` (0x38),
+/// error event (0x48) and error record (0x50). The default;
+/// `MACBOX_DSTORAGE_METHODS=0` leaves them logging stubs that return
+/// `E_NOTIMPL` and write nothing, as before.
+fn methods_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("MACBOX_DSTORAGE_METHODS").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!(
+                "MACBOX_DSTORAGE_METHODS=0: DirectStorage's later methods are logging stubs"
+            );
+        }
+        on
+    })
+}
 
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
@@ -63,19 +92,25 @@ pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT
 }
 
 /// One of our objects with state: the runtime's object header (method
-/// table first), a reference count, then `T`.
+/// table first), a reference count, the interface it was created for,
+/// then `T`.
 #[repr(C)]
 struct Instance<T> {
     base: Object,
     refs: AtomicU32,
+    /// What the title asked for at creation, which `QueryInterface`
+    /// answers besides `IUnknown`.
+    iid: Option<Guid>,
     state: T,
 }
 
 impl<T> Instance<T> {
-    fn create(base: Object, state: T) -> *mut c_void {
+    fn create(base: Object, iid: *const Guid, state: T) -> *mut c_void {
         Box::into_raw(Box::new(Instance {
             base,
             refs: AtomicU32::new(1),
+            // SAFETY: the title passes a GUID (null tolerated).
+            iid: unsafe { iid.as_ref() }.copied(),
             state,
         }))
         .cast()
@@ -95,6 +130,69 @@ extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
         drop(unsafe { Box::from_raw(this) });
     }
     left
+}
+
+/// `QueryInterface`'s answer: `this` for `IUnknown` and the ids in
+/// `known` (with a reference taken by `add`), else null and
+/// `E_NOINTERFACE`, logged.
+fn answer(
+    this: *mut c_void,
+    area: &str,
+    known: Option<Guid>,
+    iid: *const Guid,
+    out: Out,
+    add: impl FnOnce(),
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes a GUID (null tolerated).
+    let found = unsafe { iid.as_ref() }.is_some_and(|&i| i == IUNKNOWN || Some(i) == known);
+    if !found {
+        tracing::warn!(
+            area,
+            iid = iid_text(iid),
+            "dstorage: QueryInterface for an unknown interface"
+        );
+        // SAFETY: checked non-null; the title passes room for a pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+        return E_NOINTERFACE;
+    }
+    add();
+    // SAFETY: as above.
+    unsafe { out.write(this) };
+    S_OK
+}
+
+/// `QueryInterface` on a file, status array or queue.
+extern "system" fn query_instance<T>(
+    this: *mut Instance<T>,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    if !methods_on() {
+        return missing::<0>(this.cast());
+    }
+    // SAFETY: an instance we created and the title still holds.
+    let me = unsafe { &*this };
+    answer(this.cast(), me.base.area(), me.iid, iid, out, || {
+        add_ref_instance(this);
+    })
+}
+
+/// `QueryInterface` on the factory (static, not counted).
+extern "system" fn query_factory(this: Factory, iid: *const Guid, out: Out) -> HRESULT {
+    if !methods_on() {
+        return missing::<0>(this);
+    }
+    answer(
+        this.cast_mut().cast(),
+        "dstorage factory",
+        Some(FACTORY),
+        iid,
+        out,
+        || (),
+    )
 }
 
 fn iid_text(iid: *const Guid) -> String {
@@ -144,7 +242,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        iid,
+        File { file, path: name },
+    );
     put(out, file)
 }
 
@@ -165,6 +267,7 @@ extern "system" fn create_status_array(
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
+        iid,
         StatusArray { entries },
     );
     put(out, array)
@@ -177,11 +280,17 @@ extern "system" fn create_status_array(
 /// (honoured with [`options_on`]).
 #[repr(C)]
 struct QueueDesc {
+    first: QueueDesc2020,
+    options: u64,
+}
+
+/// The 2020 queue description, 0x18 bytes.
+#[repr(C)]
+struct QueueDesc2020 {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    options: u64,
 }
 
 /// [`QueueDesc::options`]: the queue submits only at the title's Submit.
@@ -216,13 +325,35 @@ extern "system" fn create_queue(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    make_queue(&desc.first, desc.options, iid, out)
+}
+
+/// The 2020 queue creation (factory slot 0x18): a description without
+/// options, of which only its 0x18 bytes are read.
+extern "system" fn create_queue_2020(
+    this: Factory,
+    desc: *const QueueDesc2020,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    if !methods_on() {
+        return missing::<3>(this);
+    }
+    // SAFETY: the title passes its description (null tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    make_queue(desc, 0, iid, out)
+}
+
+fn make_queue(desc: &QueueDesc2020, options: u64, iid: *const Guid, out: Out) -> HRESULT {
     let name = text(desc.name).unwrap_or_default();
     tracing::info!(
         source = desc.source_type,
         capacity = desc.capacity,
         priority = desc.priority,
         name,
-        options = desc.options,
+        options,
         iid = iid_text(iid),
         "dstorage: queue"
     );
@@ -233,12 +364,16 @@ extern "system" fn create_queue(
     let id = lanes.next_id;
     lanes.next_id += 1;
     let mut lane = Lane::new(desc.priority, desc.capacity);
-    lane.auto_submit = auto_submits(options_on(), desc.options);
+    lane.auto_submit = auto_submits(options_on(), options);
     lanes.lanes.insert(id, lane);
     drop(lanes);
+    let queue = Queue {
+        id,
+        error_event: OnceLock::new(),
+    };
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), iid, queue),
     )
 }
 
@@ -251,15 +386,43 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     S_OK
 }
 
+/// The 2020 CPU affinity of DirectStorage's threads: logged, ours run
+/// where the host puts them.
+extern "system" fn set_cpu_affinity(this: Factory, mask: u64) -> HRESULT {
+    if !methods_on() {
+        return missing::<6>(this);
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#x}"),
+            "dstorage: CPU affinity (not applied)"
+        );
+    }
+    S_OK
+}
+
+/// The 2020 debug flags: logged.
+extern "system" fn set_debug_flags(this: Factory, flags: u32) {
+    if !methods_on() {
+        missing::<7>(this);
+        return;
+    }
+    tracing::info!(
+        flags = format_args!("{flags:#x}"),
+        "dstorage: debug flags (not applied)"
+    );
+}
+
 static FACTORY_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
+    query_factory as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),            // 0x18 (2020: queue creation)
-    open_file as *const (),               // 0x20
-    create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
+    create_queue_2020 as *const (),   // 0x18 (2020: queue creation)
+    open_file as *const (),           // 0x20
+    create_status_array as *const (), // 0x28
+    set_cpu_affinity as *const (),    // 0x30 (2020: CPU affinity)
+    set_debug_flags as *const (),     // 0x38 (2020: debug flags)
     set_staging_buffer_size as *const (), // 0x40
     missing::<9> as *const (),
     create_queue as *const (), // 0x50
@@ -279,7 +442,7 @@ struct File {
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
+    query_instance::<File> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
     missing::<3> as *const (),
@@ -317,7 +480,7 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
 /// for has the five above, but `create_status_array` hands this table out
 /// whatever interface is asked for.
 static STATUS_VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
+    query_instance::<StatusArray> as *const (),
     add_ref_instance::<StatusArray> as *const (),
     release::<StatusArray> as *const (),
     is_complete as *const (),   // 0x18
@@ -329,14 +492,21 @@ static STATUS_VTABLE: Methods<8> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// A queue object: its lane in the scheduler, and its error event once the
+/// title asked for it.
 struct Queue {
     id: u64,
+    error_event: OnceLock<usize>,
 }
 
 impl Drop for Queue {
     fn drop(&mut self) {
+        // The lane, which sets the event, goes first.
         close_lane(self.id);
+        if let Some(&event) = self.error_event.get() {
+            // SAFETY: an event we created and nobody else closes.
+            unsafe { CloseHandle(event as HANDLE) };
+        }
     }
 }
 
@@ -403,6 +573,67 @@ struct Lanes {
     /// the higher class ([`realtime_on`]); else real-time shares high's
     /// class and a tie goes to the lower one, as before.
     realtime: bool,
+    /// The order completions taken out of the lanes ([`Lanes::take_due`])
+    /// are fired in, outside the lock.
+    firing: Arc<Firing>,
+}
+
+/// Turns for firing completions: batches taken under the scheduler's lock
+/// get tickets in that order and fire in it, so a fence never goes back
+/// to an earlier value because two workers raced once unlocked.
+#[derive(Default)]
+struct Firing {
+    /// The next ticket to hand out (under the scheduler's lock).
+    next: AtomicU64,
+    /// The ticket whose turn it is.
+    turn: Mutex<u64>,
+    turned: Condvar,
+}
+
+/// Completions to fire once the scheduler is unlocked, in their turn. They
+/// fire when it is dropped, so a batch taken is never left out of the
+/// turns (which would hold up every later one).
+struct Due {
+    ticket: u64,
+    firing: Arc<Firing>,
+    completions: Vec<Completion>,
+}
+
+impl Due {
+    /// Fires them, after every batch taken before.
+    fn fire(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Due {
+    fn drop(&mut self) {
+        /// The next batch's turn, even if a completion panics.
+        struct Next<'a>(&'a Firing);
+        impl Drop for Next<'_> {
+            fn drop(&mut self) {
+                *self.0.turn.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                self.0.turned.notify_all();
+            }
+        }
+        let firing = &*self.firing;
+        let mut turn = firing.turn.lock().unwrap_or_else(|e| e.into_inner());
+        while *turn != self.ticket {
+            turn = firing.turned.wait(turn).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(turn);
+        let _next = Next(firing);
+        for completion in std::mem::take(&mut self.completions) {
+            completion.complete();
+        }
+    }
+}
+
+/// Fires `due`, if any (with the scheduler unlocked).
+fn fire(due: Option<Due>) {
+    if let Some(due) = due {
+        due.fire();
+    }
 }
 
 /// Whether, within a priority class, the oldest submitted read starts
@@ -538,15 +769,28 @@ struct Lane {
     /// than it), since the last Submit that released the held ones.
     overtaken: bool,
     /// Submitted, by sequence number: reads not started, status entries
-    /// not written, reads running, and failures not yet reported.
+    /// not written and fence signals not fired, reads running, and
+    /// failures not yet reported.
     reads: BTreeMap<u64, Read>,
-    statuses: BTreeMap<u64, Status>,
+    statuses: BTreeMap<u64, Completion>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
     /// Whether the queue submits itself half full (unless the title
     /// disabled that, [`options_on`]).
     auto_submit: bool,
+    /// Completions whose turn came, a fence signal first, to complete once
+    /// the scheduler is unlocked ([`Lanes::take_due`]).
+    due: Vec<Completion>,
+    /// Fence signals of this lane taken to fire and not fired yet: a
+    /// status entry behind one waits its turn too.
+    signals_out: Arc<AtomicU32>,
+    /// Failed requests since the title last retrieved the error record,
+    /// the first one's result, and the queue's error event, set by a
+    /// failure once the title has asked for it.
+    errors: u32,
+    first_error: HRESULT,
+    error_event: Option<usize>,
 }
 
 // SAFETY: requests point into title memory, which stays valid until the
@@ -594,6 +838,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     overtaken: [0; 3],
                     oldest: lanes_oldest(),
                     realtime: realtime_on(),
+                    firing: Arc::default(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -753,6 +998,13 @@ fn run_job<'a>(
     if lanes.finish_waiters > 0 {
         scheduler.finished.notify_all();
     }
+    // Fence signals the read made due fire unlocked: a signal pumps the
+    // GPU queues, which must not hold up every DirectStorage worker.
+    if let Some(due) = lanes.take_due() {
+        drop(lanes);
+        due.fire();
+        lanes = scheduler.lock();
+    }
     lanes
 }
 
@@ -881,6 +1133,63 @@ impl Lanes {
         })
     }
 
+    /// Completions the lanes' flushes left to fire (a fence signal, and
+    /// what follows it), with their turn; to fire once unlocked.
+    fn take_due(&mut self) -> Option<Due> {
+        let mut completions = Vec::new();
+        for lane in self.lanes.values_mut() {
+            completions.append(&mut lane.due);
+        }
+        if completions.is_empty() {
+            return None;
+        }
+        Some(Due {
+            ticket: self.firing.next.fetch_add(1, Ordering::Relaxed),
+            firing: Arc::clone(&self.firing),
+            completions,
+        })
+    }
+
+    /// Drops lane `id`'s reads not yet started whose tag matches (`tag &
+    /// mask == value`), and writes what waited only for them. Returns them,
+    /// to drop once unlocked (each holds its file).
+    fn cancel(&mut self, id: u64, mask: u64, value: u64) -> Vec<Read> {
+        let Some(lane) = self.lanes.get_mut(&id) else {
+            return Vec::new();
+        };
+        let tagged = |r: &Read| r.tag & mask == value;
+        let mut cancelled = Vec::new();
+        let mut kept = Vec::new();
+        for command in std::mem::take(&mut lane.unsubmitted) {
+            match command {
+                Command::Read(r) if tagged(&r) => cancelled.push(r),
+                command => kept.push(command),
+            }
+        }
+        lane.unsubmitted = kept;
+        let mut kept = Vec::new();
+        for (seq, command) in std::mem::take(&mut lane.held) {
+            match command {
+                Command::Read(r) if tagged(&r) => cancelled.push(r),
+                command => kept.push((seq, command)),
+            }
+        }
+        lane.held = kept;
+        let waiting: Vec<u64> = lane
+            .reads
+            .iter()
+            .filter(|(_, r)| tagged(r))
+            .map(|(&seq, _)| seq)
+            .collect();
+        cancelled.extend(
+            waiting
+                .into_iter()
+                .filter_map(|seq| lane.reads.remove(&seq)),
+        );
+        lane.flush();
+        cancelled
+    }
+
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         if let Err(hr) = result {
             let request = &job.request.request;
@@ -896,6 +1205,7 @@ impl Lanes {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+                lane.failed(hr);
             }
             lane.flush();
         }
@@ -961,11 +1271,13 @@ impl Lanes {
             let hold = !explicit
                 && match &command {
                     Command::Read(r) => r.options & PAGE_DESTINATION != 0,
-                    Command::Status(_) if ordered => lane
+                    // A fence signal waits with the reads before it, as a
+                    // status entry does.
+                    Command::Status(_) | Command::Signal(_) if ordered => lane
                         .held
                         .iter()
                         .any(|(s, c)| *s < seq && matches!(c, Command::Read(_))),
-                    Command::Status(_) => !lane.held.is_empty(),
+                    Command::Status(_) | Command::Signal(_) => !lane.held.is_empty(),
                 };
             if hold {
                 lane.held.push((seq, command));
@@ -986,7 +1298,10 @@ impl Lanes {
                     if batch_stats_on() {
                         status.submitted = Some(std::time::Instant::now());
                     }
-                    lane.statuses.insert(seq, status);
+                    lane.statuses.insert(seq, Completion::Status(status));
+                }
+                Command::Signal(signal) => {
+                    lane.statuses.insert(seq, Completion::Signal(signal));
                 }
             }
         }
@@ -1010,6 +1325,24 @@ impl Lane {
             failures: BTreeMap::new(),
             closed: false,
             auto_submit: true,
+            due: Vec::new(),
+            signals_out: Arc::default(),
+            errors: 0,
+            first_error: S_OK,
+            error_event: None,
+        }
+    }
+
+    /// Counts a failed request for the error record and sets the error
+    /// event.
+    fn failed(&mut self, hr: HRESULT) {
+        if self.errors == 0 {
+            self.first_error = hr;
+        }
+        self.errors = self.errors.saturating_add(1);
+        if let Some(event) = self.error_event {
+            // SAFETY: the queue's event, closed only after its lane is gone.
+            unsafe { SetEvent(event as HANDLE) };
         }
     }
 
@@ -1041,24 +1374,28 @@ impl Lane {
             {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_first() else {
+            let Some((_, completion)) = self.statuses.pop_first() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
-            let entry = status.entry();
-            let hr = first.unwrap_or(S_OK);
-            memory_trace::record(
-                Kind::StorageStatus,
-                entry.as_ptr() as usize,
-                0,
-                [u64::from(hr as u32), 0, 0],
-            );
-            entry.store(hr, Ordering::Release);
-            if let Some(at) = status.submitted {
-                batch_written(at.elapsed());
+            match completion {
+                Completion::Status(mut status) => {
+                    let later = self.failures.split_off(&seq);
+                    let first = std::mem::replace(&mut self.failures, later)
+                        .into_values()
+                        .next();
+                    status.result = first.unwrap_or(S_OK);
+                    // Behind a fence signal not yet fired, it waits its turn.
+                    if self.due.is_empty() && self.signals_out.load(Ordering::Acquire) == 0 {
+                        status.write();
+                    } else {
+                        self.due.push(Completion::Status(status));
+                    }
+                }
+                Completion::Signal(mut signal) => {
+                    self.signals_out.fetch_add(1, Ordering::AcqRel);
+                    signal.out = Some(Arc::clone(&self.signals_out));
+                    self.due.push(Completion::Signal(signal));
+                }
             }
         }
     }
@@ -1092,18 +1429,23 @@ fn close_lane(id: u64) {
     lane.closed = true;
     // Dropped once the lock is let go: a read's file reference may be the
     // last, and closing the file need not hold up every queue.
+    // Status entries never written release their arrays, fence signals
+    // never fired their fences.
     let dropped = (
         std::mem::take(&mut lane.unsubmitted),
         std::mem::take(&mut lane.held),
         std::mem::take(&mut lane.reads),
+        std::mem::take(&mut lane.statuses),
     );
-    lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler.wait_finished(lanes);
     }
+    // What came due as the last reads finished still completes.
+    let due = lanes.take_due();
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
     drop(lanes);
+    fire(due);
     drop(dropped);
 }
 
@@ -1146,6 +1488,79 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Read),
     Status(Status),
+    Signal(Signal),
+}
+
+/// What completes in queue order once the reads before it are done.
+enum Completion {
+    Status(Status),
+    Signal(Signal),
+}
+
+impl Completion {
+    /// Writes the status entry, or fires the fence signal.
+    fn complete(self) {
+        match self {
+            Completion::Status(status) => status.write(),
+            Completion::Signal(signal) => signal.fire(),
+        }
+    }
+}
+
+/// A fence signal to fire, holding a reference on the fence (a D3D12 fence
+/// object of the title's: `AddRef` at 0x08, `Release` at 0x10, the CPU's
+/// `Signal` at 0x50).
+struct Signal {
+    fence: *mut c_void,
+    value: u64,
+    /// Its lane's count of signals out, once taken to fire.
+    out: Option<Arc<AtomicU32>>,
+}
+
+impl Signal {
+    fn new(fence: *mut c_void, value: u64) -> Signal {
+        let add_ref: extern "system" fn(*mut c_void) -> u32 = fence_method(fence, 1);
+        add_ref(fence);
+        Signal {
+            fence,
+            value,
+            out: None,
+        }
+    }
+
+    /// Moves the fence to the value (what waits on it may run).
+    fn fire(self) {
+        let signal: extern "system" fn(*mut c_void, u64) -> HRESULT = fence_method(self.fence, 10);
+        let hr = signal(self.fence, self.value);
+        if hr != S_OK {
+            tracing::warn!(
+                value = self.value,
+                hr = format_args!("{:#010x}", hr as u32),
+                "dstorage: a fence signal failed"
+            );
+        }
+    }
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        let release: extern "system" fn(*mut c_void) -> u32 = fence_method(self.fence, 2);
+        release(self.fence);
+        // Fired (or dropped): status entries behind it no longer wait.
+        if let Some(out) = self.out.take() {
+            out.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Method `slot` of a COM object the title passed.
+fn fence_method<F: Copy>(object: *mut c_void, slot: usize) -> F {
+    // SAFETY: a COM object: its first word points at its method table, which
+    // has the slot; `F` is the slot's signature.
+    unsafe {
+        let table = *object.cast::<*const *const ()>();
+        std::mem::transmute_copy(&*table.add(slot))
+    }
 }
 
 /// A request to run, holding a reference on its file.
@@ -1211,6 +1626,8 @@ struct Status {
     index: u32,
     /// When it was submitted, with `MACBOX_DSTORAGE_STATS=1`.
     submitted: Option<std::time::Instant>,
+    /// What to write, once known.
+    result: HRESULT,
 }
 
 impl Drop for Status {
@@ -1226,6 +1643,23 @@ impl Status {
             array,
             index,
             submitted: None,
+            result: S_OK,
+        }
+    }
+
+    /// Writes the entry: the requests before it are done.
+    fn write(self) {
+        let entry = self.entry();
+        let hr = self.result;
+        memory_trace::record(
+            Kind::StorageStatus,
+            entry.as_ptr() as usize,
+            0,
+            [u64::from(hr as u32), 0, 0],
+        );
+        entry.store(hr, Ordering::Release);
+        if let Some(at) = self.submitted {
+            batch_written(at.elapsed());
         }
     }
 
@@ -1255,6 +1689,127 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(this, Command::Status(Status::new(array, index)));
+}
+
+/// `EnqueueSignal(fence, value)`: the fence moves to `value` once every
+/// request enqueued before has finished (in order with the status entries
+/// around it).
+extern "system" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64) {
+    if !methods_on() {
+        missing::<5>(this.cast());
+        return;
+    }
+    if fence.is_null() {
+        tracing::warn!(value, "dstorage: a fence signal without a fence");
+        return;
+    }
+    queue(this, Command::Signal(Signal::new(fence, value)));
+}
+
+/// `CancelRequestsWithTag(mask, value)`: drops the reads enqueued, held or
+/// submitted but not started whose `tag & mask == value`; reads already
+/// running finish. A status entry behind them reports the others alone.
+extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u64) {
+    if !methods_on() {
+        missing::<7>(this.cast());
+        return;
+    }
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut lanes = scheduler.lock();
+    let cancelled = lanes.cancel(id, mask, value);
+    let due = lanes.take_due();
+    // A title waiting to enqueue on this queue has room now.
+    if lanes.finish_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
+    drop(lanes);
+    fire(due);
+    tracing::debug!(
+        mask = format_args!("{mask:#x}"),
+        value = format_args!("{value:#x}"),
+        cancelled = cancelled.len(),
+        "dstorage: requests cancelled"
+    );
+    drop(cancelled);
+}
+
+/// `GetErrorEvent`: a manual-reset event the queue's failed requests set,
+/// until the title retrieves the error record.
+extern "system" fn get_error_event(this: QueueRef) -> HANDLE {
+    if !methods_on() {
+        return missing::<9>(this.cast()) as isize as HANDLE;
+    }
+    // SAFETY: a queue we created and the title still holds.
+    let queue = &unsafe { &*this }.state;
+    let event = *queue.error_event.get_or_init(|| {
+        // SAFETY: plain event creation; manual reset, not set.
+        unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) as usize }
+    });
+    if event == 0 {
+        tracing::warn!("dstorage: the queue's error event could not be created");
+        return std::ptr::null_mut();
+    }
+    if let Some(scheduler) = scheduler()
+        && let Some(lane) = scheduler.lock().lanes.get_mut(&queue.id)
+        && lane.error_event.replace(event).is_none()
+        && lane.errors > 0
+    {
+        // SAFETY: the event we just created.
+        unsafe { SetEvent(event as HANDLE) };
+    }
+    event as HANDLE
+}
+
+/// The start of the error record the title passes: the failures since the
+/// last retrieval, the first one's result and what failed (the public PC
+/// header's layout, which a console record is taken to share; the rest of
+/// the record, whose layout is not known, is left alone).
+#[repr(C)]
+struct ErrorRecordStart {
+    failures: u32,
+    first: HRESULT,
+    /// 0: a request; -1: nothing failed.
+    command: i32,
+}
+
+/// `RetrieveErrorRecord(record)`: writes the record's start, then counts
+/// afresh and resets the error event.
+extern "system" fn retrieve_error_record(this: QueueRef, record: *mut ErrorRecordStart) {
+    if !methods_on() {
+        missing::<10>(this.cast());
+        return;
+    }
+    // SAFETY: a queue we created and the title still holds.
+    let queue = &unsafe { &*this }.state;
+    let (failures, first) = scheduler()
+        .and_then(|s| {
+            let mut lanes = s.lock();
+            let lane = lanes.lanes.get_mut(&queue.id)?;
+            let taken = (lane.errors, lane.first_error);
+            (lane.errors, lane.first_error) = (0, S_OK);
+            if let Some(&event) = queue.error_event.get() {
+                // SAFETY: the queue's event.
+                unsafe { ResetEvent(event as HANDLE) };
+            }
+            Some(taken)
+        })
+        .unwrap_or((0, S_OK));
+    if record.is_null() {
+        return;
+    }
+    let command = if failures == 0 { -1 } else { 0 };
+    // SAFETY: the title passes room for its record, which starts so.
+    unsafe {
+        record.write_unaligned(ErrorRecordStart {
+            failures,
+            first,
+            command,
+        });
+    }
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -1316,6 +1871,10 @@ fn queue(this: QueueRef, command: Command) {
             );
         }
     }
+    // Submits on the way may have made fence signals due.
+    let due = lanes.take_due();
+    drop(lanes);
+    fire(due);
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1330,6 +1889,7 @@ extern "system" fn submit(this: QueueRef) {
     let before = lanes.overtaken[0];
     let reads = lanes.submit(id);
     scheduler.wake(&lanes, reads);
+    let due = lanes.take_due();
     let [submits, reads, statuses] = lanes.overtaken;
     if submits != before && submits.is_power_of_two() {
         let order = if lanes.ordered { "1" } else { "off" };
@@ -1339,6 +1899,8 @@ extern "system" fn submit(this: QueueRef) {
              statuses matched {statuses} (MACBOX_DSTORAGE_ORDER={order}: {place})"
         );
     }
+    drop(lanes);
+    fire(due);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1787,18 +2349,18 @@ static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 /// newer interface adds logs its offset instead of jumping into whatever
 /// lies past the table.
 static QUEUE_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
+    query_instance::<Queue> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_request as *const (),          // 0x18
+    enqueue_status as *const (),           // 0x20
+    enqueue_signal as *const (),           // 0x28 (2020: fence signal)
+    submit as *const (),                   // 0x30
+    cancel_requests_with_tag as *const (), // 0x38 (2020: cancel by tag)
+    close as *const (),                    // 0x40
+    get_error_event as *const (),          // 0x48 (2020: error event)
+    retrieve_error_record as *const (),    // 0x50 (2020: error record)
+    missing::<11> as *const (),            // 0x58 (2020: queue info)
     missing::<12> as *const (),   // 0x60
     missing::<13> as *const (),   // 0x68
     missing::<14> as *const (),   // 0x70
@@ -1865,10 +2427,12 @@ mod tests {
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
-            source_type,
-            capacity: 0x80,
-            priority: 0,
-            name: c"test".as_ptr(),
+            first: QueueDesc2020 {
+                source_type,
+                capacity: 0x80,
+                priority: 0,
+                name: c"test".as_ptr(),
+            },
             options: 1,
         };
         let mut queue = std::ptr::null_mut();
@@ -1986,6 +2550,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
         assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
+        assert_eq!(size_of::<QueueDesc2020>(), 0x18);
+        assert_eq!(size_of::<ErrorRecordStart>(), 12);
     }
 
     #[test]
@@ -2089,10 +2655,12 @@ mod tests {
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
-            source_type: 0,
-            capacity: 4,
-            priority: 1,
-            name: c"small".as_ptr(),
+            first: QueueDesc2020 {
+                source_type: 0,
+                capacity: 4,
+                priority: 1,
+                name: c"small".as_ptr(),
+            },
             options: 1,
         };
         let mut queue = std::ptr::null_mut();
@@ -2127,6 +2695,7 @@ mod tests {
             overtaken: [0; 3],
             oldest: false,
             realtime: true,
+            firing: Arc::default(),
         }
     }
 
@@ -2661,6 +3230,416 @@ mod tests {
         assert_eq!(execute(&r), Err(E_INVALIDARG));
     }
 
+    // The later methods (MACBOX_DSTORAGE_METHODS).
+
+    /// A stand-in for the title's D3D12 fence: its reference count, value
+    /// and signals.
+    #[repr(C)]
+    struct MockFence {
+        vtable: *const *const (),
+        refs: AtomicU32,
+        value: AtomicU64,
+        signals: AtomicU32,
+    }
+
+    extern "system" fn mock_add_ref(this: *const MockFence) -> u32 {
+        // SAFETY: a fence the test keeps alive.
+        unsafe { &*this }.refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    extern "system" fn mock_release(this: *const MockFence) -> u32 {
+        // SAFETY: as above.
+        unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+
+    extern "system" fn mock_signal(this: *const MockFence, value: u64) -> HRESULT {
+        // SAFETY: as above.
+        let fence = unsafe { &*this };
+        fence.value.store(value, Ordering::Release);
+        fence.signals.fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+
+    static MOCK_FENCE: Methods<11> = {
+        let mut slots = [std::ptr::null::<()>(); 11];
+        slots[1] = mock_add_ref as *const ();
+        slots[2] = mock_release as *const ();
+        slots[10] = mock_signal as *const ();
+        Methods(slots)
+    };
+
+    fn mock_fence() -> Box<MockFence> {
+        Box::new(MockFence {
+            vtable: MOCK_FENCE.0.as_ptr(),
+            refs: AtomicU32::new(1),
+            value: AtomicU64::new(0),
+            signals: AtomicU32::new(0),
+        })
+    }
+
+    fn as_object(fence: &MockFence) -> *mut c_void {
+        std::ptr::from_ref(fence).cast_mut().cast()
+    }
+
+    fn signal_in(l: &mut Lanes, id: u64, fence: &MockFence, value: u64) {
+        let signal = Signal::new(as_object(fence), value);
+        l.lanes
+            .get_mut(&id)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Signal(signal));
+    }
+
+    /// A signal fires once the reads before it are done, never under the
+    /// scheduler's lock (finish leaves it due), and a status entry behind
+    /// it is written after it; the fence's reference goes back.
+    #[test]
+    fn a_fence_signal_fires_after_the_reads_before_it_unlocked() {
+        let fence = mock_fence();
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 16);
+        signal_in(&mut l, 0, &fence, 7);
+        status_in(&mut l, 0, array, 0);
+        assert_eq!(fence.refs.load(Ordering::Acquire), 2);
+        assert!(l.take_due().is_none(), "nothing before the Submit");
+        l.submit(0);
+        assert!(l.take_due().is_none(), "the read is not done");
+        let job = l.start().unwrap();
+        l.finish(&job, Ok(()));
+        assert_eq!(
+            fence.value.load(Ordering::Acquire),
+            0,
+            "fired under the lock"
+        );
+        assert_eq!(
+            result(array.cast(), 0),
+            E_PENDING,
+            "written before the signal"
+        );
+        l.take_due().unwrap().fire();
+        assert_eq!(fence.value.load(Ordering::Acquire), 7);
+        assert_eq!(fence.signals.load(Ordering::Acquire), 1);
+        assert_eq!(result(array.cast(), 0), S_OK);
+        assert_eq!(fence.refs.load(Ordering::Acquire), 1);
+        // The lane counts no signal out: a later status is written at once.
+        status_in(&mut l, 0, array, 0);
+        l.submit(0);
+        assert_eq!(result(array.cast(), 0), S_OK);
+        assert!(l.take_due().is_none());
+    }
+
+    /// A queue that submitted itself holds a signal behind a held read into
+    /// pages until the title's Submit.
+    #[test]
+    fn a_held_read_holds_the_signal_behind_it() {
+        let fence = mock_fence();
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, PAGE_DESTINATION, 16);
+        signal_in(&mut l, 0, &fence, 3);
+        l.submit_as(0, false);
+        assert!(l.start().is_none());
+        assert!(l.take_due().is_none());
+        assert_eq!(l.lanes[&0].held.len(), 2);
+        l.submit(0);
+        let paged = l.start().unwrap();
+        assert!(l.take_due().is_none());
+        l.finish(&paged, Ok(()));
+        l.take_due().unwrap().fire();
+        assert_eq!(fence.value.load(Ordering::Acquire), 3);
+        assert_eq!(fence.refs.load(Ordering::Acquire), 1);
+    }
+
+    struct SendDue(Due);
+    // SAFETY: the test's fence outlives the thread, which fires it alone.
+    unsafe impl Send for SendDue {}
+
+    /// Batches taken in one order fire in it, whichever thread gets to
+    /// them first: the fence never goes back.
+    #[test]
+    fn signals_fire_in_the_order_taken() {
+        let fence = mock_fence();
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        signal_in(&mut l, 0, &fence, 1);
+        l.submit(0);
+        let first = l.take_due().unwrap();
+        signal_in(&mut l, 0, &fence, 2);
+        l.submit(0);
+        let second = SendDue(l.take_due().unwrap());
+        let later = std::thread::spawn(move || {
+            let second = second;
+            second.0.fire();
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            fence.signals.load(Ordering::Acquire),
+            0,
+            "fired out of turn"
+        );
+        first.fire();
+        later.join().unwrap();
+        assert_eq!(fence.value.load(Ordering::Acquire), 2);
+        assert_eq!(fence.signals.load(Ordering::Acquire), 2);
+        assert_eq!(fence.refs.load(Ordering::Acquire), 1);
+    }
+
+    fn enqueue_signal(queue: *mut c_void, fence: &MockFence, value: u64) {
+        let f: extern "system" fn(*mut c_void, *mut c_void, u64) = call(queue, 0x28);
+        f(queue, as_object(fence), value);
+    }
+
+    /// Through the queue and its workers: the fence reaches the value after
+    /// the read landed; a signal never submitted is released, unfired,
+    /// when the queue closes.
+    #[test]
+    fn a_queue_signals_a_fence() {
+        let contents = pattern(4096);
+        let (_dir, file) = file_with(&contents);
+        let fence = mock_fence();
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 64];
+        enqueue(
+            queue,
+            &request(0, out.as_mut_ptr().cast(), 64, file, 100, 64),
+        );
+        enqueue_signal(queue, &fence, 7);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        let start = Instant::now();
+        while fence.value.load(Ordering::Acquire) != 7 {
+            assert!(start.elapsed() < Duration::from_secs(10), "never signalled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(out, contents[100..164]);
+        enqueue_signal(queue, &fence, 8);
+        assert_eq!(fence.refs.load(Ordering::Acquire), 2);
+        void(queue, 0x40);
+        assert_eq!(fence.refs.load(Ordering::Acquire), 1);
+        assert_eq!(fence.value.load(Ordering::Acquire), 7);
+        assert_eq!(fence.signals.load(Ordering::Acquire), 1);
+    }
+
+    fn read_tagged(l: &mut Lanes, id: u64, tag: u64) {
+        read(l, id, 0, 16);
+        let lane = l.lanes.get_mut(&id).unwrap();
+        if let Some(Command::Read(r)) = lane.unsubmitted.last_mut() {
+            r.request.tag = tag;
+        }
+    }
+
+    /// Cancelling drops the matching reads not started, enqueued or
+    /// submitted, and a status entry that waited only for them is written
+    /// at once, `S_OK`.
+    #[test]
+    fn cancelled_reads_never_run_and_release_their_status() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        read_tagged(&mut l, 0, 1);
+        read_tagged(&mut l, 0, 2);
+        l.submit(0);
+        read_tagged(&mut l, 0, 1); // not submitted
+        status_in(&mut l, 0, array, 0);
+        assert_eq!(l.cancel(0, !0, 1).len(), 2);
+        l.submit(0);
+        let job = l.start().unwrap();
+        assert_eq!(job.request.tag, 2);
+        assert!(l.start().is_none());
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+        l.finish(&job, Ok(()));
+        assert_eq!(result(array.cast(), 0), S_OK);
+
+        read_tagged(&mut l, 0, 0x15);
+        read_tagged(&mut l, 0, 0x25);
+        status_in(&mut l, 0, array, 1);
+        l.submit(0);
+        assert_eq!(result(array.cast(), 1), E_PENDING);
+        assert_eq!(l.cancel(0, 0xf, 5).len(), 2);
+        assert_eq!(result(array.cast(), 1), S_OK, "no Submit needed");
+        assert!(l.start().is_none());
+    }
+
+    /// Through the queue: reads tagged 1, 2 and 1, cancelled by tag 1
+    /// before the Submit; only tag 2's destination is written.
+    #[test]
+    fn a_queue_cancels_by_tag() {
+        let contents = pattern(256);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [[0u8; 16]; 3];
+        for (i, (buffer, tag)) in out.iter_mut().zip([1, 2, 1]).enumerate() {
+            let mut r = request(0, buffer.as_mut_ptr().cast(), 16, file, 16 * i as u64, 16);
+            r.tag = tag;
+            enqueue(queue, &r);
+        }
+        enqueue_status(queue, array, 0);
+        let cancel: extern "system" fn(*mut c_void, u64, u64) = call(queue, 0x38);
+        cancel(queue, !0, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out[1], contents[16..32]);
+        assert_eq!(out[0], [0; 16]);
+        assert_eq!(out[2], [0; 16]);
+        void(queue, 0x40);
+    }
+
+    /// The 2020 creation (factory 0x18) reads its 0x18 bytes and nothing
+    /// after: the queue submits itself half full.
+    #[test]
+    fn the_2020_queue_creation_makes_a_queue() {
+        #[repr(C)]
+        struct Padded {
+            desc: QueueDesc2020,
+            tail: [u8; 16],
+        }
+        let padded = Padded {
+            desc: QueueDesc2020 {
+                source_type: 0,
+                capacity: 4,
+                priority: 1,
+                name: c"2020".as_ptr(),
+            },
+            tail: [0xff; 16],
+        };
+        let create: extern "system" fn(
+            *mut c_void,
+            *const QueueDesc2020,
+            *const Guid,
+            Out,
+        ) -> HRESULT = call(factory(), 0x18);
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(
+            create(factory(), &padded.desc, std::ptr::null(), &mut queue),
+            S_OK
+        );
+        let (_dir, file) = file_with(&pattern(64));
+        let array = status_array(1);
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
+        enqueue_status(queue, array, 0); // the second of four
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, pattern(64)[8..24]);
+        void(queue, 0x40);
+        let affinity: extern "system" fn(*mut c_void, u64) -> HRESULT = call(factory(), 0x30);
+        assert_eq!(affinity(factory(), 0xff), S_OK);
+        let flags: extern "system" fn(*mut c_void, u32) = call(factory(), 0x38);
+        flags(factory(), 1);
+    }
+
+    fn query(object: *mut c_void, iid: &Guid) -> (HRESULT, *mut c_void) {
+        let f: extern "system" fn(*mut c_void, *const Guid, Out) -> HRESULT = call(object, 0);
+        let mut out = 0x5a5a as *mut c_void;
+        let hr = f(object, iid, &mut out);
+        (hr, out)
+    }
+
+    /// Objects answer `IUnknown` and the interface they were created for
+    /// with themselves and a reference; anything else with null and
+    /// `E_NOINTERFACE`.
+    #[test]
+    fn query_interface_answers_what_an_object_was_made_for() {
+        const MADE_FOR: Guid = Guid::new(0x1234_5678, 1, 2, [3, 4, 5, 6, 7, 8, 9, 10]);
+        const OTHER: Guid = Guid::new(0x1234_5678, 1, 2, [3, 4, 5, 6, 7, 8, 9, 11]);
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let desc = QueueDesc {
+            first: QueueDesc2020 {
+                source_type: 0,
+                capacity: 8,
+                priority: 0,
+                name: c"query".as_ptr(),
+            },
+            options: 0,
+        };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, &MADE_FOR, &mut queue), S_OK);
+        let queue_refs = || {
+            // SAFETY: a queue we created, held by the test.
+            unsafe { &*queue.cast::<Instance<Queue>>() }
+                .refs
+                .load(Ordering::Acquire)
+        };
+        assert_eq!(query(queue, &IUNKNOWN), (S_OK, queue));
+        assert_eq!(query(queue, &MADE_FOR), (S_OK, queue));
+        assert_eq!(queue_refs(), 3);
+        assert_eq!(query(queue, &OTHER), (E_NOINTERFACE, std::ptr::null_mut()));
+        assert_eq!(queue_refs(), 3);
+        let f: extern "system" fn(*mut c_void, *const Guid, Out) -> HRESULT = call(queue, 0);
+        assert_eq!(f(queue, &IUNKNOWN, std::ptr::null_mut()), E_POINTER);
+        release_object(queue);
+        release_object(queue);
+
+        // Made without an interface id: IUnknown only.
+        let (_dir, file) = file_with(&pattern(4));
+        assert_eq!(query(file, &IUNKNOWN), (S_OK, file));
+        assert_eq!(query(file, &OTHER).0, E_NOINTERFACE);
+        assert_eq!(refs(file), 2);
+        release_object(file);
+        let array = status_array(1);
+        assert_eq!(query(array, &IUNKNOWN), (S_OK, array));
+        release_object(array);
+
+        let factory = factory();
+        assert_eq!(query(factory, &FACTORY), (S_OK, factory));
+        assert_eq!(query(factory, &IUNKNOWN), (S_OK, factory));
+        assert_eq!(
+            query(factory, &OTHER),
+            (E_NOINTERFACE, std::ptr::null_mut())
+        );
+    }
+
+    /// A read past the end of its file sets the queue's error event; the
+    /// record's start gives one failure, its result and that a request
+    /// failed, then counts afresh with the event reset.
+    #[test]
+    fn a_failure_sets_the_error_event_and_record() {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        const WAIT_TIMEOUT: u32 = 0x102;
+        let (_dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let event: extern "system" fn(*mut c_void) -> HANDLE = call(queue, 0x48);
+        let event = event(queue);
+        assert!(!event.is_null());
+        // SAFETY: the queue's event, open until the queue goes.
+        let set = || unsafe { WaitForSingleObject(event, 0) } == 0;
+        assert!(!set());
+        let mut out = [0u8; 16];
+        enqueue(
+            queue,
+            &request(0, out.as_mut_ptr().cast(), 16, file, 60, 16),
+        );
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), END_OF_FILE);
+        assert!(set());
+        let retrieve: extern "system" fn(*mut c_void, *mut ErrorRecordStart) = call(queue, 0x50);
+        let mut record = [0xeeu8; 64];
+        retrieve(queue, record.as_mut_ptr().cast());
+        // SAFETY: 64 bytes, read as the record's start.
+        let start = unsafe { record.as_ptr().cast::<ErrorRecordStart>().read_unaligned() };
+        assert_eq!(
+            (start.failures, start.first, start.command),
+            (1, END_OF_FILE, 0)
+        );
+        assert!(
+            record[12..].iter().all(|&b| b == 0xee),
+            "past the known start"
+        );
+        assert!(!set());
+        retrieve(queue, record.as_mut_ptr().cast());
+        // SAFETY: as above.
+        let start = unsafe { record.as_ptr().cast::<ErrorRecordStart>().read_unaligned() };
+        assert_eq!((start.failures, start.first, start.command), (0, S_OK, -1));
+        void(queue, 0x40);
+        // WAIT_TIMEOUT once more after the queue closed: still the queue's.
+        // SAFETY: as above.
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+    }
+
     #[test]
     fn request_buffers_are_reused() {
         // Use a size well above any test read so parallel tests do not share it.
@@ -3031,10 +4010,12 @@ mod tests {
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
-            source_type: 0,
-            capacity: 4,
-            priority: 1,
-            name: c"pages".as_ptr(),
+            first: QueueDesc2020 {
+                source_type: 0,
+                capacity: 4,
+                priority: 1,
+                name: c"pages".as_ptr(),
+            },
             options: 1,
         };
         let mut queue = std::ptr::null_mut();
@@ -3090,10 +4071,12 @@ mod tests {
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
-            source_type: 0,
-            capacity,
-            priority: 0,
-            name: c"small".as_ptr(),
+            first: QueueDesc2020 {
+                source_type: 0,
+                capacity,
+                priority: 0,
+                name: c"small".as_ptr(),
+            },
             options: 1,
         };
         let mut queue = std::ptr::null_mut();

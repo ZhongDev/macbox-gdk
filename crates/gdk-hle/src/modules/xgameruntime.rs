@@ -85,6 +85,11 @@ impl Object {
             area,
         }
     }
+
+    /// What the log calls the object.
+    pub fn area(&self) -> &'static str {
+        self.area
+    }
 }
 
 /// An object's method table, by slot (`QueryInterface`, `AddRef`,
