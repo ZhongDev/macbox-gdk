@@ -27,7 +27,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use gdk_core::memory_trace::{self, Kind};
 use gdk_formats::bcpack::{self, Tables};
 
-use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
+use super::xasync::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
 use crate::{HleModule, hle_export};
 
@@ -42,6 +42,8 @@ const FACTORY: Guid = Guid::new(
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// A request whose run panicked: the fault is ours, not the title's.
+const WORKER_PANICKED: HRESULT = E_FAIL;
 
 type Out = *mut *mut c_void;
 
@@ -648,7 +650,7 @@ impl Scheduler {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(job) = lanes.start() else {
             lanes.idle += 1;
             lanes = scheduler
                 .work
@@ -663,28 +665,95 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_one();
         }
         drop(lanes);
-        let started = std::time::Instant::now();
-        let result = execute(&job.request);
-        if super::read_stats::on() {
-            super::read_stats::add(
-                source_name(&job.request),
-                u64::from(job.request.source_size),
-            );
-        }
-        // The last reference on the file, if the title has let go of it,
-        // goes here: outside the lock, and before the status entry says the
-        // read is done.
-        drop(job.request.file.take());
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
+        lanes = run_job(scheduler, job, execute, catch_on());
         // Any staging freed by this read is picked up immediately by this
         // worker on the next loop iteration (which then wakes another idle
         // worker if more reads wait).
-        if lanes.finish_waiters > 0 {
-            scheduler.finished.notify_all();
-        }
     }
+}
+
+/// Whether a request whose run panics fails with [`WORKER_PANICKED`] and
+/// its worker goes on: the default. `MACBOX_DSTORAGE_CATCH=0` lets the
+/// panic end the worker, as before: the read never finishes, so its
+/// queue's later status entries are never written, the title's enqueues
+/// block once they fill the queue, and closing the queue waits forever.
+fn catch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("MACBOX_DSTORAGE_CATCH").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!(
+                "MACBOX_DSTORAGE_CATCH=0: a panicking DirectStorage request ends its worker"
+            );
+        }
+        on
+    })
+}
+
+/// Requests whose run panicked (diagnostics).
+static PANICKED: AtomicU32 = AtomicU32::new(0);
+
+/// Runs one started read with the scheduler unlocked, then finishes it
+/// under the lock, which it returns. With `catch`, a panic in `execute`
+/// fails the read with [`WORKER_PANICKED`] (logged with the request, the
+/// first time and then at powers of two) instead of unwinding out of the
+/// worker with the read still running.
+fn run_job<'a>(
+    scheduler: &'a Scheduler,
+    mut job: Job,
+    execute: fn(&Request) -> Result<(), HRESULT>,
+    catch: bool,
+) -> MutexGuard<'a, Lanes> {
+    let started = std::time::Instant::now();
+    // Unwind safe: the request is a `Copy` that is only read, per-request
+    // state (scratch buffers, open write ranges, page views) unwinds on its
+    // own, and shared state sits behind locks that tolerate poisoning.
+    let result =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request))) {
+            Ok(result) => result,
+            Err(payload) if catch => {
+                let n = PANICKED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    let panic = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("non-string panic");
+                    let request = &job.request;
+                    tracing::error!(
+                        n,
+                        lane = job.lane,
+                        seq = job.seq,
+                        options = format_args!("{:#x}", request.options),
+                        offset = request.offset,
+                        source_size = request.source_size,
+                        destination_size = request.destination_size,
+                        intermediate_size = request.intermediate_size,
+                        tag = request.tag,
+                        name = text(request.name).unwrap_or_default(),
+                        file = file_name(request),
+                        panic,
+                        "dstorage: request panicked; failing it and keeping the worker"
+                    );
+                }
+                Err(WORKER_PANICKED)
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+    if super::read_stats::on() {
+        super::read_stats::add(file_name(&job.request), u64::from(job.request.source_size));
+    }
+    // The last reference on the file, if the title has let go of it,
+    // goes here: outside the lock, and before the status entry says the
+    // read is done.
+    drop(job.request.file.take());
+    let mut lanes = scheduler.lock();
+    lanes.finish(&job, result);
+    lanes.count(&job, started);
+    if lanes.finish_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
+    lanes
 }
 
 impl Lanes {
@@ -1603,7 +1672,21 @@ fn into_destination(
     Err(E_INVALIDARG)
 }
 
-/// The file a request reads, as the title named it, or "memory".
+/// The file a request reads, as the title named it, "memory", or "" when
+/// its source is not one of our files (null, or options it fails for):
+/// safe for any request, unlike [`source_name`].
+fn file_name(request: &Request) -> &str {
+    let supported = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
+    if request.options & MEMORY_SOURCE == 0
+        && (request.source.is_null() || request.options & !supported != 0)
+    {
+        return "";
+    }
+    source_name(request)
+}
+
+/// The file a request reads, as the title named it, or "memory". Only for
+/// a request with a file source or a memory one.
 fn source_name(request: &Request) -> &str {
     if request.options & MEMORY_SOURCE != 0 {
         return "memory";
@@ -2324,6 +2407,83 @@ mod tests {
         assert_eq!((second.lane, second.staging), (0, 60));
         l.finish(&second, Ok(()));
         assert_eq!(result(array.cast(), 0), S_OK);
+    }
+
+    /// A scheduler without workers, lanes as [`lanes`].
+    fn bare_scheduler(lanes: Lanes) -> Scheduler {
+        Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        }
+    }
+
+    /// One zlib read of 16 bytes (16 of staging) and a status entry
+    /// behind it, started: the job, and the array.
+    fn one_started_read(l: &mut Lanes) -> (Job, Array) {
+        l.lanes.insert(0, Lane::new(0, 8));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(l, 0, ZLIB, 16);
+        status_in(l, 0, array, 0);
+        l.submit(0);
+        let job = l.start().unwrap();
+        assert_eq!(l.staged, 16);
+        (job, array)
+    }
+
+    /// A request whose run panics fails with `E_FAIL`: its staging is
+    /// freed, it no longer runs, and the status entry behind it is written.
+    #[test]
+    fn a_panicking_request_fails_and_finishes() {
+        let scheduler = bare_scheduler(lanes(STAGING));
+        let (job, array) = one_started_read(&mut scheduler.lock());
+        let done = run_job(&scheduler, job, |_| panic!("injected"), true);
+        assert_eq!(done.staged, 0);
+        assert!(done.lanes[&0].running.is_empty());
+        assert!(done.lanes[&0].statuses.is_empty());
+        assert_eq!(result(array.cast(), 0), E_FAIL);
+        drop(done);
+
+        let scheduler = bare_scheduler(lanes(STAGING));
+        let (job, array) = one_started_read(&mut scheduler.lock());
+        let done = run_job(&scheduler, job, |_| Ok(()), true);
+        assert_eq!(done.staged, 0);
+        assert_eq!(result(array.cast(), 0), S_OK);
+    }
+
+    /// With `MACBOX_DSTORAGE_CATCH=0` the panic goes on, as before: the
+    /// read stays running and the status entry pending.
+    #[test]
+    fn without_the_catch_a_panic_leaves_the_read_running() {
+        let scheduler = bare_scheduler(lanes(STAGING));
+        let (job, array) = one_started_read(&mut scheduler.lock());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(run_job(&scheduler, job, |_| panic!("injected"), false));
+        }));
+        assert!(unwound.is_err());
+        let done = scheduler.lock();
+        assert_eq!(done.staged, 16);
+        assert!(done.lanes[&0].running.contains(&0));
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+    }
+
+    /// A request with no source is named safely in logs.
+    #[test]
+    fn file_names_are_safe_for_any_source() {
+        let memory = [0u8; 4];
+        let named = |options, source: *const c_void| {
+            file_name(&request(options, std::ptr::null_mut(), 0, source, 0, 0)).to_owned()
+        };
+        assert_eq!(named(0, std::ptr::null()), "");
+        assert_eq!(named(PAGE_SOURCE, memory.as_ptr().cast()), "");
+        assert_eq!(named(MEMORY_SOURCE, memory.as_ptr().cast()), "memory");
+        let (dir, file) = file_with(&pattern(4));
+        assert!(
+            named(ZLIB, file).ends_with("data.bin"),
+            "{}",
+            named(ZLIB, file)
+        );
+        drop(dir);
     }
 
     #[test]
