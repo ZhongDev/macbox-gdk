@@ -378,8 +378,9 @@ pub(crate) fn buffer_summary(name: &str, bytes: &[u8]) -> String {
 /// holds): `*` for every pass, shader hashes as the log gives them (16 hex
 /// digits; a shorter prefix matches every hash it starts), or
 /// `name:<text>` for shaders whose debug name ([`debug_name`]) holds that
-/// text (any case); comma- or space-separated. A pass matches when one of
-/// its stages does.
+/// text (any case); comma- or space-separated. Other words (not hex
+/// digits) are left out with a warning, so stray text in `go` does not
+/// arm a filter by accident. A pass matches when one of its stages does.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Filter {
     all: bool,
@@ -398,8 +399,10 @@ impl Filter {
                 if !name.is_empty() {
                     f.names.push(name.to_lowercase());
                 }
-            } else {
+            } else if word.chars().all(|c| c.is_ascii_hexdigit()) {
                 f.hashes.push(word.to_ascii_lowercase());
+            } else {
+                tracing::warn!(word, "metal snapshot: a filter word that is neither hex digits, `*` nor `name:<text>`; left out");
             }
         }
         (f.all || !f.hashes.is_empty() || !f.names.is_empty()).then_some(f)
@@ -629,6 +632,8 @@ mod tests {
         assert!(named.matches(["0011223344556677"], ["SceneBlurH"]), "any case, inside the name");
         assert!(!named.matches(["0011223344556677"], ["Tonemap"]));
         assert_eq!(Filter::parse("name:"), None, "an empty name names nothing");
+        assert_eq!(Filter::parse("go\nnow, please"), None, "words that are not hex digits name nothing");
+        assert_eq!(Filter::parse("snap 00ff"), Filter::parse("00ff"), "and are left out");
     }
 
     /// A container of `parts`, as the compiler lays one out.
