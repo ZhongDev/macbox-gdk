@@ -11,6 +11,8 @@ use super::*;
 
 #[cfg(macbox_dxc_metal)]
 mod gpu_produced_indirect;
+// mac: HDR10 output's present pass (`crate::hdr`).
+mod hdr;
 #[cfg(macbox_dxc_metal)]
 mod split_wave_lds;
 #[cfg(macbox_dxc_metal)]

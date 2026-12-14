@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 23;
+pub(crate) const ABI: u64 = 24;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +50,9 @@ pub(crate) enum Call {
     FailSerials = 19,
     #[cfg(test)]
     ErrorInfo = 20,
+    Display = 21,
+    #[cfg(test)]
+    PresentInto = 22,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -124,8 +127,25 @@ pub(crate) struct LayerArgs {
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
+    /// mac (`crate::hdr`): 1 when the title was told HDR is on; the layer
+    /// then shows PQ over BT.2020 with HDR10 metadata of `min_nits` and
+    /// `max_nits` while its display has EDR headroom, and sRGB planes at
+    /// `paper_white` nits (`f64` bits each).
+    pub(crate) hdr: u64,
+    pub(crate) min_nits: u64,
+    pub(crate) max_nits: u64,
+    pub(crate) paper_white: u64,
+    /// Out: 1 when the layer presents HDR, and its display's potential
+    /// EDR headroom (`f64` bits; 1: none).
+    pub(crate) hdr_shown: u64,
+    pub(crate) headroom: u64,
     pub(crate) err: [u8; 128],
 }
+
+/// [`PresentArgs::flags`]: the shown plane is PQ over BT.2020 (colour
+/// space 12), and so is the overlay. Only set under HDR output.
+pub(crate) const PLANE_BASE_PQ: u64 = 1;
+pub(crate) const PLANE_OVERLAY_PQ: u64 = 2;
 
 #[repr(C)]
 #[derive(Default)]
@@ -136,11 +156,42 @@ pub(crate) struct PresentArgs {
     pub(crate) texture: u64,
     /// A texture blended over it by its alpha, or 0.
     pub(crate) overlay: u64,
+    /// [`PLANE_BASE_PQ`], [`PLANE_OVERLAY_PQ`].
+    pub(crate) flags: u64,
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+}
+
+/// The displays' extended dynamic range (`Call::Display`): how many there
+/// are, the first one's and the largest potential EDR headroom (`f64`
+/// bits; 1: none). `ok` is 0 when AppKit could not be asked (winemac is
+/// not loaded).
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct DisplayArgs {
+    pub(crate) ok: u64,
+    pub(crate) screens: u64,
+    pub(crate) first_headroom: u64,
+    pub(crate) max_headroom: u64,
+}
+
+/// Tests: the present pass drawn into texture `target` in place of a
+/// drawable, as `Call::Present` draws it (`hdr`: as with HDR output on, at
+/// `paper_white` nits, `f64` bits), and waited for.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct PresentIntoArgs {
+    pub(crate) target: u64,
+    pub(crate) texture: u64,
+    pub(crate) overlay: u64,
+    pub(crate) flags: u64,
+    pub(crate) hdr: u64,
+    pub(crate) paper_white: u64,
+    pub(crate) ok: u64,
 }
 
 #[repr(C)]

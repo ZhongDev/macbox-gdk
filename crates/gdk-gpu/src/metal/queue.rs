@@ -124,6 +124,8 @@ enum SubmitJob {
         size: Option<(u32, u32)>,
         texture: Option<Arc<super::texture::MetalTexture>>,
         overlay: Option<Arc<super::texture::MetalTexture>>,
+        /// `bridge::PLANE_*` (`crate::hdr`).
+        flags: u64,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
@@ -269,6 +271,7 @@ pub(crate) fn present(
     size: Option<(u32, u32)>,
     texture: Option<Arc<super::texture::MetalTexture>>,
     overlay: Option<Arc<super::texture::MetalTexture>>,
+    flags: u64,
 ) {
     let Some(m) = super::metal() else {
         return;
@@ -280,7 +283,7 @@ pub(crate) fn present(
         super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref());
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h, true);
+        m.present(frame, size, tex_h, ov_h, flags, true);
         return;
     }
     {
@@ -290,7 +293,7 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay, flags });
 }
 
 /// Diagnostic (`MACBOX_METAL_SYNC=1`, off by default): each submission
@@ -941,12 +944,12 @@ fn workers() {
                             crate::fence::let_go(fence as This);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay } => {
+                    SubmitJob::Present { frame, size, texture, overlay, flags } => {
                         note_present_on_submit(frame);
                         super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref());
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-                        m.present(frame, size, tex_h, ov_h, false);
+                        m.present(frame, size, tex_h, ov_h, flags, false);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());

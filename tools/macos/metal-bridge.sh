@@ -72,7 +72,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 23
+#define ABI 24
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1301,6 +1301,73 @@ static void lift_picture(void)
     }
 }
 
+// HDR10 output (`MACBOX_HDR`, `crate::hdr`; off unless the caller asks at
+// `make_layer`). The title was told HDR is on: it presents its scene as PQ
+// over BT.2020 (colour space 12), often with an sRGB interface plane. While
+// the window's display has EDR headroom, the layer shows PQ: RGB10A2
+// drawables, the ITU-R BT.2100 PQ colour space, extended range and HDR10
+// metadata (the luminance the title was told), so Core Animation maps it to
+// the headroom the display has; sRGB planes are drawn at the paper white.
+// On a display without headroom (or if the HDR pipelines cannot be made)
+// the layer stays as without HDR and PQ planes are tone-mapped to SDR in
+// the present pass (`present_hdr_fragment`).
+static int hdr_wanted;
+static double hdr_min_nits, hdr_max_nits = 1000.0, hdr_paper_white = 203.0;
+// The layer is set up for PQ (1) or as without HDR (0); -1: not yet.
+static int layer_hdr = -1;
+static double layer_headroom = 1.0;
+static id<MTLRenderPipelineState> make_hdr_pipeline(MTLPixelFormat format);
+
+// The potential EDR headroom of the layer's display (of the main one
+// before the window has one); 1: none. On the main thread.
+static double layer_screen_headroom(void)
+{
+    NSView *view = (__bridge NSView *)metal_view;
+    NSScreen *screen = [view isKindOfClass:[NSView class]] ? view.window.screen : nil;
+    if (!screen) screen = NSScreen.mainScreen;
+    return screen ? screen.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
+}
+
+// Sets the layer up for PQ or as without HDR, by its display's headroom,
+// when HDR is wanted; said when it changes. On the main thread.
+static void apply_layer_mode(void)
+{
+    if (!hdr_wanted || !layer) return;
+    double headroom = layer_screen_headroom();
+    int want = headroom > 1.0 && make_hdr_pipeline(MTLPixelFormatRGB10A2Unorm) != nil;
+    CGColorSpaceRef pq = want ? CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ) : NULL;
+    if (want && !pq) want = 0;
+    if (want == layer_hdr) {
+        CGColorSpaceRelease(pq);
+        layer_headroom = headroom;
+        return;
+    }
+    if (want) {
+        layer.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        layer.colorspace = pq;
+        layer.wantsExtendedDynamicRangeContent = YES;
+        // Normalized PQ content: the scale is taken as 10,000 (CAEDRMetadata.h).
+        layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:(float)hdr_min_nits
+                                                             maxLuminance:(float)hdr_max_nits
+                                                       opticalOutputScale:10000.0f];
+    } else {
+        layer.EDRMetadata = nil;
+        layer.wantsExtendedDynamicRangeContent = NO;
+        layer.colorspace = NULL;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    }
+    CGColorSpaceRelease(pq);
+    if (want)
+        fprintf(stderr, "macbox_metal: HDR: the layer presents PQ over BT.2020, HDR10 metadata %.4g-%.4g nits, "
+                "sRGB planes at %.0f nits (display EDR headroom %.2f)\n",
+                hdr_min_nits, hdr_max_nits, hdr_paper_white, headroom);
+    else
+        fprintf(stderr, "macbox_metal: HDR: the layer presents SDR and PQ planes are tone-mapped to it "
+                "(display EDR headroom %.2f)\n", headroom);
+    layer_hdr = want;
+    layer_headroom = headroom;
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the
 // main thread; set as its drawable size when it differs (the window was
 // resized or moved to a screen of another scale).
@@ -1320,12 +1387,28 @@ static CGSize fit_layer(void)
         size = layer.drawableSize;
         say_layer_geometry(was, scale);
         lift_picture();
+        apply_layer_mode();
     });
     return size;
 }
 
-// 2: a Metal layer on window `hwnd`'s client area, through winemac.
-struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
+// 2: a Metal layer on window `hwnd`'s client area, through winemac. With
+// `hdr` (the title was told HDR is on; `min_nits`, `max_nits` and
+// `paper_white` as double bits) it presents PQ while its display has EDR
+// headroom (`apply_layer_mode`); `hdr_shown` and `headroom` say how it is.
+struct layer_args { u64 hwnd, ok, width, height, hdr, min_nits, max_nits, paper_white, hdr_shown, headroom; char err[128]; };
+static double double_bits(u64 bits)
+{
+    double d;
+    memcpy(&d, &bits, sizeof d);
+    return d;
+}
+static u64 bits_double(double d)
+{
+    u64 bits;
+    memcpy(&bits, &d, sizeof bits);
+    return bits;
+}
 static NTSTATUS make_layer(void *p)
 {
     struct layer_args *a = p;
@@ -1333,6 +1416,22 @@ static NTSTATUS make_layer(void *p)
         if (!device) {
             SAY(a->err, "no device yet");
             return 0;
+        }
+        if (a->hdr && !hdr_wanted) {
+            hdr_min_nits = double_bits(a->min_nits);
+            hdr_max_nits = double_bits(a->max_nits);
+            hdr_paper_white = double_bits(a->paper_white);
+            hdr_wanted = 1;
+            // The frame interpolator has not been tried with PQ planes.
+            if (mfx_fg_enabled) {
+                mfx_fg_enabled = 0;
+                fprintf(stderr, "macbox_metal: MACBOX_METALFX_FG is off under HDR output (not tried with PQ planes)\n");
+            }
+        }
+        // Made here rather than on the main thread (`apply_layer_mode`).
+        if (hdr_wanted) {
+            make_hdr_pipeline(MTLPixelFormatRGB10A2Unorm);
+            make_hdr_pipeline(MTLPixelFormatBGRA8Unorm);
         }
         if (!macdrv) macdrv = dlsym(RTLD_DEFAULT, "macdrv_functions");
         if (!macdrv) {
@@ -1362,6 +1461,8 @@ static NTSTATUS make_layer(void *p)
         CGSize size = fit_layer();
         a->width = size.width;
         a->height = size.height;
+        a->hdr_shown = layer_hdr > 0;
+        a->headroom = bits_double(layer_headroom);
         a->ok = 1;
     }
     return 0;
@@ -1455,13 +1556,13 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 ndc = float2(px.x * h.inv_target.x * 2.0 - 1.0, 1.0 - px.y * h.inv_target.y * 2.0);\n"
     "    V o; o.position = float4(ndc, 0.0, 1.0); o.uv = k * h.rect.zw; return o;\n"
     "}\n"
-    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "static inline float4 hud_shade(V v, constant FpsHud &h, thread bool &drop) {\n"
     "    float sc = h.inv_target.z;\n"
     "    float radius = 3.5 * sc;\n"
     "    float2 half_sz = h.rect.zw * 0.5;\n"
     "    float2 q = abs(v.uv - half_sz) - (half_sz - radius);\n"
     "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
-    "    if (d > 0.5) discard_fragment();\n"
+    "    if (d > 0.5) { drop = true; return float4(0); }\n"
     "    float edge_a = clamp(0.5 - d, 0.0, 1.0);\n"
     "    float border = smoothstep(-1.5, -0.5, d);\n"
     "    float4 bg = mix(float4(0.05, 0.07, 0.10, 0.76), float4(1.0, 1.0, 1.0, 0.24), border);\n"
@@ -1477,6 +1578,80 @@ static NSString *const PRESENT_SOURCE = @
     "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
     "    }\n"
     "    return bg;\n"
+    "}\n"
+    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "    bool drop = false;\n"
+    "    float4 c = hud_shade(v, h, drop);\n"
+    "    if (drop) discard_fragment();\n"
+    "    return c;\n"
+    "}\n";
+
+// HDR output (`apply_layer_mode`), compiled after PRESENT_SOURCE. The planes
+// are drawn in one pass, the overlay mixed over the base by its alpha in
+// linear light: into a PQ target as nits over BT.2020 (a PQ base with no
+// overlay as it is; sRGB planes at the paper white), or into an SDR target
+// with a PQ plane converted to BT.709 relative to the paper white and its
+// highlights rolled off past 0.75 towards 1 (the same curve for every
+// title). `HdrPresent.flags`: 1 the base is PQ, 2 an overlay is drawn, 4 the
+// overlay is PQ, 8 the base samples as linear (an sRGB format), 16 so does
+// the overlay, 32 the target is PQ. The FPS HUD is drawn into a PQ target
+// at the paper white (`FpsHud.inv_target.w`).
+static NSString *const PRESENT_HDR_SOURCE = @
+    "struct HdrPresent { uint flags; float paper_white; float pad0; float pad1; };\n"
+    "constant float3x3 k709_to_2020 = float3x3(float3(0.6274039, 0.0690973, 0.0163914),\n"
+    "    float3(0.3292830, 0.9195404, 0.0880133), float3(0.0433131, 0.0113623, 0.8955953));\n"
+    "constant float3x3 k2020_to_709 = float3x3(float3(1.6604910, -0.1245505, -0.0181508),\n"
+    "    float3(-0.5876411, 1.1328999, -0.1005789), float3(-0.0728499, -0.0083494, 1.1187297));\n"
+    "static float3 srgb_to_linear(float3 c) {\n"
+    "    c = saturate(c);\n"
+    "    return select(powr((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);\n"
+    "}\n"
+    "static float3 linear_to_srgb(float3 c) {\n"
+    "    c = saturate(c);\n"
+    "    return select(1.055 * powr(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);\n"
+    "}\n"
+    "static float3 pq_to_nits(float3 e) {\n"
+    "    float3 p = powr(saturate(e), 1.0 / 78.84375);\n"
+    "    return 10000.0 * powr(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);\n"
+    "}\n"
+    "static float3 nits_to_pq(float3 n) {\n"
+    "    float3 y = powr(saturate(n / 10000.0), 0.1593017578125);\n"
+    "    return powr((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);\n"
+    "}\n"
+    "static float3 hdr_nits(float3 c, bool pq, bool lin, float paper) {\n"
+    "    if (pq) return pq_to_nits(c);\n"
+    "    return (k709_to_2020 * (lin ? saturate(c) : srgb_to_linear(c))) * paper;\n"
+    "}\n"
+    "static float3 sdr_linear(float3 c, bool pq, bool lin, float paper) {\n"
+    "    if (!pq) return lin ? saturate(c) : srgb_to_linear(c);\n"
+    "    float3 l = max(k2020_to_709 * (pq_to_nits(c) / paper), 0.0);\n"
+    "    float m = max(max(l.r, l.g), l.b);\n"
+    "    const float knee = 0.75;\n"
+    "    if (m > knee) l *= (knee + (1.0 - knee) * (1.0 - exp(-(m - knee) / (1.0 - knee)))) / m;\n"
+    "    return l;\n"
+    "}\n"
+    "fragment float4 present_hdr_fragment(V v [[stage_in]], texture2d<float> base [[texture(0)]],\n"
+    "                                     texture2d<float> overlay [[texture(1)]], constant HdrPresent &u [[buffer(0)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float3 b = base.sample(s, v.uv).rgb;\n"
+    "    bool base_pq = (u.flags & 1u) != 0u, base_lin = (u.flags & 8u) != 0u;\n"
+    "    bool over = (u.flags & 2u) != 0u, over_pq = (u.flags & 4u) != 0u, over_lin = (u.flags & 16u) != 0u;\n"
+    "    float4 o = over ? overlay.sample(s, v.uv) : float4(0);\n"
+    "    if ((u.flags & 32u) != 0u) {\n"
+    "        if (base_pq && !over) return float4(b, 1);\n"
+    "        float3 n = hdr_nits(b, base_pq, base_lin, u.paper_white);\n"
+    "        if (over) n = mix(n, hdr_nits(o.rgb, over_pq, over_lin, u.paper_white), saturate(o.a));\n"
+    "        return float4(nits_to_pq(n), 1);\n"
+    "    }\n"
+    "    float3 l = sdr_linear(b, base_pq, base_lin, u.paper_white);\n"
+    "    if (over) l = mix(l, sdr_linear(o.rgb, over_pq, over_lin, u.paper_white), saturate(o.a));\n"
+    "    return float4(linear_to_srgb(l), 1);\n"
+    "}\n"
+    "fragment float4 fps_hud_pq_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "    bool drop = false;\n"
+    "    float4 c = hud_shade(v, h, drop);\n"
+    "    if (drop) discard_fragment();\n"
+    "    return float4(nits_to_pq((k709_to_2020 * srgb_to_linear(c.rgb)) * h.inv_target.w), c.a);\n"
     "}\n";
 
 static int fps_overlay_enabled(void)
@@ -1679,6 +1854,122 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
     fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
+}
+
+// The HDR present pipeline (`PRESENT_HDR_SOURCE`) for a target of `format`:
+// BGRA8 (SDR, PQ planes tone-mapped) or RGB10A2 (PQ, with the FPS HUD's PQ
+// pipeline). nil when it cannot be made (said once).
+static id<MTLRenderPipelineState> hdr_pipelines[2], hdr_hud_pipeline;
+static int hdr_pipeline_failed[2];
+static id<MTLLibrary> hdr_library;
+static id<MTLRenderPipelineState> make_hdr_pipeline(MTLPixelFormat format)
+{
+    int pq = format == MTLPixelFormatRGB10A2Unorm;
+    if (!pq && format != MTLPixelFormatBGRA8Unorm) return nil;
+    if (hdr_pipelines[pq] || hdr_pipeline_failed[pq] || !device) return hdr_pipelines[pq];
+    NSError *e = nil;
+    if (!hdr_library) {
+        MTLCompileOptions *o = [MTLCompileOptions new];
+        o.mathMode = MTLMathModeSafe;
+        hdr_library = [device newLibraryWithSource:[PRESENT_SOURCE stringByAppendingString:PRESENT_HDR_SOURCE]
+                                           options:o error:&e];
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [hdr_library newFunctionWithName:@"present_vertex"];
+    d.fragmentFunction = [hdr_library newFunctionWithName:@"present_hdr_fragment"];
+    d.colorAttachments[0].pixelFormat = format;
+    id<MTLRenderPipelineState> made = hdr_library ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+    if (made && pq) {
+        d.vertexFunction = [hdr_library newFunctionWithName:@"fps_hud_vertex"];
+        d.fragmentFunction = [hdr_library newFunctionWithName:@"fps_hud_pq_fragment"];
+        d.colorAttachments[0].blendingEnabled = YES;
+        d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        hdr_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        if (!hdr_hud_pipeline) made = nil;
+    }
+    if (!made) {
+        hdr_pipeline_failed[pq] = 1;
+        fprintf(stderr, "macbox_metal: HDR present pipeline (%s) failed: %s\n", pq ? "PQ" : "SDR",
+                e.localizedDescription.UTF8String ?: "?");
+    }
+    hdr_pipelines[pq] = made;
+    return made;
+}
+
+// `present_args.flags` (`bridge::PLANE_*`): the shown plane is PQ over
+// BT.2020, and so is the overlay.
+#define PLANE_BASE_PQ 1u
+#define PLANE_OVERLAY_PQ 2u
+struct hdr_present_uniform { uint32_t flags; float paper_white, pad0, pad1; };
+
+static int srgb_format(MTLPixelFormat f)
+{
+    return f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB;
+}
+
+// Draws plane `src`, and `overlay` over it by its alpha, into a pass whose
+// target has format `format`: as without HDR, unless HDR is wanted (`hdr`)
+// and the target is PQ or a plane is (`flags`); then through
+// `present_hdr_fragment` with sRGB planes at `paper` nits. 0: no pipeline.
+static int draw_planes(id<MTLRenderCommandEncoder> encoder, MTLPixelFormat format, id<MTLTexture> src,
+                       id<MTLTexture> overlay, u64 flags, int hdr, double paper)
+{
+    int out_pq = format == MTLPixelFormatRGB10A2Unorm;
+    if (hdr && (out_pq || (flags & (PLANE_BASE_PQ | PLANE_OVERLAY_PQ)))) {
+        id<MTLRenderPipelineState> pipeline = make_hdr_pipeline(format);
+        if (!pipeline) return 0;
+        struct hdr_present_uniform u = { 0, (float)paper, 0, 0 };
+        if (flags & PLANE_BASE_PQ) u.flags |= 1;
+        else if (srgb_format(src.pixelFormat)) u.flags |= 8;
+        if (overlay) {
+            u.flags |= 2;
+            if (flags & PLANE_OVERLAY_PQ) u.flags |= 4;
+            else if (srgb_format(overlay.pixelFormat)) u.flags |= 16;
+        }
+        if (out_pq) u.flags |= 32;
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setFragmentTexture:src atIndex:0];
+        [encoder setFragmentTexture:overlay atIndex:1];
+        [encoder setFragmentBytes:&u length:sizeof u atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        return 1;
+    }
+    id<MTLRenderPipelineState> pipeline = make_present_pipeline();
+    if (!pipeline) return 0;
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setFragmentTexture:src atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (overlay && overlay_pipeline) {
+        [encoder setRenderPipelineState:overlay_pipeline];
+        [encoder setFragmentTexture:overlay atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    return 1;
+}
+
+// An sRGB colour as PQ over BT.2020 at `paper` nits (`present_hdr_fragment`'s
+// rule), for clears into a PQ target.
+static MTLClearColor pq_clear_color(double r, double g, double b, double paper)
+{
+    static const double m[3][3] = {
+        { 0.6274039, 0.3292830, 0.0433131 },
+        { 0.0690973, 0.9195404, 0.0113623 },
+        { 0.0163914, 0.0880133, 0.8955953 },
+    };
+    double c[3] = { r, g, b }, l[3], out[3];
+    for (int i = 0; i < 3; i++) {
+        double v = fmin(fmax(c[i], 0.0), 1.0);
+        l[i] = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    }
+    for (int i = 0; i < 3; i++) {
+        double n = (m[i][0] * l[0] + m[i][1] * l[1] + m[i][2] * l[2]) * paper / 10000.0;
+        double y = pow(fmin(fmax(n, 0.0), 1.0), 0.1593017578125);
+        out[i] = pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+    }
+    return MTLClearColorMake(out[0], out[1], out[2], 1.0);
 }
 
 // MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 26+).
@@ -1931,7 +2222,8 @@ static void present_fit_rect(
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. The drawable size follows the window when `refit` is set (the
 // Win32 window rect moved) or the view or its window changed (`layer_dirty`).
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+// `flags`: `PLANE_BASE_PQ`, `PLANE_OVERLAY_PQ` (set only under HDR output).
+struct present_args { u64 frame, refit, texture, overlay, flags, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
     struct present_args *a = p;
@@ -1974,6 +2266,8 @@ static NTSTATUS present(void *p)
             double f = (double)(a->frame % 240) / 240.0;
             pass.colorAttachments[0].loadAction = MTLLoadActionClear;
             pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1 + 0.5 * f, 0.25, 0.6 - 0.5 * f, 1.0);
+            if (hdr_wanted && target.pixelFormat == MTLPixelFormatRGB10A2Unorm)
+                pass.colorAttachments[0].clearColor = pq_clear_color(0.1 + 0.5 * f, 0.25, 0.6 - 0.5 * f, hdr_paper_white);
         }
         // Encoded and committed under the submit lock: Metal orders a fence's
         // waits and updates as they are encoded, so a command buffer must
@@ -2249,23 +2543,23 @@ static NTSTATUS present(void *p)
             [encoder setViewport:vp];
             [encoder setScissorRect:sc];
         }
-        if (pipeline) {
-            [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:present_src atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            if (a->overlay && overlay_pipeline) {
-                [encoder setRenderPipelineState:overlay_pipeline];
-                [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
-                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            }
-        }
+        if (pipeline)
+            draw_planes(encoder, target.pixelFormat, present_src, a->overlay ? OBJ(a->overlay) : nil, a->flags,
+                        hdr_wanted, hdr_paper_white);
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
             fill_fps_hud(&hud, (float)vp.width, (float)vp.height, fg_paced_real ? 0 : 1, fg_paced_real);
-            [encoder setRenderPipelineState:fps_hud_pipeline];
-            [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            id<MTLRenderPipelineState> hud_pipeline = fps_hud_pipeline;
+            if (hdr_wanted && target.pixelFormat == MTLPixelFormatRGB10A2Unorm) {
+                hud_pipeline = hdr_hud_pipeline;
+                hud.inv_target[3] = (float)hdr_paper_white;
+            }
+            if (hud_pipeline) {
+                [encoder setRenderPipelineState:hud_pipeline];
+                [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         rfence_armed = 0;
@@ -6900,6 +7194,72 @@ static NTSTATUS error_info_entry(void *p)
     return 0;
 }
 
+// 21: the displays' extended dynamic range, for the HDR decision
+// (`crate::hdr`): how many, the first one's and the largest potential EDR
+// headroom (double bits; 1: none). `ok` 0: winemac is not loaded, so AppKit
+// is not asked.
+struct display_args { u64 ok, screens, first_headroom, max_headroom; };
+static NTSTATUS display_info(void *p)
+{
+    struct display_args *a = p;
+    @autoreleasepool {
+        if (!macdrv) macdrv = dlsym(RTLD_DEFAULT, "macdrv_functions");
+        if (!macdrv) return 0;
+        __block u64 screens = 0;
+        __block double first = 1.0, most = 1.0;
+        macdrv->on_main_thread(^{
+            NSArray<NSScreen *> *all = NSScreen.screens;
+            screens = all.count;
+            for (NSScreen *screen in all) {
+                double h = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+                if (screen == all.firstObject) first = h;
+                if (h > most) most = h;
+            }
+        });
+        a->screens = screens;
+        a->first_headroom = bits_double(first);
+        a->max_headroom = bits_double(most);
+        a->ok = 1;
+    }
+    return 0;
+}
+
+// 22 (tests): the present pass drawn into texture `target` in place of a
+// drawable, as `present` draws the planes (`draw_planes`; no HUD), with HDR
+// output on (`hdr`, sRGB planes at `paper_white` nits, double bits) or off,
+// and waited for. Without HDR the target must be BGRA8, as a drawable is.
+struct present_into_args { u64 target, texture, overlay, flags, hdr, paper_white, ok; };
+static NTSTATUS present_into(void *p)
+{
+    struct present_into_args *a = p;
+    @autoreleasepool {
+        id<MTLTexture> target = a->target ? OBJ(a->target) : nil, src = a->texture ? OBJ(a->texture) : nil;
+        if (!device || !target || !src || (!a->hdr && target.pixelFormat != MTLPixelFormatBGRA8Unorm)) return 0;
+        os_unfair_lock_lock(&residency_lock);
+        if (residency_added) {
+            [residency commit];
+            residency_added = 0;
+            residency_removed = 0;
+        }
+        os_unfair_lock_unlock(&residency_lock);
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> commands = new_command_buffer(queue, 1, @"present-into");
+        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        int drawn = draw_planes(encoder, target.pixelFormat, src, a->overlay ? OBJ(a->overlay) : nil, a->flags,
+                                (int)a->hdr, double_bits(a->paper_white));
+        [encoder endEncoding];
+        attach_residency(commands);
+        [commands commit];
+        [commands waitUntilCompleted];
+        a->ok = drawn && commands.status == MTLCommandBufferStatusCompleted;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6922,6 +7282,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     ir_flags,
     fail_serials,
     error_info_entry,
+    display_info,
+    present_into,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

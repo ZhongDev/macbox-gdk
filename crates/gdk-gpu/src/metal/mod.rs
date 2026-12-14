@@ -27,8 +27,8 @@ use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
-    WrapArgs,
+    Bridge, Call, DisplayArgs, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
+    WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
@@ -43,6 +43,12 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+/// The present's plane flags (`crate::hdr`): whether the shown plane and
+/// the overlay are PQ over BT.2020.
+pub(crate) fn plane_flags(base_pq: bool, overlay_pq: bool) -> u64 {
+    (if base_pq { bridge::PLANE_BASE_PQ } else { 0 }) | (if overlay_pq { bridge::PLANE_OVERLAY_PQ } else { 0 })
 }
 
 /// The Metal device behind the bridge.
@@ -460,6 +466,32 @@ impl Metal {
         self.texture_level_region(texture, 0, upload, size, memory, row_bytes);
     }
 
+    /// Tests: the present pass drawn into texture `target` (`Call::PresentInto`)
+    /// with plane flags `flags`, as with HDR output on at `paper_white` nits
+    /// (`Some`) or off; whether it was drawn.
+    #[cfg(test)]
+    pub(crate) fn present_into(
+        &self,
+        target: Handle,
+        texture: Handle,
+        overlay: Handle,
+        flags: u64,
+        paper_white: Option<f64>,
+    ) -> bool {
+        let mut a = bridge::PresentIntoArgs {
+            target,
+            texture,
+            overlay,
+            flags,
+            hdr: u64::from(paper_white.is_some()),
+            paper_white: paper_white.unwrap_or(0.0).to_bits(),
+            ok: 0,
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::PresentInto, &mut a) };
+        a.ok != 0
+    }
+
     /// As [`Self::texture_region`], for level `level`.
     #[cfg(test)]
     pub(crate) fn texture_level_region(&self, texture: Handle, level: u32, upload: bool, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
@@ -562,13 +594,22 @@ impl Metal {
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+    /// `flags`: `bridge::PLANE_*` (`crate::hdr`).
+    pub(crate) fn present(
+        &self,
+        frame: u64,
+        size: Option<(u32, u32)>,
+        texture: Handle,
+        overlay: Handle,
+        flags: u64,
+        refit: bool,
+    ) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
+        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, flags, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
@@ -683,6 +724,26 @@ impl Metal {
         }
     }
 
+    /// The largest potential EDR headroom of the displays (`crate::hdr`);
+    /// `None` when AppKit could not be asked.
+    pub(crate) fn display_headroom(&self) -> Option<f64> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+        // Wine's display driver (winemac, which the bridge asks AppKit
+        // through) is loaded at the first question about the displays.
+        // SAFETY: no preconditions.
+        let monitors = unsafe { GetSystemMetrics(SM_CMONITORS) };
+        let mut args = DisplayArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Display, &mut args) };
+        if args.ok == 0 {
+            tracing::warn!("metal: the displays' range could not be asked (winemac is not loaded)");
+            return None;
+        }
+        let (first, max) = (f64::from_bits(args.first_headroom), f64::from_bits(args.max_headroom));
+        tracing::info!(monitors, screens = args.screens, first, max, "metal: the displays' potential EDR headroom");
+        Some(max)
+    }
+
     /// Puts a Metal layer on the title's window, or on a window of ours
     /// (the plane's size, else 1280x720). False while there is none yet.
     fn find_layer(&self, p: &mut Presenting, size: Option<(u32, u32)>) -> bool {
@@ -702,7 +763,21 @@ impl Metal {
                 }
             },
         };
-        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128] };
+        let hdr = crate::hdr::active();
+        let [min_nits, max_nits, _] = crate::hdr::nits();
+        let mut args = LayerArgs {
+            hwnd: hwnd.0 as usize as u64,
+            ok: 0,
+            width: 0,
+            height: 0,
+            hdr: u64::from(hdr),
+            min_nits: f64::from(min_nits).to_bits(),
+            max_nits: f64::from(max_nits).to_bits(),
+            paper_white: f64::from(crate::hdr::paper_white()).to_bits(),
+            hdr_shown: 0,
+            headroom: 0,
+            err: [0; 128],
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Layer, &mut args) };
         if args.ok == 0 {
@@ -712,6 +787,17 @@ impl Metal {
             return false;
         }
         tracing::info!(width = args.width, height = args.height, "metal: presenting through the window's Metal layer");
+        if hdr {
+            let headroom = f64::from_bits(args.headroom);
+            if args.hdr_shown != 0 {
+                tracing::info!(headroom, "metal: the layer presents HDR10 (PQ, BT.2020, HDR10 metadata)");
+            } else {
+                tracing::warn!(
+                    headroom,
+                    "metal: the window's display shows no extended range: PQ planes are tone-mapped to SDR"
+                );
+            }
+        }
         p.window = Some(hwnd.0 as usize);
         LAYER_HWND.store(hwnd.0 as usize, Ordering::Release);
         let mut rect = windows::Win32::Foundation::RECT::default();

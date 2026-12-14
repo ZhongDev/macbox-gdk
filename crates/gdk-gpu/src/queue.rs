@@ -681,13 +681,15 @@ pub fn last_presented() -> (u64, u64) {
     (word >> 24, word & LAST_FRAME_DRAWS)
 }
 
-/// Every plane's resources. Only the start of a plane description is
-/// known (token, count, resources), so the planes after the first are
-/// found by their stride: the first offset past the first plane where the
-/// same frame token is followed by a count of 1 to 16 and a list whose
-/// first entry is one of our resources. All reads there are checked.
+/// Every plane's resources, and each one's colour space where the layout
+/// of the plane descriptions is known (`crate::hdr::colour_spaces`). Only
+/// the start of a plane description is sure (token, count, resources), so
+/// the planes after the first are found by their stride: the first offset
+/// past the first plane where the same frame token is followed by a count
+/// of 1 to 16 and a list whose first entry is one of our resources. All
+/// reads there are checked.
 #[cfg(windows)]
-fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
+fn plane_resources(planes: u32, plane: *const Plane) -> (Vec<Vec<This>>, Vec<Option<u32>>) {
     let read_u64 = |at: usize| {
         let mut b = [0u8; 8];
         crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
@@ -705,18 +707,20 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     };
     let base = plane as usize;
     if planes == 0 || base == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let Some(first) = list(base) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut all = vec![first];
+    let mut found_stride = None;
     if planes > 1
         && let Some(token) = read_u64(base)
         && let Some(stride) = (24..=256)
             .step_by(8)
             .find(|&o| read_u64(base + o) == Some(token) && list(base + o).is_some())
     {
+        found_stride = Some(stride);
         for k in 1..planes.min(4) as usize {
             match list(base + k * stride) {
                 Some(r) => all.push(r),
@@ -724,7 +728,12 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
             }
         }
     }
-    all
+    let read_u32 = |at: usize| {
+        let mut b = [0u8; 4];
+        crate::host::read_into(at as *const u8, &mut b).then(|| u32::from_le_bytes(b))
+    };
+    let spaces = crate::hdr::colour_spaces(base, all.len(), found_stride, read_u32);
+    (all, spaces)
 }
 
 /// Size and DXGI format of a presented resource, from the active backend.
@@ -739,13 +748,15 @@ fn presented_texture(r: This) -> Option<(u64, u32, i32)> {
     Some((d.Width, d.Height, d.Format.0))
 }
 
-/// Logs each plane's dimensions and format when the presentation layout changes.
+/// Logs each plane's dimensions, format and colour space (`None`: not
+/// known) when the presentation layout changes.
 #[cfg(windows)]
-fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
+fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], spaces: &[Option<u32>], shown: usize) {
     use std::sync::Mutex;
     /// A resource's width, height and host format.
     type Shown = (u64, u32, i32);
-    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>)>> = Mutex::new(None);
+    type Layout = (u32, Vec<Vec<Shown>>, Vec<Option<u32>>);
+    static LAST: Mutex<Option<Layout>> = Mutex::new(None);
     let sizes: Vec<Vec<Shown>> = found
         .iter()
         .map(|plane| {
@@ -755,33 +766,36 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
                 .collect()
         })
         .collect();
-    let now = Some((planes, sizes));
+    let now = Some((planes, sizes, spaces.to_vec()));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != now {
-        let (planes, sizes) = now.as_ref().expect("just set");
+        let (planes, sizes, spaces) = now.as_ref().expect("just set");
         tracing::info!(
             frame,
             planes,
             found = sizes.len(),
             shown,
             resources = ?sizes,
-            "presented planes: each plane's resources as (width, height, format); the first resource of plane `shown` is shown"
+            colour_spaces = ?spaces,
+            "presented planes: each plane's resources as (width, height, format) and its colour space (12: HDR10); \
+             the first resource of plane `shown` is shown"
         );
         *last = now;
     }
 }
 
 /// The plane whose first resource is shown: `MACBOX_PRESENT_PLANE=<n>`
-/// (counted from 0) when that plane was found, else plane 0 on Series S
-/// multi-plane presents (primary scene under a higher-resolution overlay),
-/// else the plane whose first resource has the most pixels. Ties keep the
-/// earlier plane.
+/// (counted from 0) when that plane was found, else under HDR output
+/// (`crate::hdr`) the first plane in the HDR10 colour space, else plane 0
+/// on Series S multi-plane presents (primary scene under a
+/// higher-resolution overlay), else the plane whose first resource has the
+/// most pixels. Ties keep the earlier plane.
 #[cfg(windows)]
-fn shown_plane(found: &[Vec<This>]) -> usize {
+fn shown_plane(found: &[Vec<This>], hdr_base: Option<usize>) -> usize {
     static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let want = *PLANE.get_or_init(|| {
-        std::env::var("MACBOX_PRESENT_PLANE").ok().and_then(|v| v.parse().ok())
-    });
+    let want = PLANE
+        .get_or_init(|| std::env::var("MACBOX_PRESENT_PLANE").ok().and_then(|v| v.parse().ok()))
+        .or(hdr_base);
     let areas: Vec<u64> = found
         .iter()
         .map(|plane| {
@@ -906,11 +920,15 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    let found = plane_resources(planes, plane_parameters);
+    let (found, spaces) = plane_resources(planes, plane_parameters);
+    // mac: `MACBOX_HDR` (`crate::hdr`, off by default): the PQ plane is the
+    // base, and the presenter is told which planes are PQ.
     #[cfg(windows)]
-    let shown = shown_plane(&found);
+    let hdr = crate::hdr::active();
     #[cfg(windows)]
-    log_planes(frame, planes, &found, shown);
+    let shown = shown_plane(&found, if hdr { crate::hdr::hdr_base(&spaces) } else { None });
+    #[cfg(windows)]
+    log_planes(frame, planes, &found, &spaces, shown);
     #[cfg(windows)]
     if crate::metal::on() {
         let plane = |i: usize| found.get(i).and_then(|p| p.first()).copied();
@@ -923,7 +941,13 @@ extern "system" fn present(
             .flatten()
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
-        crate::metal::queue::present(frame, size, texture, overlay);
+        let pq = |i: usize| spaces.get(i).copied().flatten() == Some(crate::hdr::HDR10_COLOUR_SPACE);
+        let flags = if hdr {
+            crate::metal::plane_flags(pq(shown), overlay.is_some() && found.len() == 2 && pq(1 - shown))
+        } else {
+            0
+        };
+        crate::metal::queue::present(frame, size, texture, overlay, flags);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     if present_target(frame) {
@@ -1267,12 +1291,24 @@ mod tests {
         planes[8] = 7;
         planes[9] = 1;
         planes[10] = list_b.as_ptr() as u64;
-        let found = plane_resources(2, planes.as_ptr().cast());
+        let (found, spaces) = plane_resources(2, planes.as_ptr().cast());
         assert_eq!(found, vec![vec![a], vec![b]]);
+        assert_eq!(spaces, [None, None], "colour spaces are not read from planes of another size");
         // The second plane names a list of something that is not ours.
         let bogus = Box::new([planes.as_ptr() as This]);
         planes[10] = bogus.as_ptr() as u64;
-        assert_eq!(plane_resources(2, planes.as_ptr().cast()), vec![vec![a]]);
+        assert_eq!(plane_resources(2, planes.as_ptr().cast()).0, vec![vec![a]]);
+
+        // 72-byte plane descriptions: each one's colour space is read
+        // (`crate::hdr`), the sRGB interface first and the PQ scene second.
+        let mut planes = [0u64; 18];
+        (planes[0], planes[1], planes[2], planes[5]) = (7, 1, list_a.as_ptr() as u64, 0);
+        (planes[9], planes[10], planes[11], planes[14]) = (7, 1, list_b.as_ptr() as u64, 12);
+        let (found, spaces) = plane_resources(2, planes.as_ptr().cast());
+        assert_eq!(found, vec![vec![a], vec![b]]);
+        assert_eq!(spaces, [Some(0), Some(12)]);
+        assert_eq!(crate::hdr::hdr_base(&spaces), Some(1));
+        assert_eq!(plane_resources(1, planes[9..].as_ptr().cast()).1, [Some(12)], "one plane");
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.

@@ -59,13 +59,36 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// `XDisplayTryEnableHdrMode`: 1 enabled when HDR10 output is on
+/// (`MACBOX_HDR`, off by default; `gdk_gpu::hdr::active`, the decision the
+/// Metal presenter shares), with the luminance of `gdk_gpu::hdr::nits` in
+/// `info`; else 2 disabled: we present in SDR, so the title renders SDR.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    let on = gdk_gpu::hdr::active();
+    let nits = gdk_gpu::hdr::nits();
+    let reply = hdr_reply(on, nits, info);
+    if on {
+        tracing::info!(preference, ?nits, "HDR mode: enabled (MACBOX_HDR; PQ planes are presented as HDR10)");
+    } else {
+        tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+    }
+    reply
+}
+
+/// The answer to `XDisplayTryEnableHdrMode`: 1 (enabled) with `nits` written
+/// to `info` (an `XDisplayHdrModeInfo` of three floats: least, most and
+/// whole-frame luminance; skipped when null) when `on`, else 2 (disabled)
+/// with `info` left alone.
+fn hdr_reply(on: bool, nits: [f32; 3], info: *mut c_void) -> u32 {
+    if !on {
+        return 2;
+    }
+    if !info.is_null() {
+        // SAFETY: the title's `XDisplayHdrModeInfo`, three floats, maybe
+        // unaligned.
+        unsafe { info.cast::<[f32; 3]>().write_unaligned(nits) };
+    }
+    1
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -171,6 +194,32 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::hdr_reply;
+
+    #[test]
+    fn hdr_enabled_writes_three_floats_and_nothing_else() {
+        let nits = [0.005f32, 800.0, 600.0];
+        // Sentinels around an unaligned `XDisplayHdrModeInfo`.
+        let mut buffer = [0xa5u8; 1 + 12 + 3];
+        assert_eq!(hdr_reply(true, nits, buffer[1..].as_mut_ptr().cast()), 1);
+        assert_eq!(buffer[0], 0xa5);
+        assert!(buffer[13..].iter().all(|&b| b == 0xa5), "{buffer:?}");
+        let written: Vec<f32> = buffer[1..13].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        assert_eq!(written, nits);
+    }
+
+    #[test]
+    fn hdr_disabled_leaves_the_info_alone_and_null_info_is_taken() {
+        let mut buffer = [0xa5u8; 12];
+        assert_eq!(hdr_reply(false, [0.0, 1000.0, 1000.0], buffer.as_mut_ptr().cast()), 2);
+        assert!(buffer.iter().all(|&b| b == 0xa5));
+        assert_eq!(hdr_reply(true, [0.0, 1000.0, 1000.0], std::ptr::null_mut()), 1);
+        assert_eq!(hdr_reply(false, [0.0, 1000.0, 1000.0], std::ptr::null_mut()), 2);
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests {

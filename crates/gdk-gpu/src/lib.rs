@@ -86,6 +86,10 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+// mac: HDR10 output (`MACBOX_HDR`, off by default): the one decision
+// the title's answer and the Metal presenter share; plain std, so its
+// tests run everywhere.
+pub mod hdr;
 #[cfg(any(windows, test))]
 mod hold;
 #[cfg(windows)]
