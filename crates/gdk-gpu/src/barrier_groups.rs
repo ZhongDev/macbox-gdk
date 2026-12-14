@@ -32,7 +32,10 @@
 //!   writable twin as `ResourceBarrier` does on a UAV-bit change, with a
 //!   barrier over everything. Only the move in may make a twin; the move
 //!   out syncs one that exists, so depth-write and read-only transitions
-//!   never make one.
+//!   never make one. A move in from UNDEFINED copies nothing (the contents
+//!   are undefined) but marks the twin as written, so what heap-indexed
+//!   views write there, which the list does not see, reaches the depth
+//!   texture at the move out.
 //! - Global entries, entries naming no resource and calls that cannot be
 //!   read (a null or misaligned pointer, more than [`MOST_GROUPS`] groups or
 //!   [`MOST_RECORDS`] records in one, an unknown kind) are the default's
@@ -177,6 +180,10 @@ pub(crate) struct Plan<T> {
     /// Depth textures whose twin to sync, and whether towards the depth
     /// texture (out of UNORDERED_ACCESS) rather than the twin.
     pub(crate) syncs: Vec<(T, bool)>,
+    /// Depth textures moving into unordered access from UNDEFINED: their
+    /// twin is written next and becomes the newer side, with nothing
+    /// copied into it (the contents are undefined).
+    pub(crate) fresh: Vec<T>,
     /// Entries read: global, texture, buffer.
     pub(crate) entries: [u32; 3],
     /// Entries that emit nothing.
@@ -193,6 +200,7 @@ impl<T> Default for Plan<T> {
             indirect: false,
             touched: Vec::new(),
             syncs: Vec::new(),
+            fresh: Vec::new(),
             entries: [0; 3],
             elided: 0,
             unread: false,
@@ -320,7 +328,14 @@ pub(crate) fn analyze<T>(
                     let [from, to] = r.layout;
                     if r.resource != 0 && r.sync[1] != sync::SPLIT {
                         let (was, will) = (unordered(from, r.access[0]), unordered(to, r.access[1]));
-                        let twin = if !was && will && from != layout::UNDEFINED {
+                        let twin = if !was && will && from == layout::UNDEFINED {
+                            // Nothing to bring over, but the twin is
+                            // written next and must be marked newer.
+                            if let Some(t) = into(r.resource) {
+                                plan.fresh.push(t);
+                            }
+                            None
+                        } else if !was && will {
                             into(r.resource).map(|t| (t, false))
                         } else if was && !will && to != layout::UNDEFINED {
                             out_of(r.resource).map(|t| (t, true))
@@ -678,8 +693,9 @@ mod tests {
         assert!(unread(plan(&[Group { kind: BUFFER, count: MOST_RECORDS + 1, records: buf.as_ptr().cast() }])));
     }
 
-    /// Twins: the move into unordered access may make one, the move out
-    /// only syncs one that exists, and nothing else looks one up.
+    /// Twins: the move into unordered access may make one (from UNDEFINED
+    /// it is only marked written), the move out only syncs one that exists,
+    /// and nothing else looks one up.
     #[test]
     fn depth_twins_sync_on_moves_into_and_out_of_unordered_access() {
         let depth = 0xd000usize;
@@ -717,20 +733,29 @@ mod tests {
         let p = run(&[texture([COMPUTE, sync::NONE], [UAV, access::NO_ACCESS], [L_COMMON, L_SRV], depth)]);
         assert_eq!(p.syncs, [(depth, true)]);
 
-        // No lookups: depth write to shader resource, read to read, from or
-        // to UNDEFINED, staying in unordered access, a split's begin half.
+        // The move in from UNDEFINED (the usual acquire): nothing to copy,
+        // but the twin is marked written, so what heap-indexed views write
+        // there reaches the depth texture at the move out. The acquire
+        // itself emits nothing.
+        let p = run(&[texture([sync::NONE, COMPUTE], [access::NO_ACCESS, UAV], [layout::UNDEFINED, l_uav], depth)]);
+        assert_eq!(*calls.borrow(), [("into", depth)]);
+        assert_eq!(p.fresh, [depth]);
+        assert!(p.syncs.is_empty() && !p.emit && !p.global);
+        assert_eq!(p.elided, 1);
+
+        // No lookups: depth write to shader resource, read to read, to
+        // UNDEFINED, staying in unordered access, a split's begin half.
         let p = run(&[
             texture([0x20, PIXEL], [DS_WRITE, SRV], [L_DS_WRITE, L_SRV], depth),
             texture([PIXEL, PIXEL], [DS_READ, SRV], [5, L_SRV], depth),
-            texture([sync::NONE, COMPUTE], [access::NO_ACCESS, UAV], [layout::UNDEFINED, l_uav], depth),
             texture([COMPUTE, sync::NONE], [UAV, access::NO_ACCESS], [l_uav, layout::UNDEFINED], depth),
             texture([COMPUTE, COMPUTE], [UAV, UAV], [l_uav, l_uav], depth),
             texture([COMPUTE, sync::SPLIT], [UAV, SRV], [l_uav, L_SRV], depth),
         ]);
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
-        assert!(p.syncs.is_empty() && !p.global);
+        assert!(p.syncs.is_empty() && p.fresh.is_empty() && !p.global);
         // The depth write, the release and UAV to UAV still emit.
-        assert_eq!((p.elided, p.touched.len()), (3, 3));
+        assert_eq!((p.elided, p.touched.len()), (2, 3));
     }
 
     #[test]

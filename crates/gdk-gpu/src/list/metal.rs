@@ -710,6 +710,10 @@ impl Recording {
             twin_syncs: plan.syncs.len() as u32,
             ..Default::default()
         };
+        // Before the early return: an acquire from UNDEFINED emits nothing.
+        for t in &plan.fresh {
+            self.discard_into_twin(t);
+        }
         if !plan.emit {
             return o;
         }
@@ -995,6 +999,23 @@ impl Recording {
                 self.current.keep.push(t.clone());
             }
         }
+    }
+
+    /// Depth/stencil texture `t` enters unordered access with undefined
+    /// contents: its twin is written next and becomes the newer side, with
+    /// nothing copied into it. Heap-indexed views write the twin without
+    /// the list seeing it, so the move out of unordered access needs this
+    /// to copy the twin back.
+    fn discard_into_twin(&mut self, t: &Arc<MetalTexture>) {
+        use crate::metal::texture::{BOTH, TWIN};
+        if !format::has_depth(t.format) {
+            return;
+        }
+        self.twin_uses
+            .entry(Arc::as_ptr(t) as usize)
+            .and_modify(|u| u.last = Some(TWIN))
+            // First side BOTH: the prelude copies nothing into either side.
+            .or_insert_with(|| TwinUse { depth: t.clone(), first: BOTH, late: None, last: Some(TWIN) });
     }
 
     /// Applies depth/stencil descriptor uses collected by `arguments`.
@@ -4144,7 +4165,8 @@ mod tests {
     /// writable twin in step: SHADER_RESOURCE -> UNORDERED_ACCESS makes the
     /// twin, and what is written to it (a UAV clear standing in for a
     /// shader) reaches the depth texture at UNORDERED_ACCESS ->
-    /// SHADER_RESOURCE, read back on the GPU. A depth-write ->
+    /// SHADER_RESOURCE, read back on the GPU; the same after a move in
+    /// from UNDEFINED, which copies nothing. A depth-write ->
     /// shader-resource barrier, and a move out of unordered access on a
     /// texture without a twin, make none.
     #[test]
@@ -4193,20 +4215,43 @@ mod tests {
         // The depth texture, read back through the twin: zero the twin,
         // copy depth -> twin, download it.
         let out = m.new_buffer(65536).expect("readback");
-        let mut s = Stream::default();
-        s.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [0, 0, 0, 0]);
-        s.barrier();
-        assert!(mt.record_twin_sync(false, &mut s));
-        s.barrier();
-        s.download(p0.handle, 0, 0, [0, 0, 0], [16, 16, 1], out.handle, 0, 256, 256 * 16);
-        let serial = m.submit(&mut s).expect("submit");
-        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
-        assert_eq!(m.errors(), 0);
-        // SAFETY: the GPU is done; 16 rows of 256 bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 256 * 16) };
-        for row in [0usize, 15] {
-            assert_eq!(u16::from_le_bytes([bytes[row * 256], bytes[row * 256 + 1]]), 0x7fff, "depth, row {row}");
-        }
+        let depth_rows = || {
+            let mut s = Stream::default();
+            s.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [0, 0, 0, 0]);
+            s.barrier();
+            assert!(mt.record_twin_sync(false, &mut s));
+            s.barrier();
+            s.download(p0.handle, 0, 0, [0, 0, 0], [16, 16, 1], out.handle, 0, 256, 256 * 16);
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0);
+            // SAFETY: the GPU is done; 16 rows of 256 bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 256 * 16) };
+            [0usize, 15].map(|row| u16::from_le_bytes([bytes[row * 256], bytes[row * 256 + 1]]))
+        };
+        assert_eq!(depth_rows(), [0x7fff; 2], "depth");
+
+        // The usual acquire, UNDEFINED -> UNORDERED_ACCESS with SyncBefore
+        // NONE from NO_ACCESS, emits nothing and copies nothing, but a write
+        // to the twin the list does not see (a heap-indexed view's; the
+        // clear stands in) still reaches the depth texture at the move out.
+        let mut r = Recording::default();
+        let acquire = [TextureRecord {
+            sync: [0, 0x80 | 0x10],
+            access: [0x8000_0000, UAV],
+            layout: [u32::MAX, L_UAV],
+            resource: res as usize,
+            subresources: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 0,
+        }];
+        let g = [Group { kind: bg::TEXTURE, count: 1, records: acquire.as_ptr().cast() }];
+        assert_eq!(r.barrier_groups(1, g.as_ptr().cast()), Outcome { entries: [0, 1, 0], elided: 1, ..Default::default() });
+        assert!(r.current.stream.is_empty(), "the acquire records nothing");
+        r.current.stream.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [0x1234, 0, 0, 0]);
+        assert_eq!(call(&mut r, [UAV, SRV], [L_UAV, L_SRV], res), synced);
+        run(m, r);
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        assert_eq!(depth_rows(), [0x1234; 2], "depth after a move in from UNDEFINED");
         m.release(out.handle);
 
         // No twin from a depth-write barrier or a move out without one.
