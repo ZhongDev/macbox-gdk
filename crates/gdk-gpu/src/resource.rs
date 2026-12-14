@@ -905,6 +905,11 @@ struct Resource {
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
+    /// A texture the title mapped to read while textures are copied back
+    /// (`crate::texback::mapped`): never cleared, as a mapping is never
+    /// given up.
+    #[cfg(windows)]
+    read_mapped: std::sync::atomic::AtomicBool,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1688,6 +1693,16 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     }
     let r = resource(this);
     (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1).then_some((r.desc.width, r.desc.height, r.desc.format))
+}
+
+/// Whether the title mapped texture `this` to read while textures are
+/// copied back ([`map`], `crate::texback::mapped`).
+#[cfg(windows)]
+pub(crate) fn read_mapped(this: This) -> bool {
+    !this.is_null()
+        && resource(this)
+            .read_mapped
+            .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Title texture `this`'s console layout (one plane), where it starts in
@@ -2494,6 +2509,8 @@ fn hand_out_resource(
         #[cfg(windows)]
         // SAFETY: the title passes a whole clear value (or null).
         made_with: (state, (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() })),
+        #[cfg(windows)]
+        read_mapped: std::sync::atomic::AtomicBool::new(false),
     });
     #[cfg(windows)]
     if desc.dimension == BUFFER {
@@ -3067,13 +3084,37 @@ extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
-/// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+/// `out` only asks for residency. A texture mapped to read is noted for
+/// `crate::texback` while textures are copied back.
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
+        #[cfg(windows)]
+        note_read_map(this, read);
     }
+    #[cfg(not(windows))]
+    let _ = read;
     S_OK
+}
+
+/// A `Map` of `this` with read range `read` (a `D3D12_RANGE`, or null):
+/// if it is a texture mapped to read for the first time while textures are
+/// copied back, it is flagged ([`read_mapped`]) and told about.
+#[cfg(windows)]
+fn note_read_map(this: This, read: *const c_void) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.read_mapped.load(Relaxed) || !crate::texback::on() {
+        return;
+    }
+    // SAFETY: a non-null range is the title's: two pointer-sized words.
+    let range = (!read.is_null()).then(|| unsafe { read.cast::<[usize; 2]>().read_unaligned() });
+    if crate::texback::reads(range.map(|[begin, end]| (begin, end)))
+        && !r.read_mapped.swap(true, Relaxed)
+    {
+        crate::texback::mapped_to_read(this);
+    }
 }
 extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
@@ -3247,6 +3288,18 @@ pub(crate) fn test_texture_flagged(width: u64, height: u32, format: u32, layout:
     );
     assert_eq!(hr, S_OK);
     out
+}
+
+/// The title's `Map` of `this` asking for the address, with read range
+/// `range` (`None`: a null range).
+#[cfg(all(test, windows))]
+pub(crate) fn test_map(this: This, range: Option<[usize; 2]>) {
+    let mut out = std::ptr::null_mut();
+    let range = range
+        .as_ref()
+        .map_or(std::ptr::null(), |r| std::ptr::from_ref(r).cast());
+    assert_eq!(map(this, 0, range, &mut out), S_OK);
+    assert_eq!(out, resource(this).data());
 }
 
 #[cfg(test)]
@@ -4487,6 +4540,47 @@ mod tests {
         drop(keep);
         m.release(src.handle);
         for r in [image, h] {
+            assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+        }
+    }
+
+    /// mac: `MACBOX_TEXTURE_BACK` `mapped` (`crate::texback::mapped`): a
+    /// texture of a kind not listed is wanted back once the title maps it
+    /// to read, and not before: not for a write-only range (`{0, 0}`, or
+    /// an end before the start) nor for a `Map` asking only for residency.
+    /// A null range reads, as does a range that is not empty; a buffer
+    /// mapped to read is not flagged; with mapped mode off a texture
+    /// mapped to read is not wanted.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_mapped_to_read_is_wanted_back_in_mapped_mode() {
+        let mapped = crate::texback::ForcedMapped::new(true);
+        const RGBA8_UNORM: u32 = 28;
+        let (image, other) = (
+            test_texture(32, 32, RGBA8_UNORM, 1),
+            test_texture(32, 32, RGBA8_UNORM, 1),
+        );
+        let buffer = test_buffer(256);
+        let wanted = crate::texback::wanted;
+        assert!(!wanted(image) && !read_mapped(image), "not mapped yet");
+        test_map(image, Some([0, 0]));
+        test_map(image, Some([16, 8]));
+        assert!(!wanted(image), "mapped to write");
+        assert_eq!(
+            slot::<Map>(image, 0x40)(image, 0, std::ptr::null(), std::ptr::null_mut()),
+            S_OK
+        );
+        assert!(!wanted(image), "residency only");
+        test_map(image, Some([0, 16]));
+        assert!(wanted(image) && read_mapped(image), "mapped to read");
+        test_map(other, None);
+        assert!(wanted(other), "a null range reads all of it");
+        test_map(buffer, None);
+        assert!(!read_mapped(buffer), "a buffer is not flagged");
+        mapped.set(false);
+        assert!(read_mapped(image) && !wanted(image), "mapped mode off");
+        drop(mapped);
+        for r in [image, other, buffer] {
             assert_eq!(slot::<Release>(r, 0x10)(r), 0);
         }
     }

@@ -2263,7 +2263,9 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     let all = |n: u32, of: u32| if n == u32::MAX || n == 0 { of } else { n };
     if unordered {
         crate::metal::texture::note_unordered(&t);
-        if crate::texback::wanted(resource) {
+        // In mapped mode every 2D texture of one sample: the title may map
+        // it to read after this slot is made (`crate::texback::slot_watched`).
+        if crate::texback::slot_watched(resource) {
             meta.texback = Some(resource as usize);
         }
         // Depth/stencil textures written via compute UAV route to their writable
@@ -3347,6 +3349,63 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// mac: `MACBOX_TEXTURE_BACK` `mapped`: a heap slot made for
+    /// unordered access to a texture before the title maps it to read is
+    /// found as one that may be copied back (`texback_at`), so a draw or
+    /// dispatch through it copies the texture back once the title has
+    /// mapped it to read (`crate::texback::wanted` at use), though the
+    /// slot is not made again. With mapped mode off such a slot is a plain
+    /// one.
+    #[test]
+    fn a_slot_made_before_its_texture_is_mapped_to_read_is_copied_back() {
+        let name = "a_slot_made_before_its_texture_is_mapped_to_read_is_copied_back";
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let mapped = crate::texback::ForcedMapped::new(true);
+        const RGBA8_UNORM: u32 = 28;
+        const UNORDERED: u32 = 4;
+        let texture =
+            || crate::resource::test_texture_flagged(32, 32, RGBA8_UNORM, 1, 1, 1, UNORDERED);
+        let (image, plain) = (texture(), texture());
+        let slots = [[0u64; 4]; 2];
+        for (i, r) in [image, plain].into_iter().enumerate() {
+            if i == 1 {
+                mapped.set(false);
+            }
+            let handle = slots[i].as_ptr() as u64;
+            super::super::create_uav(
+                std::ptr::null(),
+                r,
+                std::ptr::null(),
+                std::ptr::null(),
+                handle,
+            );
+            h.mirror(3 + i as u32, handle, false);
+        }
+        mapped.set(true);
+        assert_eq!(
+            h.texback_at(3),
+            Some(image),
+            "a slot that may be copied back"
+        );
+        assert!(
+            !crate::texback::wanted(image),
+            "not mapped yet: its use copies nothing"
+        );
+        crate::resource::test_map(image, None);
+        assert!(
+            h.texback_at(3).is_some_and(crate::texback::wanted),
+            "mapped to read: its next use copies it back"
+        );
+        assert_eq!(h.texback_at(4), None, "made with mapped mode off");
+        drop((mapped, h));
+        for r in [image, plain] {
+            assert_eq!(crate::object::release_ref(r), 0);
         }
     }
 

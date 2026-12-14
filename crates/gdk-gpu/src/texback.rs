@@ -66,6 +66,21 @@
 //! from the heap themselves (`crate::bindless`) are not seen, as in every
 //! fork: the first-sight lines say which kinds were seen.
 //!
+//! `mapped` in the list (`MACBOX_TEXTURE_BACK=1,mapped`; `mapped` alone:
+//! no kind) adds, whatever their kind, the 2D textures of one sample the
+//! title maps (`Map`) to read: asking for the address, with a read range
+//! that is null or not empty (`crate::resource::read_mapped`; never
+//! cleared). It is off by default: `Map(0, nullptr, &p)` is also
+//! how titles map to write, so a texture only ever written on the CPU is
+//! copied back after every GPU write too, and a texture mapped to read
+//! each time after the GPU wrote it is stale the first time. Then heap
+//! slots view every such texture for unordered access as slots that may
+//! be copied back (`crate::descriptor::metal`, [`slot_watched`]), as the
+//! title may map it only after the slot was made: they are not cached and
+//! [`wanted`] decides at each use. While the switch is on, mapped or not,
+//! each texture's first such `Map` is told once per shape, format and
+//! layout with whether it would land ([`mapped_to_read`]).
+//!
 //! With the frame line ([`log`]): textures landed per frame, their
 //! megabytes and milliseconds (part of the frame line's "copying back"
 //! time), the copies recorded and the landings skipped; with
@@ -91,30 +106,52 @@ pub(crate) type Kind = (u64, u32, u32);
 /// The water's four kinds (macOS port), and what `1` stands for.
 const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
 
-/// The kinds value `value` of `MACBOX_TEXTURE_BACK` names (none: off), or
-/// the first entry not understood.
-fn parse(value: Option<&str>) -> Result<Vec<Kind>, String> {
+/// What `MACBOX_TEXTURE_BACK` names: the kinds copied back, and whether
+/// textures the title maps to read are too (`mapped`).
+#[derive(Debug, Default, PartialEq)]
+struct Switch {
+    kinds: Vec<Kind>,
+    mapped: bool,
+}
+
+/// The word that adds textures the title maps to read.
+const MAPPED: &str = "mapped";
+
+/// A `<width>x<height>f<DXGI format>` entry.
+fn kind(entry: &str) -> Option<Kind> {
+    let entry = entry.to_ascii_lowercase();
+    let (size, format) = entry.split_once('f')?;
+    let (w, h) = size.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+        .filter(|&(w, h, _)| w > 0 && h > 0)
+}
+
+/// What value `value` of `MACBOX_TEXTURE_BACK` names (none: off), or the
+/// first entry not understood. In a list, `1` (or `on`) stands for the
+/// water's kinds and `mapped` adds textures the title maps to read.
+fn parse(value: Option<&str>) -> Result<Switch, String> {
     let value = value.map(str::trim).unwrap_or_default();
+    let mut switch = Switch::default();
     if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") {
-        return Ok(Vec::new());
+        return Ok(switch);
     }
-    let value = if value == "1" || value.eq_ignore_ascii_case("on") { WATER } else { value };
-    let mut kinds = Vec::new();
     for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let kind: Option<Kind> = entry.to_ascii_lowercase().split_once('f').and_then(|(size, format)| {
-            let (w, h) = size.split_once('x')?;
-            Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
-        });
-        match kind {
-            Some(k @ (w, h, _)) if w > 0 && h > 0 => {
-                if !kinds.contains(&k) {
-                    kinds.push(k);
-                }
+        if entry.eq_ignore_ascii_case(MAPPED) {
+            switch.mapped = true;
+            continue;
+        }
+        let named: Vec<Kind> = if entry == "1" || entry.eq_ignore_ascii_case("on") {
+            WATER.split(',').filter_map(kind).collect()
+        } else {
+            vec![kind(entry).ok_or_else(|| entry.to_owned())?]
+        };
+        for k in named {
+            if !switch.kinds.contains(&k) {
+                switch.kinds.push(k);
             }
-            _ => return Err(entry.to_owned()),
         }
     }
-    Ok(kinds)
+    Ok(switch)
 }
 
 /// A kind in a few words.
@@ -129,12 +166,16 @@ fn describe(&(w, h, f): &Kind) -> String {
 }
 
 /// The line said at start when the switch is on.
-fn start_line(kinds: &[Kind]) -> String {
-    let kinds: Vec<String> = kinds.iter().map(describe).collect();
+fn start_line(switch: &Switch) -> String {
+    let kinds: Vec<String> = switch.kinds.iter().map(describe).collect();
+    let mapped = "textures the title maps to read (MACBOX_TEXTURE_BACK mapped)";
+    let which = match (kinds.is_empty(), switch.mapped) {
+        (true, _) => mapped.to_owned(),
+        (false, true) => format!("{mapped} and these kinds: {}", kinds.join(", ")),
+        (false, false) => format!("these kinds: {}", kinds.join(", ")),
+    };
     format!(
-        "MACBOX_TEXTURE_BACK: textures of these kinds that shaders write are copied back into \
-         title memory once their list has run: {}",
-        kinds.join(", ")
+        "MACBOX_TEXTURE_BACK: shaders' writes to {which} are copied back into title memory once their list has run"
     )
 }
 
@@ -148,38 +189,93 @@ pub(crate) fn force(on: bool) {
     FORCED.store(on, Ordering::Relaxed);
 }
 
-/// The kinds copied back, read once.
-fn kinds() -> &'static [Kind] {
-    #[cfg(test)]
-    if FORCED.load(Ordering::Relaxed) {
-        static WATER_KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
-        return WATER_KINDS.get_or_init(|| parse(Some(WATER)).unwrap_or_default());
-    }
-    static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
-    KINDS.get_or_init(|| {
+/// The switch, read once.
+fn switch() -> &'static Switch {
+    static SWITCH: OnceLock<Switch> = OnceLock::new();
+    SWITCH.get_or_init(|| {
         let value = std::env::var("MACBOX_TEXTURE_BACK").ok();
         parse(value.as_deref()).unwrap_or_else(|entry| {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),
                 entry,
                 "MACBOX_TEXTURE_BACK takes kinds as <width>x<height>f<format> separated by commas \
-                 (the water's: {WATER}), or 1 for those: nothing is copied back"
+                 (the water's: {WATER}), 1 for those, and `mapped` for textures the title maps to \
+                 read: nothing is copied back"
             );
-            Vec::new()
+            Switch::default()
         })
     })
 }
 
-/// Whether some kind is copied back.
+/// The kinds copied back.
+fn kinds() -> &'static [Kind] {
+    #[cfg(test)]
+    if FORCED.load(Ordering::Relaxed) {
+        static WATER_KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
+        return WATER_KINDS.get_or_init(|| parse(Some(WATER)).unwrap_or_default().kinds);
+    }
+    &switch().kinds
+}
+
+/// Tests: mapped mode on, whatever the environment ([`ForcedMapped`]).
+#[cfg(test)]
+static FORCED_MAPPED: AtomicBool = AtomicBool::new(false);
+
+/// A test's hold on mapped mode: the tests that set it run one at a time,
+/// and it is back to the environment's when the hold goes.
+#[cfg(test)]
+pub(crate) struct ForcedMapped(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl ForcedMapped {
+    /// Takes the hold with mapped mode `on`.
+    pub(crate) fn new(on: bool) -> ForcedMapped {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let hold = ForcedMapped(ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner()));
+        hold.set(on);
+        hold
+    }
+
+    /// Turns mapped mode on or off.
+    pub(crate) fn set(&self, on: bool) {
+        FORCED_MAPPED.store(on, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedMapped {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+/// Whether GPU writes to textures the title maps to read are copied back
+/// (`MACBOX_TEXTURE_BACK=1,mapped`; off by default).
+pub(crate) fn mapped() -> bool {
+    #[cfg(test)]
+    if FORCED_MAPPED.load(Ordering::Relaxed) {
+        return true;
+    }
+    switch().mapped
+}
+
+/// Whether some texture is copied back.
 pub(crate) fn on() -> bool {
-    !kinds().is_empty()
+    !kinds().is_empty() || mapped()
 }
 
 /// Says what is copied back, once, when the host device is ready.
 pub(crate) fn announce() {
     if on() {
-        tracing::info!("{}", start_line(kinds()));
+        tracing::info!("{}", start_line(switch()));
     }
+}
+
+/// Whether a `Map` with read range `range` (`None`: the title passed none,
+/// so all of it) reads: a range whose end is not past its start reads
+/// nothing (D3D12's `{0, 0}` for a write-only mapping).
+pub(crate) fn reads(range: Option<(usize, usize)>) -> bool {
+    range.is_none_or(|(begin, end)| end > begin)
 }
 
 /// Whether textures of `kind` are copied back.
@@ -496,11 +592,69 @@ fn first_time(kind: Kind, what: u8) -> bool {
     first
 }
 
-/// Whether title texture `resource` is of a kind copied back (while the
-/// switch is off: one stored value looked at).
+/// Whether title texture `resource` is of a kind copied back, or (mapped
+/// mode) the title mapped it to read (while the switch is off: one stored
+/// value looked at).
 #[cfg(windows)]
 pub(crate) fn wanted(resource: This) -> bool {
-    on() && crate::resource::texture_kind(resource).is_some_and(copied_back)
+    on() && crate::resource::texture_kind(resource).is_some_and(|kind| {
+        copied_back(kind) || (mapped() && crate::resource::read_mapped(resource))
+    })
+}
+
+/// Whether a heap slot viewing title texture `resource` for unordered
+/// access is kept as one whose writes may be copied back
+/// (`crate::descriptor::metal`): one [`wanted`] now, and in mapped mode
+/// every 2D texture of one sample, since the title may map it to read
+/// only after the slot is made and the slot is not looked at again then;
+/// [`wanted`] decides when a draw or dispatch uses it.
+#[cfg(windows)]
+pub(crate) fn slot_watched(resource: This) -> bool {
+    wanted(resource) || (mapped() && crate::resource::texture_kind(resource).is_some())
+}
+
+/// The title mapped texture `resource` to read, for the first time: said
+/// once per shape, format and layout, with whether shaders' writes to it
+/// are copied back (while the switch is on).
+#[cfg(windows)]
+pub(crate) fn mapped_to_read(resource: This) {
+    /// Dimension, width, height, format and layout.
+    type Shape = (u32, u64, u32, u32, String);
+    static TOLD: Mutex<Vec<Shape>> = Mutex::new(Vec::new());
+    let (dimension, width, height, format, _) = crate::resource::brief(resource);
+    let layout = crate::resource::title_texture(resource).map(|(layout, _, _)| layout);
+    let swizzle = layout
+        .as_ref()
+        .map_or_else(|| "none".to_owned(), |l| format!("{:?}", l.desc.swizzle));
+    {
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (dimension, width, height, format, swizzle.clone());
+        if told.contains(&key) {
+            return;
+        }
+        told.push(key);
+    }
+    let kind = crate::resource::texture_kind(resource);
+    let fate = if kind.is_some_and(copied_back) {
+        "its kind is copied back"
+    } else if kind.is_none() {
+        "not copied back: not a 2D texture of one sample"
+    } else if !layout.is_some_and(|l| l.addressable()) {
+        "not copied back: its layout cannot be tiled"
+    } else if mapped() {
+        "GPU writes to it are copied back (MACBOX_TEXTURE_BACK mapped)"
+    } else {
+        "GPU writes to it are not copied back (MACBOX_TEXTURE_BACK has no `mapped`)"
+    };
+    tracing::info!(
+        dimension,
+        width,
+        height,
+        format,
+        swizzle,
+        ?resource,
+        "a texture is mapped to be read: {fate}"
+    );
 }
 
 /// A texture a list's shaders write, noted when the draw or dispatch is
@@ -1026,14 +1180,23 @@ mod tests {
     #[test]
     fn the_switch_names_its_kinds() {
         let water = vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+        let kinds = |kinds: Vec<Kind>| {
+            Ok(Switch {
+                kinds,
+                mapped: false,
+            })
+        };
         for off in [None, Some(""), Some(" 0 "), Some("OFF")] {
-            assert_eq!(parse(off), Ok(Vec::new()), "{off:?}");
+            assert_eq!(parse(off), kinds(Vec::new()), "{off:?}");
         }
-        assert_eq!(parse(Some(WATER)), Ok(water.clone()));
+        assert_eq!(parse(Some(WATER)), kinds(water.clone()));
         // `1` is the same four, not none (as in DexNom's form).
-        assert_eq!(parse(Some("1")), Ok(water.clone()));
-        assert_eq!(parse(Some("on")), Ok(water));
-        assert_eq!(parse(Some(" 64x64F16 , 128X128f36,64x64f16, ")), Ok(vec![(64, 64, 16), (128, 128, 36)]));
+        assert_eq!(parse(Some("1")), kinds(water.clone()));
+        assert_eq!(parse(Some("on")), kinds(water));
+        assert_eq!(
+            parse(Some(" 64x64F16 , 128X128f36,64x64f16, ")),
+            kinds(vec![(64, 64, 16), (128, 128, 36)])
+        );
         // Anything else turns it off, naming the entry.
         assert_eq!(parse(Some("yes")), Err("yes".into()));
         assert_eq!(parse(Some("256x256f41,256x256")), Err("256x256".into()));
@@ -1041,13 +1204,78 @@ mod tests {
         assert_eq!(parse(Some("256x256f")), Err("256x256f".into()));
     }
 
+    /// `mapped` adds textures the title maps to read; in a list `1` (or
+    /// `on`) stands for the water's kinds; `mapped` alone names no kind.
+    #[test]
+    fn the_switch_takes_mapped_beside_its_kinds() {
+        let water = parse(Some(WATER)).unwrap().kinds;
+        assert_eq!(
+            parse(Some("1,mapped")),
+            Ok(Switch {
+                kinds: water.clone(),
+                mapped: true
+            })
+        );
+        assert_eq!(
+            parse(Some(" MAPPED , on ")),
+            Ok(Switch {
+                kinds: water.clone(),
+                mapped: true
+            })
+        );
+        assert_eq!(
+            parse(Some("mapped")),
+            Ok(Switch {
+                kinds: Vec::new(),
+                mapped: true
+            })
+        );
+        assert_eq!(
+            parse(Some("64x64f16,1,mapped")),
+            Ok(Switch {
+                kinds: [
+                    vec![(64, 64, 16)],
+                    water.into_iter().filter(|k| *k != (64, 64, 16)).collect()
+                ]
+                .concat(),
+                mapped: true
+            })
+        );
+        assert_eq!(parse(Some("1,maped")), Err("maped".into()));
+        assert_eq!(
+            parse(Some("mapped,0")),
+            Err("0".into()),
+            "0 turns it off only alone"
+        );
+    }
+
     #[test]
     fn the_start_line_names_the_kinds() {
         let line = start_line(&parse(Some("1")).unwrap());
-        assert!(line.contains("copied back"), "{line}");
-        assert!(line.ends_with(
+        assert!(
+            line.contains("copied back") && !line.contains("mapped"),
+            "{line}"
+        );
+        assert!(line.contains(
             "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT)"
         ));
+        let line = start_line(&parse(Some("mapped,128x128f36")).unwrap());
+        assert!(line.contains("textures the title maps to read (MACBOX_TEXTURE_BACK mapped) and these kinds: 128x128 f36"), "{line}");
+        let line = start_line(&parse(Some("mapped")).unwrap());
+        assert!(line.contains("writes to textures the title maps to read (MACBOX_TEXTURE_BACK mapped) are copied back"), "{line}");
+    }
+
+    /// A `Map` reads unless its read range is empty: null reads all of it;
+    /// `{0, 0}` (the write-only idiom) and an end before its start read
+    /// nothing.
+    #[test]
+    fn a_map_reads_unless_its_range_is_empty() {
+        assert!(reads(None));
+        assert!(reads(Some((0, 16))));
+        assert!(reads(Some((8, 9))));
+        assert!(!reads(Some((0, 0))));
+        assert!(!reads(Some((16, 16))));
+        assert!(!reads(Some((16, 8))));
     }
 
     /// Each kind of change invalidates only the landings it touches, and a
