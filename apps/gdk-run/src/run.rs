@@ -107,8 +107,8 @@ pub fn run(
     let needs_patch = gdk_gpu::stores_need_patching();
     let requested = std::env::var("MACBOX_PATCH_MASKED").ok();
     let patching = gdk_loader::masked::choice(requested, needs_patch);
-    // The title's DLLs: every masked store `.pdata` vouches for, when the
-    // executable's are all patched (`MACBOX_PATCH_MASKED_DLLS=0` leaves them).
+    // The title's DLLs: only with `MACBOX_PATCH_MASKED_DLLS=1`, every masked
+    // store `.pdata` vouches for, when the executable's are all patched.
     let dll_masked = gdk_loader::masked::dll_wanted(
         patching.as_deref(),
         std::env::var("MACBOX_PATCH_MASKED_DLLS").ok().as_deref(),
@@ -373,8 +373,11 @@ fn poke(base: usize, size: usize) {
 
 /// Scans the title DLL `name` (mapped as `dll`, read again from
 /// `title_dir`) for the masked stores Rosetta cannot resume, reports them,
-/// and patches those `.pdata` vouches for when `wanted` says to, as the
-/// executable's are. Before the DLL's code runs.
+/// and patches those `.pdata` vouches for, as the executable's are. Before
+/// the DLL's code runs. Without `wanted` (`MACBOX_PATCH_MASKED_DLLS` is not
+/// `1`), the DLL is neither read again nor scanned: doing so as a title
+/// loaded its DLLs left one title spinning forever in its own lookup code
+/// partway through a save's load.
 #[cfg(windows)]
 fn masked_stores_of_dll(
     name: &str,
@@ -382,15 +385,18 @@ fn masked_stores_of_dll(
     title_dir: &Path,
     wanted: Option<&gdk_loader::masked::Wanted>,
 ) {
+    let Some(wanted) = wanted else {
+        return;
+    };
     let Ok(bytes) = std::fs::read(title_dir.join(name)) else {
         println!("masked stores  {name}: not read again, left as they are");
         return;
     };
     let scan = gdk_loader::masked::masked_stores(dll.info(), &bytes);
     println!("masked stores  {name}: {}", scan.summary());
-    let Some(wanted) = wanted.filter(|_| !scan.stores.is_empty()) else {
+    if scan.stores.is_empty() {
         return;
-    };
+    }
     let bounded = scan.bounded_only();
     let n = gdk_loader::masked::patch(
         dll.base() as u64,

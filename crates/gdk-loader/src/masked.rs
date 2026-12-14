@@ -499,22 +499,24 @@ mod tests {
             all: true,
             rvas: Vec::new(),
         });
+        let on = Some("1");
         // Unset with patching needed: `choice` gives `all`.
         let needed = choice(None, true);
-        assert_eq!(dll_wanted(needed.as_deref(), None), all);
-        assert_eq!(dll_wanted(Some("all"), None), all);
+        assert_eq!(dll_wanted(needed.as_deref(), on), all);
+        assert_eq!(dll_wanted(Some("all"), on), all);
         // The executable's RVAs are not the DLL's.
-        assert_eq!(dll_wanted(Some("all,2000"), None), all);
-        assert_eq!(dll_wanted(Some("2000,3000"), None), None);
+        assert_eq!(dll_wanted(Some("all,2000"), on), all);
+        assert_eq!(dll_wanted(Some("2000,3000"), on), None);
         // `none` (no choice), or not needed and unset.
         assert_eq!(
-            dll_wanted(choice(Some("none".into()), true).as_deref(), None),
+            dll_wanted(choice(Some("none".into()), true).as_deref(), on),
             None
         );
-        assert_eq!(dll_wanted(choice(None, false).as_deref(), None), None);
-        // The DLLs' own switch.
-        assert_eq!(dll_wanted(Some("all"), Some("0")), None);
-        assert_eq!(dll_wanted(Some("all"), Some("1")), all);
+        assert_eq!(dll_wanted(choice(None, false).as_deref(), on), None);
+        // The DLLs' own switch: off unless it is `1`.
+        for off in [None, Some("0"), Some(""), Some("yes")] {
+            assert_eq!(dll_wanted(needed.as_deref(), off), None, "{off:?}");
+        }
     }
 
     #[test]
@@ -1026,13 +1028,14 @@ pub fn choice(value: Option<String>, needed: bool) -> Option<String> {
 }
 
 /// What to patch in a title DLL, from the executable's [`choice`] and
-/// `MACBOX_PATCH_MASKED_DLLS`: every masked store (of those
-/// [`Scan::bounded_only`] keeps) when the choice includes `all`, which it
-/// does by default when patching is needed; nothing for `none`, for a list
-/// of RVAs only (they name the executable's stores), or when
-/// `MACBOX_PATCH_MASKED_DLLS` is `0`.
+/// `MACBOX_PATCH_MASKED_DLLS`: only when that is `1`, every masked store
+/// (of those [`Scan::bounded_only`] keeps) when the choice includes `all`,
+/// which it does by default when patching is needed; nothing for `none` or
+/// for a list of RVAs only (they name the executable's stores). Off by
+/// default: scanning a title's DLLs as it loaded them hung one title's save
+/// load.
 pub fn dll_wanted(choice: Option<&str>, dlls: Option<&str>) -> Option<Wanted> {
-    if dlls == Some("0") {
+    if dlls != Some("1") {
         return None;
     }
     wanted_from(Some(choice?)).all.then(|| Wanted {
