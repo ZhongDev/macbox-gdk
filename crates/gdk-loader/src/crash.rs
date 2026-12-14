@@ -109,6 +109,10 @@ fn skip_list(value: &str) -> Vec<u32> {
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    // `MACBOX_CRASH_DUMP`: the dump's writer, parked beside the log.
+    if let Some(dir) = file.parent() {
+        crate::crash_dump::prepare(dir);
+    }
     if LOG.set(file).is_ok() {
         let _ = HOST.set(host());
         let print = std::panic::take_hook();
@@ -1081,6 +1085,21 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true, true) };
     stacks_at_crash("the first unhandled exception");
+    // Last, after the text records are out: with `MACBOX_CRASH_DUMP`, a
+    // memory dump, waited for with a bound.
+    // SAFETY: the system's exception pointers.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    let comment = format!(
+        "MacBox: unhandled exception {:#010x} at {}",
+        record.ExceptionCode as u32,
+        locate(record.ExceptionAddress as usize)
+    );
+    // SAFETY: forwarded from the caller; this thread stays here meanwhile.
+    if let Some(line) = unsafe { crate::crash_dump::write(info, comment) } {
+        let line = format!("{line}\n");
+        append_to_log(&line);
+        say(&line);
+    }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

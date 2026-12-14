@@ -246,6 +246,9 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
     }
+    if crate::crash_dump::writing() {
+        return; // the crash dump's (Wine starts one to write it)
+    }
     // A snapshot: title code may map and attach another DLL from here.
     let notify: Vec<_> = images()
         .iter()

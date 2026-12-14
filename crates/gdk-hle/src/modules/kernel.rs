@@ -508,16 +508,22 @@ mod host {
     }
 
     pub(super) fn exit(code: i32) -> ! {
+        // A crash dump being written (`MACBOX_CRASH_DUMP`) is not cut off.
+        gdk_loader::wait_for_crash_dump();
         // SAFETY: see above.
         unsafe { crt_exit(code) }
     }
 
     pub(super) fn abort() -> ! {
+        gdk_loader::wait_for_crash_dump();
         // SAFETY: see above.
         unsafe { crt_abort() }
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
+        if process as isize == -1 {
+            gdk_loader::wait_for_crash_dump();
+        }
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
     }

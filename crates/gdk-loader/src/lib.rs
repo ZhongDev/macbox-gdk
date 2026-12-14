@@ -23,6 +23,8 @@
 
 #[cfg(windows)]
 mod crash;
+#[cfg(windows)]
+mod crash_dump;
 pub mod masked;
 pub mod wide;
 #[cfg(windows)]
@@ -61,6 +63,8 @@ pub use crash::{
     locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
     report_unhandled,
 };
+#[cfg(windows)]
+pub use crash_dump::wait as wait_for_crash_dump;
 #[cfg(windows)]
 pub use patch::patch_code;
 pub use prepare::{PrepareError, PreparedImage, prepare};
