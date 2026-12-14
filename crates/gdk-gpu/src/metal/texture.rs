@@ -1794,31 +1794,60 @@ pub(crate) fn copy_between(
     true
 }
 
+/// A texture uploaded for the first time, the twin it starts from
+/// ([`seeds`]), the levels and slices to copy from that twin, and whether
+/// the twin was wholly the GPU's (then so is the texture).
+struct Seed {
+    to: Arc<MetalTexture>,
+    from: Arc<MetalTexture>,
+    subs: Vec<(u32, u32)>,
+    whole: bool,
+}
+
 /// Of textures `work` uploads for the first time, those with a twin the GPU
-/// wrote before frame `frame` ([`twins`]): the twin last written, and the
-/// levels to start them from it. A copy recorded in this frame may not have
-/// run before this frame's uploads, so it waits for the next.
-fn seeds(work: &[DirtyWork], frame: u64) -> Vec<(Arc<MetalTexture>, Arc<MetalTexture>, Vec<u32>)> {
+/// wrote before frame `frame` ([`twins`]): the twin to start them from, a
+/// wholly GPU-written one first (all the levels they share), else one a
+/// copy wrote some subresources of (`MetalTexture::gpu_wrote_sub`: those
+/// of them they share, which title memory never held), each the one last
+/// written. A copy recorded in this frame may not have run before this
+/// frame's uploads, so it waits for the next.
+fn seeds(work: &[DirtyWork], frame: u64) -> Vec<Seed> {
     work.iter()
         .filter(|dw| !dw.tried && !dw.tex.target)
         .filter_map(|dw| {
-            let (from, levels) = twins(&dw.tex)
+            let t = &dw.tex;
+            let slices = if t.kind == kind::THREE { 1 } else { t.depth_or_layers.max(1) };
+            twins(t)
                 .into_iter()
-                .filter(|(o, _)| {
-                    let written = o.written.load(Ordering::Relaxed);
-                    o.is_gpu_written() && written != u64::MAX && written < frame
+                .filter_map(|(from, levels)| {
+                    let written = from.written.load(Ordering::Relaxed);
+                    if written == u64::MAX || written >= frame {
+                        return None;
+                    }
+                    let whole = from.is_gpu_written();
+                    if !whole && !from.any_copied() {
+                        return None;
+                    }
+                    let subs: Vec<(u32, u32)> = levels
+                        .iter()
+                        .flat_map(|&level| (0..slices).map(move |slice| (level, slice)))
+                        .filter(|&(level, slice)| whole || from.sub_copied(level, slice))
+                        .collect();
+                    (!subs.is_empty()).then_some((whole, written, Seed { to: t.clone(), from, subs, whole }))
                 })
-                .max_by_key(|(o, _)| o.written.load(Ordering::Relaxed))?;
-            Some((dw.tex.clone(), from, levels))
+                .max_by_key(|&(whole, written, _)| (whole, written))
+                .map(|(_, _, seed)| seed)
         })
         .collect()
 }
 
 /// Records into `stream`, after the uploads it holds, the copy of each
-/// seed's levels from the twin the GPU wrote ([`seeds`]); the twin then
-/// counts as GPU-written too. Buffers for copies between block formats
-/// Metal views apart go into `staging`.
-fn start_from_twins(seeds: Vec<(Arc<MetalTexture>, Arc<MetalTexture>, Vec<u32>)>, stream: &mut Stream, staging: &mut Vec<Staging>) {
+/// seed's levels and slices from its twin ([`seeds`]): from a wholly
+/// GPU-written twin the texture then counts as GPU-written too, else only
+/// the subresources copied do, and its others are still uploaded from
+/// title memory. Buffers for copies between block formats Metal views
+/// apart go into `staging`.
+fn start_from_twins(seeds: Vec<Seed>, stream: &mut Stream, staging: &mut Vec<Staging>) {
     if seeds.is_empty() {
         return;
     }
@@ -1828,20 +1857,28 @@ fn start_from_twins(seeds: Vec<(Arc<MetalTexture>, Arc<MetalTexture>, Vec<u32>)>
         staging.push(kept);
         Some(handle)
     };
-    for (t, from, levels) in seeds {
-        let slices = if t.kind == kind::THREE { 1 } else { t.depth_or_layers.max(1) };
-        let mut copied = 0;
-        for &level in &levels {
+    for Seed { to: t, from, subs, whole } in seeds {
+        let mut copied = Vec::new();
+        for &(level, slice) in &subs {
             let depth = if t.kind == kind::THREE { (t.depth_or_layers >> level).max(1) } else { 1 };
             let size = [(t.width >> level).max(1), (t.height >> level).max(1), depth];
-            for slice in 0..slices {
-                copied += u64::from(copy_between(stream, (&from, level, slice, [0; 3]), (&t, level, slice, [0; 3]), size, &mut buffer));
+            if copy_between(stream, (&from, level, slice, [0; 3]), (&t, level, slice, [0; 3]), size, &mut buffer) {
+                copied.push((level, slice));
             }
         }
-        if copied > 0 {
-            t.gpu_wrote();
-            count_twin(1, u64::from(levels.len() as u32));
+        if copied.is_empty() {
+            continue;
         }
+        if whole {
+            t.gpu_wrote();
+        } else {
+            for &(level, slice) in &copied {
+                t.gpu_wrote_sub(level, slice);
+            }
+        }
+        let mut levels: Vec<u32> = copied.iter().map(|&(level, _)| level).collect();
+        levels.dedup();
+        count_twin(1, levels.len() as u64);
     }
     stream.barrier();
 }
@@ -2499,6 +2536,14 @@ impl MetalTexture {
     /// Whether a GPU copy wrote subresource `sub` (`slice * mips + mip`).
     fn copied(&self, sub: usize) -> bool {
         self.copied.get(sub / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (sub % 64) & 1 != 0)
+    }
+
+    /// Whether a GPU copy wrote level `level` of slice `slice` while not
+    /// every subresource is copied ([`Self::gpu_wrote_sub`]).
+    fn sub_copied(&self, level: u32, slice: u32) -> bool {
+        self.sub_shape()
+            .and_then(|shape| copied_bit(self.kind == kind::THREE, shape, level, slice))
+            .is_some_and(|bit| self.copied(bit))
     }
 
     /// Whether a GPU copy wrote any of its subresources (or all of them).

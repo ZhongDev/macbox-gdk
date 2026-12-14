@@ -5411,6 +5411,113 @@ mod tests {
         crate::metal::memory::unwrap(rows_at as usize, 0);
     }
 
+    /// A twin made after a copy into one level of a texture that no twin
+    /// shared then (`MetalTexture::gpu_wrote_sub`): the copy left that
+    /// texture partly the GPU's, and the twin starts from its copied level
+    /// at its first upload, title memory's bytes for the rest. A BC3
+    /// texture of three levels uploaded from blocks A, blocks B copied into
+    /// its level 0, then a BC7 view of three levels placed at its address:
+    /// level 0 holds B (title memory's A without the seed), level 1 A. The
+    /// twin's level 0 is kept from uploads, its level 1 is not: after C is
+    /// written into level 1's memory, level 0 still holds B, level 1 C.
+    #[test]
+    fn a_twin_made_after_a_copy_into_one_level_starts_from_that_level() {
+        use crate::resource::{ResourceDesc, test_texture_mips};
+        let name = "a_twin_made_after_a_copy_into_one_level_starts_from_that_level";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        if !crate::mac_switches::copied_levels() {
+            println!("SKIPPED {name}: MACBOX_COPIED_LEVELS=0");
+            return;
+        }
+        const BC3: u32 = 77;
+        const BC7: u32 = 98;
+        const SIZE: u32 = 256;
+        // SW_64KB_S: both three-level layouts put every level at the same bytes.
+        const MODE: u32 = 0x100 | 9;
+        let errors = m.errors();
+        crate::copy_twins::TEST_ON.set(Some(true));
+        let rows = test_buffer(1 << 16);
+        let (rows_at, rows_len) = buffer_bytes(rows).expect("buffer memory");
+        crate::metal::memory::wrap(rows_at as usize, rows_len as usize);
+        // SAFETY: the buffer's 64 KiB, level 0's 64 x 64 blocks of 16 bytes.
+        let b = unsafe { std::slice::from_raw_parts_mut(rows_at, 1 << 16) };
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = (i * 13 % 251) as u8 ^ 0xa5;
+        }
+        let b = b.to_vec();
+        let footprint = PlacedFootprint { offset: 0, format: BC3, width: SIZE, height: SIZE, depth: 1, row_pitch: SIZE / 4 * 16 };
+        let finish = |stream: &mut crate::metal::Stream| {
+            let serial = m.submit(stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        };
+
+        let bc3 = test_texture_mips(u64::from(SIZE), SIZE, BC3, MODE, 3);
+        let (memory, desc) = texture_memory(bc3).expect("title memory");
+        let layout = crate::resource::texture_layout(&desc).expect("a layout").planes[0].layout.clone();
+        // SAFETY: the texture's memory.
+        let a = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), layout.size as usize) };
+        for (i, x) in a.iter_mut().enumerate() {
+            *x = (i * 7 % 251) as u8 | 1;
+        }
+        let to = texture::texture(bc3).expect("the BC3 texture");
+        let mut stream = crate::metal::Stream::default();
+        let staging = to.refresh(1, &mut stream);
+        finish(&mut stream);
+        drop(staging);
+        let (a0, a1) = (read_level(m, &to, 0), read_level(m, &to, 1));
+        assert!(a0 != b, "blocks A, not B");
+        let mut r = Recording::default();
+        assert!(r.copy_region(&CopyLocation::whole(bc3), [0; 3], &CopyLocation::placed(rows, footprint), None));
+        run(m, r);
+        assert!(read_level(m, &to, 0) == b, "the copy's own destination");
+        assert!(!to.is_gpu_written() && to.any_copied(), "one level of three copied");
+
+        // Placed after the copy, which no twin shared.
+        let mut d = desc;
+        d.format = BC7;
+        let mut words = [0u32; 14];
+        // SAFETY: 56 bytes in the description's layout.
+        unsafe { words.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
+        let view = crate::resource::texture_at(memory as u64, &words).expect("a placed view");
+        let later = texture::texture(view).expect("its Metal texture");
+        assert!(!Arc::ptr_eq(&later, &to), "two Metal textures");
+        texture::add_slot(&later);
+        let mut stream = crate::metal::Stream::default();
+        let staging = texture::refresh_untried(1 << 40, &mut stream);
+        finish(&mut stream);
+        drop(staging);
+        texture::remove_slot(&later);
+        assert!(read_level(m, &later, 0) == b, "level 0: the copy's, not title memory's");
+        assert!(read_level(m, &later, 1) == a1, "level 1: title memory's");
+        assert!(!later.is_gpu_written(), "only the copied level is the GPU's");
+
+        // New blocks C in level 1's memory: uploaded into the twin's level
+        // 1, while its level 0 keeps the copy.
+        // Level 1's 32 x 32 blocks of 16 bytes, where the layout puts them.
+        for (x, y) in (0..32).flat_map(|y| (0..32).map(move |x| (x, y))) {
+            let at = layout.offset(1, x, y, 0).expect("a block") as usize;
+            // SAFETY: inside the texture's title memory.
+            let block = unsafe { std::slice::from_raw_parts_mut((memory as usize + at) as *mut u8, 16) };
+            for (i, v) in block.iter_mut().enumerate() {
+                *v = ((x * 16 + y * 512) as usize + i) as u8 ^ 0x5a;
+            }
+        }
+        let mut stream = crate::metal::Stream::default();
+        let staging = later.refresh_now(2, &mut stream);
+        assert!(staging.is_some(), "level 1 uploaded again");
+        finish(&mut stream);
+        drop(staging);
+        let c1 = read_level(m, &later, 1);
+        assert!(c1 != a1, "level 1: the title's new blocks");
+        assert!(read_level(m, &later, 0) == b, "level 0 not uploaded over");
+        crate::copy_twins::TEST_ON.set(None);
+        assert_eq!(m.errors(), errors, "a command buffer ended in an error");
+        crate::metal::memory::unwrap(rows_at as usize, 0);
+    }
+
     #[cfg(macbox_dxc_metal)]
     const ROOT_VIEW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-root-view.dxil"));
 
