@@ -4886,7 +4886,10 @@ mod tests {
         };
         let errors = m.errors();
         let t = crate::metal::texture::texture(test_texture(16, 16, 28, 1)).expect("texture");
-        snap::arm(crate::snap_image::Filter::parse("*").expect("a filter"));
+        let _guard = snap::test_guard();
+        // A filter no test shader matches: the dump is recorded here, and
+        // other tests' draws are not claimed while it is armed.
+        snap::arm(crate::snap_image::Filter::parse("name:no-shader-carries-this").expect("a filter"));
         let mut r = new_recording();
         let rt0 = Source::Texture { decode: t.format, level: 0, first: 0, count: 1, texture: t.clone() };
         let dump = snap::record(m, &mut r.current.stream, 0, "draw".into(), vec![("rt0".into(), rt0)], Vec::new()).expect("a dump");
@@ -4958,6 +4961,7 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
             return;
         };
+        let _guard = snap::test_guard();
         let buffer = test_buffer(1 << 16);
         let (at, len) = buffer_bytes(buffer).expect("buffer memory");
         crate::metal::memory::wrap(at as usize, len as usize);

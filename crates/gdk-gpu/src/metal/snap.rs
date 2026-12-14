@@ -382,12 +382,28 @@ pub(crate) fn disarm() -> Vec<Arc<PassDump>> {
     CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).take().map(|c| c.dumps).unwrap_or_default()
 }
 
-/// Held by tests that arm snapshots or record pass dumps: what is armed
-/// is the process's, so such tests run one at a time.
+/// Held by tests that arm snapshots, record pass dumps or take snapshots:
+/// what is armed is the process's, so such tests run one at a time, even
+/// with test threads, and it is disarmed when the guard goes, a failed
+/// test too, so no other test's draws are claimed.
 #[cfg(test)]
-pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) struct TestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_guard() -> TestGuard {
     static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    disarm();
+    TestGuard { _lock: lock }
+}
+
+#[cfg(test)]
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        disarm();
+    }
 }
 
 /// Debug names of the shaders made while snapshots are on, by hash
@@ -699,7 +715,7 @@ mod tests {
     /// once the snapshot is disarmed.
     #[test]
     fn passes_are_claimed_by_debug_name_and_labelled_with_it() {
-        let _lock = test_lock();
+        let _guard = test_guard();
         let mut ildn = vec![0, 0, 10, 0];
         ildn.extend(b"blur_h.pdb\0\0");
         let mut container = b"DXBC".to_vec();
@@ -730,7 +746,7 @@ mod tests {
     /// does not move them; `go` naming no pass takes the present itself.
     #[test]
     fn passes_are_armed_and_taken_at_the_titles_presents() {
-        let _lock = test_lock();
+        let _guard = test_guard();
         let dir = std::env::temp_dir().join(format!("macbox-snap-order-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("folder");

@@ -1770,6 +1770,7 @@ fn a_title_written_texture_is_uploaded_once_and_again_when_it_changes() {
 #[test]
 fn a_snapshot_saves_the_presented_texture_once_go_is_there() {
     let Some(m) = bridge("a_snapshot_saves_the_presented_texture_once_go_is_there") else { return };
+    let _guard = snap::test_guard();
     const RGBA8_UNORM: u32 = 28;
     let (w, h) = (64u32, 20u32);
     let resource = crate::resource::test_texture(u64::from(w), h, RGBA8_UNORM, 1);
@@ -1827,6 +1828,7 @@ fn a_snapshot_saves_the_presented_texture_once_go_is_there() {
 fn a_pass_dump_saves_the_unordered_textures_and_slices_it_copied() {
     use crate::resource::test_texture_flagged;
     let Some(m) = bridge("a_pass_dump_saves_the_unordered_textures_and_slices_it_copied") else { return };
+    let _guard = snap::test_guard();
     const UNORDERED: u32 = 4;
     let (rgba16f, r32u, rgb9e5) = (10, 42, 67);
     let a = texture::texture(test_texture_flagged(32, 8, rgba16f, 1, 1, 1, UNORDERED)).expect("rgba16f");
@@ -1896,6 +1898,7 @@ fn a_pass_dump_saves_the_unordered_textures_and_slices_it_copied() {
 #[test]
 fn a_pass_dump_takes_depth_from_the_newer_side() {
     let Some(m) = bridge("a_pass_dump_takes_depth_from_the_newer_side") else { return };
+    let _guard = snap::test_guard();
     let (d16, d32, d32s8) = (55, 40, 20);
     for dxgi in [d16, d32, d32s8] {
         let t = texture::texture(crate::resource::test_target(16, 16, dxgi, 2)).expect("depth texture");
@@ -1945,6 +1948,7 @@ fn a_pass_split_for_a_dump_draws_the_same_bits() {
     use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let name = "a_pass_split_for_a_dump_draws_the_same_bits";
     let Some(m) = bridge(name) else { return };
+    let _guard = snap::test_guard();
     let layout = RootLayout {
         params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
         samplers: Vec::new(),
