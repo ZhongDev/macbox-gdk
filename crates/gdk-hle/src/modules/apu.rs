@@ -15,12 +15,14 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use super::apu_convert::{self, Converter};
+use super::audio_diag;
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -331,6 +333,7 @@ pub extern "system" fn XApuEnqueueCommand(
     } = &mut *state;
     let most_spares = streams.len();
     let slot = &mut streams[stream];
+    let mut took = None;
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -393,6 +396,7 @@ pub extern "system" fn XApuEnqueueCommand(
         PROCESS => {
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
+            let started = audio_diag::on().then(Instant::now);
             match slot {
                 Some(Stream {
                     decoder: Some(d),
@@ -411,6 +415,7 @@ pub extern "system" fn XApuEnqueueCommand(
                 ),
                 _ => result.error = INVALID_STREAM,
             }
+            took = started.map(|at| at.elapsed());
         }
         _ => return INVALID_COMMAND,
     }
@@ -424,6 +429,10 @@ pub extern "system" fn XApuEnqueueCommand(
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
         unsafe { SetEvent(connection.event) };
+    }
+    drop(state);
+    if let Some(took) = took {
+        audio_diag::opus(took);
     }
     S_OK
 }
@@ -575,6 +584,9 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
 pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u32) -> u32 {
     if handle.is_null() {
         return 0;
+    }
+    if audio_diag::on() {
+        audio_diag::poll();
     }
     // SAFETY: a connection from `XApuConnect`.
     let state = lock(unsafe { &*handle });
@@ -1109,6 +1121,38 @@ mod tests {
                 assert_eq!(XApuDisconnect(h), S_OK);
             }
         }
+    }
+
+    /// With `MACBOX_AUDIO_DIAG=1` each Opus command is timed and each
+    /// result poll counted; what is decoded is the same bytes as with it
+    /// off, which times and counts nothing.
+    #[test]
+    fn the_audio_diag_times_opus_commands_and_changes_no_output() {
+        let packets = mode_changing_packets(2);
+        let decode_all = |on: bool| {
+            let _switch = audio_diag::test_switch(on);
+            let (handle, base) = connect(1, 0);
+            assert_eq!(activate(handle, 0, 2), S_OK);
+            let before = audio_diag::peek();
+            let out: Vec<Vec<u8>> = packets
+                .iter()
+                .map(|p| decode_packet(handle, base, 0, p, 0, u32::MAX))
+                .collect();
+            for _ in 0..3 {
+                XApuGetResultCount(handle, std::ptr::null_mut());
+            }
+            let after = audio_diag::peek();
+            assert_eq!(XApuDisconnect(handle), S_OK);
+            (out, before, after)
+        };
+        let (off, before, after) = decode_all(false);
+        assert_eq!(before, after, "off, nothing is counted");
+        let (on, before, after) = decode_all(true);
+        assert_eq!(on, off);
+        // Other tests decode meanwhile, and count while it is on.
+        assert!(after.opus_calls - before.opus_calls >= packets.len() as u64);
+        assert!(after.opus_us_max <= after.opus_us_sum);
+        assert!(after.polls - before.polls >= 3);
     }
 
     /// A connection keeps at most one decoder per stream, whatever the

@@ -31,6 +31,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use super::audio_diag;
 use super::xasync::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -433,6 +434,7 @@ pub extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&*stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
     let mut state = stream.lock();
+    let mut took = None;
     if !state.live {
         static WARNED: AtomicBool = AtomicBool::new(false);
         warn_once(
@@ -451,7 +453,9 @@ pub extern "system" fn XDspSubmitCommand(
                 std::slice::from_raw_parts_mut(command.output, samples),
             )
         };
+        let started = audio_diag::on().then(std::time::Instant::now);
         convolver.process(input, output, command.gains[0] * gain());
+        took = started.map(|at| at.elapsed());
         report_stats();
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
@@ -468,6 +472,9 @@ pub extern "system" fn XDspSubmitCommand(
         next
     };
     drop(state);
+    if let Some(took) = took {
+        audio_diag::dsp(took);
+    }
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -608,6 +615,30 @@ mod tests {
             .values()
             .filter(|slot| slot.owner == dsp as usize)
             .count()
+    }
+
+    /// With `MACBOX_AUDIO_DIAG=1` each computed convolution is timed; the
+    /// output is the same either way, and off nothing is counted.
+    #[test]
+    fn the_audio_diag_times_convolutions_and_changes_no_output() {
+        let run = |on: bool| {
+            let _switch = audio_diag::test_switch(on);
+            let (_base, dsp) = connect(2);
+            let (_ir, desc) = delayed_half();
+            let (_, stream) = activate(dsp, &desc).unwrap();
+            let before = audio_diag::peek();
+            let outputs: Vec<Vec<f32>> = (0..3).map(|_| submit(stream, &paired_ramp()).0).collect();
+            let after = audio_diag::peek();
+            assert_eq!(XDspDisconnect(dsp), S_OK);
+            (outputs, before, after)
+        };
+        let (off, before, after) = run(false);
+        assert_eq!(before, after, "off, nothing is counted");
+        let (on, before, after) = run(true);
+        assert_eq!(on, off);
+        // Other tests convolve meanwhile, and count while it is on.
+        assert!(after.dsp_calls - before.dsp_calls >= 3);
+        assert!(after.dsp_us_max <= after.dsp_us_sum);
     }
 
     #[test]

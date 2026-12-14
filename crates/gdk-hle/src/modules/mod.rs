@@ -13,6 +13,8 @@ pub mod apu;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod apu_convert;
 pub mod audio;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod audio_diag;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
