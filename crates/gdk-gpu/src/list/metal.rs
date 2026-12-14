@@ -4906,6 +4906,57 @@ mod tests {
         assert!(weak.upgrade().is_none(), "released with its segment");
     }
 
+    /// What a pass dump finds of a pass's unordered-access views: a
+    /// structured buffer view's range of title memory, copied on the GPU
+    /// (elements 4 to 11 of 4 bytes); the one slice a 2D array view names
+    /// (slice 1 of 2, filled with 77 by `K_CLEAR_UAV`); and a note for a
+    /// texture not made on Metal.
+    #[test]
+    fn a_pass_dump_takes_the_range_or_slice_each_unordered_view_names() {
+        use crate::descriptor::View;
+        use crate::metal::snap;
+        let name = "a_pass_dump_takes_the_range_or_slice_each_unordered_view_names";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let buffer = test_buffer(1 << 16);
+        let (at, len) = buffer_bytes(buffer).expect("buffer memory");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        // SAFETY: the buffer's first 64 dwords, ours.
+        let words = unsafe { std::slice::from_raw_parts_mut(at.cast::<u32>(), 64) };
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = 3 * i as u32 + 1;
+        }
+        const R32_UINT: u32 = 42;
+        let array = crate::resource::test_texture_flagged(8, 8, R32_UINT, 1, 2, 1, 4);
+        let t = crate::metal::texture::texture(array).expect("array texture");
+        let unmade = test_texture(8, 8, R32_UINT, 1);
+        let mut r = new_recording();
+        let v = t.view((t.format, crate::metal::texture::kind::TWO_ARRAY, 0, 1, 1, 1, 0)).expect("slice view");
+        r.current.stream.clear_uav(5, v.handle, 0, 8 | (8 << 32), 1, [77, 0, 0, 0]);
+        let (mut parts, mut notes) = (Vec::new(), Vec::new());
+        // Buffer: first element 4, 8 elements of 4 bytes.
+        let mut structured = [0u32; 10];
+        (structured[1], structured[2], structured[4], structured[5]) = (1, 4, 8, 4);
+        r.snap_view(&View::Unordered(buffer as usize, 0, Some(structured)), "u0".into(), &mut parts, &mut notes);
+        // 2D array: mip 0, first slice 1, one slice.
+        let mut slice = [0u32; 10];
+        (slice[0], slice[1], slice[3], slice[4]) = (R32_UINT, 5, 1, 1);
+        r.snap_view(&View::Unordered(array as usize, 0, Some(slice)), "u1".into(), &mut parts, &mut notes);
+        r.snap_view(&View::Unordered(unmade as usize, 0, None), "u2".into(), &mut parts, &mut notes);
+        assert_eq!(notes, ["u2: its texture is not made"]);
+        let dump = snap::record(m, &mut r.current.stream, 0, "dispatch".into(), parts, notes).expect("a dump");
+        r.current.snaps.push(dump.clone());
+        run(m, r);
+        assert_eq!(m.errors(), 0);
+        assert!(dump.ran());
+        let want: Vec<u8> = words[4..12].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(dump.item(0), want, "the view's range of title memory");
+        assert!(dump.item(1).chunks(256).all(|row| row[..32].chunks(4).all(|t| t == 77u32.to_le_bytes())), "slice 1");
+        crate::metal::memory::unwrap(at as usize, 0);
+    }
+
     /// Runs a list's segments on the GPU.
     fn run(m: &crate::metal::Metal, mut r: Recording) {
         r.close();
