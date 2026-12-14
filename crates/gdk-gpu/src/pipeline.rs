@@ -357,6 +357,14 @@ impl Shader {
                             }
                         }
                     }
+                    // mac: a quad mask form's draws are drawn whole instead.
+                    Err(e) if self.quad_masked() => tracing::info!(
+                        hash = %self.hash,
+                        error = %e,
+                        cached,
+                        ms,
+                        "quad mask: a pixel shader's form does not translate; its masked draws are drawn whole"
+                    ),
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -804,6 +812,14 @@ fn quad_form(shaders: &[Arc<Shader>], g: &host::GraphicsState) -> Option<Arc<mak
         shaders.push(quad_mask_ps());
         return Some(Arc::new(make::Pending::new(shaders, Some(Box::new(g.clone())), skip_hashes())));
     };
+    // A pixel program that stores is refused with the mask
+    // (`gdk_shader::emit::Options::quad_mask`): where its translation is
+    // there to tell, no form is queued just to fail.
+    if ps.translated.get().and_then(Option::as_ref).is_some_and(|t| stores(&t.host)) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(pixel = %ps.hash, "quad mask: a pixel shader stores; its masked draws are drawn whole"));
+        return None;
+    }
     let container = {
         let mut container = ps.container.lock().unwrap_or_else(|e| e.into_inner());
         ps.reload_container(&mut container);
@@ -818,6 +834,14 @@ fn quad_form(shaders: &[Arc<Shader>], g: &host::GraphicsState) -> Option<Arc<mak
     let quad = Shader::own("pixel", &container, options);
     let shaders = shaders.iter().map(|s| if Arc::ptr_eq(s, ps) { quad.clone() } else { s.clone() }).collect();
     Some(Arc::new(make::Pending::new(shaders, Some(Box::new(g.clone())), skip_hashes())))
+}
+
+/// mac (`crate::quad_mask`): whether `t` stores to title memory, through
+/// the heap's views or a root view (the test the Metal list's skipped
+/// draws use); such a pixel program has no quad mask form.
+#[cfg(windows)]
+fn stores(t: &gdk_shader::emit::HostShader) -> bool {
+    t.memory_writes || t.heap_writes || !t.root_uavs.is_empty()
 }
 
 /// mac (`crate::quad_mask`): the pixel shader a depth-only pipeline's quad
@@ -1673,6 +1697,14 @@ mod tests {
         // A pixel shader whose container is gone has none.
         ps.container.lock().unwrap().clear();
         assert!(quad_form(&both, &g).is_none());
+        // Nor one whose translation stores (the form's would fail).
+        let storing = Arc::new(Shader::new("pixel", b"a pixel shader that stores"));
+        let host = gdk_shader::emit::HostShader { memory_writes: true, ..gdk_shader::emit::quad_mask_ps() };
+        let _ = storing.translated.set(Some(Translated { host, used: Vec::new() }));
+        assert!(quad_form(&[vs.clone(), storing.clone()], &g).is_none());
+        let plain = Arc::new(Shader::new("pixel", b"a pixel shader that stores"));
+        let _ = plain.translated.set(Some(Translated { host: gdk_shader::emit::quad_mask_ps(), used: Vec::new() }));
+        assert!(quad_form(&[vs.clone(), plain], &g).is_some(), "one that does not store has one");
     }
 
     #[test]
