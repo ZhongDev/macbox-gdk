@@ -3615,8 +3615,8 @@ mod tests {
         // Not under Rosetta (`gdk_gpu::fault_tracking`), nor with
         // `MACBOX_XMEM_WRITE_WATCH=0`.
         assert_eq!(watched == 0, gdk_gpu::pool_write_watch());
-        // SAFETY: our own reservation.
-        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        // The title's free, so the count of its own memory forgets it.
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
         assert_eq!(query(p).flags, 0);
         // No address field: above the 32-bit range and below 2^40, where
         // the console keeps it.
@@ -3629,8 +3629,7 @@ mod tests {
         );
         assert!(!p.is_null() && (p as usize) >= 1 << 32, "{p:p}");
         assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
-        // SAFETY: our own reservation.
-        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
     }
 
     #[test]
@@ -3813,6 +3812,16 @@ mod tests {
         m
     }
 
+    /// Whether the quarantine holds a release at `p`. What the host shows
+    /// at a released range is not asked: tests running alongside may have
+    /// been given it already (Wine hands out the lowest free range next).
+    fn held(p: *const c_void) -> bool {
+        quarantined()
+            .releases
+            .iter()
+            .any(|&(at, _)| at == p as usize)
+    }
+
     fn committed_mib() -> *mut c_void {
         let p = XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -3840,7 +3849,7 @@ mod tests {
         QUARANTINE_BUDGET.with(|b| b.set(Some(0)));
         let p = committed_mib();
         assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
-        assert_eq!(host_query(p).State, MEM_FREE);
+        assert!(quarantined().releases.is_empty());
         // On, 4 MiB: held reserved, nothing committed, so a stale access
         // faults; not counted as the title's.
         QUARANTINE_BUDGET.with(|b| b.set(Some(4 * MIB)));
@@ -3885,14 +3894,14 @@ mod tests {
         );
         assert!(!low.is_null() && (low as usize) < FOUR_GIB, "{low:p}");
         assert_ne!(title_virtual_free(low, 0, MEM_RELEASE), 0);
-        let held = quarantined().releases.clone();
-        assert!(held.iter().all(|&(at, _)| at != low as usize), "{held:x?}");
+        assert!(!held(low));
         assert_eq!(quarantined().releases.len(), 4);
         // 32-bit memory is released at once.
         let low = XMemAllocDefault(PAGE, ALLOC_32BIT);
         assert!(!low.is_null());
         XMemFreeDefault(low, ALLOC_32BIT);
-        assert_eq!(host_query(low).State, MEM_FREE);
+        assert!(!held(low));
+        assert_eq!(quarantined().releases.len(), 4);
         // A heap block is filled and held; a second free is refused.
         let block = XMemAllocDefault(64, 0).cast::<u8>();
         assert!(!block.is_null());
