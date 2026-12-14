@@ -107,6 +107,12 @@ pub fn run(
     let needs_patch = gdk_gpu::stores_need_patching();
     let requested = std::env::var("MACBOX_PATCH_MASKED").ok();
     let patching = gdk_loader::masked::choice(requested, needs_patch);
+    // The title's DLLs: every masked store `.pdata` vouches for, when the
+    // executable's are all patched (`MACBOX_PATCH_MASKED_DLLS=0` leaves them).
+    let dll_masked = gdk_loader::masked::dll_wanted(
+        patching.as_deref(),
+        std::env::var("MACBOX_PATCH_MASKED_DLLS").ok().as_deref(),
+    );
     let original = patching.is_some().then_some(original);
 
     let images = cfg.cache_subdir("images")?;
@@ -184,6 +190,7 @@ pub fn run(
         println!("title dll      {name} at {:#x}", dll.base());
         gdk_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
         gdk_gpu::pipeline::note_title_dll(name, dll.base(), dll.info().size_of_image as usize);
+        masked_stores_of_dll(name, dll, title_dir, dll_masked.as_ref());
     }
     let imported: Vec<&str> = image
         .info()
@@ -257,6 +264,7 @@ pub fn run(
         title_dir: title_dir.to_owned(),
         cache_dir: images,
         policy,
+        masked: dll_masked,
         mapped: std::sync::Mutex::new(dlls.clone()),
         lock: LoaderLock::default(),
     };
@@ -363,6 +371,40 @@ fn poke(base: usize, size: usize) {
     });
 }
 
+/// Scans the title DLL `name` (mapped as `dll`, read again from
+/// `title_dir`) for the masked stores Rosetta cannot resume, reports them,
+/// and patches those `.pdata` vouches for when `wanted` says to, as the
+/// executable's are. Before the DLL's code runs.
+#[cfg(windows)]
+fn masked_stores_of_dll(
+    name: &str,
+    dll: &gdk_loader::LoadedImage,
+    title_dir: &Path,
+    wanted: Option<&gdk_loader::masked::Wanted>,
+) {
+    let Ok(bytes) = std::fs::read(title_dir.join(name)) else {
+        println!("masked stores  {name}: not read again, left as they are");
+        return;
+    };
+    let scan = gdk_loader::masked::masked_stores(dll.info(), &bytes);
+    println!("masked stores  {name}: {}", scan.summary());
+    let Some(wanted) = wanted.filter(|_| !scan.stores.is_empty()) else {
+        return;
+    };
+    let bounded = scan.bounded_only();
+    let n = gdk_loader::masked::patch(
+        dll.base() as u64,
+        dll.info(),
+        &bytes,
+        &bounded.stores,
+        wanted,
+    );
+    println!(
+        "masked stores  {name}: {n} patched to plain stores ({} with no .pdata function before them left alone)",
+        bounded.left_unbounded
+    );
+}
+
 /// DLLs the host or our runtime provide are never taken from the title.
 #[cfg(windows)]
 fn title_dll(host: &gdk_hle::HostPolicy, dll: &str) -> bool {
@@ -396,6 +438,8 @@ struct LateDlls {
     title_dir: std::path::PathBuf,
     cache_dir: std::path::PathBuf,
     policy: gdk_loader::UnimplementedPolicy,
+    /// What of their masked stores to patch (`masked_stores_of_dll`).
+    masked: Option<gdk_loader::masked::Wanted>,
     /// Every title DLL mapped so far, to bind new ones against.
     mapped: std::sync::Mutex<Vec<(String, gdk_loader::LoadedImage)>>,
     lock: LoaderLock,
@@ -443,6 +487,7 @@ impl LateDlls {
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
+                    masked_stores_of_dll(name, dll, &self.title_dir, self.masked.as_ref());
                     set_image_path(dll.base(), &self.title_dir.join(name));
                     gdk_gpu::pipeline::note_title_dll(
                         name,

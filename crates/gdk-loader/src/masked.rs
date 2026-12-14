@@ -8,7 +8,8 @@
 //! instruction (an immediate such as `mov eax, 0x397dc3c4`, or a
 //! displacement) are never patched: the patch's jump would overwrite that
 //! instruction and the next ones. A match with no bound before it in its
-//! section is kept, as before.
+//! section is kept, as before, in the executable; a title DLL's are left
+//! alone ([`Scan::bounded_only`], [`dll_wanted`]).
 
 use gdk_pe::ImageInfo;
 use gdk_pe::layout::section_flags;
@@ -62,6 +63,13 @@ impl<'a> Starts<'a> {
             from: u32::MAX,
             reached: 0,
         }
+    }
+
+    /// Whether a bound in the section comes at or before `rva`, so
+    /// [`Starts::at`] decodes rather than takes the answer for granted.
+    fn bounded(&self, rva: u32) -> bool {
+        let before = &self.bounds[..self.bounds.partition_point(|&b| b <= rva)];
+        before.last().is_some_and(|&b| b >= self.code_rva)
     }
 
     /// Whether an instruction starts at `rva`. With no bound before it in
@@ -155,6 +163,11 @@ fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
 pub struct Scan {
     pub stores: Vec<MaskedStore>,
     pub inside: usize,
+    /// The RVAs of `stores` with no `.pdata` bound before them in their
+    /// section: taken for instructions without decoding.
+    pub unbounded: Vec<u32>,
+    /// Stores [`Scan::bounded_only`] left out.
+    pub left_unbounded: usize,
 }
 
 impl Scan {
@@ -167,7 +180,32 @@ impl Scan {
                 self.inside
             ));
         }
+        if self.left_unbounded > 0 {
+            line.push_str(&format!(
+                "; {} more with no .pdata function before them, left alone",
+                self.left_unbounded
+            ));
+        }
         line
+    }
+
+    /// The stores decoding from a `.pdata` bound vouched for, without those
+    /// taken for instructions because no bound comes before them (in
+    /// hand-written code with no unwind data, or data in a code section):
+    /// what a title DLL's patch may touch.
+    pub fn bounded_only(&self) -> Scan {
+        let stores: Vec<MaskedStore> = self
+            .stores
+            .iter()
+            .filter(|m| !self.unbounded.contains(&m.rva))
+            .copied()
+            .collect();
+        Scan {
+            left_unbounded: self.left_unbounded + self.stores.len() - stores.len(),
+            stores,
+            inside: self.inside,
+            unbounded: Vec::new(),
+        }
     }
 }
 
@@ -193,6 +231,9 @@ pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Scan {
             if !starts.at(rva) {
                 scan.inside += 1;
                 continue;
+            }
+            if !starts.bounded(rva) {
+                scan.unbounded.push(rva);
             }
             scan.stores.push(MaskedStore { rva, kind, wide });
         }
@@ -450,6 +491,64 @@ mod tests {
                 0x1000, 0x1007, 0x1009, 0x100e, 0x100f, 0x1010, 0x1011, 0x1012, 0x1013, 0x1014
             ]
         );
+    }
+
+    #[test]
+    fn a_dll_patches_only_where_the_executable_patches_all() {
+        let all = Some(Wanted {
+            all: true,
+            rvas: Vec::new(),
+        });
+        // Unset with patching needed: `choice` gives `all`.
+        let needed = choice(None, true);
+        assert_eq!(dll_wanted(needed.as_deref(), None), all);
+        assert_eq!(dll_wanted(Some("all"), None), all);
+        // The executable's RVAs are not the DLL's.
+        assert_eq!(dll_wanted(Some("all,2000"), None), all);
+        assert_eq!(dll_wanted(Some("2000,3000"), None), None);
+        // `none` (no choice), or not needed and unset.
+        assert_eq!(
+            dll_wanted(choice(Some("none".into()), true).as_deref(), None),
+            None
+        );
+        assert_eq!(dll_wanted(choice(None, false).as_deref(), None), None);
+        // The DLLs' own switch.
+        assert_eq!(dll_wanted(Some("all"), Some("0")), None);
+        assert_eq!(dll_wanted(Some("all"), Some("1")), all);
+    }
+
+    #[test]
+    fn a_dll_keeps_only_stores_a_pdata_bound_vouches_for() {
+        // A store before the first function, then code(): the first
+        // function at 0x1040 holds a store at 0x1049, and 0x1054 follows
+        // its end.
+        let mut code = vec![0xc4, 0xe2, 0x75, 0x8e, 0x11]; // vpmaskmovd [rcx], ymm1, ymm2
+        code.resize(0x40, 0x90);
+        code.extend(self::code());
+        let (info, bytes) = image(&code, &[(0x1040, 0x104f)]);
+        let store = |rva| MaskedStore {
+            rva,
+            kind: MaskedKind::Vpmaskmovd,
+            wide: true,
+        };
+        let scan = masked_stores(&info, &bytes);
+        // The executable's scan keeps all three, as before.
+        assert_eq!(scan.stores, [store(0x1000), store(0x1049), store(0x1054)]);
+        assert_eq!((scan.inside, &scan.unbounded[..]), (1, &[0x1000][..]));
+        let dll = scan.bounded_only();
+        assert_eq!(dll.stores, [store(0x1049), store(0x1054)]);
+        assert_eq!((dll.inside, dll.left_unbounded), (1, 1));
+        assert!(
+            dll.summary()
+                .ends_with("; 1 more with no .pdata function before them, left alone"),
+            "{}",
+            dll.summary()
+        );
+        // Without `.pdata`, a DLL keeps none.
+        let (info, bytes) = image(&self::code(), &[]);
+        let dll = masked_stores(&info, &bytes).bounded_only();
+        assert!(dll.stores.is_empty());
+        assert_eq!(dll.left_unbounded, 3);
     }
 
     #[test]
@@ -924,6 +1023,22 @@ pub fn choice(value: Option<String>, needed: bool) -> Option<String> {
         Some(_) => value,
         None => needed.then(|| "all".to_owned()),
     }
+}
+
+/// What to patch in a title DLL, from the executable's [`choice`] and
+/// `MACBOX_PATCH_MASKED_DLLS`: every masked store (of those
+/// [`Scan::bounded_only`] keeps) when the choice includes `all`, which it
+/// does by default when patching is needed; nothing for `none`, for a list
+/// of RVAs only (they name the executable's stores), or when
+/// `MACBOX_PATCH_MASKED_DLLS` is `0`.
+pub fn dll_wanted(choice: Option<&str>, dlls: Option<&str>) -> Option<Wanted> {
+    if dlls == Some("0") {
+        return None;
+    }
+    wanted_from(Some(choice?)).all.then(|| Wanted {
+        all: true,
+        rvas: Vec::new(),
+    })
 }
 
 /// The stores `MACBOX_PATCH_MASKED` asks to patch.
