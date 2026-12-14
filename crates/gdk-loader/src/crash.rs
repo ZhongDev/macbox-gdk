@@ -53,7 +53,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessorNumber, GetCurrentThreadStackLimits,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -457,6 +459,13 @@ const FATAL: [i32; 6] = [
 /// rewritten to run natively (see [`crate::rewrite`]): `monitorx` as a NOP,
 /// `mwaitx` as `pause`, `rdpru` as `rdtsc`, `clwb` as a jump over it and
 /// `insertq` as a jump to its translation (see [`crate::insertq`]).
+///
+/// `rdpid` (see [`rdpid`]) is no AMD-only instruction, but Zen 2 has it and
+/// CPUs before it (Intel before Ice Lake) may not: where it traps, its
+/// register gets the processor number `GetCurrentProcessorNumber` gives, so
+/// it agrees with the title's own calls of that. It keeps its trap (each
+/// costs tens of microseconds under Wine on Rosetta); the first and every
+/// power-of-two trap is logged, so a hot site shows.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     use crate::rewrite::{Effect, rewrite};
     // SAFETY: the system passes valid exception pointers; the faulting
@@ -492,6 +501,19 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 let mut bytes = [0u8; 32];
                 let n = room.min(bytes.len());
                 std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+                if let Some((register, len)) = rdpid(&bytes[..n]) {
+                    *gpr(context, register) = u64::from(GetCurrentProcessorNumber());
+                    context.Rip += len as u64;
+                    let traps = RDPID_TRAPS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if traps.is_power_of_two() {
+                        tracing::warn!(
+                            traps,
+                            at = %locate(at),
+                            "emulated rdpid where it trapped (the host CPU lacks it)"
+                        );
+                    }
+                    return true;
+                }
                 if let Some(pass) = clwb_loop(&bytes[..n])
                     && let Some(end) =
                         clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
@@ -528,6 +550,29 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         context.Rip += 3;
     }
     true
+}
+
+/// `rdpid` traps emulated so far.
+static RDPID_TRAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `rdpid r64` (`f3 [rex] 0f c7 /7`, a register operand), which reads the
+/// processor's `TSC_AUX`: the register it writes (REX.B extends it) and
+/// the instruction's length, or `None` for anything else. Without `f3` the
+/// encoding is `rdseed`; `f3` with `/6` is `senduipi`, and the memory forms
+/// are other instructions.
+fn rdpid(code: &[u8]) -> Option<(u8, usize)> {
+    let (rex, at) = match *code.get(1)? {
+        rex @ 0x40..=0x4f => (rex, 2),
+        _ => (0, 1),
+    };
+    if *code.first()? != 0xf3 || code.get(at..at + 2)? != [0x0f, 0xc7] {
+        return None;
+    }
+    let modrm = *code.get(at + 2)?;
+    if modrm >> 6 != 3 || (modrm >> 3) & 7 != 7 {
+        return None;
+    }
+    Some((modrm & 7 | (rex & 1) << 3, at + 3))
 }
 
 /// `rdpru` (`0f 01 fd`) on `context`: the time-stamp counter for MPERF
@@ -3029,10 +3074,152 @@ mod tests {
         assert_eq!(low(&xmm, 0), 0xdead_beef_cafe_f00d);
     }
 
+    /// The processors the host has, which `rdpid` numbers.
+    fn processors() -> u64 {
+        // SAFETY: fills the structure it is given.
+        let info = unsafe {
+            let mut info = std::mem::zeroed();
+            windows_sys::Win32::System::SystemInformation::GetSystemInfo(&mut info);
+            info
+        };
+        u64::from(info.dwNumberOfProcessors)
+    }
+
+    #[test]
+    fn emulated_rdpid_writes_the_processor_number_to_its_register() {
+        // (bytes, register written)
+        let cases: [(&[u8], u8); 5] = [
+            (&[0xf3, 0x0f, 0xc7, 0xf8], 0),        // rdpid rax
+            (&[0xf3, 0x48, 0x0f, 0xc7, 0xf8], 0),  // REX.W changes nothing
+            (&[0xf3, 0x41, 0x0f, 0xc7, 0xf9], 9),  // rdpid r9
+            (&[0xf3, 0x0f, 0xc7, 0xfc], 4),        // rdpid rsp
+            (&[0xf3, 0x49, 0x0f, 0xc7, 0xff], 15), // rdpid r15
+        ];
+        for (code, register) in cases {
+            // SAFETY: an all-zero context is valid.
+            let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+            for n in 0..16 {
+                *gpr(&mut context, n) = 0xdead_beef_0000_0000 | u64::from(n);
+            }
+            context.EFlags = 0x202 | CMP_FLAGS;
+            let before = context;
+            assert!(emulate_in(code, 0, &mut context), "{code:02x?}");
+            assert_eq!(context.Rip, code.len() as u64, "{code:02x?}");
+            assert_eq!(context.EFlags, 0x202 | CMP_FLAGS, "{code:02x?}");
+            let id = *gpr(&mut context, register);
+            assert!(id < processors(), "{code:02x?}: {id:#x}");
+            for n in (0..16).filter(|&n| n != register) {
+                let mut was = before;
+                assert_eq!(
+                    *gpr(&mut context, n),
+                    *gpr(&mut was, n),
+                    "{code:02x?}: r{n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rdpid_is_decoded_only_in_its_register_form() {
+        assert_eq!(rdpid(&[0xf3, 0x0f, 0xc7, 0xf8]), Some((0, 4)));
+        assert_eq!(rdpid(&[0xf3, 0x41, 0x0f, 0xc7, 0xf9]), Some((9, 5)));
+        assert_eq!(rdpid(&[0x0f, 0xc7, 0xf8]), None); // rdseed eax
+        assert_eq!(rdpid(&[0x66, 0x0f, 0xc7, 0xf8]), None); // rdseed ax
+        assert_eq!(rdpid(&[0xf2, 0x0f, 0xc7, 0xf8]), None);
+        assert_eq!(rdpid(&[0xf3, 0x0f, 0xc7, 0x38]), None); // a memory form
+        assert_eq!(rdpid(&[0xf3, 0x0f, 0xc7, 0xf0]), None); // senduipi, /6
+        assert_eq!(rdpid(&[0xf3, 0x0f, 0xc7, 0xf8 - 0x40]), None); // mod 2
+        // Cut short, as at the end of a page.
+        assert_eq!(rdpid(&[0xf3, 0x0f, 0xc7]), None);
+        assert_eq!(rdpid(&[0xf3, 0x41, 0x0f, 0xc7]), None);
+        assert_eq!(rdpid(&[0xf3]), None);
+        assert_eq!(rdpid(&[]), None);
+    }
+
+    #[test]
+    fn an_rdpid_at_the_end_of_a_page_is_emulated() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        // SAFETY: two pages of ours, the second unreadable so reading past the first faults.
+        unsafe {
+            let page = VirtualAlloc(
+                std::ptr::null(),
+                0x2000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!page.is_null());
+            let mut old = 0;
+            assert_ne!(
+                VirtualProtect(page.add(0x1000).cast(), 0x1000, PAGE_NOACCESS, &mut old),
+                0
+            );
+            for insn in [
+                &[0xf3, 0x0f, 0xc7, 0xf8][..],
+                &[0xf3, 0x41, 0x0f, 0xc7, 0xf9][..],
+            ] {
+                let end = page.add(0x1000 - insn.len());
+                end.copy_from_nonoverlapping(insn.as_ptr(), insn.len());
+                let mut record: EXCEPTION_RECORD = std::mem::zeroed();
+                record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+                let mut context: CONTEXT = std::mem::zeroed();
+                context.Rip = end as u64;
+                context.Rax = !0;
+                context.R9 = !0;
+                let mut pointers = EXCEPTION_POINTERS {
+                    ExceptionRecord: &mut record,
+                    ContextRecord: &mut context,
+                };
+                assert!(emulate_amd_only(&mut pointers));
+                assert_eq!(context.Rip, end as u64 + insn.len() as u64);
+                let written = if insn.len() == 4 {
+                    (context.Rax, context.R9)
+                } else {
+                    (context.R9, context.Rax)
+                };
+                assert!(written.0 < processors() && written.1 == !0, "{written:x?}");
+            }
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn rdpid_runs_on_any_cpu() {
+        report_crashes();
+        let before = RDPID_TRAPS.load(Ordering::Relaxed);
+        let id: u64;
+        // SAFETY: rdpid writes only rax (natively, or through the emulation).
+        unsafe { std::arch::asm!(".byte 0xf3, 0x0f, 0xc7, 0xf8", out("rax") id) };
+        let trapped = RDPID_TRAPS.load(Ordering::Relaxed) != before;
+        println!(
+            "rdpid gave {id} ({})",
+            if trapped {
+                "emulated: the CPU trapped"
+            } else {
+                "native"
+            }
+        );
+        assert!(id < processors(), "{id:#x}");
+    }
+
     #[test]
     fn other_instructions_and_exceptions_are_not_emulated() {
         let mut xmm = [reg(0, 0); 16];
         assert_eq!(emulate(&[0x0f, 0x0b], 0, &mut xmm), None); // ud2
+        // rdseed eax, rdseed ax, a memory operand and senduipi are not rdpid.
+        assert_eq!(emulate(&[0x0f, 0xc7, 0xf8], 0, &mut xmm), None);
+        assert_eq!(emulate(&[0x66, 0x0f, 0xc7, 0xf8], 0, &mut xmm), None);
+        assert_eq!(emulate(&[0xf3, 0x0f, 0xc7, 0x38], 0, &mut xmm), None);
+        assert_eq!(emulate(&[0xf3, 0x0f, 0xc7, 0xf0], 0, &mut xmm), None);
+        // An rdpid that did not cause an illegal instruction.
+        let rdpid = [0xf3, 0x0f, 0xc7, 0xf8];
+        assert_eq!(
+            emulate_as(EXCEPTION_ACCESS_VIOLATION, &rdpid, 0, &mut xmm),
+            None
+        );
         // extrq with a memory operand, which does not exist
         assert_eq!(emulate(&[0x66, 0x0f, 0x79, 0x00], 0, &mut xmm), None);
         // extrq with immediates needs ModRM.reg 0
