@@ -123,6 +123,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_TEXTURE_BACK=<kinds>\|1\|0` | Copy shader-written textures back into title memory after their list runs (`tools/macos/run.sh` defaults to `1`: `256x256f41,256x256f16,64x64f16,128x128f36`). `0` or empty disables. A custom list is `<width>x<height>f<DXGI format>`, comma-separated |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`), counted from the title's first `GameInputCreate`; `Enter` is the stand-in pad's A button |
 | `MACBOX_HOST_PADS=0` | Hide host controllers from the title, so the keyboard's stand-in pad (and `MACBOX_KEYS`) drives it |
+| `MACBOX_INPUT_KEY_LABELS=1` | Bind the keyboard's stand-in controller's letters by what the layout prints on a key, as before. By default they are bound by the key's place on a US keyboard (its scan code), so the left stick is under the same fingers on AZERTY, QWERTZ and other layouts; see Controllers |
 | `MACBOX_RUMBLE_THREAD=0` | Send the title's controller rumble on the title's own thread, as before. By default `SetRumbleState` only stores the level and a thread of ours sends it, so the title never waits for Wine's HID output report or for the input poll's lock; only the newest level of a pad is sent, and one held back while `MACBOX_PAD_REARM` re-arms XInput is sent once it is done instead of dropped |
 | `MACBOX_RUMBLE_RESEND=0` | Send a rumble level the title holds once, as before. On the SDL path Wine's bus gives every rumble report a 1 s duration and XInput drops a repeat of the level it stored, so a held level stopped after a second. By default, while the title holds a non-zero level and our window is in front, the input poll sends it again every 0.6 s, alternating with the same level one step off on its stronger motor so that XInput passes it on (each is a real write to the pad); a re-arm (`MACBOX_PAD_REARM`) is followed by the level at once. The 1 s cutoff is read from the Wine and SDL sources we build, not measured on a pad |
 | `MACBOX_FRAME_HZ=<hz>` | Our frame clock ticks at this rate instead of the title's interval (`1000` lifts the cap, for benchmarks) |
@@ -150,6 +151,8 @@ tools/macos/test-run.sh --summary
 ## Controllers
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
+
+While no controller is connected (or with `MACBOX_HOST_PADS=0`), the keyboard drives a stand-in controller. Letters are keys at that letter's place on a US keyboard, whatever the layout prints on them (on AZERTY the left stick is Z, Q, S, D): left stick W, A, S, D; right stick I, J, K, L; triggers Z and C; shoulders Q and E; X and Y buttons X and Y; stick clicks F and H. Enter is A, Backspace B, Esc Menu, Tab View, the arrows the D-pad. `MACBOX_KEYS` letters mean the same places on every layout. `MACBOX_INPUT_KEY_LABELS=1` matches letters by what the layout prints instead, as before. The title's own keyboard device gets every key as the layout reports it.
 
 ## Running Tests Under Wine
 

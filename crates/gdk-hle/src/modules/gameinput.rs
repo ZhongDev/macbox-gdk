@@ -86,8 +86,12 @@ const POLL: Duration = Duration::from_millis(8);
 const RUMBLE_SET: u64 = 1 << 32;
 
 /// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
-/// lists it under Controls.
+/// lists it under Controllers.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
+/// macOS port: a letter names the key at that letter's place on a US
+/// keyboard (`us_scan`), whatever the layout prints on it; the other keys
+/// are matched by virtual key (`MACBOX_INPUT_KEY_LABELS=1` matches letters
+/// by virtual key too, as before).
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (0x1B, MENU), // Esc
     (0x09, VIEW), // Tab
@@ -149,13 +153,36 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16, calls: u32) -> bool;
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
+/// macOS port: the set-1 scan code of the key at letter or digit `vk`'s
+/// place on a US keyboard, 0 for other keys. Wine's macOS driver names a
+/// letter's virtual key by what the layout prints but gives its scan code
+/// by the key's place (`winemac.drv/keyboard.c`, `default_map`), so on
+/// AZERTY the key at the US W place reads virtual key Z and scan code 0x11.
+const fn us_scan(vk: u8) -> u32 {
+    const LETTERS: [u8; 26] = [
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, // A-M
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, // N-Z
+    ];
+    match vk {
+        b'1'..=b'9' => (vk - b'1' + 0x02) as u32,
+        b'0' => 0x0B,
+        b'A'..=b'Z' => LETTERS[(vk - b'A') as usize] as u32,
+        _ => 0,
+    }
+}
+
+/// The stand-in pad from the keys down. `labels`: letters match by virtual
+/// key (`MACBOX_INPUT_KEY_LABELS`), not by place.
+fn fallback(keys: &[KeyState], labels: bool) -> PadState {
     let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
+        let place = us_scan(vk);
+        // A key with no scan code (none found for it) by its virtual key.
+        let held = |k: &KeyState| match place {
+            0 => k.virtual_key == vk,
+            _ if labels || k.scan_code == 0 => k.virtual_key == vk,
+            _ => k.scan_code == place,
+        };
+        if keys.iter().any(held) { 1.0 } else { 0.0 }
     };
     PadState {
         buttons: FALLBACK_BUTTONS
@@ -188,11 +215,11 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
 /// Applies `scripted` keys to the first connected host pad, so `MACBOX_KEYS`
 /// works even when an XInput or virtual controller disables `FALLBACK`.
 #[cfg(any(test, feature = "diagnostics"))]
-fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
+fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState], labels: bool) {
     if scripted.is_empty() {
         return;
     }
-    let extra = fallback(scripted);
+    let extra = fallback(scripted, labels);
     if let Some(pad) = pads.iter_mut().flatten().next() {
         *pad = merge_pad(*pad, extra);
     }
@@ -674,8 +701,9 @@ impl State {
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, scripted, now, events);
         }
+        let labels = self.mac.key_labels();
         #[cfg(any(test, feature = "diagnostics"))]
-        merge_scripted(&mut pads, scripted);
+        merge_scripted(&mut pads, scripted, labels);
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = (&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
@@ -684,10 +712,10 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let base = fallback(&keys);
+            let base = fallback(&keys, labels);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
-                return merge_pad(base, fallback(scripted));
+                return merge_pad(base, fallback(scripted, labels));
             }
             base
         });
@@ -719,12 +747,13 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = fallback(&keys);
+        let labels = self.mac.key_labels();
+        let base = fallback(&keys, labels);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
         } else {
-            merge_pad(base, fallback(scripted))
+            merge_pad(base, fallback(scripted, labels))
         };
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = scripted;
@@ -1456,6 +1485,21 @@ mod host {
         }
     }
 
+    /// macOS port: a scripted key (`MACBOX_KEYS`): a letter or digit has
+    /// its US place's scan code, so a script presses the same stand-in
+    /// control on every layout (unless `MACBOX_INPUT_KEY_LABELS`).
+    pub(super) fn scripted_state(vk: u8) -> KeyState {
+        match us_scan(vk) {
+            0 => key_state(vk),
+            _ if super::mac::key_labels() => key_state(vk),
+            place => KeyState {
+                scan_code: place,
+                virtual_key: vk,
+                ..Default::default()
+            },
+        }
+    }
+
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // macOS port: `MACBOX_HOST_PADS=0` leaves every XInput slot empty, so
@@ -1495,6 +1539,7 @@ mod host {
             // macOS port: scripted keys also in the normal build, so a test
             // run needs nobody at the keyboard (empty unless MACBOX_KEYS is set).
             let mut down = scripted();
+            let scripted = down.len();
             let focused = focused();
             let mut held = Vec::new();
             if focused {
@@ -1510,14 +1555,18 @@ mod host {
             self.refocus.filter(focused, &mut held);
             down.extend(held);
             self.watch.keys(&down, now());
-            down.into_iter().map(key_state).collect()
+            let (scripted, held) = down.split_at(scripted);
+            let scripted = scripted.iter().map(|&vk| scripted_state(vk));
+            scripted
+                .chain(held.iter().map(|&vk| key_state(vk)))
+                .collect()
         }
 
         #[cfg(any(test, feature = "diagnostics"))]
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
             {
-                scripted().into_iter().map(key_state).collect()
+                scripted().into_iter().map(scripted_state).collect()
             }
             #[cfg(not(feature = "diagnostics"))]
             {
@@ -1619,6 +1668,16 @@ mod host {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    /// Scripted letters and digits have their US place's scan code;
+    /// named keys ask the host.
+    #[test]
+    fn scripted_letters_have_their_us_place() {
+        assert_eq!(scripted_state(b'W').scan_code, 0x11);
+        assert_eq!(scripted_state(b'Z').scan_code, 0x2C);
+        assert_eq!(scripted_state(b'1').scan_code, 0x02);
+        assert_eq!(scripted_state(0x0D), key_state(0x0D));
     }
 
     #[test]
@@ -1827,12 +1886,90 @@ mod tests {
         (hub, host)
     }
 
+    /// A key as a US layout reports it: letters and digits at their place,
+    /// other keys with a scan code of their own.
     fn key(virtual_key: u8) -> KeyState {
         KeyState {
-            scan_code: u32::from(virtual_key) + 0x100,
+            scan_code: match us_scan(virtual_key) {
+                0 => u32::from(virtual_key) + 0x100,
+                place => place,
+            },
             virtual_key,
             ..Default::default()
         }
+    }
+
+    /// A key as another layout reports it: what it prints, where it is.
+    fn placed(virtual_key: u8, scan_code: u32) -> KeyState {
+        KeyState {
+            scan_code,
+            virtual_key,
+            ..Default::default()
+        }
+    }
+
+    /// Letters match by their US place, whatever the layout prints there;
+    /// named keys by virtual key; a key with no scan code by virtual key.
+    #[test]
+    fn the_stand_in_binds_letters_by_place() {
+        let pad = |keys: &[KeyState]| fallback(keys, false);
+        // AZERTY: Z at the US W place walks forward and is no trigger.
+        let p = pad(&[placed(b'Z', 0x11)]);
+        assert_eq!((p.left_y, p.left_trigger), (1.0, 0.0));
+        // W at the US Z place is the left trigger only.
+        let p = pad(&[placed(b'W', 0x2C)]);
+        assert_eq!((p.left_trigger, p.left_y), (1.0, 0.0));
+        // Q at the US A place is left, not the left shoulder.
+        let p = pad(&[placed(b'Q', 0x1E)]);
+        assert_eq!((p.left_x, p.buttons), (-1.0, 0));
+        // A at the US Q place is the left shoulder.
+        assert_eq!(pad(&[placed(b'A', 0x10)]).buttons, LEFT_SHOULDER);
+        // QWERTZ: Z at the US Y place is Y; Y at the US Z place the trigger.
+        assert_eq!(pad(&[placed(b'Z', 0x15)]).buttons, Y);
+        let p = pad(&[placed(b'Y', 0x2C)]);
+        assert_eq!((p.left_trigger, p.buttons), (1.0, 0));
+        // A US layout: as before.
+        let us = [key(b'W'), key(b'D'), key(b'Q'), key(b'C'), key(b'X')];
+        assert_eq!(pad(&us), fallback(&us, true));
+        // Named keys by virtual key, whatever their scan code.
+        let named = [placed(0x0D, 0x1C), placed(0x26, 0x48), placed(0x1B, 0x99)];
+        assert_eq!(pad(&named).buttons, A | UP | MENU);
+        // No scan code: the virtual key.
+        assert_eq!(pad(&[placed(b'E', 0)]).buttons, RIGHT_SHOULDER);
+        // A key at no bound place binds nothing, whatever it prints.
+        assert_eq!(pad(&[placed(b'W', 0x27)]), PadState::default());
+    }
+
+    /// `MACBOX_INPUT_KEY_LABELS`: letters by what the layout prints, as
+    /// before.
+    #[test]
+    fn with_key_labels_the_stand_in_binds_letters_by_label() {
+        let pad = |keys: &[KeyState]| fallback(keys, true);
+        let p = pad(&[placed(b'Z', 0x11)]);
+        assert_eq!((p.left_y, p.left_trigger), (0.0, 1.0));
+        assert_eq!(pad(&[placed(b'Q', 0x1E)]).buttons, LEFT_SHOULDER);
+        assert_eq!(pad(&[placed(b'W', 0x27)]).left_y, 1.0);
+    }
+
+    /// The hub feeds the stand-in from keys as an AZERTY layout reports
+    /// them; the keyboard device gets them as they are.
+    #[test]
+    fn an_azerty_keyboard_drives_the_stand_in_by_place() {
+        let (hub, host) = fake();
+        let keys = vec![placed(b'Z', 0x11), placed(b'Q', 0x1E)];
+        host.lock().unwrap().keys = keys.clone();
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let p = pad(r);
+        assert_eq!((p.left_x, p.left_y, p.buttons), (-1.0, 1.0, 0));
+        release(r);
+        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let state =
+            slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
+        let mut got = [KeyState::default(); 4];
+        assert_eq!(state(r, 4, got.as_mut_ptr()), 2);
+        assert_eq!(got[..2], keys[..]);
+        release(r);
     }
 
     fn slot<F: Copy, T>(object: *const T, offset: usize) -> F {

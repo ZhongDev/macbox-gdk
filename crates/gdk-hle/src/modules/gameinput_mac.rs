@@ -1114,6 +1114,8 @@ pub(super) struct Mac {
     latches: [Latch; LATCHED],
     /// Share of stick travel read as centred; 0 is off.
     dead_zone: f32,
+    /// `MACBOX_INPUT_KEY_LABELS`: the stand-in's letters by virtual key.
+    key_labels: bool,
 }
 
 /// A round dead zone of `zone` on one stick.
@@ -1131,7 +1133,10 @@ impl Mac {
     pub(super) fn from_env() -> Mac {
         let on =
             |name: &str| std::env::var(name).is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
-        let mut mac = Mac::default();
+        let mut mac = Mac {
+            key_labels: key_labels(),
+            ..Mac::default()
+        };
         if on("MACBOX_INPUT_LATCH") {
             tracing::info!(
                 hold_ms = LATCH_HOLD / 1000,
@@ -1154,6 +1159,12 @@ impl Mac {
             },
         }
         mac
+    }
+
+    /// The stand-in's letters match by virtual key, not by place
+    /// (`MACBOX_INPUT_KEY_LABELS`).
+    pub(super) fn key_labels(&self) -> bool {
+        self.key_labels
     }
 
     /// Host pads' sticks through the dead zone.
@@ -1195,6 +1206,23 @@ impl Mac {
             latch.hand_out(now);
         }
     }
+}
+
+/// Whether the keyboard's stand-in pad takes letters by what the layout
+/// prints on a key (`MACBOX_INPUT_KEY_LABELS=1`), as before, rather than by
+/// the key's place on a US keyboard; see `FALLBACK_BUTTONS`.
+pub(super) fn key_labels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_INPUT_KEY_LABELS")
+            .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+        if on {
+            tracing::info!(
+                "keyboard pad: letters by what the layout prints, not by place (MACBOX_INPUT_KEY_LABELS)"
+            );
+        }
+        on
+    })
 }
 
 /// Whether the title sees one pad (`MACBOX_ONE_PAD=1`); see the module notes.
