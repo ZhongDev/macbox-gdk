@@ -3,8 +3,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -38,6 +39,9 @@ struct Fence {
     /// Events to set once the value reaches theirs (handles as integers),
     /// and since when.
     waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+    /// Notified under `waiters` each time the value is set: a wait with no
+    /// event blocks on it ([`wait_null`]).
+    changed: Condvar,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -58,6 +62,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -107,12 +112,77 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     if event.is_null() {
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
-        return E_NOTIMPL;
+        drop(waiters);
+        return wait_null(fence, value, null_wait());
     }
     waiters.push((value, event as usize, std::time::Instant::now()));
+    S_OK
+}
+
+/// Whether a wait with no event blocks until the fence reaches its value,
+/// as D3D12 does: by default. `MACBOX_FENCE_NULL_WAIT=0` fails it with
+/// E_NOTIMPL instead, as before (a title that ignores the result goes on
+/// while the queue's work still runs).
+fn null_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(std::env::var("MACBOX_FENCE_NULL_WAIT").as_deref(), Ok("0"));
+        if !on {
+            tracing::info!(
+                "MACBOX_FENCE_NULL_WAIT=0: a fence wait with no event fails instead of blocking"
+            );
+        }
+        on
+    })
+}
+
+/// How long a blocked wait sleeps before it looks at the value again and
+/// lets held work run: a bottom-of-pipe write at the fence's address
+/// moves the value without [`set`].
+const RECHECK: Duration = Duration::from_millis(50);
+
+/// A wait with no event for `value` (`block`: [`null_wait`]): returns once
+/// the fence reaches it, letting held work run between looks, and warns
+/// while it lasts (nothing releases held work on Metal but the title).
+fn wait_null(fence: &Fence, value: u64, block: bool) -> HRESULT {
+    if !block {
+        tracing::warn!(
+            value,
+            "fence wait with no event not reached: E_NOTIMPL (MACBOX_FENCE_NULL_WAIT=0)"
+        );
+        return E_NOTIMPL;
+    }
+    let since = Instant::now();
+    let mut warn_at = Duration::from_secs(2);
+    loop {
+        {
+            let waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if fence.value.load(Ordering::Acquire) >= value {
+                break;
+            }
+            let (_waiters, _) = fence
+                .changed
+                .wait_timeout(waiters, RECHECK)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if fence.value.load(Ordering::Acquire) >= value {
+            break;
+        }
+        // Not under `waiters`: a pump may set this fence on this thread.
+        crate::queue::pump_held_if_free(crate::queue::Why::Fence);
+        let waited = since.elapsed();
+        if waited >= warn_at {
+            tracing::warn!(
+                value,
+                at = fence.value.load(Ordering::Acquire),
+                ms = waited.as_millis() as u64,
+                "fence wait with no event still blocked"
+            );
+            warn_at = waited + Duration::from_secs(10);
+        }
+    }
+    WAITED.0.fetch_add(1, Ordering::Relaxed);
+    WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
     S_OK
 }
 /// The title's Signal from the CPU: what queues hold behind a Wait for it
@@ -141,6 +211,7 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
             }
             !now
         });
+        fence.changed.notify_all();
     }
     reached.into_iter().for_each(set_event);
     S_OK
@@ -259,7 +330,8 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
+        assert_eq!(wait(f, 5, std::ptr::null_mut()), S_OK, "no event, reached");
+        assert_eq!(wait_null(fence(f), 9, false), E_NOTIMPL, "MACBOX_FENCE_NULL_WAIT=0");
         // a console title reads the value at the fence's address.
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
@@ -303,6 +375,109 @@ mod tests {
         assert!(take_outlived() >= 1);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
+    }
+
+    type Wait = extern "system" fn(This, u64, *mut c_void) -> HRESULT;
+
+    fn new_fence(initial: u64) -> This {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        f
+    }
+
+    fn free(f: This) {
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A thread blocked in a wait with no event for `value`: its result
+    /// arrives on the channel (tests wait on it with a bound).
+    fn null_waiter(f: This, value: u64) -> std::sync::mpsc::Receiver<HRESULT> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = f as usize;
+        std::thread::spawn(move || {
+            let f = at as This;
+            let _ = tx.send(slot::<Wait>(f, 0x48)(f, value, std::ptr::null_mut()));
+        });
+        rx
+    }
+
+    const BOUND: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_null_event_wait_for_a_reached_value_returns_at_once() {
+        let f = new_fence(4);
+        let since = Instant::now();
+        assert_eq!(slot::<Wait>(f, 0x48)(f, 4, std::ptr::null_mut()), S_OK);
+        assert_eq!(slot::<Wait>(f, 0x48)(f, 2, std::ptr::null_mut()), S_OK);
+        assert!(since.elapsed() < RECHECK, "no sleep");
+        free(f);
+    }
+
+    /// D3D12 blocks a wait with no event until the value is reached (it
+    /// failed with E_NOTIMPL at once, while queue Signals still ran).
+    #[test]
+    fn a_null_event_wait_blocks_until_its_value() {
+        let f = new_fence(0);
+        let done = null_waiter(f, 5);
+        assert!(done.recv_timeout(Duration::from_millis(100)).is_err(), "returned before any set");
+        set(f, 3);
+        assert!(done.recv_timeout(Duration::from_millis(100)).is_err(), "returned at 3 of 5");
+        set(f, 5);
+        assert_eq!(done.recv_timeout(BOUND), Ok(S_OK));
+        free(f);
+    }
+
+    #[test]
+    fn null_event_waiters_wake_at_their_own_values() {
+        let f = new_fence(0);
+        let three = null_waiter(f, 3);
+        let five = [null_waiter(f, 5), null_waiter(f, 5)];
+        std::thread::sleep(Duration::from_millis(50));
+        set(f, 3);
+        assert_eq!(three.recv_timeout(BOUND), Ok(S_OK));
+        for w in &five {
+            assert!(w.recv_timeout(Duration::from_millis(50)).is_err(), "woke at 3");
+        }
+        set(f, 6);
+        for w in &five {
+            assert_eq!(w.recv_timeout(BOUND), Ok(S_OK));
+        }
+        free(f);
+    }
+
+    /// A set racing the waiter's look at the value is never lost.
+    #[test]
+    fn a_set_racing_a_null_event_wait_is_not_lost() {
+        let f = new_fence(0);
+        for round in 1..=64u64 {
+            let done = null_waiter(f, round);
+            if round % 2 == 0 {
+                std::thread::yield_now();
+            }
+            set(f, round);
+            assert_eq!(done.recv_timeout(BOUND), Ok(S_OK), "round {round}");
+        }
+        free(f);
+    }
+
+    /// A value moved in memory without a set (a bottom-of-pipe write at the
+    /// fence's address) is seen at the next look.
+    #[test]
+    fn a_null_event_wait_sees_a_value_written_in_memory() {
+        let f = new_fence(0);
+        let done = null_waiter(f, 2);
+        assert!(done.recv_timeout(Duration::from_millis(30)).is_err());
+        fence(f).value.store(2, Ordering::Release);
+        assert_eq!(done.recv_timeout(BOUND), Ok(S_OK));
+        free(f);
+    }
+
+    #[test]
+    fn the_switch_off_fails_a_null_event_wait() {
+        let f = new_fence(1);
+        assert_eq!(wait_null(fence(f), 9, false), E_NOTIMPL);
+        assert_eq!(wait_null(fence(f), 1, true), S_OK);
+        free(f);
     }
 
     #[test]
