@@ -1765,12 +1765,15 @@ extern "system" fn get_error_event(this: QueueRef) -> HANDLE {
 }
 
 /// The start of the error record the title passes: the failures since the
-/// last retrieval, the first one's result and what failed (the public PC
-/// header's layout, which a console record is taken to share; the rest of
-/// the record, whose layout is not known, is left alone).
+/// last retrieval, then the first failure's result and what failed (the
+/// public PC header's layout, which a console record is taken to share).
+/// The first failure ends in a union holding pointers, so it is 8-byte
+/// aligned and starts at 8, after 4 bytes of padding. Only these 16 bytes
+/// are known; the padding and the rest of the record are left alone.
 #[repr(C)]
 struct ErrorRecordStart {
     failures: u32,
+    _padding: u32,
     first: HRESULT,
     /// 0: a request; -1: nothing failed.
     command: i32,
@@ -1802,13 +1805,12 @@ extern "system" fn retrieve_error_record(this: QueueRef, record: *mut ErrorRecor
         return;
     }
     let command = if failures == 0 { -1 } else { 0 };
-    // SAFETY: the title passes room for its record, which starts so.
+    // SAFETY: the title passes room for its record, which starts so; the
+    // padding is not written.
     unsafe {
-        record.write_unaligned(ErrorRecordStart {
-            failures,
-            first,
-            command,
-        });
+        std::ptr::addr_of_mut!((*record).failures).write_unaligned(failures);
+        std::ptr::addr_of_mut!((*record).first).write_unaligned(first);
+        std::ptr::addr_of_mut!((*record).command).write_unaligned(command);
     }
 }
 
@@ -2551,7 +2553,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
         assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
         assert_eq!(size_of::<QueueDesc2020>(), 0x18);
-        assert_eq!(size_of::<ErrorRecordStart>(), 12);
+        assert_eq!(size_of::<ErrorRecordStart>(), 16);
+        assert_eq!(std::mem::offset_of!(ErrorRecordStart, first), 8);
+        assert_eq!(std::mem::offset_of!(ErrorRecordStart, command), 12);
     }
 
     #[test]
@@ -3617,23 +3621,26 @@ mod tests {
         assert_eq!(wait(array, 0), END_OF_FILE);
         assert!(set());
         let retrieve: extern "system" fn(*mut c_void, *mut ErrorRecordStart) = call(queue, 0x50);
+        // The public layout, by byte offset: the count at 0, then (after 4
+        // bytes of padding) the first failure's result at 8 and its command
+        // type at 12; nothing else is written.
+        let word = |r: &[u8; 64], at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap());
         let mut record = [0xeeu8; 64];
         retrieve(queue, record.as_mut_ptr().cast());
-        // SAFETY: 64 bytes, read as the record's start.
-        let start = unsafe { record.as_ptr().cast::<ErrorRecordStart>().read_unaligned() };
         assert_eq!(
-            (start.failures, start.first, start.command),
-            (1, END_OF_FILE, 0)
+            (word(&record, 0), word(&record, 8), word(&record, 12)),
+            (1, END_OF_FILE as u32, 0)
         );
         assert!(
-            record[12..].iter().all(|&b| b == 0xee),
-            "past the known start"
+            record[4..8].iter().chain(&record[16..]).all(|&b| b == 0xee),
+            "the padding or past the known start"
         );
         assert!(!set());
         retrieve(queue, record.as_mut_ptr().cast());
-        // SAFETY: as above.
-        let start = unsafe { record.as_ptr().cast::<ErrorRecordStart>().read_unaligned() };
-        assert_eq!((start.failures, start.first, start.command), (0, S_OK, -1));
+        assert_eq!(
+            (word(&record, 0), word(&record, 8), word(&record, 12)),
+            (0, S_OK as u32, u32::MAX)
+        );
         void(queue, 0x40);
         // WAIT_TIMEOUT once more after the queue closed: still the queue's.
         // SAFETY: as above.
