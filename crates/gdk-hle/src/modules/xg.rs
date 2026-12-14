@@ -5,8 +5,11 @@
 //!
 //! a console title imports `XGCreateTextureComputer` and
 //! `XGSuggestSwizzleMode` and calls these computer methods: Release (0x08),
-//! the layout (0x10), copies into (0x40) and out of (0x48) a subresource,
-//! and the 64 KiB tiling (0x50). The other slots log and fail.
+//! the layout (0x10), an element's offset (0x30), copies into (0x40) and
+//! out of (0x48) a subresource, and the 64 KiB tiling (0x50). Size (0x18),
+//! alignment (0x20), a mip's offset (0x28) and the tiled-resource query
+//! (0x60) answer from the same layout. The other slots, and one past the
+//! last we know of (0x68), log and fail.
 #![allow(non_snake_case)]
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -573,15 +576,53 @@ extern "system" fn element_offset(
     }
 }
 
-/// Slots the title does not call: size, alignment, offsets, coordinates,
-/// view descriptor, tiled-resource query.
+/// Slot 0x18: the resource's size in bytes, as the layout (0x10) gives it.
+/// These slots return a value, not an HRESULT: E_NOTIMPL here read as a
+/// size of about 2 GiB.
+extern "system" fn size(this: This) -> u64 {
+    computer(this).texture.size
+}
+
+/// Slot 0x20: the resource's alignment in bytes, as the layout gives it.
+extern "system" fn alignment(this: This) -> u64 {
+    computer(this).texture.alignment
+}
+
+/// Slot 0x28 `(plane, mip)`: the mip's byte offset from the resource's
+/// start, the plane's offset plus the mip's, as the layout gives them (0
+/// for a 3D tail mip, which is placed by position). 0 outside, as slot
+/// 0x30 answers (not checked against the console's library).
+extern "system" fn mip_offset(this: This, plane: u32, mip: u32) -> u64 {
+    let c = computer(this);
+    match c.texture.planes.get(plane as usize) {
+        Some(p) if (mip as usize) < p.layout.mips.len() => {
+            p.offset + mip_out(&c.desc, &p.layout, mip as usize).offset
+        }
+        _ => {
+            tracing::warn!(plane, mip, desc = ?c.desc, "mip offset outside its texture");
+            0
+        }
+    }
+}
+
+/// Slot 0x60: whether the resource is a tiled (reserved) resource: layout
+/// 2 (64 KiB, mode undefined) or the 64 KiB tiled-resource modes 0x10 to
+/// 0x13. 0 or 1 in the whole of EAX, whether the library returns a BOOL or
+/// a bool.
+extern "system" fn is_tiled(this: This) -> u32 {
+    u32::from(matches!(computer(this).desc.layout, 2 | 0x110..=0x113))
+}
+
+/// Slots the title does not call: coordinates (0x38), view descriptor
+/// (0x58), and 0x68, past the last we know of, so that a call there fails
+/// here instead of jumping through whatever follows the table.
 extern "system" fn unused(this: This) -> HRESULT {
     tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
     E_NOTIMPL
 }
 
 #[repr(C)]
-struct Vtable([*const (); 13]);
+struct Vtable([*const (); 14]);
 // SAFETY: function addresses only.
 unsafe impl Sync for Vtable {}
 
@@ -589,16 +630,17 @@ static VTABLE: Vtable = Vtable([
     add_ref as *const (),        // 0x00
     release as *const (),        // 0x08
     layout as *const (),         // 0x10
-    unused as *const (),         // 0x18 size
-    unused as *const (),         // 0x20 alignment
-    unused as *const (),         // 0x28 mip offset
+    size as *const (),           // 0x18
+    alignment as *const (),      // 0x20
+    mip_offset as *const (),     // 0x28
     element_offset as *const (), // 0x30
     unused as *const (),         // 0x38 element coordinate
     copy_into as *const (),      // 0x40
     copy_from as *const (),      // 0x48
     tiling as *const (),         // 0x50
     unused as *const (),         // 0x58 view descriptor
-    unused as *const (),         // 0x60 tiled resource?
+    is_tiled as *const (),       // 0x60
+    unused as *const (),         // 0x68
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -835,6 +877,71 @@ mod tests {
         assert!(two[0].width > 0);
         assert_eq!((two[1].width, two[1].start), (0, 0xdead));
         assert_eq!(release(c), 0);
+    }
+
+    /// Size (0x18), alignment (0x20) and mip offset (0x28) agree with the
+    /// layout (0x10) for every plane and mip; 0x60 says which are tiled
+    /// resources; 0x68 fails cleanly.
+    #[test]
+    fn size_alignment_and_mip_offsets_follow_the_layout() {
+        type Value = extern "system" fn(This) -> u64;
+        type MipOffset = extern "system" fn(This, u32, u32) -> u64;
+        type Tiled = extern "system" fn(This) -> u32;
+        type Unused = extern "system" fn(This) -> HRESULT;
+        let mut three_d = desc(64, 32, 0, 28, 0x109);
+        three_d.dimension = TEXTURE_3D;
+        three_d.depth_or_array = 8;
+        let mut depth = desc(256, 128, 1, 45, 0x118);
+        depth.flags = ALLOW_DEPTH_STENCIL;
+        let mut array = desc(100, 37, 0, 10, 0x105);
+        array.depth_or_array = 6;
+        for d in [
+            desc(256, 256, 0, 98, 0x10a),
+            desc(128, 4, 1, 11, 0x100),
+            desc(64, 64, 0, 28, ROW_MAJOR),
+            three_d,
+            depth,
+            array,
+        ] {
+            let c = create(&d);
+            // SAFETY: plain data, filled by the call.
+            let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+            assert_eq!(
+                slot::<extern "system" fn(This, *mut LayoutOut) -> HRESULT>(c, 2)(c, &mut *l),
+                S_OK
+            );
+            assert_eq!(slot::<Value>(c, 3)(c), l.size, "{d:?}");
+            assert_eq!(slot::<Value>(c, 4)(c), l.alignment, "{d:?}");
+            let offset: MipOffset = slot(c, 5);
+            for (p, plane) in l.plane[..l.planes as usize].iter().enumerate() {
+                for m in 0..l.mips {
+                    assert_eq!(
+                        offset(c, p as u32, m),
+                        plane.offset + plane.mips[m as usize].offset,
+                        "{d:?} plane {p} mip {m}"
+                    );
+                }
+            }
+            assert_eq!(offset(c, 0, l.mips), 0, "{d:?}: a mip past the last");
+            assert_eq!(offset(c, l.planes, 0), 0, "{d:?}: a plane past the last");
+            assert_eq!(slot::<Tiled>(c, 12)(c), 0, "{d:?}");
+            assert_eq!(slot::<Unused>(c, 13)(c), E_NOTIMPL);
+            assert_eq!(release(c), 0);
+        }
+        // Two planes, depth then stencil after it.
+        let c = create(&depth);
+        let offset: MipOffset = slot(c, 5);
+        assert!(
+            offset(c, 1, 0) >= slot::<Value>(c, 3)(c) / 2,
+            "the stencil plane follows depth"
+        );
+        assert_eq!(release(c), 0);
+
+        for (layout, tiled) in [(0x105, 0), (0x10a, 0), (0x11b, 0), (0x111, 1)] {
+            let c = create(&desc(256, 256, 1, 28, layout));
+            assert_eq!(slot::<Tiled>(c, 12)(c), tiled, "layout {layout:#x}");
+            assert_eq!(release(c), 0);
+        }
     }
 
     #[test]

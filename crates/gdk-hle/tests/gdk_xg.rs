@@ -1,7 +1,8 @@
 //! Our texture layout library (`modules::xg`) against the console SDK's
 //! own `xg_xs.dll`, under Wine or on Windows. Both get the same
-//! descriptions; the suggested modes, the whole layout (planes and mips) and
-//! the tiled bytes `CopyIntoSubresource` makes must agree, apart from what
+//! descriptions; the suggested modes, the whole layout (planes and mips),
+//! the size, alignment, mip-offset and tiled-resource slots and the tiled
+//! bytes `CopyIntoSubresource` makes must agree, apart from what
 //! our known shortcuts explain ([`known`], listed but not failed).
 //!
 //! `xg_xs.dll` is the user's own copy, from the Microsoft GDK
@@ -35,6 +36,9 @@ type Release = unsafe extern "system" fn(*mut c_void) -> u32;
 type GetLayout = unsafe extern "system" fn(*mut c_void, *mut LayoutOut) -> i32;
 type CopyInto =
     unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> i32;
+type GetValue = unsafe extern "system" fn(*mut c_void) -> u64;
+type GetMipOffset = unsafe extern "system" fn(*mut c_void, u32, u32) -> u64;
+type IsTiled = unsafe extern "system" fn(*mut c_void) -> u32;
 type GetTiling = unsafe extern "system" fn(
     *mut c_void,
     *mut u32,
@@ -128,6 +132,27 @@ impl Computer {
                 slice,
             )
         }
+    }
+}
+
+impl Computer {
+    /// Slots 0x18 (size), 0x20 (alignment) and 0x60 (tiled resource; the
+    /// low byte only, as the library's return type is not known).
+    fn values(&self) -> (u64, u64, u32) {
+        // SAFETY: these slots take only the object in both.
+        unsafe {
+            (
+                method::<GetValue>(self.0, 3)(self.0),
+                method::<GetValue>(self.0, 4)(self.0),
+                method::<IsTiled>(self.0, 12)(self.0) & 0xff,
+            )
+        }
+    }
+
+    /// Slot 0x28: a mip's offset in bytes.
+    fn mip_offset(&self, plane: u32, mip: u32) -> u64 {
+        // SAFETY: slot 0x28 is GetMipLevelOffsetBytes in both.
+        unsafe { method::<GetMipOffset>(self.0, 5)(self.0, plane, mip) }
     }
 }
 
@@ -363,6 +388,9 @@ fn known(d: &ResourceDesc, kind: &str) -> bool {
         && (kind.starts_with("resource size")
             || kind.starts_with("resource alignment")
             || kind.starts_with("plane offset")
+            || kind.starts_with("slot 0x18")
+            || kind.starts_with("slot 0x20")
+            || kind.starts_with("slot 0x28")
             || (kind.starts_with("plane usage") && kind.ends_with("only in the SDK's layout"))
             || kind.starts_with("copy: only the SDK"));
     let xor_copy =
@@ -556,6 +584,36 @@ fn our_layouts_match_the_sdk_library() {
                             ),
                         );
                     }
+                }
+            }
+        }
+        let (a, b) = (sdk_c.values(), our_c.values());
+        for (field, x, y) in [
+            ("slot 0x18 size", a.0, b.0),
+            ("slot 0x20 alignment", a.1, b.1),
+            ("slot 0x60 tiled resource", a.2.into(), b.2.into()),
+        ] {
+            if x != y {
+                f.add(d, field, format!("{}: SDK {x:#x}, ours {y:#x}", name(d)));
+            }
+        }
+        // Mip offsets of the planes both have at the same index.
+        for (i, (p, q)) in theirs.plane[..theirs.planes as usize]
+            .iter()
+            .zip(&mine.plane[..mine.planes as usize])
+            .enumerate()
+        {
+            if p.usage != q.usage {
+                break;
+            }
+            for m in 0..theirs.mips.min(mine.mips) {
+                let (x, y) = (sdk_c.mip_offset(i as u32, m), our_c.mip_offset(i as u32, m));
+                if x != y {
+                    f.add(
+                        d,
+                        "slot 0x28 mip offset",
+                        format!("{} plane {i} mip {m}: SDK {x:#x}, ours {y:#x}", name(d)),
+                    );
                 }
             }
         }
