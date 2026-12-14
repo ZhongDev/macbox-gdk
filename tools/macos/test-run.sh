@@ -68,6 +68,10 @@
 # --auto: the draws never reached --world-draws by --world-by) or `no-data`.
 # Each row also counts the draws skipped in the measuring window while their
 # pipelines were made (`skipped`): a run with many measured a cold cache.
+# With MACBOX_METAL_STATS=1 it also has `amd_traps`, the instructions the
+# loader emulated where they trapped (AMD-only ones such as clzero, and
+# rdpid) a frame in the window, from the `metal cpu breakdown` lines, whose
+# `amd_traps=` gives them by kind; `-` without the switch.
 set -eu
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -125,15 +129,19 @@ if [ "$summary" = 1 ]; then
             t[$2]++; p95[$2] += $15; p99[$2] += $16; stalls[$2] += $18
             if ($17 > mx[$2]) mx[$2] = $17
         }
+        # Emulated traps a frame (column 20), with MACBOX_METAL_STATS=1 only.
+        if ($20 != "" && $20 != "-") { a[$2]++; amd[$2] += $20 }
     }
     END {
-        printf "%-28s %4s %4s %8s %7s %9s %9s %9s %8s %7s %7s %8s %7s\n", "label", "ok", "bad", "fps", "+/-", "frame ms", "gpu ms", "upload ms", "min fps", "p95 ms", "p99 ms", "max ms", "stalls"
+        printf "%-28s %4s %4s %8s %7s %9s %9s %9s %8s %7s %7s %8s %7s %9s\n", "label", "ok", "bad", "fps", "+/-", "frame ms", "gpu ms", "upload ms", "min fps", "p95 ms", "p99 ms", "max ms", "stalls", "amd traps"
         for (l in n) {
             if (!k[l]) { printf "%-28s %4d %4d\n", l, 0, bad[l]; continue }
             m = fps[l] / k[l]; v = fps2[l] / k[l] - m * m; sd = v > 0 ? sqrt(v) : 0
             printf "%-28s %4d %4d %8.2f %7.2f %9.1f %9.1f %9.1f %8.2f", l, k[l], bad[l], m, sd, fms[l] / k[l], gms[l] / k[l], ums[l] / k[l], low[l]
-            if (t[l]) printf " %7.1f %7.1f %8.1f %7.1f\n", p95[l] / t[l], p99[l] / t[l], mx[l], stalls[l] / t[l]
-            else printf " %7s %7s %8s %7s\n", "-", "-", "-", "-"
+            if (t[l]) printf " %7.1f %7.1f %8.1f %7.1f", p95[l] / t[l], p99[l] / t[l], mx[l], stalls[l] / t[l]
+            else printf " %7s %7s %8s %7s", "-", "-", "-", "-"
+            if (a[l]) printf " %9.1f\n", amd[l] / a[l]
+            else printf " %9s\n", "-"
         }
     }' "$results"
     exit 0
@@ -197,7 +205,7 @@ if [ "$dry_run" = 1 ]; then
     printf 'would start: %s %s%s\n' "${runner:-sh tools/macos/run.sh run --execute}" "$exe" "${*:+ $*}"
     exit 0
 fi
-[ -f "$results" ] || printf 'date\tlabel\tcommit\tstatus\tfps\tfps_min\tframe_ms\tgpu_ms\tupload_ms\tgpu_errors\tsamples\tpress\tswitches\tlog\tp95_ms\tp99_ms\tmax_ms\tover_100ms\tskipped\n' > "$results"
+[ -f "$results" ] || printf 'date\tlabel\tcommit\tstatus\tfps\tfps_min\tframe_ms\tgpu_ms\tupload_ms\tgpu_errors\tsamples\tpress\tswitches\tlog\tp95_ms\tp99_ms\tmax_ms\tover_100ms\tskipped\tamd_traps\n' > "$results"
 
 ESC=$(printf '\033')
 lines() { wc -l < "$1" | tr -d ' '; }
@@ -205,6 +213,13 @@ summaries() { # log first last: the frame summaries between two line numbers, co
     sed -n "$2,$3p" "$1" | sed "s/${ESC}\[[0-9;]*m//g" | grep 'metal frame summary' || true
 }
 wraps() { sed -n 's/.* wraps=\([0-9]*\).*/\1/p'; }
+# The mean `amd_traps=` a frame of the MACBOX_METAL_STATS breakdowns between
+# two line numbers (log first last), or `-` when there are none.
+amd_traps() {
+    sed -n "$2,$3p" "$1" | sed "s/${ESC}\[[0-9;]*m//g" | grep 'metal cpu breakdown' |
+        sed -n 's/.* amd_traps=\([0-9.]*\).*/\1/p' |
+        awk '{ n++; s += $1 } END { if (n) printf "%.1f\n", s / n; else print "-" }'
+}
 # --auto: whether the title's screen holds still, from the frame summaries
 # after line `since` (log since): the last two show the same `wraps`.
 steady() {
@@ -356,7 +371,7 @@ while [ "$run" -le "$runs" ]; do
     [ "$auto" = 0 ] || pressed="auto: taps=$taps, ${world:-no world}${press_line:+, wraps moved: $took}"
 
     fps="" fps_min="" frame_ms="" gpu_ms="" upload_ms="" gpu_errors="" samples=0
-    p95_ms="" p99_ms="" max_ms="" over_100ms="" skipped=""
+    p95_ms="" p99_ms="" max_ms="" over_100ms="" skipped="" amd=-
     if [ -n "$from_line" ] && [ -n "$to_line" ]; then
         set -- $(summaries "$log" "$from_line" "$to_line" | awk '
             function v(k,   s) { s = $0; if (!sub(".* " k "=", "", s)) return ""; sub(/ .*/, "", s); return s }
@@ -370,13 +385,14 @@ while [ "$run" -le "$runs" ]; do
         fps=$1 fps_min=$2 frame_ms=$3 gpu_ms=$4 upload_ms=$5 gpu_errors=$6 samples=$7
         p95_ms=$8 p99_ms=$9 max_ms=${10} over_100ms=${11} skipped=${12}
         shift 12
+        amd=$(amd_traps "$log" "$from_line" "$to_line")
     fi
     if [ "$status" = ok ]; then
         if [ "$samples" = 0 ]; then status=no-data; elif [ "$took" = no ]; then status=no-press; fi
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$stamp" "$label" "$commit" "$status" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$stamp" "$label" "$commit" "$status" \
         "$fps" "$fps_min" "$frame_ms" "$gpu_ms" "$upload_ms" "$gpu_errors" "$samples" "$pressed" "$switches" "$log" \
-        "$p95_ms" "$p99_ms" "$max_ms" "$over_100ms" "$skipped" >> "$results"
-    echo "  $status: fps $fps (min $fps_min), frame $frame_ms ms (p95 $p95_ms, p99 $p99_ms, max $max_ms, $over_100ms over 100 ms), gpu $gpu_ms ms, upload $upload_ms ms over $samples summaries, $skipped draws skipped; press landed: $pressed"
+        "$p95_ms" "$p99_ms" "$max_ms" "$over_100ms" "$skipped" "$amd" >> "$results"
+    echo "  $status: fps $fps (min $fps_min), frame $frame_ms ms (p95 $p95_ms, p99 $p99_ms, max $max_ms, $over_100ms over 100 ms), gpu $gpu_ms ms, upload $upload_ms ms over $samples summaries, $skipped draws skipped, $amd amd traps a frame; press landed: $pressed"
     run=$((run + 1))
 done

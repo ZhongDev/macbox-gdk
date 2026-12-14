@@ -606,7 +606,8 @@ pub(crate) fn sums() -> [u64; 3] {
 }
 
 /// mac: the end of the frame line, per frame over `frames` frames: the
-/// guard lock's waits and the protection calls.
+/// guard lock's waits and the protection calls, then the loader's emulated
+/// traps (`gdk_core::amd_traps`).
 pub(crate) fn frame_line(frames: f64) -> String {
     let f = frames.max(1.0);
     let [faults, others, protect, calls, vetted] =
@@ -663,7 +664,7 @@ pub(crate) fn frame_line(frames: f64) -> String {
         tm[12],
         opened + writable + foreign + other + found,
         open_line(frames)
-    )
+    ) + &gdk_core::amd_traps::frame_line(frames)
 }
 
 thread_local! {

@@ -71,6 +71,7 @@ pub(crate) unsafe fn trapped(context: &mut CONTEXT) -> bool {
         return false;
     }
     site.hits += 1;
+    gdk_core::amd_traps::count(gdk_core::amd_traps::Kind::Retrapped);
     match site.effect {
         Effect::Skip(n) => context.Rip += u64::from(n),
         Effect::Counter => {
@@ -267,8 +268,11 @@ pub(crate) mod tests {
         }
         // SAFETY: the page holds the complete function above.
         let run: extern "system" fn() -> u32 = unsafe { std::mem::transmute(page) };
+        let retrapped = || gdk_core::amd_traps::total(gdk_core::amd_traps::Kind::Retrapped);
+        let before = retrapped();
         assert_eq!(run(), 8);
         assert_eq!(hits(at), Some(1));
+        assert!(retrapped() > before);
     }
 
     #[test]

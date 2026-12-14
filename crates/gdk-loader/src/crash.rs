@@ -468,6 +468,7 @@ const FATAL: [i32; 6] = [
 /// power-of-two trap is logged, so a hot site shows.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     use crate::rewrite::{Effect, rewrite};
+    use gdk_core::amd_traps::{Kind, count};
     // SAFETY: the system passes valid exception pointers; the faulting
     // instruction's bytes are readable, as the CPU just fetched them.
     unsafe {
@@ -484,13 +485,16 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         match code.cast::<[u8; 3]>().read_unaligned() {
             [0x0f, 0x01, 0xfc] => return clzero(context),
             old @ [0x0f, 0x01, 0xfa] => {
+                count(Kind::Monitorx);
                 rewrite(at, &old, "monitorx", || Some((vec![0x0f, 0x1f, 0x00], Effect::Skip(3))));
             }
             old @ [0x0f, 0x01, 0xfb] => {
+                count(Kind::Mwaitx);
                 std::thread::yield_now();
                 rewrite(at, &old, "mwaitx", || Some((vec![0xf3, 0x90, 0x90], Effect::Skip(3))));
             }
             old @ [0x0f, 0x01, 0xfd] => {
+                count(Kind::Rdpru);
                 read_counter(context);
                 rewrite(at, &old, "rdpru", || Some((vec![0x0f, 0x31, 0x90], Effect::Counter)));
             }
@@ -504,6 +508,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 if let Some((register, len)) = rdpid(&bytes[..n]) {
                     *gpr(context, register) = u64::from(GetCurrentProcessorNumber());
                     context.Rip += len as u64;
+                    count(Kind::Rdpid);
                     let traps = RDPID_TRAPS.fetch_add(1, Ordering::Relaxed) + 1;
                     if traps.is_power_of_two() {
                         tracing::warn!(
@@ -524,11 +529,13 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     let flags = cmp_flags(end, limit);
                     context.EFlags = context.EFlags & !CMP_FLAGS | flags;
                     context.Rip += pass.len as u64;
+                    count(Kind::ClwbLoop);
                     return true;
                 }
                 if let Some(len) = clwb_len(&bytes[..n]) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
+                    count(Kind::ClwbLine);
                     rewrite(at, &bytes[..len], "clwb", || {
                         Some((vec![0xeb, len as u8 - 2], Effect::Skip(len as u8)))
                     });
@@ -538,6 +545,14 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     return false;
                 };
                 context.Rip += len as u64;
+                // sse4a took it: 66 or f2, an optional REX, 0f, then 78 or 79.
+                let opcode = bytes[if bytes[1] & 0xf0 == 0x40 { 3 } else { 2 }];
+                count(match (bytes[0], opcode) {
+                    (0x66, 0x78) => Kind::ExtrqImmediate,
+                    (0x66, _) => Kind::ExtrqRegister,
+                    (_, 0x78) => Kind::InsertqImmediate,
+                    _ => Kind::InsertqRegister,
+                });
                 if let Some(i) = crate::insertq::decode(&bytes[..n]) {
                     rewrite(at, &bytes[..i.len], "insertq", || {
                         let to = crate::insertq::translate(at, i)?;
@@ -797,6 +812,7 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
             }
             context.EFlags = context.EFlags & !CMP_FLAGS | cmp_flags(context.Rax, limit);
             context.Rip += 12;
+            gdk_core::amd_traps::count(gdk_core::amd_traps::Kind::ClzeroLoop);
             return true;
         }
     }
@@ -827,11 +843,13 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
             context.EFlags =
                 context.EFlags & !CMP_FLAGS | cmp_flags(*gpr(context, a), limit);
             context.Rip += 8;
+            gdk_core::amd_traps::count(gdk_core::amd_traps::Kind::ClzeroLoop);
             return true;
         }
     }
     zero(context.Rax);
     context.Rip += 3;
+    gdk_core::amd_traps::count(gdk_core::amd_traps::Kind::ClzeroLine);
     true
 }
 
@@ -3203,6 +3221,60 @@ mod tests {
             }
         );
         assert!(id < processors(), "{id:#x}");
+    }
+
+    #[test]
+    fn emulated_traps_are_counted_by_kind() {
+        use gdk_core::amd_traps::{Kind, total};
+        #[repr(align(64))]
+        struct Lines([u8; 192]);
+        let mut lines = Lines([0xff; 192]);
+        let line = lines.0.as_mut_ptr() as u64;
+        // (bytes, kind); rax names `lines` and rcx is above it, so the
+        // clzero and clwb loops run one pass.
+        let cases: [(&[u8], Kind); 12] = [
+            (&[0x0f, 0x01, 0xfc, 0x90], Kind::ClzeroLine),
+            (
+                &[
+                    0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8, 0x72, 0xf4,
+                ],
+                Kind::ClzeroLoop,
+            ),
+            (&[0x66, 0x0f, 0xae, 0x30], Kind::ClwbLine),
+            (
+                &[
+                    0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8, 0x76, 0xf3,
+                ],
+                Kind::ClwbLoop,
+            ),
+            (&[0x0f, 0x01, 0xfa], Kind::Monitorx),
+            (&[0x0f, 0x01, 0xfb], Kind::Mwaitx),
+            (&[0x0f, 0x01, 0xfd], Kind::Rdpru),
+            (
+                &[0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10],
+                Kind::InsertqImmediate,
+            ),
+            (&[0xf2, 0x0f, 0x79, 0xc1], Kind::InsertqRegister),
+            (&[0x66, 0x0f, 0x78, 0xc0, 0x08, 0x14], Kind::ExtrqImmediate),
+            (&[0x66, 0x0f, 0x79, 0xc1], Kind::ExtrqRegister),
+            (&[0xf3, 0x0f, 0xc7, 0xf8], Kind::Rdpid),
+        ];
+        // Other tests emulate the same kinds at the same time: at least
+        // this test's traps are counted.
+        for runs in [1, 1000] {
+            for (code, kind) in cases {
+                let before = total(kind);
+                for _ in 0..runs {
+                    // SAFETY: an all-zero context is valid.
+                    let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+                    context.Rax = line;
+                    context.Rcx = line + 100;
+                    assert!(emulate_in(code, 0, &mut context), "{kind:?}");
+                }
+                let counted = total(kind) - before;
+                assert!(counted >= runs, "{kind:?}: {counted} of {runs}");
+            }
+        }
     }
 
     #[test]

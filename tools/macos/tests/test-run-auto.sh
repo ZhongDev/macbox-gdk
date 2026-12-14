@@ -1,7 +1,8 @@
 #!/bin/sh
 # Synthetic check of tools/macos/test-run.sh --auto, with no Wine and no
 # title: a stand-in runner writes the log lines the script reads (input,
-# `frame presented` draw counts, frame summaries) and answers the keys file
+# `frame presented` draw counts, frame summaries, MACBOX_METAL_STATS
+# breakdowns with `amd_traps`) and answers the keys file
 # the way the runtime does (`Enter` held while the file names it). One
 # stand-in leaves its start screen at the first tap, the other never does.
 # Also checks that the script holds the Mac awake (caffeinate) until it
@@ -53,6 +54,8 @@ while [ -d "$FAKE_DIR" ] && [ ! -f "$FAKE_DIR/closed" ] && [ "$tick" -lt 300 ]; 
     done
     tick=$((tick + 1))
     [ $((tick % 3)) != 0 ] || echo "INFO gdk_gpu::metal: metal frame summary frame=$frame fps=160.00 frame_ms=6.2 p50_ms=6.0 p95_ms=7.0 p99_ms=8.0 max_ms=9.0 over_100ms=0 gpu_ms=3.0 upload_ms=0.1 present_ms=0.20 wraps=$wraps skipped=$skipped gpu_errors=0"
+    # MACBOX_METAL_STATS's breakdown: 2.5 emulated traps a frame in the world.
+    [ $((tick % 3)) != 0 ] || [ "$state" != world ] || echo "INFO gdk_gpu::metal: metal cpu breakdown frame=$frame watch=; guard lock waits 0.0 ms, 0 others; amd_traps=2.5 a frame (clzero_loop 2.0, retrapped 0.5) sync=x"
     sleep 0.2
 done
 SH
@@ -103,6 +106,7 @@ released "$script" || fail "responds: the caffeinate hold outlived the script"
 case "$(col 12)" in "auto: taps=1, frame "*) ;; *) fail "responds: press column '$(col 12)'" ;; esac
 [ "$(grep -c 'fake: Enter held' "$(col 14)")" = 1 ] || fail "responds: the runner did not see exactly one tap"
 [ "$(col 19)" -gt 0 ] 2> /dev/null || fail "responds: no skipped draws counted ('$(col 19)')"
+[ "$(col 20)" = 2.5 ] || fail "responds: amd_traps column '$(col 20)', not 2.5"
 ls "$tmp/out"/*.keys > /dev/null 2>&1 && fail "responds: a keys file was left behind"
 rm -f "$tmp/closed"
 sleep 1
@@ -115,6 +119,7 @@ FAKE_MODE=ignores start --auto --label ignores --press 1 --taps 2 --tap-every 1 
 wait "$script" || { cat "$tmp/run.txt"; fail "ignores: the script failed"; }
 [ "$(col 4)" = no-world ] || fail "ignores: status $(col 4), not no-world"
 case "$(col 12)" in "auto: taps=2, no world"*) ;; *) fail "ignores: press column '$(col 12)'" ;; esac
+[ "$(col 20)" = - ] || fail "ignores: amd_traps column '$(col 20)', not -"
 [ "$(grep -c 'fake: Enter held' "$(col 14)")" = 2 ] || fail "ignores: the runner did not see two taps"
 ls "$tmp/out"/*.keys > /dev/null 2>&1 && fail "ignores: a keys file was left behind"
 rm -f "$tmp/closed"

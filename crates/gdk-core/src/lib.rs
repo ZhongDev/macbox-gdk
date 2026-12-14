@@ -5,9 +5,12 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`exceptions`]: which threads took an exception a moment ago.
+//! * [`amd_traps`]: the instructions the loader emulated where they
+//!   trapped, by kind, for the frame report.
 //! * [`memory_trace`]: `MACBOX_MEMORY_TRACE`, a history of title memory
 //!   written out at a crash.
 
+pub mod amd_traps;
 pub mod config;
 pub mod exceptions;
 pub mod logging;
