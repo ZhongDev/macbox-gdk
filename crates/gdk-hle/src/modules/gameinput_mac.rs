@@ -83,6 +83,18 @@
 //! to the pad it started with: when a host pad came on (SDL) the stand-in went
 //! and the title showed "CONTROLLER DISCONNECTED" until the pad was off again
 //! (queue89, 4:21 into the run). The title's rumble goes to every host pad.
+//!
+//! `MACBOX_RUMBLE_THREAD=0`: the title's rumble is sent on the title's own
+//! thread, as before. By default `SetRumbleState` stores the level and wakes
+//! a thread of ours (`gameinput rumble`), which sends it: Wine's
+//! `XInputSetState` sends a changed level through a HID output report and
+//! waits for it (`xinput1_3/main.c`, `hid/hidd.c`, served by winebus), and
+//! the send takes the source lock the 8 ms poll holds while it reads the
+//! pads and keys. The title's thread now waits for neither. Only the newest
+//! level of a slot is sent; one held back while `MACBOX_PAD_REARM` re-arms
+//! XInput is sent once the re-arm is done (before, it was dropped). The
+//! thread sends under the source lock, so the re-arm's gate and the send
+//! stay one step, as before.
 
 use super::{FALLBACK, PADS, PadState};
 
@@ -279,13 +291,15 @@ impl Watch {
         });
     }
 
-    /// The title set host slot `slot`'s rumble (whether or not it was sent).
-    pub(super) fn rumble(&mut self, slot: usize, low: u16, high: u16, now: u64) {
-        if !self.on() {
+    /// The title set host slot `slot`'s rumble, `calls` times since the
+    /// last level sent (whether or not it was sent); 0 for a level sent
+    /// again.
+    pub(super) fn rumble(&mut self, slot: usize, low: u16, high: u16, calls: u32, now: u64) {
+        if calls == 0 || !self.on() {
             return;
         }
         if let Some(r) = self.rumble.get_mut(slot) {
-            let calls = r.map_or(0, |r| r.calls) + 1;
+            let calls = r.map_or(0, |r| r.calls) + calls;
             *r = Some(WatchedRumble {
                 low,
                 high,
@@ -697,6 +711,22 @@ pub(super) fn rumble_dropped() -> bool {
         }
         dropped
     })
+}
+
+/// `MACBOX_RUMBLE_THREAD` (its value): only `0` or `off` keeps rumble on
+/// the title's thread.
+fn rumble_thread(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off"))
+}
+
+/// Whether the title's rumble is sent from a thread of ours
+/// (`MACBOX_RUMBLE_THREAD`, on unless `0`); see the module notes.
+pub(super) fn rumble_thread_from_env() -> bool {
+    let on = rumble_thread(std::env::var("MACBOX_RUMBLE_THREAD").ok().as_deref());
+    if !on {
+        tracing::info!("pad rumble: sent on the title's thread (MACBOX_RUMBLE_THREAD=0)");
+    }
+    on
 }
 
 /// `MACBOX_PAD_REARM` on the host: the switch, the decisions, and the helper
@@ -1208,12 +1238,15 @@ mod tests {
             ..Watch::default()
         };
         // At rest: a line only for the calls.
-        watch.rumble(0, 0x8000, 0, 500_000);
-        watch.rumble(0, 0xFFFF, 0, 900_000);
+        watch.rumble(0, 0x8000, 0, 1, 500_000);
+        // The rumble thread sent the newest of two calls.
+        watch.rumble(0, 0xFFFF, 0, 2, 900_000);
+        // A level sent again is no call.
+        watch.rumble(0, 0xFFFF, 0, 0, 950_000);
         let line = watch.keys(&[], 1_000_000).unwrap();
         assert_eq!(
             line,
-            "rumble 0: 1.00 0.00, 2 calls since the last line, last 0.1 s ago; "
+            "rumble 0: 1.00 0.00, 3 calls since the last line, last 0.1 s ago; "
         );
         assert_eq!(watch.keys(&[], 2_000_000), None, "no calls since");
         // A pad off rest shows rumble still set, with no calls.
@@ -1518,6 +1551,12 @@ mod tests {
             Probe::Off,
         );
         assert_eq!(asked, 0, "a new connection starts a new spell");
+    }
+
+    #[test]
+    fn rumble_leaves_the_title_thread_unless_asked() {
+        assert!(rumble_thread(None) && rumble_thread(Some("1")) && rumble_thread(Some("")));
+        assert!(!rumble_thread(Some("0")) && !rumble_thread(Some(" off ")));
     }
 
     #[test]

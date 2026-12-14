@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -82,6 +82,8 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+/// macOS port: a rumble level waiting for the rumble thread.
+const RUMBLE_SET: u64 = 1 << 32;
 
 /// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
 /// lists it under Controls.
@@ -139,8 +141,12 @@ trait Source: Send {
     fn scripted_keys(&mut self) -> Vec<KeyState> {
         Vec::new()
     }
-    /// Motor speeds: low frequency (left), high frequency (right).
-    fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Motor speeds: low frequency (left), high frequency (right), and the
+    /// title calls they stand for (the rumble thread sends only the newest
+    /// of several; 0 for a level sent again). False when the host may not
+    /// be told now (`MACBOX_PAD_REARM` re-arms XInput): the rumble thread
+    /// tries again.
+    fn rumble(&mut self, slot: usize, low: u16, high: u16, calls: u32) -> bool;
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -402,6 +408,18 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// macOS port: rumble the title set and the rumble thread has not sent
+    /// yet (`MACBOX_RUMBLE_THREAD`, gameinput_mac.rs), per host slot and,
+    /// last, the one pad's: `RUMBLE_SET | low << 16 | high`, 0 once taken.
+    rumble: [AtomicU64; PADS + 1],
+    /// Title calls since the rumble thread last took the level.
+    rumble_calls: [AtomicU32; PADS + 1],
+    /// Set, with `rumble_woken` notified, when a level was stored.
+    rumble_wake: Mutex<bool>,
+    rumble_woken: Condvar,
+    /// The rumble thread runs; until it does, rumble is sent on the
+    /// title's thread.
+    rumble_thread: AtomicBool,
 }
 
 // SAFETY: the back pointers are set before the hub is shared and never
@@ -436,6 +454,11 @@ impl Hub {
                 mac: mac::Mac::default(),
             }),
             returned: Condvar::new(),
+            rumble: Default::default(),
+            rumble_calls: Default::default(),
+            rumble_wake: Mutex::new(false),
+            rumble_woken: Condvar::new(),
+            rumble_thread: AtomicBool::new(false),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -458,7 +481,114 @@ impl Hub {
                 hub.poll();
             }
         });
+        if mac::rumble_thread_from_env() {
+            hub.start_rumble();
+        }
         hub
+    }
+
+    /// macOS port: starts the thread that sends the title's rumble
+    /// (`MACBOX_RUMBLE_THREAD`, gameinput_mac.rs); false if it could not.
+    /// It waits for a level, and while one is held back (a re-arm runs) it
+    /// tries again each `POLL`.
+    fn start_rumble(&'static self) -> bool {
+        let spawned = std::thread::Builder::new()
+            .name("gameinput rumble".into())
+            .spawn(move || {
+                let mut held = false;
+                loop {
+                    {
+                        let mut woken = lock(&self.rumble_wake);
+                        while !*woken {
+                            if held {
+                                let (w, waited) = self
+                                    .rumble_woken
+                                    .wait_timeout(woken, POLL)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                woken = w;
+                                if waited.timed_out() {
+                                    break;
+                                }
+                            } else {
+                                woken = self
+                                    .rumble_woken
+                                    .wait(woken)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                            }
+                        }
+                        *woken = false;
+                    }
+                    held = self.send_rumble(true);
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.rumble_thread.store(true, Ordering::Release);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no rumble thread: rumble is sent on the title's thread");
+                false
+            }
+        }
+    }
+
+    /// The title set rumble entry `entry` (a host slot, or `FALLBACK` for
+    /// the one pad). With the rumble thread a store and a wake-up: the
+    /// title's thread never waits for the source lock or for XInput.
+    fn set_rumble(&self, entry: usize, low: u16, high: u16) {
+        self.rumble_calls[entry].fetch_add(1, Ordering::Relaxed);
+        self.rumble[entry].store(
+            RUMBLE_SET | u64::from(low) << 16 | u64::from(high),
+            Ordering::Release,
+        );
+        if self.rumble_thread.load(Ordering::Acquire) {
+            *lock(&self.rumble_wake) = true;
+            self.rumble_woken.notify_one();
+        } else {
+            self.send_rumble(false);
+        }
+    }
+
+    /// Sends the levels set since the last call, under the source lock as
+    /// the poll reads (so `MACBOX_PAD_REARM`'s gate and the send stay one
+    /// step); whether one was held back. `threaded`: a level held back is
+    /// put back to be sent later, unless a newer one came; on the title's
+    /// thread it is dropped, as before the rumble thread.
+    fn send_rumble(&self, threaded: bool) -> bool {
+        let mut held = false;
+        for entry in 0..=PADS {
+            let bits = self.rumble[entry].swap(0, Ordering::AcqRel);
+            if bits & RUMBLE_SET == 0 {
+                continue;
+            }
+            let calls = self.rumble_calls[entry].swap(0, Ordering::Relaxed);
+            let (low, high) = ((bits >> 16) as u16, bits as u16);
+            // The one pad's goes to the host pads it takes in (asking the
+            // host again here would move the pad watchdog's and watch's
+            // counts).
+            let hosts: [bool; PADS] = if entry == FALLBACK {
+                self.state().seen_input
+            } else {
+                std::array::from_fn(|slot| slot == entry)
+            };
+            let mut sent = true;
+            {
+                let mut source = lock(&self.source);
+                for slot in (0..PADS).filter(|&slot| hosts[slot]) {
+                    sent &= source.rumble(slot, low, high, calls);
+                }
+            }
+            if !sent
+                && threaded
+                && self.rumble[entry]
+                    .compare_exchange(0, bits, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                held = true;
+            }
+        }
+        held
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -667,7 +797,9 @@ fn host() -> Box<dyn Source> {
         fn keys(&mut self) -> Vec<KeyState> {
             Vec::new()
         }
-        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+        fn rumble(&mut self, _: usize, _: u16, _: u16, _: u32) -> bool {
+            true
+        }
     }
     Box::new(Nothing)
 }
@@ -1092,21 +1224,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    // The host pads the one pad takes in (asking the host again here would
-    // move the pad watchdog's and watch's counts).
-    let hosts = if one_pad {
-        device.hub().state().seen_input
-    } else {
-        [false; PADS]
-    };
-    let mut source = lock(&device.hub().source);
-    if one_pad {
-        for slot in (0..PADS).filter(|&slot| hosts[slot]) {
-            source.rumble(slot, speed(low), speed(high));
-        }
-    } else {
-        source.rumble(device.index, speed(low), speed(high));
-    }
+    // macOS port: sent from the rumble thread (`MACBOX_RUMBLE_THREAD`).
+    device
+        .hub()
+        .set_rumble(device.index, speed(low), speed(high));
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
@@ -1396,12 +1517,15 @@ mod host {
             }
         }
 
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            self.watch.rumble(slot, low, high, now());
+        fn rumble(&mut self, slot: usize, low: u16, high: u16, calls: u32) -> bool {
+            self.watch.rumble(slot, low, high, calls, now());
             // macOS port: `MACBOX_PAD_RUMBLE=0` drops it; not while
-            // `MACBOX_PAD_REARM` re-arms XInput.
-            if super::mac::rumble_dropped() || !self.rearm.rumble(slot, low, high, now()) {
-                return;
+            // `MACBOX_PAD_REARM` re-arms XInput (held back for later).
+            if super::mac::rumble_dropped() {
+                return true;
+            }
+            if !self.rearm.rumble(slot, low, high, now()) {
+                return false;
             }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
@@ -1409,6 +1533,7 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+            true
         }
     }
 
@@ -1497,6 +1622,15 @@ mod tests {
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        /// Title calls the levels asked for stood for (as the watch counts
+        /// them, sent or not).
+        rumble_calls: u32,
+        /// Sends asked for, refused ones too.
+        rumble_asked: usize,
+        /// Refuse every send (as while a re-arm runs).
+        refuse: bool,
+        /// A send waits for this lock (as for a slow HID write).
+        hold: Option<Arc<Mutex<()>>>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1511,9 +1645,137 @@ mod tests {
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
         }
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            self.0.lock().unwrap().rumble.push((slot, low, high));
+        fn rumble(&mut self, slot: usize, low: u16, high: u16, calls: u32) -> bool {
+            let hold = {
+                let mut h = self.0.lock().unwrap();
+                h.rumble_asked += 1;
+                h.rumble_calls += calls;
+                if h.refuse {
+                    return false;
+                }
+                h.hold.clone()
+            };
+            if let Some(hold) = hold {
+                drop(hold.lock().unwrap());
+            }
+            let mut h = self.0.lock().unwrap();
+            h.rumble.push((slot, low, high));
+            true
         }
+    }
+
+    /// Waits up to 5 s for `done`.
+    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while !done() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// A fake hub with host pad 1 connected and the rumble thread running.
+    fn rumble_hub() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[1] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        assert!(hub.start_rumble());
+        (hub, host)
+    }
+
+    /// The rumble thread: `SetRumbleState` returns while the source lock is
+    /// held (by the poll, or a slow send), and the level goes out after.
+    #[test]
+    fn rumble_never_waits_for_the_source() {
+        let (hub, host) = rumble_hub();
+        let source = lock(&hub.source);
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            set_rumble(&hub.devices[1], &[1.0, 0.5, 0.0, 0.0]);
+            let _ = done.send(());
+        });
+        let quick = returned.recv_timeout(Duration::from_millis(100)).is_ok();
+        drop(source);
+        assert!(quick, "SetRumbleState waited for the source lock");
+        assert!(wait_for(|| !host.lock().unwrap().rumble.is_empty()));
+        assert_eq!(host.lock().unwrap().rumble, [(1, u16::MAX, 32767)]);
+    }
+
+    /// Levels set while one is being sent: only the newest follows it, and
+    /// it stands for all the calls.
+    #[test]
+    fn the_newest_rumble_level_wins() {
+        let (hub, host) = rumble_hub();
+        let hold = Arc::new(Mutex::new(()));
+        let held = hold.lock().unwrap();
+        host.lock().unwrap().hold = Some(Arc::clone(&hold));
+        let device = &hub.devices[1];
+        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+        assert!(wait_for(|| host.lock().unwrap().rumble_asked == 1));
+        set_rumble(device, &[0.5, 0.0, 0.0, 0.0]);
+        set_rumble(device, &[0.0, 1.0, 0.0, 0.0]);
+        drop(held);
+        assert!(wait_for(|| host.lock().unwrap().rumble.len() == 2));
+        std::thread::sleep(Duration::from_millis(30));
+        let h = host.lock().unwrap();
+        assert_eq!(h.rumble, [(1, u16::MAX, 0), (1, 0, u16::MAX)]);
+        assert_eq!(h.rumble_calls, 3);
+    }
+
+    /// A level the host refuses (a re-arm runs) is tried again and sent
+    /// once, when it may be; before the rumble thread it was dropped.
+    #[test]
+    fn a_held_back_rumble_level_is_sent_once_allowed() {
+        let (hub, host) = rumble_hub();
+        host.lock().unwrap().refuse = true;
+        set_rumble(&hub.devices[1], &[0.25, 0.0, 0.0, 0.0]);
+        assert!(wait_for(|| host.lock().unwrap().rumble_asked >= 3));
+        assert!(host.lock().unwrap().rumble.is_empty());
+        host.lock().unwrap().refuse = false;
+        assert!(wait_for(|| !host.lock().unwrap().rumble.is_empty()));
+        std::thread::sleep(Duration::from_millis(30));
+        let h = host.lock().unwrap();
+        assert_eq!(h.rumble, [(1, 16383, 0)]);
+        assert_eq!(h.rumble_calls, 1, "the retries are no calls");
+    }
+
+    /// With nothing set the thread sends nothing, and after a send it does
+    /// not send again.
+    #[test]
+    fn an_idle_rumble_thread_sends_nothing() {
+        let (hub, host) = rumble_hub();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(host.lock().unwrap().rumble_asked, 0);
+        set_rumble(&hub.devices[1], &[0.0, 0.0, 0.0, 0.0]);
+        assert!(wait_for(|| host.lock().unwrap().rumble_asked == 1));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(host.lock().unwrap().rumble_asked, 1);
+    }
+
+    /// The one pad's level goes to each host pad it takes in, from the
+    /// rumble thread.
+    #[test]
+    fn the_rumble_thread_fans_the_one_pad_out() {
+        let (hub, host) = fake_with(true);
+        for slot in [0, 3] {
+            host.lock().unwrap().pads[slot] = Some(PadState {
+                buttons: B,
+                ..Default::default()
+            });
+        }
+        hub.poll();
+        assert!(hub.start_rumble());
+        set_rumble(&hub.devices[FALLBACK], &[0.0, 1.0, 0.0, 0.0]);
+        assert!(wait_for(|| host.lock().unwrap().rumble.len() == 2));
+        assert_eq!(
+            host.lock().unwrap().rumble,
+            [(0, 0, u16::MAX), (3, 0, u16::MAX)]
+        );
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
