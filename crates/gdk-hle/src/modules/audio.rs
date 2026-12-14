@@ -448,6 +448,19 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // shortcut: each enabled context decodes from a cold state and the overlap
 // buffer is ignored (titles copy it between consecutive contexts of one
 // voice); keep decoder state there if a title's seams turn out audible.
+//
+// macOS port: only whole output blocks are published (`MACBOX_XMA_WHOLE_
+// BLOCKS=0` restores a block per decoding step, padded with silence): a step
+// that adds no samples (a heap miss, an input used up, a start or loop skip
+// that swallows a frame) used to publish a block of silence the hardware
+// would not make. A pass takes up to `STEPS_PER_BLOCK` steps for a block;
+// after `EMPTY_STEPS` steps in a row without one, a silent block goes out
+// after all, so a stream that never yields samples still moves its ring.
+// A context whose inputs ran dry, still enabled, decodes again once the
+// title makes an input valid (`MACBOX_XMA_RESUME=0` keeps it silent until
+// enabled again, as before): the error status is cleared and the decoder
+// rebuilt. An input used up or missing from the heap has its read position
+// reset, so a refill in place starts from its first frame.
 
 use gdk_formats::xma;
 
@@ -461,6 +474,37 @@ const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
+/// Decoding steps one pass takes to fill a block.
+const STEPS_PER_BLOCK: u32 = 8;
+/// Steps in a row with no block before a silent one is published.
+const EMPTY_STEPS: u32 = 64;
+
+/// The XMA switches (see the notes above), read once.
+#[derive(Clone, Copy, Debug)]
+struct XmaSwitches {
+    whole_blocks: bool,
+    resume: bool,
+}
+
+/// A switch that is on unless set to `0` or `off`.
+fn on_unless_off(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off"))
+}
+
+fn xma_switches() -> XmaSwitches {
+    static SWITCHES: OnceLock<XmaSwitches> = OnceLock::new();
+    *SWITCHES.get_or_init(|| {
+        let var = |name: &str| on_unless_off(std::env::var(name).ok().as_deref());
+        let switches = XmaSwitches {
+            whole_blocks: var("MACBOX_XMA_WHOLE_BLOCKS"),
+            resume: var("MACBOX_XMA_RESUME"),
+        };
+        if !switches.whole_blocks || !switches.resume {
+            tracing::info!(?switches, "XMA: older behaviour asked for");
+        }
+        switches
+    })
+}
 
 struct Voice {
     decoder: Option<xma::Decoder>,
@@ -468,6 +512,8 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// Decoding steps in a row that made no block.
+    empty_steps: u32,
     trace: Trace,
     /// The frame being decoded: its bytes, copied out of the input with
     /// the heap locked, and its samples. Kept with the voice, so decoding
@@ -483,6 +529,7 @@ impl Voice {
             pcm: VecDeque::new(),
             skip,
             ended: false,
+            empty_steps: 0,
             trace: Trace::new(),
             frame_bytes: Vec::new(),
             frame: Vec::new(),
@@ -495,6 +542,7 @@ impl Voice {
         self.pcm.clear();
         self.skip = skip;
         self.ended = false;
+        self.empty_steps = 0;
         self.trace = Trace::new();
         self.frame_bytes.clear();
         self.frame.clear();
@@ -517,6 +565,12 @@ struct Trace {
     peak: i16,
     /// Milliseconds after enabling when the input ran out.
     ended_ms: Option<u128>,
+    /// Steps that made no block and published nothing, silent blocks
+    /// published after `EMPTY_STEPS` of them, and inputs made valid after
+    /// the voice ran dry.
+    held_steps: u32,
+    silent_blocks: u32,
+    refills: u32,
 }
 
 impl Trace {
@@ -531,6 +585,9 @@ impl Trace {
             bad_frames: 0,
             peak: 0,
             ended_ms: None,
+            held_steps: 0,
+            silent_blocks: 0,
+            refills: 0,
         }
     }
 }
@@ -664,6 +721,9 @@ impl Xma {
             bad_frames = t.bad_frames,
             peak = t.peak,
             input_ended_ms = ?t.ended_ms,
+            held_steps = t.held_steps,
+            silent_blocks = t.silent_blocks,
+            refills = t.refills,
             read_bit = context.field(2, 0, 26),
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
@@ -717,12 +777,13 @@ impl Xma {
     fn pump(&self) -> bool {
         let start = Instant::now();
         let mut active = 0;
+        let switches = xma_switches();
         for index in self.enabled() {
             if let (Some(context), Some(voice)) = (
                 self.context(index),
                 &mut *lock(&self.voices[index as usize]),
             ) {
-                pump(context, voice);
+                pump(context, voice, switches);
                 active += 1;
             }
         }
@@ -734,13 +795,17 @@ impl Xma {
     }
 }
 
-fn pump(context: Context, voice: &mut Voice) {
+fn pump(context: Context, voice: &mut Voice, switches: XmaSwitches) {
     let size = context.field(0, 22, 5);
     if size == 0 {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
+        if !switches.whole_blocks {
+            if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice, switches) {
+                return;
+            }
+        } else if !whole_block(context, voice, switches) {
             return;
         }
         // The write block is the title's too: taken modulo the ring before
@@ -771,15 +836,51 @@ fn pump(context: Context, voice: &mut Voice) {
     }
 }
 
-/// Decodes the next frame of the current input into `voice.pcm`; false
-/// when there is nothing left to decode.
-fn decode(context: Context, voice: &mut Voice) -> bool {
+/// Decodes until `voice.pcm` holds a whole block, or what is left of a
+/// voice that ran dry; whether there is a block to publish. After
+/// `EMPTY_STEPS` steps in a row without one, a silent block.
+fn whole_block(context: Context, voice: &mut Voice, switches: XmaSwitches) -> bool {
+    let mut steps = 0;
+    while voice.pcm.len() < SAMPLES_PER_BLOCK
+        && steps < STEPS_PER_BLOCK
+        && decode(context, voice, switches)
+    {
+        steps += 1;
+    }
+    if voice.pcm.len() >= SAMPLES_PER_BLOCK || voice.ended && !voice.pcm.is_empty() {
+        voice.empty_steps = 0;
+        return true;
+    }
     if voice.ended {
         return false;
     }
+    voice.empty_steps += steps;
+    if voice.empty_steps < EMPTY_STEPS {
+        voice.trace.held_steps += steps;
+        return false;
+    }
+    voice.empty_steps = 0;
+    voice.trace.silent_blocks += 1;
+    true
+}
+
+/// Decodes the next frame of the current input into `voice.pcm`; false
+/// when there is nothing left to decode.
+fn decode(context: Context, voice: &mut Voice, switches: XmaSwitches) -> bool {
+    let valid = context.field(0, 20, 2);
+    if voice.ended {
+        if !switches.resume || valid == 0 {
+            return false;
+        }
+        // The title made an input valid again: decode it, from a fresh
+        // decoder (the tail was flushed) and with the error cleared.
+        voice.ended = false;
+        voice.decoder = None;
+        voice.trace.refills += 1;
+        context.set_field(2, 26, 6, 0);
+    }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
-    let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
@@ -818,11 +919,18 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         },
     ) else {
         context.set_field(0, 20 + current, 1, 0);
+        if switches.resume {
+            context.set_field(2, 0, 26, 0);
+        }
         return true;
     };
     let Some(frame) = frame else {
-        // This input is used up.
+        // This input is used up. A refill in place starts at its first
+        // frame.
         context.set_field(0, 20 + current, 1, 0);
+        if switches.resume {
+            context.set_field(2, 0, 26, 0);
+        }
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
@@ -1225,6 +1333,16 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The XMA switches as they are by default, and as before them.
+    const NOW: XmaSwitches = XmaSwitches {
+        whole_blocks: true,
+        resume: true,
+    };
+    const BEFORE: XmaSwitches = XmaSwitches {
+        whole_blocks: false,
+        resume: false,
+    };
 
     #[test]
     fn heap_state_has_the_libraries_shape() {
@@ -1755,7 +1873,7 @@ mod tests {
             let x = xma();
             let mut slot = lock(&x.voices[index]);
             let voice = slot.as_mut().unwrap();
-            assert!(decode(context(index), voice));
+            assert!(decode(context(index), voice, NOW));
             voice.pcm.len()
         };
 
@@ -1912,6 +2030,170 @@ mod tests {
         assert_eq!(filled, 220, "a voice enabled after idling was not decoded");
     }
 
+    /// A context of our own (words on the stack, a voice the decoding
+    /// thread never sees) over the silent stream in input 0 and a ring of
+    /// four blocks: 48 kHz mono, reading from the first frame.
+    struct Rig {
+        words: Box<[u32; 16]>,
+        input: *mut c_void,
+        input_apu: u32,
+        output: *mut c_void,
+        voice: Voice,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+            let stream = silent_stream();
+            // SAFETY: two packets were allocated.
+            unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+            let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(
+                ApuAlloc(&mut output, &mut output_apu, 0x400, 0x100, 2),
+                S_OK
+            );
+            let mut rig = Rig {
+                words: Box::new([0; 16]),
+                input,
+                input_apu,
+                output,
+                voice: Voice::new(0),
+            };
+            let c = rig.context();
+            c.set(0, 2 | 1 << 20 | 4 << 22);
+            c.set(1, 1 << 31 | 3 << 27);
+            c.set(2, 32);
+            c.set(5, input_apu);
+            c.set(7, output_apu);
+            rig
+        }
+
+        fn context(&mut self) -> Context {
+            Context(self.words.as_mut_ptr())
+        }
+
+        /// The title takes every block written, `passes` times; the blocks
+        /// the voice has produced.
+        fn drain(&mut self, switches: XmaSwitches, passes: usize) -> usize {
+            let c = self.context();
+            for _ in 0..passes {
+                c.set_field(9, 0, 5, c.field(0, 27, 5));
+                c.set_field(1, 31, 1, 1);
+                pump(c, &mut self.voice, switches);
+            }
+            self.voice.trace.produced / SAMPLES_PER_BLOCK
+        }
+    }
+
+    // SAFETY: the blocks are the heap's, and only the rig's owner uses them.
+    unsafe impl Send for Rig {}
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            ApuFree(self.input);
+            ApuFree(self.output);
+        }
+    }
+
+    /// A start skip of five subframes swallows the first frame: the step
+    /// that decodes it adds nothing, and used to publish a block of silence.
+    #[test]
+    fn xma_a_start_skip_publishes_no_silent_block() {
+        let _serial = lock(&CONTEXT_TESTS);
+        for (switches, blocks) in [(NOW, 21), (BEFORE, 22)] {
+            let mut rig = Rig::new();
+            rig.context().set_field(1, 24, 3, 5);
+            rig.voice.skip = 5 * xma::SUBFRAME_SAMPLES;
+            // Six frames and the tail, less five subframes: 2,688 samples.
+            assert_eq!(rig.drain(switches, 20), blocks);
+            assert!(rig.voice.ended);
+        }
+    }
+
+    /// Input 1 is valid but not in the heap: the step that finds that adds
+    /// nothing, and used to publish a block of silence.
+    #[test]
+    fn xma_an_input_missing_from_the_heap_publishes_no_silent_block() {
+        let _serial = lock(&CONTEXT_TESTS);
+        for (switches, blocks) in [(NOW, 26), (BEFORE, 27)] {
+            let mut rig = Rig::new();
+            let c = rig.context();
+            c.set_field(0, 20, 2, 3);
+            c.set_field(1, 0, 12, 2);
+            c.set(6, 0xffff_f800);
+            assert_eq!(rig.drain(switches, 20), blocks);
+            assert_eq!(c.field(2, 26, 5), INPUT_INVALID);
+        }
+    }
+
+    /// A voice that ran dry, still enabled, decodes again when the title
+    /// makes an input valid: the other one, then the same one in place
+    /// (from its first frame). Before, it stayed silent until enabled again.
+    #[test]
+    fn xma_a_drained_voice_resumes_when_an_input_is_refilled() {
+        let _serial = lock(&CONTEXT_TESTS);
+        for (switches, blocks) in [(NOW, [26, 52, 78]), (BEFORE, [26, 26, 26])] {
+            let mut rig = Rig::new();
+            let c = rig.context();
+            // Six frames and the flushed tail.
+            assert_eq!(rig.drain(switches, 20), blocks[0]);
+            assert_eq!((c.field(2, 26, 5), c.field(2, 31, 1)), (INPUT_INVALID, 1));
+            assert_eq!(c.field(0, 20, 2), 0);
+            // Input 1 filled and made valid.
+            c.set_field(1, 0, 12, 2);
+            c.set(6, rig.input_apu);
+            c.set_field(0, 21, 1, 1);
+            c.set_field(9, 0, 5, c.field(0, 27, 5));
+            c.set_field(1, 31, 1, 1);
+            pump(c, &mut rig.voice, switches);
+            if switches.resume {
+                assert_eq!(c.field(2, 26, 6), 0, "the error is cleared");
+                assert_eq!(c.field(4, 31, 1), 1, "on input 1");
+            }
+            assert_eq!(rig.drain(switches, 20), blocks[1]);
+            // The same input again, in place.
+            c.set_field(0, 21, 1, 1);
+            assert_eq!(rig.drain(switches, 20), blocks[2]);
+            assert_eq!(rig.voice.trace.refills, if switches.resume { 2 } else { 0 });
+            assert_eq!(c.field(2, 26, 5), INPUT_INVALID);
+        }
+    }
+
+    /// A stream whose steps never yield a sample (a one-frame loop, forever,
+    /// whose loop skip swallows the frame) makes a block only every
+    /// `EMPTY_STEPS` steps, and a pass ends; before, each step published a
+    /// silent block and a pass filled the ring.
+    #[test]
+    fn xma_a_stream_that_yields_nothing_moves_its_ring_slowly() {
+        let _serial = lock(&CONTEXT_TESTS);
+        for (switches, after_one, after_nine) in [(NOW, 1, 2), (BEFORE, 4, 36)] {
+            let mut rig = Rig::new();
+            let c = rig.context();
+            c.set_field(0, 12, 8, 255);
+            c.set_field(1, 17, 3, 7);
+            c.set(3, 32);
+            c.set(4, 32);
+            // The first frame's first subframe, then nothing.
+            let (done, passed) = std::sync::mpsc::channel();
+            let rig = std::thread::spawn(move || {
+                let first = rig.drain(switches, 1);
+                let _ = done.send(());
+                let later = rig.drain(switches, 8);
+                (first, later, rig.voice.trace.silent_blocks)
+            });
+            assert!(
+                passed.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "an XMA pass never ended"
+            );
+            let (first, later, silent) = rig.join().unwrap();
+            assert_eq!((first, later), (after_one, after_nine));
+            if switches.whole_blocks {
+                assert_eq!(silent, 1, "one silent block after 64 empty steps");
+            }
+        }
+    }
+
     /// A loop over the first two frames, which ends after the second
     /// frame's second subframe and starts two subframes into the first.
     /// Each end of the loop is cut in its own frame.
@@ -1942,7 +2224,7 @@ mod tests {
         let mut voice = Voice::new(0);
         let mut step = |expect_next: u32| {
             let before = voice.pcm.len();
-            assert!(decode(context, &mut voice));
+            assert!(decode(context, &mut voice, NOW));
             assert_eq!(context.field(2, 0, 26), expect_next);
             voice.pcm.len() - before
         };
