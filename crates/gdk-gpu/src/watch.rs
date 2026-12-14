@@ -2839,6 +2839,27 @@ impl Tracked {
         }
     }
 
+    /// Marked copy-back's look at page `page` (a page number), under one
+    /// hold of `changed` and `saved`: `None` if the title wrote it while
+    /// unarmed and nothing is saved (`MarkedKept`), else its saved
+    /// pre-fault bytes, if any. Either way the page is unarmed, so our own
+    /// write does not save it again. Taken apart (unarm, then take the
+    /// bytes, then check `changed`), a title fault between the unarm and
+    /// the take came in unarmed: the page counted as changed with nothing
+    /// saved, and was skipped with the shaders' writes still in the copy.
+    pub(crate) fn take_marked(&self, page: usize) -> Option<Option<Box<[u8]>>> {
+        let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
+        if saved.armed(page) {
+            saved.unarmed.insert(page);
+        }
+        let before = saved.bytes.remove(&page);
+        if before.is_none() && changed.contains(&page) {
+            return None;
+        }
+        Some(before)
+    }
+
     /// mac (`MACBOX_RELAY_DECLARE_ALL`): whether page `page` (a page
     /// number) has bytes saved ([`Tracked::saved`] without taking them).
     pub(crate) fn has_saved(&self, page: usize) -> bool {
@@ -4987,6 +5008,32 @@ pub(crate) mod tests {
         assert_eq!(t.take(p, p + 3 * PAGE), [(p + PAGE, p + 2 * PAGE + 100)]);
         assert!(t.take(p, p + 3 * PAGE).is_empty());
         assert!(t.clean());
+        drop(t);
+        free(p);
+    }
+
+    /// Marked copy-back's look at a page, in one hold: a page written
+    /// while armed hands out its saved bytes; one written while unarmed,
+    /// with nothing saved, is kept; one not written goes back with nothing
+    /// saved. Each is unarmed after the look, so a later write saves nothing.
+    #[test]
+    fn take_marked_hands_out_saved_bytes_or_keeps_a_page_written_unarmed() {
+        let p = pool(3);
+        let t = track(p, 3 * PAGE, true).expect("pool memory is tracked");
+        // SAFETY: (every write below) a byte of our pool; a guarded page
+        // faults into the handler, which saves it first where it is armed.
+        let write = |page: usize, value: u8| unsafe { ((p + page * PAGE + 8) as *mut u8).write_volatile(value) };
+        t.take(p, p + 3 * PAGE);
+        write(1, 1);
+        t.arm(p, p + 3 * PAGE);
+        write(0, 2);
+        let before = t.take_marked(p / PAGE).expect("written while armed");
+        assert_eq!(before.map(|bytes| bytes[8]), Some(0), "the bytes from before the write");
+        assert!(t.take_marked(p / PAGE + 1).is_none(), "written unarmed, nothing saved: kept");
+        assert_eq!(t.take_marked(p / PAGE + 2), Some(None), "not written: goes back");
+        write(2, 3);
+        assert_eq!(t.saved(p / PAGE + 2), None, "unarmed by the look");
+        t.take(p, p + 3 * PAGE);
         drop(t);
         free(p);
     }

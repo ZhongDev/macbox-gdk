@@ -1372,17 +1372,23 @@ impl Shadow {
                 if t.changed(page / PAGE) && t.has_saved(page / PAGE) {
                     crate::host::relay::declare_all::kept();
                 }
+                if t.changed(page / PAGE) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::MarkedKept, 1);
+                    continue;
+                }
                 None
             } else {
-                // Our own write below must not save the page for this copy again.
-                t.unarm(page / PAGE);
-                t.saved(page / PAGE)
+                // Unarmed so our own write below does not save the page for
+                // this copy again, with its bytes taken and `changed` checked
+                // in the same hold ([`crate::watch::Tracked::take_marked`]).
+                let Some(saved) = t.take_marked(page / PAGE) else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::MarkedKept, 1);
+                    continue;
+                };
+                saved
             };
-            if saved.is_none() && t.changed(page / PAGE) {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::MarkedKept, 1);
-                continue;
-            }
             let n = to - from;
             // SAFETY: inside the mapping; only the submitting thread writes
             // it (mac: with the split, one thread each page).
