@@ -50,7 +50,7 @@ const PASSES: u32 = 64;
 /// Slices (or depth layers) of one view dumped at most.
 const LAYERS: u32 = 16;
 /// Bytes of one buffer view dumped at most.
-const BUFFER_BYTES: u64 = 64 << 20;
+pub(crate) const BUFFER_BYTES: u64 = 64 << 20;
 /// What a pass dump's last dword holds once the GPU ran its copies.
 const RAN: u32 = 0xa5a5_a5a5;
 /// How long the writer waits for passes' copies when no present copy

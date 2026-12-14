@@ -3146,8 +3146,15 @@ impl Recording {
         }
     }
 
-    /// `len` bytes of title memory at `va` as a dump part, copied on the GPU.
+    /// `len` bytes of title memory at `va` as a dump part, copied on the GPU
+    /// (at most `snap::BUFFER_BYTES`, so a long view makes no span the
+    /// title did not need).
     fn snap_buffer(&mut self, name: String, va: u64, len: u64, parts: &mut Vec<(String, crate::metal::snap::Source)>, notes: &mut Vec<String>) {
+        use crate::metal::snap::BUFFER_BYTES;
+        if len > BUFFER_BYTES {
+            notes.push(format!("{name}: {len} bytes, the first {BUFFER_BYTES} dumped"));
+        }
+        let len = len.min(BUFFER_BYTES);
         match crate::metal::memory::translate(va, len.max(1)) {
             Some(place) => {
                 let len = len.min(place.left as u64);
