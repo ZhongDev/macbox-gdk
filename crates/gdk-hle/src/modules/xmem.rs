@@ -15,7 +15,8 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
 use gdk_core::memory_trace::{self, Kind};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_ADDRESS, HANDLE, INVALID_HANDLE_VALUE,
+    SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
@@ -2909,7 +2910,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         }
     }
     let ok = match whole.then(|| quarantine(address as usize)).flatten() {
-        Some(()) => 1,
+        Some(ok) => ok,
         // The title's own arguments.
         None => free_tracked(address, size, kind),
     };
@@ -3016,14 +3017,28 @@ fn private_allocation(base: usize) -> Option<usize> {
 }
 
 /// Holds the title's release of the allocation at `base` instead of
-/// releasing it, if the quarantine is on and it fits: `Some` when held.
-fn quarantine(base: usize) -> Option<()> {
+/// releasing it, if the quarantine is on and it fits: `Some` with the
+/// title's result when it took the release (1 held; 0 for a range it
+/// already holds, which the title released before), `None` to free it.
+fn quarantine(base: usize) -> Option<BOOL> {
     let budget = quarantine_budget();
     if budget == 0 {
         return None;
     }
-    let len = private_allocation(base).filter(|&len| len <= budget)?;
     let mut q = quarantined();
+    // A second release of what is held: natively the range is free by
+    // now and the call fails. Taking it would hide the double free, and
+    // the duplicate entry would later release whatever reused the range.
+    if q.releases.iter().any(|&(at, _)| at == base) {
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            "MACBOX_FREE_QUARANTINE: the title released memory it had already released (a double free); refused"
+        );
+        // SAFETY: sets this thread's last error, as the host's refusal would.
+        unsafe { SetLastError(ERROR_INVALID_ADDRESS) };
+        return Some(0);
+    }
+    let len = private_allocation(base).filter(|&len| len <= budget)?;
     if free_tracked(base as *mut c_void, len, MEM_DECOMMIT) == 0 {
         return None;
     }
@@ -3042,7 +3057,7 @@ fn quarantine(base: usize) -> Option<()> {
         free_tracked(old as *mut c_void, 0, MEM_RELEASE);
         memory_trace::record(Kind::VirtualQuarantineReleased, old, old_len, [0; 3]);
     }
-    Some(())
+    Some(1)
 }
 
 /// Fills a heap block freed by [`XMemFreeDefault`] (`size` bytes at
@@ -3846,6 +3861,18 @@ mod tests {
         );
         assert!(later.iter().all(|&p| host_query(p).State == RESERVED));
         assert_eq!(quarantined().released_bytes, 4 * MIB);
+        // A second release of a held range fails, as it does natively,
+        // and is not held twice.
+        // SAFETY: plain thread state.
+        unsafe { SetLastError(0) };
+        assert_eq!(title_virtual_free(later[3], 0, MEM_RELEASE), 0);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(ERROR_INVALID_ADDRESS as i32)
+        );
+        assert_eq!(quarantined().released_bytes, 4 * MIB);
+        assert_eq!(quarantined().releases.len(), 4);
+        assert_eq!(host_query(later[3]).State, RESERVED);
         // 32-bit memory is released at once.
         let low = XMemAllocDefault(PAGE, ALLOC_32BIT);
         assert!(!low.is_null());
