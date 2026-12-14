@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use gdk_hle::modules::xg::{
-    LayoutOut, MipOut, PlaneOut, ResourceDesc, XGCreateTextureComputer, XGSuggestSwizzleMode,
+    LayoutOut, MipOut, PackedMips, PlaneOut, ResourceDesc, SubresourceTiling,
+    XGCreateTextureComputer, XGSuggestSwizzleMode,
 };
 
 #[link(name = "kernel32")]
@@ -34,6 +35,15 @@ type Release = unsafe extern "system" fn(*mut c_void) -> u32;
 type GetLayout = unsafe extern "system" fn(*mut c_void, *mut LayoutOut) -> i32;
 type CopyInto =
     unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> i32;
+type GetTiling = unsafe extern "system" fn(
+    *mut c_void,
+    *mut u32,
+    *mut PackedMips,
+    *mut [u32; 3],
+    *mut u32,
+    u32,
+    *mut SubresourceTiling,
+) -> i32;
 
 struct Library {
     create: Create,
@@ -118,6 +128,65 @@ impl Computer {
                 slice,
             )
         }
+    }
+}
+
+/// What slot 0x50 (GetResourceTiling) gives for `first` and room for
+/// `count` entries, or a null array: `(HRESULT, tiles, standard mips,
+/// packed mips, tail tiles, shape, count, (width, height, start) of each
+/// entry)`.
+type TilingOut = (i32, u32, u8, u8, u32, [u32; 3], u32, Vec<(u32, u16, u32)>);
+
+impl Computer {
+    fn tiling(&self, first: u32, count: u32, array: bool) -> TilingOut {
+        let (mut tiles, mut shape, mut n) = (0, [0; 3], count);
+        let mut packed = PackedMips {
+            standard: 0,
+            packed: 0,
+            tiles: 0,
+            start: 0,
+        };
+        let mut out: Vec<SubresourceTiling> = (0..count)
+            .map(|_| SubresourceTiling {
+                width: 0,
+                height: 0,
+                depth: 0,
+                start: 0,
+            })
+            .collect();
+        let at = if array {
+            out.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        // SAFETY: slot 0x50 is GetResourceTiling in both; `out` has room
+        // for `count` entries, or is null.
+        let hr = unsafe {
+            method::<GetTiling>(self.0, 10)(
+                self.0,
+                &mut tiles,
+                &mut packed,
+                &mut shape,
+                &mut n,
+                first,
+                at,
+            )
+        };
+        let entries = out
+            .iter()
+            .take(if array { n as usize } else { 0 })
+            .map(|t| (t.width, t.height, t.start))
+            .collect();
+        (
+            hr,
+            tiles,
+            packed.standard,
+            packed.packed,
+            packed.tiles,
+            shape,
+            n,
+            entries,
+        )
     }
 }
 
@@ -510,4 +579,40 @@ fn our_layouts_match_the_sdk_library() {
         "{} new kinds of difference (above)",
         f.new.len()
     );
+}
+
+/// GetResourceTiling over 64 KiB 2D descriptions, then with no
+/// subresource-tiling array but a count of 16: ours writes nothing and
+/// gives back 0 (D3D12's count of tilings retrieved). If the SDK's library
+/// faults on the null array, titles cannot rely on that call at all.
+#[test]
+#[ignore = "needs xg_xs.dll from your own Microsoft GDK (MACBOX_GDK_BIN)"]
+fn our_tiling_matches_the_sdk_library() {
+    let (sdk_lib, our_lib) = (sdk(), ours());
+    let mut differ = Vec::new();
+    let mut compared = 0;
+    for (d, _, _) in descs() {
+        if d.dimension != TEX_2D || !matches!(d.layout, 0x109 | 0x10a) {
+            continue;
+        }
+        let (Ok(sdk_c), Ok(our_c)) = (computer(&sdk_lib, &d), computer(&our_lib, &d)) else {
+            continue;
+        };
+        compared += 1;
+        for first in [0, 1] {
+            let (a, b) = (sdk_c.tiling(first, 16, true), our_c.tiling(first, 16, true));
+            if a != b {
+                differ.push(format!("{} first {first}: SDK {a:?}, ours {b:?}", name(&d)));
+            }
+        }
+        let (a, b) = (sdk_c.tiling(0, 16, false), our_c.tiling(0, 16, false));
+        if a != b {
+            differ.push(format!("{} null array: SDK {a:?}, ours {b:?}", name(&d)));
+        }
+    }
+    println!("{compared} descriptions compared");
+    for line in differ.iter().take(20) {
+        println!("{line}");
+    }
+    assert!(differ.is_empty(), "{} differences (above)", differ.len());
 }

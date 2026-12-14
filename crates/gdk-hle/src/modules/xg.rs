@@ -456,7 +456,9 @@ const TILE: u64 = 64 << 10;
 /// packed part, tile 0 of each slice; tilings list the standard mips of
 /// every slice in turn. With a tail the console's library lists two slices
 /// at most and zeroes all but the first; so do we (the title reads slice 0
-/// only).
+/// only). A null `out` with a count gets nothing written and a count of 0,
+/// the number of tilings retrieved, as D3D12's `GetResourceTiling` counts
+/// them (not checked against the console's library).
 extern "system" fn tiling(
     this: This,
     tiles: *mut u32,
@@ -482,8 +484,8 @@ extern "system" fn tiling(
         _ => 0,
     };
     let block = l.desc.block;
-    // SAFETY: each output is null or room for its value; `out` has room
-    // for `*count` entries.
+    // SAFETY: each output is null or room for its value; `out` is null or
+    // has room for `*count` entries.
     unsafe {
         if let Some(t) = tiles.as_mut() {
             *t = (l.size / TILE) as u32;
@@ -501,7 +503,19 @@ extern "system" fn tiling(
         }
         if let Some(n) = count.as_mut() {
             let slices = if tail { l.slices.min(2) } else { l.slices };
-            let wanted = (standard * slices).saturating_sub(first).min(*n);
+            let available = (standard * slices).saturating_sub(first);
+            if out.is_null() {
+                if *n != 0 {
+                    tracing::debug!(
+                        asked = *n,
+                        available,
+                        "XG tiling: no array for the subresource tilings"
+                    );
+                }
+                *n = 0;
+                return S_OK;
+            }
+            let wanted = available.min(*n);
             for i in 0..wanted {
                 let (slice, mip) = ((first + i) / standard, (first + i) % standard);
                 let m = &l.mips[mip as usize];
@@ -700,15 +714,6 @@ mod tests {
             assert_eq!(back, rows, "mip {mip}");
         }
         // 0x50: one tile for the tail, one for mip 0.
-        type Tiling = extern "system" fn(
-            This,
-            *mut u32,
-            *mut PackedMips,
-            *mut [u32; 3],
-            *mut u32,
-            u32,
-            *mut SubresourceTiling,
-        ) -> HRESULT;
         let tiling: Tiling = slot(c, 10);
         let (mut tiles, mut shape, mut n) = (0, [0; 3], 4);
         let mut packed = PackedMips {
@@ -759,6 +764,76 @@ mod tests {
             ),
             E_FAIL
         );
+        assert_eq!(release(c), 0);
+    }
+
+    type Tiling = extern "system" fn(
+        This,
+        *mut u32,
+        *mut PackedMips,
+        *mut [u32; 3],
+        *mut u32,
+        u32,
+        *mut SubresourceTiling,
+    ) -> HRESULT;
+
+    fn no_tiling() -> SubresourceTiling {
+        SubresourceTiling {
+            width: 0,
+            height: 0,
+            depth: 0,
+            start: 0,
+        }
+    }
+
+    /// 0x50 with a null subresource-tiling array and a count: nothing is
+    /// written through it, the count comes back 0 and the other outputs
+    /// are filled. With an array, at most the count is written.
+    #[test]
+    fn tiling_with_a_null_array_writes_nothing() {
+        // 1024x1024 RGBA8, full chain, 64 KiB display mode: several
+        // standard mips before the tail.
+        let c = create(&desc(1024, 1024, 0, 28, 0x10a));
+        let tiling: Tiling = slot(c, 10);
+        let null = std::ptr::null_mut::<SubresourceTiling>();
+        let call = |first: u32, n: &mut u32, out: *mut SubresourceTiling| {
+            let (mut tiles, mut shape) = (0, [0; 3]);
+            let mut packed = PackedMips {
+                standard: 0,
+                packed: 0,
+                tiles: 0,
+                start: 0,
+            };
+            let hr = tiling(c, &mut tiles, &mut packed, &mut shape, n, first, out);
+            (hr, tiles, packed.standard, shape)
+        };
+        let mut all: Vec<SubresourceTiling> = (0..16).map(|_| no_tiling()).collect();
+        let mut n = 16;
+        let (hr, tiles, standard, shape) = call(0, &mut n, all.as_mut_ptr());
+        assert_eq!(hr, S_OK);
+        assert!(standard > 1, "standard mips {standard}");
+        assert_eq!(n, u32::from(standard));
+        assert!(tiles > 0 && shape[0] > 0);
+
+        for first in [0, 1, u32::from(standard) + 5] {
+            let mut n = 16;
+            assert_eq!(
+                call(first, &mut n, null),
+                (S_OK, tiles, standard, shape),
+                "first {first}"
+            );
+            assert_eq!(n, 0, "first {first}");
+        }
+
+        // Room for one, and a sentinel after it.
+        let mut two = [no_tiling(), no_tiling()];
+        two[1].start = 0xdead;
+        let mut n = 1;
+        assert_eq!(call(0, &mut n, two.as_mut_ptr()).0, S_OK);
+        assert_eq!(n, 1);
+        assert_eq!((two[0].width, two[0].start), (all[0].width, all[0].start));
+        assert!(two[0].width > 0);
+        assert_eq!((two[1].width, two[1].start), (0, 0xdead));
         assert_eq!(release(c), 0);
     }
 
