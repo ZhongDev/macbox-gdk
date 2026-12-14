@@ -17,6 +17,7 @@
 mod tables;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use tables::*;
 
@@ -64,6 +65,35 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
         first_frame_bit: (h >> 11) & 0x7fff,
         skip: h & 0xff,
     })
+}
+
+/// Bit offset of the first frame of `data`, a buffer of packets of one
+/// stream: in the first packet with a frame start, following each packet's
+/// skip over other streams' packets from packet 0. A packet that starts no
+/// frame (its bits all finish a frame begun before) is passed over; `None`
+/// if no packet in the data starts one.
+pub fn first_frame(data: &[u8]) -> Option<usize> {
+    let mut index = 0usize;
+    loop {
+        let header = packet(data, index)?;
+        if header.frames > 0 {
+            let at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+            return (at / 8 < data.len()).then_some(at);
+        }
+        index = index.checked_add(1 + header.skip as usize)?;
+    }
+}
+
+/// mac (the audio layer's `MACBOX_XMA_FIRST_FRAME`): finding the frame
+/// after another, a length field of all ones (the end of a packet's frames)
+/// among the frames before it ends the walk, as [`read_frame`] refuses it.
+/// On unless turned off.
+static END_MARK_ENDS_WALK: AtomicBool = AtomicBool::new(true);
+
+/// Whether a walk over a packet's frames stops at an all-ones length
+/// (`on`), or steps over it as before.
+pub fn set_end_mark_ends_walk(on: bool) {
+    END_MARK_ENDS_WALK.store(on, Relaxed);
 }
 
 /// One frame's bits gathered out of its packets.
@@ -184,9 +214,10 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         let mut cursor = Cursor { data, pos: at };
         let bits = cursor.bits(LENGTH_BITS)? as usize;
         // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
+        // field is not a frame, and all ones end the packet's frames. A zero
+        // length would never move `at`, so a damaged packet would loop here
+        // for good.
+        if bits <= LENGTH_BITS as usize || (bits == 0x7fff && END_MARK_ENDS_WALK.load(Relaxed)) {
             return None;
         }
         at += bits;
@@ -1442,6 +1473,51 @@ mod tests {
         let frame = read_frame(&data, start).expect("the frame at `start` is well formed");
         assert_eq!(frame.bits, 200);
         assert_eq!(frame.next, None);
+    }
+
+    /// mac (larp 4869b4756): an all-ones length among the frames before
+    /// `start` ends the packet's frames, as `read_frame` takes it; the walk
+    /// does not step over it to a frame after.
+    #[test]
+    fn the_walk_to_the_next_frame_stops_at_an_end_mark() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        put_bits(&mut data, 0, 32, 3 << 26);
+        put_bits(&mut data, PACKET_BITS, 32, 1 << 26);
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
+        put_bits(&mut data, HEADER_BITS + 64, LENGTH_BITS, 40);
+        assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
+        assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
+    }
+
+    /// mac (`MACBOX_XMA_FIRST_FRAME`): a buffer's first frame is in its
+    /// first packet that starts one: packet 0's own where it does (as
+    /// before), else after the packets that only finish a frame, following
+    /// the skips over other streams' packets.
+    #[test]
+    fn a_buffers_first_frame_is_in_its_first_packet_that_starts_one() {
+        let set = |data: &mut [u8], index: usize, frames: u32, first: u32, skip: u32| {
+            let h = (frames << 26) | (first << 11) | skip;
+            data[index * PACKET_BYTES..][..4].copy_from_slice(&h.to_be_bytes());
+        };
+        let mut data = vec![0u8; 4 * PACKET_BYTES];
+        set(&mut data, 0, 3, 0, 0);
+        assert_eq!(first_frame(&data), Some(HEADER_BITS));
+        set(&mut data, 0, 0, 0x7fff, 0);
+        set(&mut data, 1, 2, 100, 0);
+        assert_eq!(first_frame(&data), Some(PACKET_BITS + HEADER_BITS + 100));
+        // Packet 0 skips two other streams' packets.
+        set(&mut data, 0, 0, 0x7fff, 2);
+        set(&mut data, 1, 5, 7, 0);
+        set(&mut data, 3, 1, 64, 0);
+        assert_eq!(first_frame(&data), Some(3 * PACKET_BITS + HEADER_BITS + 64));
+        // No packet starts a frame, or the chain runs off the data.
+        let mut none = vec![0u8; 2 * PACKET_BYTES];
+        set(&mut none, 0, 0, 0x7fff, 0);
+        set(&mut none, 1, 0, 0x7fff, 0);
+        assert_eq!(first_frame(&none), None);
+        set(&mut none, 0, 0, 0x7fff, 9);
+        assert_eq!(first_frame(&none), None);
+        assert_eq!(first_frame(&[]), None);
     }
 
     /// A frame that crosses a packet where no frame begins (a full

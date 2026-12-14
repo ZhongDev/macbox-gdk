@@ -461,6 +461,12 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // enabled again, as before): the error status is cleared and the decoder
 // rebuilt. An input used up or missing from the heap has its read position
 // reset, so a refill in place starts from its first frame.
+// An input read from its start begins at its first packet that starts a
+// frame (`MACBOX_XMA_FIRST_FRAME=0` takes packet 0's first-frame field
+// whatever its frame count, as before): a packet that only finishes a frame
+// begun in the previous input says 0x7fff there, which pointed into another
+// packet. With the switch on, walking to the next frame also stops at an
+// all-ones frame length, as reading a frame does.
 
 use gdk_formats::xma;
 
@@ -484,6 +490,7 @@ const EMPTY_STEPS: u32 = 64;
 struct XmaSwitches {
     whole_blocks: bool,
     resume: bool,
+    first_frame: bool,
 }
 
 /// A switch that is on unless set to `0` or `off`.
@@ -498,8 +505,10 @@ fn xma_switches() -> XmaSwitches {
         let switches = XmaSwitches {
             whole_blocks: var("MACBOX_XMA_WHOLE_BLOCKS"),
             resume: var("MACBOX_XMA_RESUME"),
+            first_frame: var("MACBOX_XMA_FIRST_FRAME"),
         };
-        if !switches.whole_blocks || !switches.resume {
+        xma::set_end_mark_ends_walk(switches.first_frame);
+        if !switches.whole_blocks || !switches.resume || !switches.first_frame {
             tracing::info!(?switches, "XMA: older behaviour asked for");
         }
         switches
@@ -910,10 +919,16 @@ fn decode(context: Context, voice: &mut Voice, switches: XmaSwitches) -> bool {
         address & !0x7ff,
         packets as usize * xma::PACKET_BYTES,
         |data| {
-            let at = if read < 32 {
-                32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize)
-            } else {
+            let at = if read >= 32 {
                 read
+            } else if switches.first_frame {
+                // No packet starts a frame: the input is used up.
+                let Some(at) = xma::first_frame(data) else {
+                    return (0, None);
+                };
+                at
+            } else {
+                32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize)
             };
             (at, xma::read_frame_into(data, at, frame_bytes))
         },
@@ -1338,10 +1353,12 @@ mod tests {
     const NOW: XmaSwitches = XmaSwitches {
         whole_blocks: true,
         resume: true,
+        first_frame: true,
     };
     const BEFORE: XmaSwitches = XmaSwitches {
         whole_blocks: false,
         resume: false,
+        first_frame: false,
     };
 
     #[test]
@@ -2093,6 +2110,38 @@ mod tests {
         fn drop(&mut self) {
             ApuFree(self.input);
             ApuFree(self.output);
+        }
+    }
+
+    /// mac (`MACBOX_XMA_FIRST_FRAME`): an input read from its start whose
+    /// packet 0 starts no frame (it finishes one begun in the previous
+    /// input: first-frame field 0x7fff) begins at the next packet's first
+    /// frame, and gives the six frames the stream alone gives (26 blocks,
+    /// with the flushed tail). Before, the start was 0x7fff bits on, inside
+    /// another packet: no frame read, the input used up (with all the
+    /// older switches, one silent block).
+    #[test]
+    fn xma_an_input_whose_first_packet_starts_no_frame_reads_from_the_next() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut stream = vec![0u8; xma::PACKET_BYTES];
+        stream[..4].copy_from_slice(&(0x7fffu32 << 11).to_be_bytes());
+        stream.extend(silent_stream());
+        let old_start = XmaSwitches { first_frame: false, ..NOW };
+        for (switches, blocks) in [(NOW, 26), (old_start, 0), (BEFORE, 1)] {
+            let mut rig = Rig::new();
+            let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1800, 0x800, 1), S_OK);
+            // SAFETY: three packets were allocated.
+            unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+            let c = rig.context();
+            c.set_field(0, 0, 12, 3);
+            c.set(5, input_apu);
+            // Read from the input's start.
+            c.set(2, 0);
+            assert_eq!(rig.drain(switches, 20), blocks, "first_frame {}", switches.first_frame);
+            assert_eq!(rig.voice.trace.bad_frames, 0);
+            assert!(rig.voice.ended);
+            ApuFree(input);
         }
     }
 
