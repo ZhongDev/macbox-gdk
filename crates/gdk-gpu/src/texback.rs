@@ -368,9 +368,85 @@ impl Tickets {
 static TICKETS: Tickets = Tickets::new();
 
 /// The title released the texture whose object is at `owner`: its pending
-/// landings are off (its memory may go with it).
+/// landings are off (its memory may go with it), and heap slots that
+/// still name it no longer find it ([`slot_texture`]).
 pub(crate) fn released(owner: usize) {
     TICKETS.released(owner);
+    #[cfg(any(windows, test))]
+    SLOTS.released(owner);
+}
+
+/// A heap slot's note of the title texture it views for unordered access
+/// (`crate::descriptor::metal`): the texture's object and the serial
+/// [`watch_slot`] gave it there. The slot holds no reference to the
+/// texture, and the title may release it while a slot still names it (a
+/// slot of a table the GPU does not read is allowed to be stale), so the
+/// slot's texture is looked at only through [`slot_texture`].
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotRef {
+    owner: usize,
+    serial: u64,
+}
+
+/// The serial of each texture object some heap slot names, until the
+/// title releases it: another texture made at the same address later gets
+/// another, so a slot naming the first never finds the second.
+#[cfg(any(windows, test))]
+struct Slots {
+    by_owner: Mutex<(u64, std::collections::BTreeMap<usize, u64>)>,
+    /// A slot was noted once: until then a release looks at nothing.
+    any: AtomicBool,
+}
+
+#[cfg(any(windows, test))]
+impl Slots {
+    const fn new() -> Self {
+        Slots { by_owner: Mutex::new((0, std::collections::BTreeMap::new())), any: AtomicBool::new(false) }
+    }
+
+    fn watch(&self, owner: usize) -> SlotRef {
+        let mut guard = self.by_owner.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, by_owner) = &mut *guard;
+        let serial = *by_owner.entry(owner).or_insert_with(|| {
+            *next += 1;
+            *next
+        });
+        self.any.store(true, Ordering::Release);
+        SlotRef { owner, serial }
+    }
+
+    /// Runs `then` if `slot` still names the texture it was made for (not
+    /// released since), under the lock a release takes first.
+    fn while_current<T>(&self, slot: SlotRef, then: impl FnOnce() -> Option<T>) -> Option<T> {
+        let guard = self.by_owner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.1.get(&slot.owner) == Some(&slot.serial)).then(then).flatten()
+    }
+
+    fn released(&self, owner: usize) {
+        if self.any.load(Ordering::Acquire) {
+            self.by_owner.lock().unwrap_or_else(|e| e.into_inner()).1.remove(&owner);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+static SLOTS: Slots = Slots::new();
+
+/// Notes that a heap slot names title texture `owner` (its object's
+/// address) for [`slot_texture`].
+#[cfg(windows)]
+pub(crate) fn watch_slot(owner: usize) -> SlotRef {
+    SLOTS.watch(owner)
+}
+
+/// The texture heap slot note `slot` names, held alive while the caller
+/// uses it; `None` once the title has released it (`Resource::drop` calls
+/// [`released`] first, before it frees the object) or while it is being
+/// released.
+#[cfg(windows)]
+pub(crate) fn slot_texture(slot: SlotRef) -> Option<crate::resource::Held> {
+    SLOTS.while_current(slot, || crate::resource::hold(slot.owner as This))
 }
 
 /// A texture was made at title address `at`: pending landings of others
@@ -1176,6 +1252,25 @@ fn write_title(at: usize, bytes: &[u8]) {
 mod tests {
     use super::*;
     use gdk_formats::texture::{Dimension, Error, Swizzle, Texture, TextureDesc};
+
+    /// A heap slot's note of a texture stops naming it once the title
+    /// releases it, also after another texture is made at the same
+    /// address and noted by another slot; notes of other textures stay.
+    #[test]
+    fn a_slot_note_ends_with_its_texture() {
+        let slots = Slots::new();
+        let current = |slot: SlotRef| slots.while_current(slot, || Some(())).is_some();
+        let (first, other) = (slots.watch(0x1000), slots.watch(0x2000));
+        assert_eq!(slots.watch(0x1000), first, "one serial per texture while it lives");
+        assert!(current(first) && current(other));
+        slots.released(0x1000);
+        assert!(!current(first), "released");
+        assert!(current(other), "another texture's slots stay");
+        let again = slots.watch(0x1000);
+        assert_ne!(again, first, "a texture made at the released one's address");
+        assert!(current(again));
+        assert!(!current(first), "the released texture's slot does not find its successor");
+    }
 
     #[test]
     fn the_switch_names_its_kinds() {

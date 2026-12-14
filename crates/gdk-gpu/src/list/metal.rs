@@ -1334,7 +1334,7 @@ impl Recording {
                                         self.pending_twin_uses.push(dt);
                                     }
                                     if let Some(res) = prev.texback_at(idx) {
-                                        self.note_texback(res);
+                                        self.note_texback(res.get());
                                     }
                                 }
                                 dirty_heap.clear();
@@ -1345,7 +1345,7 @@ impl Recording {
                                         self.pending_twin_uses.push(dt);
                                     }
                                     if let Some(res) = prev.texback_at(idx) {
-                                        self.note_texback(res);
+                                        self.note_texback(res.get());
                                     }
                                 }
                             }
@@ -1366,7 +1366,7 @@ impl Recording {
                             self.pending_twin_uses.push(dt);
                         }
                         if let Some(res) = twin.texback_at(index) {
-                            self.note_texback(res);
+                            self.note_texback(res.get());
                         }
                     }
                 }
@@ -1380,7 +1380,7 @@ impl Recording {
                         self.pending_twin_uses.push(dt);
                     }
                     if let Some(res) = twin.texback_at(idx) {
-                        self.note_texback(res);
+                        self.note_texback(res.get());
                     }
                 }
             } else if dirty_len > 0 {
@@ -1390,7 +1390,7 @@ impl Recording {
                         self.pending_twin_uses.push(dt);
                     }
                     if let Some(res) = twin.texback_at(idx) {
-                        self.note_texback(res);
+                        self.note_texback(res.get());
                     }
                 }
             }

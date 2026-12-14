@@ -163,7 +163,7 @@ struct SlotMeta {
     missed_va: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-    texback: Option<usize>,
+    texback: Option<crate::texback::SlotRef>,
     /// Underlying `MetalTexture` (including render targets) for `VIEW_CACHE`
     /// liveness/eviction validation when `wrap_id == 0 && missed_va == 0`.
     cache_owner: Option<Arc<crate::metal::texture::MetalTexture>>,
@@ -425,8 +425,10 @@ pub(crate) struct MetalHeap {
     depth_slots: RwLock<HashMap<u32, (Arc<crate::metal::texture::MetalTexture>, bool)>>,
     /// Lock-free bitset mirroring keys in `depth_slots` so non-depth slots skip locking.
     depth_bits: Box<[AtomicU64]>,
-    /// Slots holding an unordered view of a texture kind named by `crate::texback`.
-    texback_slots: RwLock<HashMap<u32, usize>>,
+    /// Slots holding an unordered view of a texture kind named by
+    /// `crate::texback`: notes of the texture, which the slot does not
+    /// hold alive ([`MetalHeap::texback_at`]).
+    texback_slots: RwLock<HashMap<u32, crate::texback::SlotRef>>,
     /// Lock-free bitset mirroring keys in `texback_slots`.
     texback_bits: Box<[AtomicU64]>,
     /// Slots with entries the GPU has yet to write ([`MetalHeap::set`]).
@@ -587,13 +589,18 @@ impl MetalHeap {
         self.depth_slots.read().unwrap_or_else(|e| e.into_inner()).get(&index).cloned()
     }
 
-    /// If slot `index` holds an unordered view of a `crate::texback` texture, returns its title resource.
-    pub(crate) fn texback_at(&self, index: u32) -> Option<This> {
+    /// If slot `index` holds an unordered view of a `crate::texback` texture
+    /// the title has not released since, returns its title resource, held
+    /// alive while the caller uses it. The slot itself takes no reference:
+    /// a slot left naming a released texture is allowed while the GPU does
+    /// not read it, and its texture's object is then gone.
+    pub(crate) fn texback_at(&self, index: u32) -> Option<crate::resource::Held> {
         let idx = index as usize;
         if idx >= self.count as usize || (self.texback_bits[idx >> 6].load(Ordering::Acquire) & (1u64 << (idx & 63))) == 0 {
             return None;
         }
-        self.texback_slots.read().unwrap_or_else(|e| e.into_inner()).get(&index).map(|&r| r as This)
+        let slot = *self.texback_slots.read().unwrap_or_else(|e| e.into_inner()).get(&index)?;
+        crate::texback::slot_texture(slot)
     }
 
     /// Makes every slot's entry again where its record changed: slot `i`'s
@@ -2266,7 +2273,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         // In mapped mode every 2D texture of one sample: the title may map
         // it to read after this slot is made (`crate::texback::slot_watched`).
         if crate::texback::slot_watched(resource) {
-            meta.texback = Some(resource as usize);
+            meta.texback = Some(crate::texback::watch_slot(resource as usize));
         }
         // Depth/stencil textures written via compute UAV route to their writable
         // colour twin (matching `crate::twin` on D3D12, e.g. 16-bit material depth
@@ -3389,7 +3396,7 @@ mod tests {
         }
         mapped.set(true);
         assert_eq!(
-            h.texback_at(3),
+            h.texback_at(3).map(|r| r.get()),
             Some(image),
             "a slot that may be copied back"
         );
@@ -3399,14 +3406,48 @@ mod tests {
         );
         crate::resource::test_map(image, None);
         assert!(
-            h.texback_at(3).is_some_and(crate::texback::wanted),
+            h.texback_at(3).is_some_and(|r| crate::texback::wanted(r.get())),
             "mapped to read: its next use copies it back"
         );
-        assert_eq!(h.texback_at(4), None, "made with mapped mode off");
+        assert!(h.texback_at(4).is_none(), "made with mapped mode off");
         drop((mapped, h));
         for r in [image, plain] {
             assert_eq!(crate::object::release_ref(r), 0);
         }
+    }
+
+    /// mac: `MACBOX_TEXTURE_BACK` `mapped`: a heap slot that may be copied
+    /// back takes no reference to its texture, and D3D12 lets a slot name
+    /// a released texture while the GPU does not read it. Once the title
+    /// releases the texture the slot no longer finds it (`texback_at`), so
+    /// a draw or dispatch through the stale slot never reads the freed
+    /// object, not even when another texture is made at its address.
+    #[test]
+    fn a_slot_whose_texture_was_released_finds_none() {
+        let name = "a_slot_whose_texture_was_released_finds_none";
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let _mapped = crate::texback::ForcedMapped::new(true);
+        const RGBA8_UNORM: u32 = 28;
+        const UNORDERED: u32 = 4;
+        let texture =
+            || crate::resource::test_texture_flagged(32, 32, RGBA8_UNORM, 1, 1, 1, UNORDERED);
+        let gone = texture();
+        let slot = [0u64; 4];
+        let handle = slot.as_ptr() as u64;
+        super::super::create_uav(std::ptr::null(), gone, std::ptr::null(), std::ptr::null(), handle);
+        h.mirror(3, handle, false);
+        assert_eq!(h.texback_at(3).map(|r| r.get()), Some(gone), "a slot that may be copied back");
+        assert_eq!(crate::object::release_ref(gone), 0);
+        assert!(h.texback_at(3).is_none(), "its texture released");
+        // The allocator may put the next texture where the released one
+        // was: the stale slot does not find it either.
+        let next = texture();
+        assert!(h.texback_at(3).is_none(), "another texture made since (same address: {})", next == gone);
+        drop(h);
+        assert_eq!(crate::object::release_ref(next), 0);
     }
 
     /// mac: the title's create of a placed view makes its heap slot again

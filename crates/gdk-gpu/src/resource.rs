@@ -2569,8 +2569,6 @@ unsafe impl Send for Held {}
 
 #[cfg(windows)]
 impl Held {
-    // mac: upstream's accessor; nothing here reads it.
-    #[allow(dead_code)]
     pub(crate) fn get(&self) -> This {
         self.0
     }
