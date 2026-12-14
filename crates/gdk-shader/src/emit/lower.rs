@@ -41,6 +41,7 @@ mod formats;
 mod halves;
 mod handles;
 mod host16;
+mod ieee_div;
 mod image;
 mod inputs;
 mod integer;

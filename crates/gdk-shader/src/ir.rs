@@ -980,6 +980,10 @@ fn effects_with(
             if name.starts_with("v_interp_") || src_indexed || dst_indexed {
                 r.push((Reg::S(M0), NONE));
             }
+            // The division step reads VCC, which no operand names.
+            if name == "v_div_fmas_f32" {
+                r.extend(mask(VCC));
+            }
         }
         Fields::Vintrp { dst, src, .. } => {
             regs(src, &mut r)?;

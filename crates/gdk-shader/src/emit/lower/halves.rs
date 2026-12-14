@@ -774,11 +774,19 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                             && v.sdwa.is_none()
                             && !name.starts_with("v_mbcnt")
                             && !name.starts_with("v_cmpx")
-                            // VCC, which no operand names, per lane
-                            && !(strict && name.starts_with("v_div_fmas"))
                             && !name.contains("lane") =>
                     {
-                        v.src.clone()
+                        let mut ops = v.src.clone();
+                        // VCC, which no operand names: a mask, alike only
+                        // where what wrote it (`v_div_scale_f32`, a
+                        // compare) had alike operands.
+                        if name.starts_with("v_div_fmas") {
+                            ops.push(Operand::Scalar {
+                                code: crate::ir::VCC,
+                                dwords: if p.wave64 { 2 } else { 1 },
+                            });
+                        }
+                        ops
                     }
                     _ => continue,
                 };
@@ -900,7 +908,8 @@ mod tests {
         alike_writes_of(&STRICT_INPUTS, strict)
     }
 
-    /// [`alike_writes`] of the program `words`.
+    /// Per instruction of `words` (block 0), whether what it writes to
+    /// VGPRs is one value per console wave.
     fn alike_writes_of(words: &[u32], strict: bool) -> Vec<(String, bool)> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
@@ -978,9 +987,11 @@ mod tests {
         );
     }
 
-    /// Without the switch the three inputs are taken as one value per wave
-    /// (trustno1's holes); with it, they are not. A constant and the
-    /// thread id are as before either way.
+    /// Without the switch the inline sources and the implicit vector reads
+    /// are taken as one value per wave (trustno1's holes); with it, they
+    /// are not. `v_div_fmas`'s VCC, a compare of the thread id here, is
+    /// checked as a mask operand either way (`lane_uniform`), and a
+    /// constant and the thread id are as before either way.
     #[test]
     fn lane_dependent_inputs_are_not_one_value_per_wave_when_strict() {
         let old = alike_writes(false);
@@ -994,7 +1005,6 @@ mod tests {
                 .0
         };
         for (i, what) in [
-            (at("v_div_fmas_f32", 0), "v_div_fmas reads VCC per lane"),
             (at("v_mov_b32", 1), "VCCZ"),
             (at("v_mov_b32", 2), "SCC"),
             (at("v_fmac_f32", 0), "a MAC's accumulator"),
@@ -1003,8 +1013,10 @@ mod tests {
             assert!(old[i].1, "without the switch: {what} taken as alike (the hole): {old:?}");
             assert!(!new[i].1, "strict: {what} is not one value per wave: {new:?}");
         }
-        // The constant is alike, the thread id's copies are not, either way.
+        // The constant is alike, the thread id's copies are not, either
+        // way; nor is a v_div_fmas whose VCC compares the thread id.
         for alike in [&old, &new] {
+            assert!(!alike[at("v_div_fmas_f32", 0)].1, "{alike:?}");
             assert!(alike[at("v_mov_b32", 0)].1, "{alike:?}");
             assert!(!alike[at("v_mov_b32", 3)].1 && !alike[at("v_mov_b32", 4)].1, "{alike:?}");
         }
@@ -1137,6 +1149,38 @@ mod tests {
                 "strict: {what} is not one value per wave: {new:?}"
             );
             assert!(old[0].1 && new[0].1, "{old:?} {new:?}");
+        }
+    }
+
+    /// `v_div_fmas_f32`'s VCC is a mask operand: a division step of alike
+    /// values whose VCC a `v_div_scale_f32` of alike values wrote is one
+    /// value per console wave; one whose VCC the thread id's scale wrote
+    /// is not, with or without the strict switch.
+    #[test]
+    fn a_division_step_is_alike_where_its_vcc_is() {
+        // v_div_scale_f32 v10, vcc, src0, v9, src0 (VOP3B, sdst vcc).
+        let scale = |src: u32| [0xD56D_6A0A, src | 265 << 9 | src << 18];
+        for (src, alike) in [(264, true), (256, false)] {
+            let mut words = vec![
+                0x7E10_02F2, // v_mov_b32 v8, 1.0
+                0x7E12_02F4, // v_mov_b32 v9, 2.0
+            ];
+            words.extend(scale(src)); // v8 (1.0) or v0 (the thread id)
+            words.extend([
+                0xD56F_0003,
+                0x0422_1108, // v_div_fmas_f32 v3, v8, v8, v8
+                0xBF81_0000, // s_endpgm
+            ]);
+            for strict in [false, true] {
+                let w = alike_writes_of(&words, strict);
+                assert_eq!(w[2].0, "v_div_scale_f32", "{w:?}");
+                assert_eq!(w[3].0, "v_div_fmas_f32", "{w:?}");
+                assert_eq!(w[2].1, alike, "scale of {src}, strict {strict}: {w:?}");
+                assert_eq!(
+                    w[3].1, alike,
+                    "fmas after the scale of {src}, strict {strict}: {w:?}"
+                );
+            }
         }
     }
 

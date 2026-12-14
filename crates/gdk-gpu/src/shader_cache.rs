@@ -434,6 +434,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And the IEEE division steps refused, as before (`MACBOX_IEEE_DIV=0`);
+    // lowered (the default), nothing.
+    let key = if options.no_ieee_div {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no ieee div");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And fused f16 multiply-adds as before (`MACBOX_F16_FUSED_ODD=0`);
     // rounded to odd first (the default), nothing.
     let key = if options.no_f16_fused_odd {
@@ -850,6 +860,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_wide_memory: crate::mac_switches::no_wide_memory(),
         f16_host: crate::mac_switches::f16_host(),
         no_f16_fused_odd: crate::mac_switches::no_f16_fused_odd(),
+        no_ieee_div: crate::mac_switches::no_ieee_div(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         no_bvh_node_guard: crate::mac_switches::no_bvh_node_guard(),
@@ -1774,6 +1785,17 @@ mod tests {
         let fast = gdk_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(gdk_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    /// The IEEE division steps refused (`Options::no_ieee_div`) change
+    /// translations, so the cache keys on it; the default keeps the key
+    /// without it.
+    #[test]
+    fn the_cache_keys_on_no_ieee_div() {
+        let lowered = gdk_shader::emit::Options::default();
+        let refused = gdk_shader::emit::Options { no_ieee_div: true, ..lowered };
+        assert_ne!(translation_build(lowered), translation_build(refused));
+        assert_eq!(translation_build(lowered), translation_build(gdk_shader::emit::Options { no_ieee_div: false, ..lowered }));
     }
 
     /// Fused f16 multiply-adds as before (`Options::no_f16_fused_odd`)

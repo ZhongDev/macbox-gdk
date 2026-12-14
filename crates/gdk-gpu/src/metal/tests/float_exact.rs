@@ -271,3 +271,118 @@ fn fused_f16_multiply_adds_round_once() {
     );
     assert!(off > 0);
 }
+
+/// The compiler's IEEE f32 division sequence dividing `v1` (n) by `v2`
+/// (d) into `v0`, in `v9..v13`, the numerator's or the denominator's
+/// `v_div_scale_f32` writing VCC (`numerator_vcc`), the other `s20`: the
+/// same as `gdk_shader`'s `ieee_div_tests::sequence`.
+fn division(numerator_vcc: bool) -> Vec<u32> {
+    let v = |n: u8| 256 + u32::from(n);
+    let (d_flag, n_flag) = if numerator_vcc { (20, 106) } else { (106, 20) };
+    let scale = |vdst: u32, sdst: u32, src: [u32; 3]| {
+        [
+            0xD56D_0000 | sdst << 8 | vdst,
+            src[0] | src[1] << 9 | src[2] << 18,
+        ]
+    };
+    let vop3 = |op: u32, vdst: u32, src: [u32; 3], neg: u32| {
+        [
+            0xD400_0000 | op << 16 | vdst,
+            src[0] | src[1] << 9 | src[2] << 18 | neg << 29,
+        ]
+    };
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| op << 25 | vdst << 17 | vsrc1 << 9 | src0;
+    let mut w = Vec::new();
+    w.extend(scale(9, d_flag, [v(2), v(2), v(1)]));
+    w.extend(scale(10, n_flag, [v(1), v(2), v(1)]));
+    w.push(0x7E00_0000 | 11 << 17 | 0x2A << 9 | v(9)); // v_rcp_f32 v11, v9
+    w.extend(vop3(0x14B, 12, [v(9), v(11), 242], 1)); // v_fma_f32 v12, -v9, v11, 1.0
+    w.push(vop2(0x2B, 11, v(12), 11)); // v_fmac_f32 v11, v12, v11
+    w.push(vop2(0x08, 13, v(10), 11)); // v_mul_f32 v13, v10, v11
+    w.extend(vop3(0x14B, 12, [v(9), v(13), v(10)], 1)); // v_fma_f32 v12, -v9, v13, v10
+    w.push(vop2(0x2B, 13, v(12), 11)); // v_fmac_f32 v13, v12, v11
+    w.extend(vop3(0x14B, 12, [v(9), v(13), v(10)], 1)); // v_fma_f32 v12, -v9, v13, v10
+    w.extend(vop3(0x16F, 12, [v(12), v(11), v(13)], 0)); // v_div_fmas_f32 v12, v12, v11, v13
+    w.extend(vop3(0x15F, 0, [v(12), v(2), v(1)], 0)); // v_div_fixup_f32 v0, v12, v2, v1
+    w
+}
+
+/// The IEEE f32 division sequence (`v_div_scale_f32`, `v_div_fmas_f32`,
+/// `v_div_fixup_f32` around FMA steps; `gdk_shader`'s `lower::ieee_div`)
+/// gives the correctly rounded quotient on this GPU: over every pair of
+/// exponent fields (six significands each, both signs, zeros, denormals,
+/// infinities and NaNs) and random operands, in both conventions of which
+/// scale writes VCC, every quotient that is a normal float, a zero, an
+/// infinity or a NaN is n / d bit for bit; a denormal one is that or, on a
+/// GPU that flushes denormal results, a zero of its sign.
+#[test]
+fn the_ieee_division_sequence_rounds_correctly() {
+    let name = "the_ieee_division_sequence_rounds_correctly";
+    let Some(m) = bridge(name) else { return };
+    let mut xs = Vec::new();
+    for e in 0..=255u32 {
+        for frac in [0, 1, 0x40_0000, 0x7F_FFFF, 0x2A_AAAB, 0x55_5555] {
+            xs.push(e << 23 | frac);
+        }
+    }
+    let mut cases = Vec::new();
+    for (i, &n) in xs.iter().enumerate() {
+        for (j, &d) in xs.iter().enumerate() {
+            if (i + j) % 3 == 0 {
+                let sign = if (i ^ j) & 1 == 0 { 0 } else { 0x8000_0000 };
+                cases.push([n ^ sign, d, 0, 0]);
+                cases.push([n, d ^ 0x8000_0000, 0, 0]);
+            }
+        }
+    }
+    let mut bits = Bits(0x2545_F491_4F6C_DD1D);
+    for _ in 0..200_000 {
+        cases.push([bits.next(), bits.next(), 0, 0]);
+    }
+    for numerator_vcc in [true, false] {
+        let Some((got, bytes)) = run(
+            m,
+            name,
+            &division(numerator_vcc),
+            &cases,
+            Options::default(),
+        ) else {
+            return;
+        };
+        let mut gaps = std::collections::BTreeMap::new();
+        let (mut flushed, mut wrong) = (0, Vec::new());
+        for (&[n, d, _, _], &g) in cases.iter().zip(&got) {
+            let want = f32::from_bits(n) / f32::from_bits(d);
+            let w = want.to_bits();
+            if g == w || want.is_nan() && f32::from_bits(g).is_nan() {
+                continue;
+            }
+            // Below 2^-126 before rounding: a zero where the GPU flushes.
+            if w & 0x7FFF_FFFF <= 0x0080_0000 && g == w & 0x8000_0000 {
+                flushed += 1;
+                continue;
+            }
+            let gap = if (g ^ w) >> 31 == 0 {
+                g.abs_diff(w)
+            } else {
+                u32::MAX
+            };
+            *gaps.entry(gap.min(16)).or_insert(0) += 1;
+            wrong.push((n, d, g, w));
+        }
+        println!(
+            "division, numerator's VCC {numerator_vcc} (DXIL {bytes} bytes): {} quotients, {} not n / d (steps off: {gaps:?}), {flushed} denormals flushed",
+            cases.len(),
+            wrong.len()
+        );
+        for &(n, d, g, w) in wrong.iter().take(8) {
+            println!(
+                "  {:e} ({n:#010x}) / {:e} ({d:#010x}): {g:#010x}, want {w:#010x}",
+                f32::from_bits(n),
+                f32::from_bits(d)
+            );
+        }
+        assert!(wrong.is_empty(), "{} quotients are not n / d", wrong.len());
+    }
+}

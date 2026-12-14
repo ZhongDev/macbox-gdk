@@ -416,7 +416,7 @@ pub(crate) fn no_fast_min_max() -> bool {
 
 /// macOS port (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out
-/// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
+/// lane-dependent inputs (the inline sources 251-254
 /// and attributes, the destination's old value of a MAC, a `c` dot
 /// product, `v_swap_b32` and the M0-relative moves, the high dword of a
 /// 64-bit lane mask, and constant or opaque lane masks whose lane bit
@@ -434,7 +434,7 @@ pub(crate) fn uniform_strict() -> bool {
         let on = setting(value.as_deref().map(str::trim), !cfg!(test) && metal_default());
         if on {
             tracing::info!(
-                "MACBOX_HALVES_UNIFORM_STRICT=1: in halves, VCC of v_div_fmas, inline sources 251-254, attributes, implicit destination reads (MAC, dot, swap, M0-relative moves), both dwords of scalar masks and constant masks are not one value per console wave"
+                "MACBOX_HALVES_UNIFORM_STRICT=1: in halves, inline sources 251-254, attributes, implicit destination reads (MAC, dot, swap, M0-relative moves), both dwords of scalar masks and constant masks are not one value per console wave"
             );
         } else if value.as_deref().map(str::trim) == Some("0") {
             tracing::info!("MACBOX_HALVES_UNIFORM_STRICT=0: in halves, the analysis of values one per console wave keeps its old rules");
@@ -993,6 +993,21 @@ pub(crate) fn no_bvh_node_guard() -> bool {
         let off = !setting(value.as_deref().map(str::trim), true);
         if off {
             tracing::info!("MACBOX_BVH_NODE_GUARD=0: BVH node tests read every node, as before");
+        }
+        off
+    })
+}
+
+/// Whether the steps of the IEEE f32 division sequence refuse a program,
+/// as before (`gdk_shader::emit::Options::no_ieee_div`):
+/// `MACBOX_IEEE_DIV=0`. By default they are lowered.
+pub(crate) fn no_ieee_div() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let value = std::env::var("MACBOX_IEEE_DIV").ok();
+        let off = !setting(value.as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_IEEE_DIV=0: programs with v_div_scale_f32, v_div_fmas_f32 or v_div_fixup_f32 are refused, as before");
         }
         off
     })

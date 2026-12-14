@@ -1676,6 +1676,12 @@ impl<'a> Lanes<'a> {
                 {
                     self.mask(k);
                 }
+                // So does the division step, of VCC.
+                if name == "v_div_fmas_f32"
+                    && let Some(k) = self.key(|r| inst.read(r), VCC)
+                {
+                    self.mask(k);
+                }
                 if name.starts_with("v_cmpx") {
                     if let Some(k) = self.key(|r| inst.write(r), EXEC) {
                         lane(self, k);

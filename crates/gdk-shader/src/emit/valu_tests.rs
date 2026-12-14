@@ -527,6 +527,104 @@ fn fused_f16_multiply_adds_round_once_in_both_modes() {
     assert!(off > 0);
 }
 
+/// The IEEE f32 division sequence (`lower::ieee_div`; the compiler's form
+/// in `ieee_div_tests::sequence`), with either scale writing VCC, gives
+/// n / d: the cases the siblings' scale got wrong, zeros, infinities and
+/// NaNs, and exponents across the range, bit for bit (a quotient below
+/// 2^-126 may be a zero of its sign where the GPU flushes denormals).
+/// Before the change these programs are refused (`ieee_div_tests`).
+#[test]
+fn the_ieee_division_sequence_divides_correctly() {
+    let p = |e: i32| 2f32.powi(e).to_bits();
+    let mut cases: Vec<[u32; 4]> = [
+        (7.0f32.to_bits(), 3.0f32.to_bits()),
+        (p(-100), p(-110)),
+        (1.0f32.to_bits(), p(110)),
+        (1e-20f32.to_bits(), 1e-35f32.to_bits()),
+        (1e30f32.to_bits(), 1e-10f32.to_bits()),
+        (p(100), p(4)),
+        (p(-100), p(-4)),
+        (3.0f32.to_bits(), f32::MAX.to_bits()),
+        (f32::MAX.to_bits(), 0.5f32.to_bits()),
+        (0, 5.0f32.to_bits()),
+        (0x8000_0000, 5.0f32.to_bits()),
+        (5.0f32.to_bits(), 0x7F80_0000),
+        (5.0f32.to_bits(), 0xFF80_0000),
+        (0x7F80_0000, 5.0f32.to_bits()),
+        (5.0f32.to_bits(), 0),
+        (0xC0A0_0000, 0),
+        (0, 0),
+        (0x7F80_0000, 0x7F80_0000),
+        (0x7FC0_0000, 1.0f32.to_bits()),
+        (1.0f32.to_bits(), 0x7FC0_0000),
+        (1.0f32.to_bits(), 0x0040_0000),
+        (0x0c40_0000, 0x0080_0001),
+        (0x1FC0_0000, 0x5E80_0001),
+    ]
+    .iter()
+    .map(|&(n, d)| [n, d, 0, 0])
+    .collect();
+    for e in (1..255u32).step_by(11) {
+        for f in (1..255u32).step_by(13) {
+            cases.push([e << 23 | 0x2A_AAAB, f << 23 | 0x55_5555, 0, 0]);
+        }
+    }
+    for numerator_vcc in [true, false] {
+        let shader = build_valu_cs(&super::ieee_div_tests::sequence(numerator_vcc));
+        run_cases(&shader, &cases, |backend, _, [n, d, _, _], got| {
+            let want = f32::from_bits(n) / f32::from_bits(d);
+            let w = want.to_bits();
+            let below = w & 0x7FFF_FFFF <= 0x0080_0000;
+            let ok = got == w
+                || want.is_nan() && f32::from_bits(got).is_nan()
+                || below && got == w & 0x8000_0000;
+            assert!(
+                ok,
+                "{backend}, numerator's VCC {numerator_vcc}: {:e} ({n:#010x}) / {:e} ({d:#010x}) = {got:#010x}, want {w:#010x}",
+                f32::from_bits(n),
+                f32::from_bits(d)
+            );
+        });
+    }
+}
+
+/// `v_div_fixup_f32 v0, v1 (q), v2 (d), v3 (n)` at its corners, in
+/// priority (minixs 7ee9045d's): NaNs quieted, 0/0 and inf/inf, x/0 and
+/// inf/x, x/inf and 0/x before a NaN quotient, an exponent gap below
+/// -150, a NaN quotient as an overflow, and the quotient's magnitude with
+/// the sign of n / d.
+#[test]
+fn v_div_fixup_f32_takes_its_cases_in_order() {
+    let nan = 0x7FC0_0000;
+    let (one, three, inf) = (0x3F80_0000, 0x4040_0000, 0x7F80_0000);
+    let cases: [([u32; 3], u32); 12] = [
+        ([nan, 0x4000_0000, 0x7F80_0001], 0x7FC0_0001),
+        ([one, 0xFF80_0002, one], 0xFFC0_0002),
+        ([one, 0, 0], 0xFFC0_0000),
+        ([one, inf, 0xFF80_0000], 0xFFC0_0000),
+        ([one, 0x8000_0000, three], 0xFF80_0000),
+        ([one, three, 0xFF80_0000], 0xFF80_0000),
+        ([nan, inf, 0xC040_0000], 0x8000_0000),
+        ([nan, three, 0], 0),
+        ([one, 0x7180_0000, 0x2180_0000], 0), // 2^-60 / 2^100
+        ([nan, 0xC040_0000, three], 0xFF80_0000),
+        ([0xC020_0000, 0xC040_0000, three], 0xC020_0000),
+        ([0xC020_0000, three, three], 0x4020_0000),
+    ];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|&([q, d, n], _)| [q, d, n, 0]).collect();
+    let shader = build_valu_cs(&vop3(0x15F, 0, vgpr(1), vgpr(2), vgpr(3)));
+    run_cases(&shader, &inputs, |backend, i, [q, d, n, _], got| {
+        let want = cases[i].1;
+        // A NaN's payload past the quiet bit is the host's.
+        let ok = got == want
+            || want & 0x7FC0_0000 == 0x7FC0_0000 && got & 0x7FC0_0000 == 0x7FC0_0000 && i < 4;
+        assert!(
+            ok,
+            "{backend}: fixup({q:#010x}, {d:#010x}, {n:#010x}) = {got:#010x}, want {want:#010x}"
+        );
+    });
+}
+
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits >> 15) << 31;
     let exp = (bits >> 10) & 0x1F;

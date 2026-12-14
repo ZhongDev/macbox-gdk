@@ -206,6 +206,11 @@ pub(crate) struct Mac {
     /// twice (`Lower::fused_half_sum`, `emit::Options::no_f16_fused_odd`,
     /// `MACBOX_F16_FUSED_ODD=0`).
     pub no_f16_fused_odd: bool,
+    /// The steps of the IEEE f32 division sequence (`v_div_scale_f32`,
+    /// `v_div_fmas_f32`, `v_div_fixup_f32`) are refused, as before
+    /// (`lower::ieee_div`, `emit::Options::no_ieee_div`,
+    /// `MACBOX_IEEE_DIV=0`).
+    pub no_ieee_div: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`; from staged-copy). Exact.

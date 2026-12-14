@@ -288,6 +288,8 @@ mod fast_math_tests;
 #[cfg(test)]
 mod f16_host_tests;
 #[cfg(test)]
+mod ieee_div_tests;
+#[cfg(test)]
 mod quad_swap_tests;
 #[cfg(test)]
 mod halves_local_tests;
@@ -944,6 +946,14 @@ pub struct Options {
     /// `fused_half_sum`; after larp 11f4b76bf). The shader cache keys on
     /// it. Mac.
     pub no_f16_fused_odd: bool,
+    /// The steps of the IEEE f32 division sequence (`v_div_scale_f32`,
+    /// `v_div_fmas_f32`, `v_div_fixup_f32`) refuse the program, as before
+    /// (`MACBOX_IEEE_DIV=0`). Without it (the default) they are lowered as
+    /// the RDNA2 ISA describes them, so that the sequence gives the
+    /// correctly rounded quotient (`lower::ieee_div`; after larp d8d21dec0,
+    /// its `v_div_scale_f32` written anew). The shader cache keys on it.
+    /// Mac.
+    pub no_ieee_div: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -1090,13 +1100,15 @@ pub struct Options {
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
     /// read is kept for) no longer takes lane-dependent inputs as such:
-    /// `v_div_fmas`'s VCC (no operand names it), the inline sources 251-254
+    /// the inline sources 251-254
     /// (VCCZ, EXECZ, SCC, the LDS direct read) and attribute operands, the
     /// destination's old value that a MAC, a `c` dot product, `v_swap_b32`
     /// or an M0-relative move reads in every lane
     /// (`lower::halves::reads_destination`), every dword of a scalar
     /// operand (a 64-bit mask's high one), and constant or opaque lane
-    /// masks whose lane bit differs. `lower::lds_rounds` then also keeps
+    /// masks whose lane bit differs (`v_div_fmas`'s VCC, which no operand
+    /// names, is checked as a mask operand with or without it: alike only
+    /// where what wrote it had alike operands). `lower::lds_rounds` then also keeps
     /// such an old value among the reads that must be the group's. More
     /// conservative only: a first-lane read of such a value is handed over
     /// across the halves or refused instead of kept. macOS port (FIocker,
@@ -1798,6 +1810,7 @@ fn emit_form_with(
             no_wide_memory: options.no_wide_memory,
             f16_host: options.f16_host,
             no_f16_fused_odd: options.no_f16_fused_odd,
+            no_ieee_div: options.no_ieee_div,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             no_bvh_node_guard: options.no_bvh_node_guard,
