@@ -1119,6 +1119,15 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("macbox XMA decoder".into())
                 .spawn(|| {
+                    let priority = decoder_priority();
+                    if priority != 0 {
+                        let set = set_thread_priority(priority);
+                        tracing::info!(
+                            priority,
+                            set,
+                            "XMA decoder: thread priority (MACBOX_XMA_PRIORITY)"
+                        );
+                    }
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz
@@ -1134,6 +1143,50 @@ fn wake_decoder() {
     });
     if let Some(decoder) = decoder {
         decoder.unpark();
+    }
+}
+
+/// The decoder thread's Windows priority, `MACBOX_XMA_PRIORITY`, read once:
+/// -2 to 2 (lowest to highest), or 15 (time critical); otherwise 0, normal,
+/// the default. Wine maps it to the host scheduler: highest stays
+/// timeshare with a higher importance, while time critical becomes a fixed
+/// priority, so a runaway fill would hold a core.
+fn decoder_priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let value = std::env::var("MACBOX_XMA_PRIORITY").ok();
+        let priority = parse_priority(value.as_deref());
+        if priority.is_none() {
+            tracing::warn!(?value, "MACBOX_XMA_PRIORITY is -2 to 2 or 15; normal used");
+        }
+        priority.unwrap_or(0)
+    })
+}
+
+/// A priority switch's value: `None` for one it does not take.
+fn parse_priority(value: Option<&str>) -> Option<i32> {
+    let Some(value) = value else {
+        return Some(0);
+    };
+    value
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|p| (-2..=2).contains(p) || *p == 15)
+}
+
+/// Sets the calling thread's Windows priority; whether it took.
+fn set_thread_priority(priority: i32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // SAFETY: a plain call on the calling thread's pseudo handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = priority;
+        false
     }
 }
 
@@ -1698,6 +1751,51 @@ mod tests {
         let started = decoder_thread(Ok(handle)).expect("a started thread is the decoder");
         assert_eq!(started.id(), id);
         assert_ne!(started.id(), std::thread::current().id());
+    }
+
+    /// The decoder's priority switch takes -2 to 2 and 15; anything else
+    /// is normal, as is no switch.
+    #[test]
+    fn xma_priority_takes_the_windows_levels() {
+        assert_eq!(parse_priority(None), Some(0));
+        for (value, want) in [
+            ("2", Some(2)),
+            (" -2 ", Some(-2)),
+            ("0", Some(0)),
+            ("15", Some(15)),
+        ] {
+            assert_eq!(parse_priority(Some(value)), want, "{value}");
+        }
+        for value in ["3", "-3", "14", "highest", ""] {
+            assert_eq!(parse_priority(Some(value)), None, "{value}");
+        }
+    }
+
+    /// On Windows (Wine), the decoder's setter raises its own thread to
+    /// the level asked for, above the pipeline workers' below normal, and
+    /// leaves other threads alone.
+    #[cfg(windows)]
+    #[test]
+    fn xma_priority_raises_only_the_calling_thread() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        // SAFETY: plain queries of the calling thread's pseudo handle.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let before = priority();
+        let (done, raised) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let set = set_thread_priority(2);
+            let _ = done.send((set, priority()));
+        });
+        let (set, level) = raised
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the thread answered");
+        assert!(set);
+        assert_eq!(level, THREAD_PRIORITY_HIGHEST);
+        assert!(level > THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(priority(), before);
     }
 
     /// What `write_pcm_block` replaced: one sample at a time off the front.
