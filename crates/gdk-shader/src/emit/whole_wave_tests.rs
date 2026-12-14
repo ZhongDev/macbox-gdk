@@ -11,7 +11,9 @@
 //! too; then, under the `if`'s EXEC again, one lane's value is read with
 //! `v_readfirstlane_b32` (the base an atomic returned).
 
-use super::halves_local_tests::{PROLOGUE, S_ENDPGM, V16_IS_32_TIMES_V0, native, sop1, store};
+use super::halves_local_tests::{
+    PROLOGUE, S_ENDPGM, V16_IS_32_TIMES_V0, native, sop1, store, vop3,
+};
 use super::lower::{self, HalvesLocal, Mac};
 use super::walk;
 use super::walk_tests::translated;
@@ -453,8 +455,228 @@ fn without_the_lds_part_the_lds_stays_as_it_was() {
     assert_eq!(with_lds(&words, true, true, no_lds).expect("raced").dxil, raced);
 }
 
+/// An append (`InterlockedAdd(counter, 1)` per lane, the slot back), as the
+/// console's compiler builds it for a wave (reported upstream as
+/// macbox-gdk issue 54): each lane's rank among the active lanes (`v_mbcnt`
+/// of EXEC), one atomic of the wave's lane count by its first active lane
+/// (`s_ff1` of EXEC against the lane's own index, `v_mbcnt` of all ones),
+/// and that lane's result, the base, read back by every lane
+/// (`v_readfirstlane`). Each active lane stores its slot, base + rank.
+/// Every lane's `v1` holds the count before the atomic, so a base read from
+/// a lane that did not run it gives wrong slots, not ones that are only
+/// right while the counter is 0.
+fn append_core() -> Vec<u32> {
+    let mut w = Vec::new();
+    w.extend(vop3(6, 0x365, 126, 128, 0)); // v_mbcnt_lo_u32_b32 v6, exec_lo, 0
+    w.extend(vop3(6, 0x366, 127, 256 + 6, 0)); // v_mbcnt_hi_u32_b32 v6, exec_hi, v6
+    w.extend(vop3(7, 0x365, 193, 128, 0)); // v_mbcnt_lo_u32_b32 v7, -1, 0
+    w.extend(vop3(7, 0x366, 193, 256 + 7, 0)); // v_mbcnt_hi_u32_b32 v7, -1, v7
+    w.extend([
+        sop1(12, 0x10, EXEC), // s_bcnt1_i32_b64 s12, exec
+        sop1(14, 0x14, EXEC), // s_ff1_i32_b64 s14, exec
+        0x7E02_020C,          // v_mov_b32 v1, s12
+        SAVE,
+        0x7DA4_0E0E, // v_cmpx_eq_u32 exec, s14, v7
+        0xE0C8_4004,
+        0x800A_0100, // buffer_atomic_add v1, v0, s[40:43], 0 offset:4 glc (no offen)
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        RESTORE,
+        0x7E1A_0501, // v_readfirstlane_b32 s13, v1
+        0x4A06_0C0D, // v_add_nc_u32 v3, s13, v6
+    ]);
+    w.extend(store(3, 0));
+    w
+}
+
+/// The append by every lane: lane `l` stores `l` in the one wave of a group
+/// of 64; each wave of a bigger group gets its own run of 64.
+fn append() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(V16_IS_32_TIMES_V0);
+    w.extend(append_core());
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The append inside an `if` only the lanes from 30 on take, as a list of
+/// the tiles that pass a test is built: lanes 30 to 63 store 0 to 33 (the
+/// first active lane is 30, in the lower half), the others store nothing.
+fn append_in_an_if() -> Vec<u32> {
+    let core = append_core();
+    let mut w = PROLOGUE.to_vec();
+    w.push(V16_IS_32_TIMES_V0);
+    w.extend([sop1(8, 0x04, EXEC), INSIDE, execz(core.len() as u32)]); // s_mov_b64 s[8:9], exec
+    w.extend(core);
+    w.push(sop1(EXEC, 0x04, 8)); // s_mov_b64 exec, s[8:9]
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The translation settings `tools/macos/run.sh` gives (native Metal under
+/// Wine on Apple Silicon: a host of 32-lane waves, so narrow waves), as far
+/// as they change these programs: its `MACBOX_HALVES_*` switches (half-local
+/// reads with the exchange, walk, whole-wave and fast-first hand-overs, the
+/// LDS rounds and order, the strict lane-uniform rules), the clean-up
+/// passes, the float shortcuts and f16 through the host. `MACBOX_HALVES_ORDER`
+/// and `MACBOX_PAIRED_WAVES` it leaves off. Keep this in step with run.sh.
+fn run_sh() -> super::Options {
+    super::Options {
+        host_wave32: true,
+        narrow_waves: true,
+        halves_local: true,
+        halves_shared_lds: true,
+        lds_order: true,
+        lds_rounds: true,
+        halves_order: false,
+        halves_exchange: true,
+        halves_walk: true,
+        halves_whole_wave: true,
+        halves_fast_first: true,
+        halves_uniform_strict: true,
+        shader_clean: super::clean::ALL,
+        fast_math: true,
+        fast_flush: true,
+        f16_host: true,
+        paired_waves: false,
+        ..Default::default()
+    }
+}
+
+/// `words` (a compute program of one group of `threads`) translated as
+/// MacBox translates it at run time, with `options`.
+fn emitted(
+    words: &[u32],
+    threads: u32,
+    options: super::Options,
+) -> Result<super::HostShader, crate::ShaderError> {
+    let n = native(words, threads, 0);
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::Container::parse(&bytes).expect("an empty container");
+    let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &n).expect("io::raise");
+    super::emit_with(&c, &n, &p, &st, &io, &res, options)
+}
+
+/// The append's words are the instructions their comments name.
+#[test]
+fn the_append_is_what_its_comments_say() {
+    let code: Vec<u8> = append().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let text: Vec<String> = gfx10::decode(&code)
+        .expect("decode")
+        .iter()
+        .map(|i| i.text(true))
+        .collect();
+    let at = |s: &str| {
+        text.iter()
+            .position(|t| t.starts_with(s))
+            .unwrap_or_else(|| panic!("no {s} in {text:#?}"))
+    };
+    assert_eq!(text[at("v_mbcnt_lo")], "v_mbcnt_lo_u32_b32 v6, exec_lo, 0");
+    assert_eq!(text[at("v_mbcnt_hi")], "v_mbcnt_hi_u32_b32 v6, exec_hi, v6");
+    assert_eq!(text[at("s_bcnt1")], "s_bcnt1_i32_b64 s12, exec");
+    assert_eq!(text[at("s_ff1")], "s_ff1_i32_b64 s14, exec");
+    // The first active lane by its own index, not by its rank: the two
+    // differ when EXEC does not start at lane 0 (in the `if`).
+    let has = |want: &str| text.iter().any(|t| t == want);
+    assert!(has("v_mbcnt_lo_u32_b32 v7, -1, 0"), "{text:#?}");
+    assert!(has("v_mbcnt_hi_u32_b32 v7, -1, v7"), "{text:#?}");
+    assert_eq!(text[at("v_cmpx")], "v_cmpx_eq_u32 exec, s14, v7");
+    // Every lane's v1 holds the count before the election.
+    assert!(at("v_mov_b32 v1, s12") < at("v_cmpx"));
+    // Neither `offen` nor `idxen`: the address VGPR (printed v0) is unused.
+    let atomic = &text[at("buffer_atomic_add")];
+    assert_eq!(atomic, "buffer_atomic_add v1, v0, s[40:43], 0 offset:4 glc");
+    assert_eq!(text[at("v_readfirstlane")], "v_readfirstlane_b32 s13, v1");
+    assert_eq!(text[at("v_add_nc")], "v_add_nc_u32 v3, s13, v6");
+
+    // In the `if`, a wave with no lane inside skips to the restore of EXEC.
+    let code: Vec<u8> = append_in_an_if()
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let insts = gfx10::decode(&code).expect("decode");
+    let skip = insts
+        .iter()
+        .position(|i| i.text(true).starts_with("s_cbranch_execz"))
+        .expect("a skip");
+    let restore = insts
+        .iter()
+        .position(|i| i.text(true) == "s_mov_b64 exec, s[8:9]")
+        .expect("a restore");
+    let target = format!("label_{:04X}", insts[restore].offset);
+    assert_eq!(insts[skip].text(true), format!("s_cbranch_execz {target}"));
+    assert_eq!(insts[skip - 1].text(true), "v_cmpx_lt_u32 exec, 29, v0");
+}
+
+/// With `run.sh`'s settings the appends translate for a host of 32-lane
+/// waves, in groups of one and two console waves (their slots are checked
+/// on the GPU).
+#[test]
+fn the_appends_translate_in_halves_with_run_sh_settings() {
+    for (what, words) in [("append", append()), ("in an if", append_in_an_if())] {
+        for threads in [64, 128] {
+            let shader = emitted(&words, threads, run_sh())
+                .unwrap_or_else(|e| panic!("{what}, {threads} threads: {e}"));
+            assert!(!shader.dxil.is_empty(), "{what}, {threads} threads");
+        }
+    }
+}
+
+/// What is wrong with one group's slots from [`append`] (`got[l]` from
+/// lane `l`), for a group of whole console waves of 64 whose waves take
+/// their runs from the counter in whatever order they reach it: one line
+/// per problem, none if the slots are right.
+fn slot_problems(got: &[u32]) -> Vec<String> {
+    let mut problems = Vec::new();
+    // Each wave: a run of 64 from its base, in rank order (lane i at base + i).
+    let mut bases: Vec<u32> = got.chunks(64).map(|wave| wave[0]).collect();
+    for (w, wave) in got.chunks(64).enumerate() {
+        let base = wave[0];
+        for (i, &slot) in wave.iter().enumerate() {
+            if slot != base + i as u32 {
+                problems.push(format!(
+                    "wave {w}, lane {i}: slot {slot}, its run from {base} gives {}",
+                    base + i as u32
+                ));
+            }
+        }
+    }
+    // Between the waves: their runs tile 0..64 * waves, in any order, so
+    // no two waves share a run and none is left out.
+    bases.sort_unstable();
+    let tiled: Vec<u32> = (0..bases.len() as u32).map(|w| 64 * w).collect();
+    if bases != tiled {
+        problems.push(format!(
+            "the waves' bases are {bases:?}, not {tiled:?} in some order"
+        ));
+    }
+    problems
+}
+
+/// The rule [`slot_problems`] checks, on slots the GPU cannot give.
+#[test]
+fn slot_problems_finds_overlaps_and_holes() {
+    let in_order: Vec<u32> = (0..128).collect();
+    let swapped: Vec<u32> = (64..128).chain(0..64).collect();
+    assert!(slot_problems(&in_order).is_empty());
+    assert!(
+        slot_problems(&swapped).is_empty(),
+        "the second wave may reach the counter first"
+    );
+    // Issue 54: each wave's upper half starts again at the wave's base.
+    let restarted: Vec<u32> = (0..128).map(|l| l / 64 * 64 + l % 32).collect();
+    assert!(!slot_problems(&restarted).is_empty());
+    // A lane out of rank order within its wave, though every slot is used.
+    let mut shuffled = in_order.clone();
+    shuffled.swap(3, 4);
+    assert!(!slot_problems(&shuffled).is_empty());
+}
+
 #[cfg(windows)]
 mod gpu {
+    use super::super::HostShader;
     use super::super::host::{Dispatch, Host, Root, Stride, View};
     use super::*;
     use crate::native::HwStage;
@@ -464,17 +686,30 @@ mod gpu {
     /// line per lane whose dword is not `want`'s.
     fn differences(what: &str, words: &[u32], threads: u32, want: &[u32]) -> Vec<String> {
         let l = translated(words, threads, true, false, walking(true)).expect("handed over");
-        let mut failed = run(what, l, threads, want);
+        let mut failed = run(what, hosted(l), threads, want);
         // And at one barrier (`Options::halves_fast_first`).
         let l = translated(words, threads, true, false, fast_first()).expect("handed over");
-        failed.extend(run(&format!("{what}, one barrier"), l, threads, want));
+        let one_barrier = format!("{what}, one barrier");
+        failed.extend(run(&one_barrier, hosted(l), threads, want));
         failed
     }
 
-    /// Runs the translation `l` (one group of `threads`) on every hardware
-    /// adapter, 16 times; as [`differences`].
-    fn run(what: &str, l: lower::Lowered, threads: u32, want: &[u32]) -> Vec<String> {
-        let shader = super::super::HostShader {
+    /// Runs `shader` (one group of `threads`) on every hardware adapter, 16
+    /// times; as [`differences`].
+    fn run(what: &str, shader: HostShader, threads: u32, want: &[u32]) -> Vec<String> {
+        check(what, shader, threads, |label, got| {
+            got.iter()
+                .zip(want)
+                .enumerate()
+                .filter(|(_, (got, want))| got != want)
+                .map(|(l, (got, want))| format!("{label}: lane {l}: {got}, the console {want}"))
+                .collect()
+        })
+    }
+
+    /// The lowering `l` as the compute shader it makes.
+    fn hosted(l: lower::Lowered) -> HostShader {
+        HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,
             user_data: l.user_data,
@@ -491,7 +726,19 @@ mod gpu {
             heap_writes: l.heap_writes,
             view_marks: l.view_marks,
             host_reads: Default::default(),
-        };
+        }
+    }
+
+    /// Runs `shader` (one group of `threads`, each lane storing a dword at
+    /// `l * 32`) on every hardware adapter, 16 times, and gives each round's
+    /// dwords, one per lane, to `wrong`, which lists what is wrong with
+    /// them; an adapter stops at its first round with a line.
+    fn check(
+        what: &str,
+        shader: HostShader,
+        threads: u32,
+        wrong: impl Fn(&str, &[u32]) -> Vec<String>,
+    ) -> Vec<String> {
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),
             View::Buffer {
@@ -528,15 +775,8 @@ mod gpu {
                         },
                     )
                     .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-                let wrong: Vec<String> = out[0]
-                    .chunks(8)
-                    .zip(want)
-                    .enumerate()
-                    .filter(|(_, (got, want))| got[0] != **want)
-                    .map(|(l, (got, want))| {
-                        format!("{label}, round {round}: lane {l}: {}, the console {want}", got[0])
-                    })
-                    .collect();
+                let got: Vec<u32> = out[0].chunks(8).map(|lane| lane[0]).collect();
+                let wrong = wrong(&format!("{label}, round {round}"), &got);
                 if !wrong.is_empty() {
                     eprintln!("{label}: {} lanes differ in round {round}", wrong.len());
                     failed.extend(wrong);
@@ -571,7 +811,32 @@ mod gpu {
     fn lds_behind_an_early_out_is_the_consoles_on_every_gpu() {
         let l = with_lds(&lds_behind_an_early_out(), false, false, walking(true)).expect("ordered");
         let want: Vec<u32> = (0..64).map(|l| if (30..38).contains(&l) { 34 } else { 0 }).collect();
-        let failed = run("LDS behind an early-out", l, 64, &want);
+        let failed = run("LDS behind an early-out", hosted(l), 64, &want);
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The appends give each lane that appends its own slot, as the console
+    /// does, with `run.sh`'s switches and half-local reads: the halves must
+    /// not both start at the one base (upstream issue 54). Every lane of a
+    /// group of 64 takes slot `l`; in the `if`, lanes 30 to 63 take 0 to 33
+    /// and the others store nothing; in a group of two waves, each wave a
+    /// run of 64 in either order.
+    #[test]
+    fn the_appends_give_each_lane_its_own_slot_on_every_gpu() {
+        let mut failed = Vec::new();
+        let all: Vec<u32> = (0..64).collect();
+        let shader = emitted(&append(), 64, run_sh()).expect("translates");
+        failed.extend(run("append", shader, 64, &all));
+        let inside: Vec<u32> = (0..64).map(|l: u32| l.saturating_sub(30)).collect();
+        let shader = emitted(&append_in_an_if(), 64, run_sh()).expect("translates");
+        failed.extend(run("append in an if", shader, 64, &inside));
+        let shader = emitted(&append(), 128, run_sh()).expect("translates");
+        failed.extend(check("append, two waves", shader, 128, |label, got| {
+            slot_problems(got)
+                .into_iter()
+                .map(|p| format!("{label}: {p}"))
+                .collect()
+        }));
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
