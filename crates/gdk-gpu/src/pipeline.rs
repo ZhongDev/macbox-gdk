@@ -774,7 +774,7 @@ pub(crate) fn metal_quad_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipe
     let p = pipeline(this);
     let g = p.host.graphics.as_deref()?;
     let quad = p.quad.get_or_init(|| quad_form(&p.shaders, g)).as_ref()?;
-    make::begin(quad);
+    make::begin_unwaited(quad);
     let made = make::made_metal(quad);
     if made.is_some() {
         make::note_use(quad);
@@ -1161,7 +1161,7 @@ fn hand_out(
         && library::wanted_early(&make::quad_key(&pipeline.shaders, g))
         && let Some(quad) = pipeline.quad.get_or_init(|| quad_form(&pipeline.shaders, g))
     {
-        make::begin(quad);
+        make::begin_unwaited(quad);
     }
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }

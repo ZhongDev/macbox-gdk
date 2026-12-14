@@ -71,7 +71,8 @@ pub(crate) struct Pending {
     skips: AtomicU64,
     first_skip_frame: AtomicU64,
     /// Started at creation by [`prewarms`], and whether it still counts in
-    /// [`PREWARM_WAITING`] (queued, not made, no use waiting for it).
+    /// [`PREWARM_WAITING`] (queued, not made, no use waiting for it; also a
+    /// quad mask form, [`begin_unwaited`]).
     prewarmed: AtomicBool,
     prewarm_waiting: AtomicBool,
     /// How long making it takes in tests, in ms (0: as it does).
@@ -382,8 +383,9 @@ fn live_budget(
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// Of [`WAITING`], those started at creation by [`prewarms`] that no use
-/// waits for yet: left out of the queue a burst budget is judged by, so a
-/// loading backlog of them does not cut every first use to the burst budget.
+/// waits for yet, and the quad mask forms ([`begin_unwaited`]), which none
+/// does: left out of the queue a burst budget is judged by, so a backlog of
+/// them does not cut every first use to the burst budget.
 static PREWARM_WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// Compute pipelines started at creation by [`prewarms`]; of those first
@@ -504,6 +506,18 @@ pub(crate) fn begin(p: &Arc<Pending>) {
     }
 }
 
+/// mac (`crate::quad_mask`): [`begin`] for a pipeline no use ever waits
+/// for (a quad mask form): while it is queued it counts in
+/// [`PREWARM_WAITING`], as one started at creation does, so a run of them
+/// does not cut the title pipelines' first uses to the burst budget.
+pub(crate) fn begin_unwaited(p: &Arc<Pending>) {
+    if !p.shaders.is_empty()
+        && let Some(now) = enqueue_as(p, false, true)
+    {
+        queue(p.clone(), now);
+    }
+}
+
 /// Whether `p`'s host pipeline is made (`Some(true)`), refused or not
 /// translated (`Some(false)`), or not yet (`None`); never waits.
 pub(crate) fn state(p: &Pending) -> Option<bool> {
@@ -523,8 +537,18 @@ fn start(p: &Arc<Pending>, now: bool) {
 
 /// Which queue `p` goes into now (true: the one draws wait for), if any.
 fn enqueue(p: &Pending, now: bool) -> Option<bool> {
+    enqueue_as(p, now, false)
+}
+
+/// [`enqueue`]; `unwaited`: no use waits for `p`, which counts in
+/// [`PREWARM_WAITING`] from its first queueing until it is made (before a
+/// worker can take it, so the count is left once).
+fn enqueue_as(p: &Pending, now: bool, unwaited: bool) -> Option<bool> {
     let first = !p.queued.swap(true, Ordering::Relaxed);
     if first {
+        if unwaited && !p.prewarm_waiting.swap(true, Ordering::Relaxed) {
+            PREWARM_WAITING.fetch_add(1, Ordering::Relaxed);
+        }
         PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         if p.screen {
             screen::queued();
@@ -1145,6 +1169,32 @@ mod tests {
         assert_eq!(after[0] - before[0], 2, "two started at creation");
         assert_eq!(after[1] - before[1], 1, "one made by its first use");
         assert_eq!(after[2] - before[2], 1, "one still being made at its first use");
+    }
+
+    /// A pipeline no use waits for (a quad mask form) is left out of the
+    /// queue the burst budget is judged by while it is queued, once however
+    /// often it is begun, and not once it is made; a plain [`begin`] is not.
+    #[test]
+    fn unwaited_pipelines_do_not_make_a_burst() {
+        let form = slow("pixel", 300);
+        begin_unwaited(&form);
+        begin_unwaited(&form);
+        assert!(form.queued.load(Ordering::Relaxed));
+        assert!(form.prewarm_waiting.load(Ordering::Relaxed), "left out of the burst queue");
+        assert!(!form.prewarmed.load(Ordering::Relaxed), "not counted as started at creation");
+        made_at_last(&form);
+        let started = Instant::now();
+        while form.prewarm_waiting.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        assert!(!form.prewarm_waiting.load(Ordering::Relaxed), "made: no longer counted");
+        begin_unwaited(&form);
+        assert!(!form.prewarm_waiting.load(Ordering::Relaxed), "made: not counted again");
+
+        let title = slow("pixel", 1);
+        begin(&title);
+        assert!(!title.prewarm_waiting.load(Ordering::Relaxed), "a draw may wait for it");
+        made_at_last(&title);
     }
 
     #[test]
