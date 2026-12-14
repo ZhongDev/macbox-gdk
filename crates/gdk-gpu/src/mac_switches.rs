@@ -295,6 +295,23 @@ pub(crate) fn walk_keeps_stalls() -> bool {
     })
 }
 
+/// Whether a mesh program declares the maximum primitives of the
+/// console's metadata even where that is more than its group's lanes, as
+/// before (`gdk_shader::emit::Options::mesh_keeps_maxima`):
+/// `MACBOX_MESH_CLAMP=0`. By default it declares no more primitives than
+/// lanes, since a lane writes only its own primitive and the slots past the
+/// lanes were never written. For an A/B.
+pub(crate) fn mesh_keeps_maxima() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !setting(std::env::var("MACBOX_MESH_CLAMP").ok().as_deref().map(str::trim), true);
+        if on {
+            tracing::info!("MACBOX_MESH_CLAMP=0: mesh programs declare the console's maximum primitives even past their lane count, as before");
+        }
+        on
+    })
+}
+
 /// Whether a wave64 compute program no exact form takes runs each console
 /// wave in one 32-lane host wave, each host thread running console lanes
 /// `n` and `n + 32` (`gdk_shader::emit::Options::paired_waves`, after

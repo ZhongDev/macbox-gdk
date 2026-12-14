@@ -794,11 +794,13 @@ impl Lower<'_> {
     /// Mesh: the counts and the primitives no lane exports. The console's
     /// counts come from one lane's allocation request, which DXIL cannot
     /// express (one call, dominating every output write).
-    // shortcut: the counts are the declared maxima and each lane first culls
-    // its primitive (all indices 0, zero area), so primitives past the
-    // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
+    // shortcut: the counts are the declared maxima (the primitives no more
+    // than the group's lanes, unless `Mac::mesh_keeps_maxima`) and each lane
+    // first culls its primitive (all indices 0, zero area), so primitives
+    // past the program's count are culled and vertices past it unused; this
+    // costs the host the unused vertex and primitive slots. Pass the
+    // program's own counts if that shows in frame time. With the maxima
+    // kept, slots past the lane count are declared and never written.
     pub(super) fn mesh_prologue(&mut self, mesh: Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {

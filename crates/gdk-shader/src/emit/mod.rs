@@ -1226,6 +1226,15 @@ pub struct Options {
     /// declined. For an A/B (`MACBOX_WALK_STALL_GUARD=0`); the shader cache
     /// keys on it. Mac, after larp's walk guard.
     pub walk_keeps_stalls: bool,
+    /// A mesh program declares the maximum primitives of the console's
+    /// metadata, as before, even where that is more than its group's lanes.
+    /// By default it declares no more primitives than lanes: a lane writes
+    /// only its own primitive (its flattened thread index), so the slots
+    /// past the lane count were declared but never written, and their
+    /// indices undefined on the host. Its maximum vertices stay as
+    /// declared (a primitive may name any vertex). For an A/B
+    /// (`MACBOX_MESH_CLAMP=0`); the shader cache keys on it. Mac.
+    pub mesh_keeps_maxima: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1801,6 +1810,7 @@ fn emit_form_with(
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             quad_mask: options.quad_mask,
+            mesh_keeps_maxima: options.mesh_keeps_maxima,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {
@@ -3141,15 +3151,16 @@ mod tests {
     /// MacBox's count and exactly at it by Metal's, whose alignment wastes
     /// 20 bytes a vertex there. A shader over the limit has its counts
     /// capped at its 32 lanes, which export one vertex and one primitive
-    /// each (the last two columns). Other stages have none.
+    /// each (the last two columns); its primitives are capped there in any
+    /// case (`Options::mesh_keeps_maxima`). Other stages have none.
     #[test]
     fn mesh_outputs_are_counted_as_metal_counts_them() {
         for (v, p, vr, pr, ev, ep) in [
             (32, 32, 1, 0, 32, 32),
-            (128, 128, 16, 0, 128, 128),
+            (128, 128, 16, 0, 128, 32),
             (128, 128, 17, 0, 32, 32),
             (128, 64, 16, 1, 32, 32),
-            (64, 128, 24, 4, 64, 128),
+            (64, 128, 24, 4, 64, 32),
         ] {
             let ms = sized_mesh(v, p, vr, pr).unwrap_or_else(|e| panic!("{v} {p} {vr} {pr}: {e}"));
             let o = mesh_outputs(&ms.dxil).expect("a mesh shader's outputs");
@@ -3166,7 +3177,7 @@ mod tests {
             );
             assert_eq!(o.bytes(), 4 * (4 * vr * ev + 4 * pr * ep), "{o:?}");
             assert_eq!(o.metal_bytes(), o.bytes(), "{o:?}");
-            if (ev, ep) == (v, p) {
+            if ev == v {
                 assert!(o.bytes() <= METAL_MESH_OUTPUT_BYTES, "{o:?}");
             }
         }
@@ -3959,6 +3970,49 @@ mod tests {
             super::validator::Validator::default_path().as_deref(),
         ) {
             v.validate(&mut ms.dxil.clone()).unwrap();
+        }
+    }
+
+    /// A 32-lane mesh shader whose metadata declares 64 primitives, its
+    /// outputs well under 32 KiB: each lane exports only its own primitive,
+    /// so slots 32..64 were declared and never written (undefined indices
+    /// on the host). It declares 32 primitives now (in `PSV0` and the mesh
+    /// metadata, which `setMeshOutputCounts` takes too) and keeps its 32
+    /// vertices; with `Options::mesh_keeps_maxima` it declares 64 as
+    /// before. Where the maxima are within the lanes nothing changes.
+    #[test]
+    fn mesh_declares_no_more_primitives_than_lanes() {
+        let translate = |threads, v, p, options| {
+            let (bytes, native) = wide_mesh_parts(threads, v, p);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            emit_with(&c, &native, &p, &st, &io, &res, options).unwrap()
+        };
+        let kept = Options { mesh_keeps_maxima: true, ..Options::default() };
+        let ms = translate(32, 32, 64, Options::default());
+        let o = mesh_outputs(&ms.dxil).unwrap();
+        assert_eq!((o.vertices, o.primitives), (32, 32), "{o:?}");
+        assert!(o.bytes() <= METAL_MESH_OUTPUT_BYTES, "{o:?}");
+        let before = translate(32, 32, 64, kept);
+        let o = mesh_outputs(&before.dxil).unwrap();
+        assert_eq!((o.vertices, o.primitives), (32, 64), "{o:?}");
+        // Vertices past the lanes stay declared.
+        let o = mesh_outputs(&translate(32, 64, 128, Options::default()).dxil).unwrap();
+        assert_eq!((o.vertices, o.primitives), (64, 32), "{o:?}");
+        // Maxima within the lanes: the same translation either way.
+        assert_eq!(
+            translate(64, 64, 32, Options::default()).dxil,
+            translate(64, 64, 32, kept).dxil
+        );
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut ms.dxil.clone()).unwrap();
+            v.validate(&mut before.dxil.clone()).unwrap();
         }
     }
 

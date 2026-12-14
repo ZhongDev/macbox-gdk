@@ -310,6 +310,10 @@ pub(crate) struct Mac {
     /// per-quad sample mask leaves out, and never gets the early
     /// depth-stencil flag (`emit::Options::quad_mask`, `lower::quad_mask`).
     pub quad_mask: bool,
+    /// A mesh program declares its maximum vertices and primitives as the
+    /// console's metadata does, as before, instead of no more primitives
+    /// than its group has lanes (`emit::Options::mesh_keeps_maxima`).
+    pub mesh_keeps_maxima: bool,
 }
 
 thread_local! {

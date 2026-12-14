@@ -1229,6 +1229,13 @@ impl<'a> Lower<'a> {
                 max_vertices = max_vertices.min(ms.threads);
                 max_primitives = max_primitives.min(ms.threads);
             }
+            // A lane exports only its own primitive (`mesh_thread`), so no
+            // slot past the lane count is ever written: declared, its
+            // indices would be undefined on the host. Exact; vertices stay
+            // (a primitive may name any vertex index the program writes).
+            if !x.mac.mesh_keeps_maxima {
+                max_primitives = max_primitives.min(ms.threads);
+            }
             s.mesh = Some(super::shader::Mesh {
                 max_vertices,
                 max_primitives,

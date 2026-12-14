@@ -691,6 +691,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And mesh programs declaring the console's maximum primitives past
+    // their lane count (`MACBOX_MESH_CLAMP=0`); clamped (the default),
+    // nothing.
+    let key = if options.mesh_keeps_maxima {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh keeps maxima");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And console waves paired in host waves (`MACBOX_PAIRED_WAVES=1`), with
     // the VGPR cap (`MACBOX_PAIRED_MAX_VGPRS`); off, nothing.
     let key = if options.paired_waves {
@@ -857,6 +868,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         paired_waves: crate::mac_switches::paired_waves(),
         paired_max_vgprs: crate::mac_switches::paired_max_vgprs(),
         walk_keeps_stalls: crate::mac_switches::walk_keeps_stalls(),
+        mesh_keeps_maxima: crate::mac_switches::mesh_keeps_maxima(),
         fast_flush: crate::mac_switches::fast_flush(),
         no_fast_min_max: crate::mac_switches::no_fast_min_max(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
@@ -1520,6 +1532,26 @@ mod tests {
         assert_eq!(
             translation_build(off),
             translation_build(gdk_shader::emit::Options { walk_keeps_stalls: false, ..off })
+        );
+    }
+
+    /// Mesh programs declaring the console's maximum primitives past their
+    /// lane count (`Options::mesh_keeps_maxima`) change the translation, so
+    /// the cache keys on them; clamped (the default), nothing changes.
+    #[test]
+    fn the_cache_keys_on_mesh_keeps_maxima() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options {
+            mesh_keeps_maxima: true,
+            ..off
+        };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options {
+                mesh_keeps_maxima: false,
+                ..off
+            })
         );
     }
 
