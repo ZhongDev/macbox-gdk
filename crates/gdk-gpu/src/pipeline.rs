@@ -775,11 +775,10 @@ pub(crate) fn metal_quad_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipe
     let g = p.host.graphics.as_deref()?;
     let quad = p.quad.get_or_init(|| quad_form(&p.shaders, g)).as_ref()?;
     make::begin_unwaited(quad);
-    let made = make::made_metal(quad);
-    if made.is_some() {
-        make::note_use(quad);
-    }
-    made
+    // Listed from its first use, made or not, as `make::ready` lists title
+    // pipelines: one a run never got made is the one to start early.
+    make::note_use(quad);
+    make::made_metal(quad)
 }
 
 /// mac (`crate::quad_mask`): the form of a graphics pipeline of `shaders`

@@ -489,8 +489,9 @@ pub(crate) fn made_metal(p: &Pending) -> Option<&super::metal::MetalPipeline> {
     p.metal.get()?.as_ref()
 }
 
-/// mac (`crate::quad_mask`): `p` was drawn with, which [`ready`] notes for
-/// the pipelines it gives: listed for an early start in later runs.
+/// mac (`crate::quad_mask`): a draw wanted `p`, made or not, which
+/// [`ready`] notes for the pipelines it gives: listed for an early start in
+/// later runs.
 pub(crate) fn note_use(p: &Pending) {
     if !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
