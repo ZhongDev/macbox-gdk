@@ -3518,7 +3518,7 @@ impl Recording {
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
-                    to.gpu_wrote();
+                    to.gpu_wrote_sub(to_level, to_slice);
                     self.copy_into_twins(twins, &to, (to_level, to_slice), at, dst_size);
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
@@ -3551,7 +3551,7 @@ impl Recording {
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
                     s.barrier();
-                    to.gpu_wrote();
+                    to.gpu_wrote_sub(to_level, to_slice);
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
                     self.note_texback(dst.resource);
@@ -3615,7 +3615,7 @@ impl Recording {
                     s.barrier();
                 }
                 self.current.temp_buffers.extend(buffers);
-                to.gpu_wrote();
+                to.gpu_wrote_sub(to_level, to_slice);
                 self.copy_into_twins(twins, &to, (to_level, to_slice), at, size);
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
@@ -3659,7 +3659,7 @@ impl Recording {
                         handle: buf.handle,
                     });
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(level, slice);
                 self.copy_into_twins(twins, &to, (level, slice), at, size);
                 self.current.keep.push(to);
                 true
@@ -3767,7 +3767,7 @@ impl Recording {
             self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
             self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
         }
-        to.gpu_wrote();
+        to.gpu_wrote_sub(dst_level, dst_slice);
         self.note_texback(dst);
         let s = &mut self.current.stream;
         s.barrier();
@@ -5038,6 +5038,102 @@ mod tests {
         for &buffer in &rows {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
         }
+    }
+
+    /// A copy into one level of a texture keeps that level from uploads of
+    /// title memory, which never held the copy, and leaves the others
+    /// uploaded (`MetalTexture::gpu_wrote_sub`); any copy kept all of them
+    /// before (`MACBOX_COPIED_LEVELS=0`). A two-level RGBA8 texture
+    /// uploaded from 0x11, then 0xaa copied from a buffer into level 1,
+    /// then the title's 0x22 into level 0 and 0x33 into level 1: level 0
+    /// holds 0x22, level 1 0xaa; the same from a texture never uploaded.
+    /// Copies into both levels make the whole texture the GPU's: nothing
+    /// more is uploaded.
+    #[test]
+    fn a_copy_into_one_level_leaves_the_others_uploaded_from_title_memory() {
+        use crate::resource::test_texture_mips;
+        let name = "a_copy_into_one_level_leaves_the_others_uploaded_from_title_memory";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const RGBA8_UNORM: u32 = 28;
+        let level_one = |resource| CopyLocation {
+            resource,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 1, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let rows = test_buffer(1 << 16);
+        let (rows_at, rows_len) = buffer_bytes(rows).expect("buffer memory");
+        crate::metal::memory::wrap(rows_at as usize, rows_len as usize);
+        // SAFETY: the buffer's bytes.
+        unsafe { std::slice::from_raw_parts_mut(rows_at, 1 << 16) }.fill(0xaa);
+        let footprint = |side| PlacedFootprint { offset: 0, format: RGBA8_UNORM, width: side, height: side, depth: 1, row_pitch: 256 };
+        let submit = |r: Recording| run(m, r);
+        let upload = |tex: &MetalTexture| {
+            let mut s = crate::metal::Stream::default();
+            let staging = tex.refresh_now(crate::frame::current(), &mut s);
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            staging.is_some()
+        };
+
+        let t = test_texture_mips(64, 64, RGBA8_UNORM, 1, 2);
+        let tex = crate::metal::texture::texture(t).expect("texture");
+        let (memory, desc) = texture_memory(t).expect("title memory");
+        let layout = crate::resource::texture_layout(&desc).expect("a layout").planes[0].layout.clone();
+        // Every texel of a level, where the layout puts it.
+        let fill = |level: u32, byte: u8| {
+            let side = 64 >> level;
+            for (x, y) in (0..side).flat_map(|y| (0..side).map(move |x| (x, y))) {
+                let at = layout.offset(level, x, y, 0).expect("a texel") as usize;
+                // SAFETY: inside the texture's title memory.
+                unsafe { std::slice::from_raw_parts_mut((memory as usize + at) as *mut u8, 4) }.fill(byte);
+            }
+        };
+        let (level0, level1) = (0, 1);
+        fill(level0, 0x11);
+        fill(level1, 0x11);
+        assert!(upload(&tex), "the first upload");
+        assert_eq!(read_level(m, &tex, 1), vec![0x11; 32 * 32 * 4]);
+        let mut r = Recording::default();
+        assert!(r.copy_region(&level_one(t), [0; 3], &CopyLocation::placed(rows, footprint(32)), None));
+        submit(r);
+        assert!(!tex.is_gpu_written(), "one level of two copied");
+        fill(level0, 0x22);
+        fill(level1, 0x33);
+        assert!(upload(&tex), "level 0 uploaded again");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let wrong = |tex: &MetalTexture, level, byte: u8| read_level(m, tex, level).iter().filter(|&&b| b != byte).count();
+        assert_eq!(wrong(&tex, level0, 0x22), 0, "level 0: the title's");
+        assert_eq!(wrong(&tex, level1, 0xaa), 0, "level 1: the copy's");
+
+        // The same copy into a texture never uploaded: its first upload
+        // brings level 0 only.
+        let t = test_texture_mips(64, 64, RGBA8_UNORM, 1, 2);
+        let tex = crate::metal::texture::texture(t).expect("texture");
+        let (memory, _) = texture_memory(t).expect("title memory");
+        // SAFETY: the texture's title memory, both levels.
+        unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), layout.size as usize) }.fill(0x44);
+        let mut r = Recording::default();
+        assert!(r.copy_region(&level_one(t), [0; 3], &CopyLocation::placed(rows, footprint(32)), None));
+        submit(r);
+        assert!(!tex.was_tried(), "a copy into one level is no upload of the others");
+        assert!(upload(&tex), "the first upload");
+        assert_eq!(wrong(&tex, level0, 0x44), 0, "level 0: the title's");
+        assert_eq!(wrong(&tex, level1, 0xaa), 0, "level 1: the copy's");
+
+        // Copies into both levels: the whole texture is the GPU's.
+        let t = test_texture_mips(64, 64, RGBA8_UNORM, 1, 2);
+        let tex = crate::metal::texture::texture(t).expect("texture");
+        let mut r = Recording::default();
+        assert!(r.copy_region(&CopyLocation::whole(t), [0; 3], &CopyLocation::placed(rows, footprint(64)), None));
+        assert!(r.copy_region(&level_one(t), [0; 3], &CopyLocation::placed(rows, footprint(32)), None));
+        submit(r);
+        assert!(tex.is_gpu_written() && tex.was_tried(), "every level copied");
+        assert!(!upload(&tex), "nothing uploaded");
+        assert_eq!(wrong(&tex, level0, 0xaa), 0);
+        crate::metal::memory::unwrap(rows_at as usize, 0);
     }
 
     /// Level `level` of `tex` as the GPU holds it: its blocks (or texels),

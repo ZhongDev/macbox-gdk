@@ -24,6 +24,22 @@ pub(crate) fn early_depth(wine: bool) -> bool {
     })
 }
 
+/// Whether a GPU copy into one level or slice of a Metal texture keeps
+/// only that subresource from uploads of title memory
+/// (`crate::metal::texture::MetalTexture::gpu_wrote_sub`): by default.
+/// `MACBOX_COPIED_LEVELS=0`: any copy into a texture keeps all of it from
+/// uploads, as before. Not a translation switch.
+pub(crate) fn copied_levels() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_COPIED_LEVELS").ok().as_deref(), true);
+        if !on {
+            tracing::info!("MACBOX_COPIED_LEVELS=0: a copy into any level of a Metal texture keeps all of it from uploads");
+        }
+        on
+    })
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`gdk_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default

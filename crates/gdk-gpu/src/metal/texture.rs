@@ -90,6 +90,12 @@ pub(crate) struct MetalTexture {
     pub(crate) target: bool,
     /// Set if an aliased resource later uses this texture as a GPU target/UAV.
     gpu_written: AtomicBool,
+    /// Subresources a GPU copy wrote (bit `slice * mips + mip`, a 3D
+    /// texture's at slice 0, as `spans`), while not every one is: those are
+    /// never uploaded from title memory again, the rest still are
+    /// ([`MetalTexture::gpu_wrote_sub`]). Empty for textures without a
+    /// layout.
+    copied: Box<[AtomicU64]>,
     /// Its `MTLTextureUsage`: render targets and shader writes need theirs.
     pub(crate) usage: u64,
     pub(crate) memory: usize,
@@ -403,7 +409,7 @@ pub(crate) fn evict_unused(frame: u64) {
     #[cfg(not(test))]
     let looked_at = |_: &MetalTexture| true;
     let as_plain = evict_written_as_plain();
-    let kept_written = |t: &MetalTexture| !as_plain && t.gpu_written.load(Ordering::Relaxed);
+    let kept_written = |t: &MetalTexture| !as_plain && (t.gpu_written.load(Ordering::Relaxed) || t.any_copied());
     // Unused GPU-written textures: key, memory, last used, bytes, and whether
     // another texture at their memory was used since.
     type IdleWritten = ((MemoryKey, u64), usize, u64, u64, bool);
@@ -501,7 +507,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 });
                 if ok && let Some(t) = m.remove(&k) {
                     t.evicted.store(true, Ordering::Release);
-                    if t.gpu_written.load(Ordering::Relaxed) {
+                    if t.gpu_written.load(Ordering::Relaxed) || t.any_copied() {
                         written_keys.push((mem, k));
                     }
                     by_remove.push((mem, k));
@@ -576,6 +582,8 @@ pub(crate) fn debug_stats() -> String {
     let (mut l_cnt, mut l_b) = (0u64, 0u64);
     let (mut u_cnt, mut u_b) = (0u64, 0u64);
     let (mut uw_cnt, mut uw_b) = (0u64, 0u64);
+    // Textures a GPU copy wrote some subresources of, not all.
+    let mut part_copied = 0u64;
     let (mut z_cnt, mut z_b) = (0u64, 0u64);
     let (mut mm_cnt, mut mm_full, mut mm_need) = (0u64, 0u64, 0u64);
     let (mut un_cnt, mut un_b) = (0u64, 0u64);
@@ -590,6 +598,7 @@ pub(crate) fn debug_stats() -> String {
                 t_b += t.est_bytes;
                 continue;
             }
+            part_copied += u64::from(t.any_copied() && !t.gpu_written.load(Ordering::Relaxed));
             let is_live = t.live_slots.load(Ordering::Relaxed) > 0;
             if is_live {
                 l_cnt += 1;
@@ -662,8 +671,9 @@ pub(crate) fn debug_stats() -> String {
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M gpu_written={uw_cnt}({}M) evicted={} remade={}) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
-        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, uw_b >> 20, WRITTEN_EVICTED.load(Ordering::Relaxed), WRITTEN_REMADE.load(Ordering::Relaxed), un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M gpu_written={uw_cnt}({}M) evicted={} remade={}) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade} copied_levels={part_copied}(uploads={})",
+        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, uw_b >> 20, WRITTEN_EVICTED.load(Ordering::Relaxed), WRITTEN_REMADE.load(Ordering::Relaxed), un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20,
+        COPIED_LEVEL_UPLOADS.load(Ordering::Relaxed)
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -681,6 +691,11 @@ static VIEWED: RwLock<Vec<ViewedEntry>> = RwLock::new(Vec::new());
 /// `sync_heaps` uploads them before the submission that first references them.
 static HAS_UNTRIED: AtomicBool = AtomicBool::new(false);
 static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+/// Uploads from title memory into textures a GPU copy wrote other
+/// subresources of ([`MetalTexture::gpu_wrote_sub`]): levels the
+/// whole-texture rule (`MACBOX_COPIED_LEVELS=0`) leaves as they were.
+static COPIED_LEVEL_UPLOADS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether newly bound CPU-fed textures are waiting for their first upload.
 pub(crate) fn has_untried() -> bool {
@@ -1597,6 +1612,11 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         storage: 2,
         ..Default::default()
     })?;
+    let copied = layout.as_ref().map_or(0, |l| {
+        let slices = if l.desc.dimension == gdk_formats::texture::Dimension::Tex3d { 1 } else { layers.max(1) };
+        (slices as usize).saturating_mul(mips.min(l.mips.len() as u32) as usize)
+    });
+    let copied = (0..copied.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -1610,6 +1630,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         samples,
         target,
         gpu_written: AtomicBool::new(target),
+        copied,
         usage,
         memory,
         layout,
@@ -2018,6 +2039,27 @@ fn subresource_spans(layout: &gdk_formats::texture::Layout, slices: u32, mips: u
         .unwrap_or_default()
 }
 
+/// The bit of level `level` of slice `slice` in a texture's `copied` set
+/// for `(slices, mips)` subresources (`slice * mips + mip`; a 3D
+/// texture's slices are one); `None` past them.
+fn copied_bit(three_d: bool, (slices, mips): (u32, u32), level: u32, slice: u32) -> Option<usize> {
+    let slice = if three_d { 0 } else { slice };
+    (level < mips && slice < slices).then(|| (slice * mips + level) as usize)
+}
+
+/// Sets `bit` of `words`; whether every one of the first `count` bits is
+/// now set.
+fn set_copied(words: &[AtomicU64], count: usize, bit: usize) -> bool {
+    if let Some(w) = words.get(bit / 64) {
+        w.fetch_or(1 << (bit % 64), Ordering::Relaxed);
+    }
+    words.iter().enumerate().all(|(i, w)| {
+        let bits = count.saturating_sub(i * 64).min(64);
+        let want = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        w.load(Ordering::Relaxed) & want == want
+    })
+}
+
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
 /// else `(hash | 2)` (never 0 or 1).
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -2225,6 +2267,7 @@ impl MetalTexture {
                         samples: 1,
                         target: true,
                         gpu_written: AtomicBool::new(true),
+                        copied: Box::new([]),
                         usage: 1 | 2 | 0x10,
                         memory: 0,
                         layout: None,
@@ -2366,6 +2409,49 @@ impl MetalTexture {
         self.written.store(crate::frame::current(), Ordering::Relaxed);
         self.gpu_written.store(true, Ordering::Relaxed);
         self.tried.store(true, Ordering::Relaxed);
+    }
+
+    /// A GPU copy wrote level `level` of slice `slice` (a 3D texture's
+    /// slices are one): that subresource is never uploaded from title
+    /// memory again, which never held the copy, while the others still
+    /// are (a texture whose small levels a title copies and whose large
+    /// ones it reads into memory). Once every subresource is copied, or
+    /// with `MACBOX_COPIED_LEVELS=0`, the whole texture is GPU-written
+    /// ([`Self::gpu_wrote`]), as any copy made it before.
+    pub(crate) fn gpu_wrote_sub(&self, level: u32, slice: u32) {
+        self.gpu_wrote_sub_with(level, slice, crate::mac_switches::copied_levels());
+    }
+
+    fn gpu_wrote_sub_with(&self, level: u32, slice: u32, per_level: bool) {
+        let Some(shape) = self.sub_shape().filter(|_| per_level && !self.copied.is_empty()) else {
+            return self.gpu_wrote();
+        };
+        self.written.store(crate::frame::current(), Ordering::Relaxed);
+        // Past what title memory holds: never uploaded anyway.
+        let Some(bit) = copied_bit(self.kind == kind::THREE, shape, level, slice) else {
+            return;
+        };
+        if set_copied(&self.copied, (shape.0 * shape.1) as usize, bit) {
+            self.gpu_wrote();
+        }
+    }
+
+    /// Slices and levels of its subresources in title memory (as
+    /// `detile_dirty_inner` counts them), if it has a layout.
+    fn sub_shape(&self) -> Option<(u32, u32)> {
+        let layout = self.layout.as_ref()?;
+        let slices = if layout.desc.dimension == gdk_formats::texture::Dimension::Tex3d { 1 } else { self.depth_or_layers.max(1) };
+        Some((slices, self.mips.min(layout.mips.len() as u32)))
+    }
+
+    /// Whether a GPU copy wrote subresource `sub` (`slice * mips + mip`).
+    fn copied(&self, sub: usize) -> bool {
+        self.copied.get(sub / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (sub % 64) & 1 != 0)
+    }
+
+    /// Whether a GPU copy wrote any of its subresources (or all of them).
+    pub(crate) fn any_copied(&self) -> bool {
+        self.copied.iter().any(|w| w.load(Ordering::Relaxed) != 0)
     }
 
     /// Records into `stream` the upload of what the title wrote into the
@@ -2541,7 +2627,8 @@ impl MetalTexture {
                 let (mut viewed_lo, mut viewed_hi) = (usize::MAX, 0usize);
                 let mut need_unhashed = false;
                 for sub in 0..sub_count {
-                    if (sub as u32 % mips) >= min_mip {
+                    // A copied subresource is the GPU's: never hashed, never uploaded.
+                    if (sub as u32 % mips) >= min_mip && !self.copied(sub) {
                         if st.hashes[sub] == 0 {
                             need_unhashed = true;
                         }
@@ -2677,7 +2764,7 @@ impl MetalTexture {
             };
             for sub in 0..sub_count {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
-                if mip < min_mip {
+                if mip < min_mip || self.copied(sub) {
                     continue;
                 }
                 let (a, b) = span(sub);
@@ -2733,7 +2820,7 @@ impl MetalTexture {
                 self.uploading.store(false, Ordering::Release);
                 return;
             }
-            for sub in 0..sub_count {
+            for sub in (0..sub_count).filter(|&sub| !self.copied(sub)) {
                 plan.push((sub, None));
             }
         }
@@ -2843,6 +2930,9 @@ impl MetalTexture {
                         // a later full-subresource touch still re-uploads rather than hash-skipping.
                         st.hashes[sub] = 2;
                         uploaded_any = true;
+                        if self.any_copied() {
+                            COPIED_LEVEL_UPLOADS.fetch_add(1, Ordering::Relaxed);
+                        }
                         continue;
                     }
                 }
@@ -2911,6 +3001,9 @@ impl MetalTexture {
                 });
                 st.hashes[sub] = hash;
                 uploaded_any = true;
+                if self.any_copied() {
+                    COPIED_LEVEL_UPLOADS.fetch_add(1, Ordering::Relaxed);
+                }
             }
             if is_tracked {
                 // Record page hashes for newly uploaded full subresources (only pages
@@ -2972,6 +3065,35 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each level and slice a copy writes is one bit (`slice * mips +
+    /// mip`, a 3D texture's at slice 0), and only the last of them makes
+    /// the whole texture the GPU's, past 64 subresources too.
+    #[test]
+    fn copied_subresources_are_one_bit_each_and_promote_only_when_all_are_set() {
+        assert_eq!(copied_bit(false, (6, 12), 3, 2), Some(27));
+        assert_eq!(copied_bit(true, (1, 5), 2, 9), Some(2), "a 3D texture's slices are one");
+        assert_eq!(copied_bit(false, (6, 12), 12, 0), None, "a level past the layout");
+        assert_eq!(copied_bit(false, (6, 12), 0, 6), None);
+        // A 6-face, 12-level cube: 72 subresources over two words.
+        let words: Vec<AtomicU64> = (0..2).map(|_| AtomicU64::new(0)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut order: Vec<(u32, u32)> = (0..6).flat_map(|s| (0..12).map(move |l| (l, s))).collect();
+        order.reverse();
+        for (n, &(level, slice)) in order.iter().enumerate() {
+            let bit = copied_bit(false, (6, 12), level, slice).unwrap();
+            assert!(seen.insert(bit), "bit {bit} twice");
+            let full = set_copied(&words, 72, bit);
+            assert_eq!(full, n == 71, "full after {} of 72", n + 1);
+            let set: u32 = words.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
+            assert_eq!(set as usize, n + 1, "one bit per copy");
+        }
+        // Copying a level twice sets nothing new.
+        let one = [AtomicU64::new(0)];
+        assert!(!set_copied(&one, 2, 1));
+        assert!(!set_copied(&one, 2, 1));
+        assert!(set_copied(&one, 2, 0));
+    }
 
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
