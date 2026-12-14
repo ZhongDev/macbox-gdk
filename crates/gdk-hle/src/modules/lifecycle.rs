@@ -519,6 +519,10 @@ extern "system" fn stand_in_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // macOS port: no arrow over the picture (`MACBOX_HIDE_CURSOR`).
+    if let Some(handled) = gdk_gpu::cursor::hide_over_client(hwnd, message, lparam) {
+        return handled;
+    }
     match message {
         // A user close (close button, Alt+F4, window or taskbar menu).
         wm::WM_CLOSE => {
@@ -1102,6 +1106,41 @@ mod tests {
         }
         // SAFETY: the system's default procedure, called as the system would.
         unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// `MACBOX_HIDE_CURSOR`: over its client area, in front, the stand-in
+    /// hides the arrow and answers the message itself; over its caption it
+    /// leaves the cursor to the default handling (the arrow). Called on
+    /// this thread, which owns the window and so its cursor.
+    #[test]
+    fn the_stand_in_hides_the_arrow_over_its_picture_in_front() {
+        let text: Vec<u16> = "cursor".encode_utf16().chain([0]).collect();
+        let style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+        let hwnd = make_stand_in(&text, 0, style, (40, 40, 240, 180), 0);
+        assert!(!hwnd.is_null());
+        let over = |hit: isize| (wm::WM_MOUSEMOVE as isize) << 16 | hit;
+        // SAFETY: our window, on this thread; plain cursor calls.
+        unsafe {
+            let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+            wm::SetCursor(arrow);
+            // The caption: the default handling, which shows the arrow.
+            stand_in_proc(hwnd, wm::WM_SETCURSOR, hwnd as usize, over(2));
+            assert_eq!(wm::GetCursor(), arrow);
+            wm::SetForegroundWindow(hwnd);
+            if wm::GetForegroundWindow() == hwnd {
+                let r = stand_in_proc(hwnd, wm::WM_SETCURSOR, hwnd as usize, over(1));
+                assert_eq!(r, 1);
+                assert!(wm::GetCursor().is_null(), "the arrow is hidden");
+                stand_in_proc(hwnd, wm::WM_SETCURSOR, hwnd as usize, over(2));
+                assert_eq!(wm::GetCursor(), arrow, "and back over the caption");
+            } else {
+                eprintln!("the stand-in could not come to the front: only the caption checked");
+                wm::SetCursor(std::ptr::null_mut());
+                stand_in_proc(hwnd, wm::WM_SETCURSOR, hwnd as usize, over(1));
+                assert_eq!(wm::GetCursor(), arrow, "not in front: the class arrow");
+            }
+            wm::DestroyWindow(hwnd);
+        }
     }
 
     #[test]

@@ -45,6 +45,8 @@ mod composite;
 #[cfg(windows)]
 mod compute;
 pub mod console;
+#[cfg(any(windows, test))]
+pub mod cursor;
 // mac: `MACBOX_COPY_BACK_RACE_COUNT=1`, a count only; plain std, so its
 // tests run everywhere.
 #[cfg(any(windows, test))]

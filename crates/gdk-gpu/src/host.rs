@@ -7131,6 +7131,10 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // macOS port: no arrow over the picture (`MACBOX_HIDE_CURSOR`).
+    if let Some(handled) = crate::cursor::hide_over_client(hwnd.0, message, lparam.0) {
+        return LRESULT(handled);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
