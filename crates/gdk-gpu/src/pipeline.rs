@@ -1928,7 +1928,10 @@ mod tests {
     }
 
     /// A blend subobject that ends the stream at its data (332 bytes, no
-    /// tail) leaves the shaders before it as they were.
+    /// tail) leaves the shaders before it as they were. A guard only: the
+    /// reader that dropped such a blend kept these shaders too, as they
+    /// come first; the tail itself is tested by `subobject_end`'s table and,
+    /// under Wine, `a_tailless_last_subobject_keeps_its_state`.
     #[test]
     fn a_tailless_last_blend_keeps_the_shaders() {
         let (vs, ps) = ([3u8; 5], [6u8; 4]);

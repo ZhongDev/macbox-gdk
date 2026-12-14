@@ -6056,8 +6056,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             drop(LAST.with(|l| l.borrow_mut().take()));
             let _ = done.send(());
         });
-        let finished = finished.recv_timeout(std::time::Duration::from_secs(10));
-        assert!(finished.is_ok(), "the copy-back hung");
+        if finished.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+            // The hung thread holds `MARKS` for good, so every later test
+            // that takes it would hang too: end the run rather than fail
+            // this test alone.
+            eprintln!("a_copy_found_by_its_marks_drops_outside_their_lock: the copy-back hung under MARKS");
+            std::process::exit(101);
+        }
         assert_eq!(weak.strong_count(), 0, "the copy is gone");
     }
 }
