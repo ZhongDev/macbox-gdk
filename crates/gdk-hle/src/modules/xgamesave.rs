@@ -21,7 +21,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CString, c_char, c_void};
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -435,7 +435,7 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
     files.sort();
     let mut blobs = Vec::new();
     for (blob, path) in &files {
-        blobs.push((blob.as_str(), std::fs::read(path)?));
+        blobs.push((blob.as_str(), read_blob(path)?));
     }
     let dir = container_dir(root, name);
     if let Some(v) = current_named(&dir, name)? {
@@ -689,10 +689,28 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
                 .iter()
                 .position(|b| *b == name)
                 .ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = read_blob(&version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
         .collect()
+}
+
+/// A blob's size as the public API gives it, which has 32 bits. Our own
+/// updates are far smaller ([`MAX_UPDATE`]); a damaged save, or one put
+/// there by hand, may not be.
+fn reportable(size: u64) -> std::io::Result<u32> {
+    u32::try_from(size).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidData, format!("a blob of {size} bytes"))
+    })
+}
+
+/// Reads a blob's file; refuses one past [`reportable`] before reading it.
+fn read_blob(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let size = reportable(file.metadata()?.len())?;
+    let mut data = Vec::with_capacity(size as usize);
+    file.take(u64::from(size)).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -710,6 +728,7 @@ fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
         out.extend_from_slice(data);
         let entry = &mut out[i * BLOB..(i + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
+        // It fits: `read_blob` reads no more than that.
         entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
@@ -922,11 +941,20 @@ extern "system" fn enumerate_blobs(
         let version = current_named(&c.dir, &c.name).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
-    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
-        let name = cstring(&name);
+    // All of them before the first call: an error, not a shorter list.
+    let blobs: std::io::Result<Vec<_>> = blobs
+        .into_iter()
+        .filter(|(n, _)| n.starts_with(&prefix))
+        .map(|(n, size)| Ok((cstring(&n), reportable(size)?)))
+        .collect();
+    let blobs = match blobs {
+        Ok(blobs) => blobs,
+        Err(e) => return io_error(&c.dir, &e),
+    };
+    for (name, size) in blobs {
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1932,6 +1960,35 @@ mod tests {
         assert_eq!(update(root, "three", &[("b", None)]), S_OK);
         assert_eq!(state(root), Some(("three".into(), Vec::new())));
         assert!(!slot.join("v2").exists());
+    }
+
+    /// A blob past what the API's 32-bit size holds is refused, from its
+    /// metadata, not reported with a wrapped size. (A sparse file.)
+    #[test]
+    fn a_blob_past_4_gib_is_refused() {
+        extern "system" fn note(info: *const BlobInfo, context: *mut c_void) -> bool {
+            // SAFETY: called by `enumerate_blobs` below with live values.
+            unsafe { (*context.cast::<Vec<u32>>()).push((*info).size) };
+            true
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("big", Some("x")), ("small", Some("abc"))]), S_OK);
+        let c = Provider { root: root.into() }.container("Slot");
+        let big = c.dir.join("v1").join("0");
+        let file = std::fs::OpenOptions::new().write(true).open(big).unwrap();
+        file.set_len((1 << 32) + 2).unwrap();
+        drop(file);
+        assert_eq!(read(&c, Some(vec!["big".into()])).err(), Some(NO_ACCESS));
+        let small = read(&c, Some(vec!["small".into()])).unwrap();
+        assert_eq!(small, [("small".into(), b"abc".to_vec())]);
+        for (prefix, expect, sizes) in [(c"", NO_ACCESS, vec![]), (c"s", S_OK, vec![3])] {
+            let mut seen = Vec::<u32>::new();
+            let context = (&raw mut seen).cast();
+            let hr = enumerate_blobs(&OBJECT, &c, prefix.as_ptr(), context, Some(note));
+            assert_eq!((hr, seen), (expect, sizes), "{prefix:?}");
+        }
+        assert_eq!(reportable(u32::MAX.into()).unwrap(), u32::MAX);
     }
 
     /// With no readable version at all, reads and updates fail and nothing
