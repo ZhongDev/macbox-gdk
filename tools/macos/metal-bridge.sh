@@ -3731,7 +3731,8 @@ static const u64 K_BARRIER_NO_IND = 1ull << 32;
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
-// index counts to 2^24, instances to 2^26 vertex instances, groups to
+// index counts to 2^24 (to none when too few for one primitive),
+// instances to 2^26 vertex instances, groups to
 // 65,535 a dimension (x up to `widest`) and 2^20 a dispatch, mesh
 // dispatches one-dimensional (a record's y and z are no counts: it runs its
 // x groups, one in y and z), and a budget of 2^27 vertex instances or
@@ -3742,10 +3743,11 @@ static const u64 K_BARRIER_NO_IND = 1ull << 32;
 static const char *CLAMP_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices) {\n"
+    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices, uint min_vertices) {\n"
     "    if (kind <= 1 || kind >= 4) {\n"
     "        uint indexed = (kind == 1 || kind == 5) ? 1u : 0u;\n"
     "        uint count = min(a[0], 1u << 24);\n"
+    "        if (count < min_vertices) count = 0;\n"
     "        uint instances = min(a[1], (1u << 26) / max(count, 1u));\n"
     "        d[0] = count; d[1] = instances; d[2] = a[2]; d[3] = a[3]; d[4] = indexed ? a[4] : 0;\n"
     "        if (kind >= 4) {\n"
@@ -3767,7 +3769,7 @@ static const char *CLAMP_SOURCE =
     "struct ClampJob {\n"
     "    ulong in_gpu;\n"
     "    ulong count_gpu;\n"
-    "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
+    "    uint out_off, kind, stride, records, counted, widest, vertices, min_vertices;\n"
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
@@ -3783,7 +3785,7 @@ static const char *CLAMP_SOURCE =
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
     "        uint cost = 0;\n"
-    "        if (record < walked) cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices);\n"
+    "        if (record < walked) cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices, r.min_vertices);\n"
     "        else if (record < r.records) {\n"
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
@@ -4311,9 +4313,23 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 struct clamp_job {
     u64 in_gpu;
     u64 count_gpu;
-    uint32_t out_off, kind, stride, records, counted, widest, vertices, _pad;
+    uint32_t out_off, kind, stride, records, counted, widest, vertices, min_vertices;
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
+
+// The vertices of one whole primitive. A draw of fewer draws nothing, but
+// with millions of instances such a draw has hung the GPU and lost its
+// command buffer (srt-macbox), so none is encoded.
+static u64 primitive_vertices(u64 type)
+{
+    switch (type) {
+    case MTLPrimitiveTypeLine:
+    case MTLPrimitiveTypeLineStrip: return 2;
+    case MTLPrimitiveTypeTriangle:
+    case MTLPrimitiveTypeTriangleStrip: return 3;
+    default: return 1;
+    }
+}
 
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
 static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
@@ -4889,7 +4905,7 @@ static NTSTATUS submit(void *p)
                                             .counted = co[5] != 0,
                                             .widest = (uint32_t)co[7],
                                             .vertices = 0,
-                                            ._pad = 0,
+                                            .min_vertices = 0,
                                         };
                                         clamped_at[sk] = out_off;
                                     }
@@ -5125,7 +5141,7 @@ static NTSTATUS submit(void *p)
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
-                                        ._pad = 0,
+                                        .min_vertices = c[0] <= 1 ? (uint32_t)primitive_vertices(c[8]) : 0,
                                     };
                                     clamped_at[k] = out_off;
                                 }
@@ -5473,12 +5489,14 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
+                if (o[2] < primitive_vertices(o[0])) break;
                 render_dirty = 1;
                 st_draw++;
                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
+                if (o[1] < primitive_vertices(o[0])) break;
                 render_dirty = 1;
                 st_draw++;
                 [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]

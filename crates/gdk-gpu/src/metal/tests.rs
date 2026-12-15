@@ -1480,6 +1480,80 @@ fn indirect_draws_run_their_records_up_to_the_count() {
     m.release(pipeline.handle);
 }
 
+/// Draws of fewer vertices than one primitive do not run, direct or
+/// indirect, whatever their instances: they draw nothing, and they use up
+/// none of the budget of vertex instances the records after them run on.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn draws_of_less_than_one_primitive_do_not_run() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "draws_of_less_than_one_primitive_do_not_run";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = format::mtl::RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // The indices, 16-bit, at 0x400.
+    memory.bytes()[0x400..0x406].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let arguments: Vec<u8> = [1.0f32; 4].iter().flat_map(|c| c.to_le_bytes()).collect();
+    const TRIANGLE: u64 = 3;
+    // Three records of two vertices and 2^25 instances would take 1.5 times
+    // the budget (2^27); the last record is a whole triangle, or not.
+    for (indexed, last, drawn) in [(false, 3, true), (true, 3, true), (false, 2, false), (true, 2, false)] {
+        let words = memory.words();
+        for i in 0..4usize {
+            let (count, instances) = if i < 3 { (2, 1 << 25) } else { (last, 1) };
+            words[i * 5..i * 5 + 5].copy_from_slice(&[count, instances, 0, 0, 0]);
+        }
+        let target = m
+            .texture(TextureArgs { kind: 2, format: format::mtl::RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("target");
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 64, 64]]);
+        s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+        // Directly too; these are skipped as they are encoded.
+        s.draw(TRIANGLE, 0, 2, 1 << 25, 0);
+        let what = if indexed {
+            stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index: (w.handle, 0x400) }
+        } else {
+            stream::Indirect::Draw { primitive: TRIANGLE }
+        };
+        s.indirect(what, (w.handle, 0), 20, 4, None, 1 << 20);
+        s.end_pass();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+        let want = if drawn { 255 } else { 0 };
+        assert!(pixels.iter().all(|&b| b == want), "indexed {indexed}, the last record of {last}: {:?}", &pixels[..4]);
+        m.release(target.handle);
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
 /// The stream the recorder makes for an indirect draw after a barrier in
 /// its render pass: a draw, the barrier, the pass ended, then the pass
 /// reopened (loading what the first drew) for the indirect draw, whose
