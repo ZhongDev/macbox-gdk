@@ -124,21 +124,55 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    out.extend(resolved(tail).0);
+    out
+}
+
+/// The title's `tail` as `\part\part` with `.` and `..` resolved, `..`
+/// stopping at the root (nothing when the root is all that is left), and
+/// whether a `..` had to stop there.
+fn resolved(tail: &[u16]) -> (Vec<u16>, bool) {
     let dot = u16::from(b'.');
+    let mut climbs = false;
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
         match part {
             [] => {}
             [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            [d, e] if [*d, *e] == [dot; 2] => climbs |= parts.pop().is_none(),
             _ => parts.push(part),
         }
     }
+    let mut out = Vec::with_capacity(tail.len() + 1);
     for part in parts {
-        out.push(backslash);
+        out.push(b'\\'.into());
         out.extend_from_slice(part);
     }
-    out
+    (out, climbs)
+}
+
+/// The tail of a title path whose `..` goes past its drive's root, resolved
+/// here: on the console the root's parent is the root, but the host, given
+/// the joined path, would go on into the folders above ours. `None` for any
+/// other path, which stays on its drive and goes on as the title wrote it:
+/// the host resolves its `..`, except in the `\\?\` form, which is literal.
+fn kept_on_drive(tail: &[u16]) -> Option<Vec<u16>> {
+    let (mut out, climbs) = resolved(tail);
+    if !climbs {
+        return None;
+    }
+    // A folder asked for as one stays one; the root is `X:\`.
+    if out.is_empty() || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(b'\\'.into());
+    }
+    Some(out)
+}
+
+/// `MACBOX_DRIVE_DOTDOT=0`: `..` past a virtual drive's root reaches the
+/// host folders above it, as before.
+fn dotdot_stops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_DRIVE_DOTDOT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -159,6 +193,17 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
+    let kept = dotdot_stops().then(|| kept_on_drive(tail)).flatten();
+    if kept.is_some() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                path = %String::from_utf16_lossy(path),
+                "a title path goes past its drive's root, where `..` stops (MACBOX_DRIVE_DOTDOT=0: it does not)"
+            );
+        });
+    }
+    let tail = kept.as_deref().unwrap_or(tail);
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
@@ -900,6 +945,111 @@ mod tests {
         assert_eq!(
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
+        );
+    }
+
+    /// `..` stops at a virtual drive's root, as on the console, in every
+    /// form of a path; paths that stay on the drive are left to the host.
+    #[test]
+    fn dot_dot_stays_on_the_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let letter = mount(dir.path()).unwrap();
+        let tr = |tail: &str| {
+            let path = format!("{letter}:{tail}");
+            let host = text(&translate(&w(&path)[..path.len()]).unwrap());
+            host.strip_prefix(&root).expect(tail).to_owned()
+        };
+        for (tail, want) in [
+            (r"\..\..\x", r"\x"),
+            ("/../../x", r"\x"),
+            (r"a\..\..\x", r"\x"),
+            (r"..\x", r"\x"),
+            (r"\a\..\..\b\.\c\..\d", r"\b\d"),
+            // The root, and a folder asked for as one.
+            ("..", r"\"),
+            (r"\..", r"\"),
+            (r"\..\dir\", r"\dir\"),
+            (r"\../dir/", r"\dir\"),
+            // On the drive all along: as the title wrote them.
+            (r"\a\..\b", r"\a\..\b"),
+            ("/a/b/../", "/a/b/../"),
+            (r"\..a\...\x", r"\..a\...\x"),
+        ] {
+            assert_eq!(tr(tail), want, "{tail}");
+        }
+        let long = "d".repeat(250);
+        let path = format!(r"{letter}:\..\{long}\");
+        let host = text(&translate(&w(&path)[..path.len()]).unwrap());
+        assert_eq!(host, format!(r"\\?\{root}\{long}"));
+        let path = format!(r"\\?\{letter}:\a\..\..\b\");
+        let host = text(&translate(&w(&path)[..path.len()]).unwrap());
+        assert_eq!(host, format!(r"\\?\{root}\b\"));
+    }
+
+    /// The host takes no other component of dots and spaces for a parent
+    /// either, so none of them leaves the drive.
+    #[test]
+    fn dots_and_spaces_stay_on_the_drive() {
+        use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::path::absolute(dir.path()).unwrap().display().to_string();
+        let letter = mount(dir.path()).unwrap();
+        for tail in [
+            r"\.. \x", r"\.. .\x", r"\...\x", r"\. \x", r"\.. ", r"\.. .", r"\...", r"\a\.. \..\..\x",
+            r"\..\.. \..\x", r"\..\.. ",
+        ] {
+            let path = format!("{letter}:{tail}");
+            let host = translate(&w(&path)[..path.len()]).unwrap();
+            let mut full = [0u16; 1024];
+            // SAFETY: a NUL-terminated path, and the buffer with its length.
+            let n = unsafe {
+                GetFullPathNameW(host.as_ptr(), full.len() as u32, full.as_mut_ptr(), std::ptr::null_mut())
+            };
+            let full = String::from_utf16_lossy(&full[..n as usize]);
+            let rest = full.strip_prefix(&root).expect(tail);
+            assert!(rest.is_empty() || rest.starts_with('\\'), "{tail} became {full}");
+        }
+    }
+
+    /// Wide and narrow calls: a file beside the drive's folder cannot be
+    /// reached through the drive, and one on it can, `..` or not.
+    #[test]
+    fn files_above_the_drive_are_out_of_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("inner");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(dir.path().join("outside.txt"), b"").unwrap();
+        std::fs::write(folder.join("inside.txt"), b"").unwrap();
+        let letter = mount(&folder).unwrap();
+        let there = |path: String| {
+            let wide = GetFileAttributesW(w(&path).as_ptr());
+            let narrow = GetFileAttributesA(format!("{path}\0").as_ptr().cast());
+            assert_eq!(wide, narrow, "{path}");
+            wide != u32::MAX
+        };
+        for prefix in ["", r"\\?\"] {
+            assert!(!there(format!(r"{prefix}{letter}:\..\outside.txt")));
+            assert!(there(format!(r"{prefix}{letter}:\..\inside.txt")));
+            assert!(there(format!(r"{prefix}{letter}:\..\sub\")));
+        }
+        assert!(!there(format!("{letter}:../outside.txt")));
+        assert!(there(format!("{letter}:/sub/../inside.txt")));
+
+        // A folder made and listed past the root is made and listed on it.
+        let null = std::ptr::null_mut();
+        assert_ne!(CreateDirectoryW(w(&format!(r"{letter}:\..\made\")).as_ptr(), null), 0);
+        assert!(folder.join("made").is_dir() && !dir.path().join("made").exists());
+        let mut data = [0u64; 80];
+        let found = FindFirstFileW(
+            w(&format!(r"{letter}:\..\ins*")).as_ptr(),
+            data.as_mut_ptr().cast(),
+        );
+        assert_ne!(found as isize, -1);
+        host!("kernel32.dll", "FindClose": extern "system" fn(Handle) -> i32)(found);
+        assert_eq!(
+            FindFirstFileW(w(&format!(r"{letter}:\..\outs*")).as_ptr(), data.as_mut_ptr().cast()) as isize,
+            -1
         );
     }
 
