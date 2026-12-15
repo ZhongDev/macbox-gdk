@@ -796,15 +796,20 @@ impl<'a> Lower<'a> {
                         self.boolean(m, c)?
                     }
                     Some(&Operand::Const(k)) => {
-                        let x =
-                            crate::resource::inline(k).ok_or("a select on an untracked mask")?;
+                        // Only a wave64 mask is a 64-bit operand.
+                        let (x, all) = if self.x.native.wave64 {
+                            (crate::resource::inline64(k), u64::MAX)
+                        } else {
+                            (crate::resource::inline(k).map(u64::from), u64::from(u32::MAX))
+                        };
+                        let x = x.ok_or("a select on an untracked mask")?;
                         if x == 0 {
                             self.s.m.bool(false)
-                        } else if x == u32::MAX {
+                        } else if x == all {
                             self.s.m.bool(true)
                         } else if self.console_lanes {
-                            let lo = self.s.m.i32(x);
-                            let hi = self.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 });
+                            let lo = self.s.m.i32(x as u32);
+                            let hi = self.s.m.i32((x >> 32) as u32);
                             self.lane_bit(c, lo, Some(hi))
                         } else {
                             return Err("a constant lane mask");
@@ -1074,7 +1079,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A 64-bit source (a register pair; inline constants sign-extend).
+    /// A 64-bit source (a register pair, or a constant).
     fn src64(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -1100,9 +1105,9 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
             }
-            Operand::Const(k @ 128..=208) => {
-                let x = crate::resource::inline(k).ok_or("a special operand")?;
-                Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
+            Operand::Const(k @ (128..=208 | 240..=248)) => {
+                let x = crate::resource::inline64(k).ok_or("a special operand")?;
+                Ok(self.s.m.int_const(i64t, x as i64))
             }
             // A signed 64-bit operand sign-extends its 32-bit literal, as
             // the hardware does (LLVM's AMDGPU operand rules).
@@ -1119,9 +1124,9 @@ impl<'a> Lower<'a> {
     }
 
     /// Operand `k` of a 64-bit instruction as its low and high dwords (i32),
-    /// as [`Self::src64`] reads it: register pairs, inline constants and a
-    /// signed instruction's literal sign-extended, other literals and the
-    /// null register zero-extended.
+    /// as [`Self::src64`] reads it: register pairs, inline constants as
+    /// 64-bit operands have them, a signed instruction's literal
+    /// sign-extended, other literals and the null register zero-extended.
     pub(super) fn src64_dwords(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -1140,10 +1145,9 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
             }
-            Operand::Const(k @ 128..=208) => {
-                let x = crate::resource::inline(k).ok_or("a special operand")?;
-                let hi = if (x as i32) < 0 { u32::MAX } else { 0 };
-                Ok((self.s.m.i32(x), self.s.m.i32(hi)))
+            Operand::Const(k @ (128..=208 | 240..=248)) => {
+                let x = crate::resource::inline64(k).ok_or("a special operand")?;
+                Ok((self.s.m.i32(x as u32), self.s.m.i32((x >> 32) as u32)))
             }
             Operand::Literal(x) if inst.name().ends_with("_i64") => {
                 let hi = if (x as i32) < 0 { u32::MAX } else { 0 };

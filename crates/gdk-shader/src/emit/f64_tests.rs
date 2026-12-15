@@ -339,6 +339,11 @@ fn v_cvt_f32_f64_reads_inline_constants_and_a_literal_as_the_high_dword() {
         forms.push(Form::Operand(LITERAL, Some((x.to_bits() >> 32) as u32)));
         want.push((x as f32).to_bits());
     }
+    // An inline integer is the operand's 64 bits as they are.
+    for (code, x) in [(129, 1), (192, 64), (193, -1i64)] {
+        forms.push(Form::Operand(code, None));
+        want.push(nearest(x as u64));
+    }
     let got = converted(&forms);
     for (i, (got, want)) in got.into_iter().zip(want).enumerate() {
         assert_eq!(got, Some(want), "operand {i}");

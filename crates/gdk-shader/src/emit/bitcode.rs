@@ -418,6 +418,12 @@ impl Module {
         self.consts.iter().any(|(_, c)| *c == want)
     }
 
+    #[cfg(test)]
+    pub fn i32_consts(&self) -> Vec<u32> {
+        let i32s = self.consts.iter().filter(|(ty, _)| self.types[ty.0 as usize] == TypeDef::Int(32));
+        i32s.filter_map(|(_, c)| if let Const::Int(x) = c { Some(*x as u32) } else { None }).collect()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -753,7 +759,7 @@ impl Module {
                     && let Op::Call(f, args) = &self.insts[i as usize].op
                     && self.funcs[*f as usize].name == name
                 {
-                    out.push(self.constant_bits(args[arg], &mut known));
+                    out.push(self.constant_bits(args[arg], &mut known).map(|x| x as u32));
                 }
             }
         }
@@ -1164,24 +1170,25 @@ impl Module {
     /// `v` as [`Module::constant_call_args`] works an argument out.
     #[cfg(test)]
     pub fn constant_value(&self, v: V) -> Option<u32> {
-        self.constant_bits(v, &mut HashMap::new())
+        self.constant_bits(v, &mut HashMap::new()).map(|x| x as u32)
     }
 
+    /// The bits of an i1, i32, i64 or f32, zero-extended.
     #[cfg(test)]
-    fn constant_bits(&self, v: V, known: &mut HashMap<V, Option<u32>>) -> Option<u32> {
+    fn constant_bits(&self, v: V, known: &mut HashMap<V, Option<u64>>) -> Option<u64> {
         if let Some(&x) = known.get(&v) {
             return x;
         }
         let bits = |ty: Ty| match self.types[ty.0 as usize] {
-            TypeDef::Int(n @ (1 | 32)) => Some(n),
+            TypeDef::Int(n @ (1 | 32 | 64)) => Some(n),
             _ => None,
         };
+        let cut = |x: u64, n: u32| x & u64::MAX >> (64 - n);
+        let signed = |x: u64, n: u32| (x << (64 - n)) as i64 >> (64 - n);
         let x = match v {
             V::Const(i) => match self.consts[i as usize] {
-                (ty, Const::Int(x)) => {
-                    bits(ty).map(|n| if n == 1 { x as u32 & 1 } else { x as u32 })
-                }
-                (_, Const::Float(x)) => Some(x),
+                (ty, Const::Int(x)) => bits(ty).map(|n| cut(x as u64, n)),
+                (_, Const::Float(x)) => Some(u64::from(x)),
                 _ => None,
             },
             V::Inst(i) => {
@@ -1190,25 +1197,26 @@ impl Module {
                     Op::Bin(op, a, b) => (|| {
                         let n = bits(inst.ty)?;
                         let (a, b) = (self.constant_bits(a, known)?, self.constant_bits(b, known)?);
+                        let shift = || (b < u64::from(n)).then_some(b);
                         let x = match op {
                             Bin::Add => a.wrapping_add(b),
                             Bin::Sub => a.wrapping_sub(b),
                             Bin::Mul => a.wrapping_mul(b),
-                            Bin::Shl => a.checked_shl(b)?,
-                            Bin::LShr => a.checked_shr(b)?,
-                            Bin::AShr => (a as i32).checked_shr(b)? as u32,
+                            Bin::Shl => a << shift()?,
+                            Bin::LShr => a >> shift()?,
+                            Bin::AShr => (signed(a, n) >> shift()?) as u64,
                             Bin::And => a & b,
                             Bin::Or => a | b,
                             Bin::Xor => a ^ b,
                             Bin::UDiv | Bin::SDiv | Bin::URem => return None,
                         };
-                        (n == 32 || matches!(op, Bin::And | Bin::Or | Bin::Xor)).then_some(x)
+                        (n > 1 || matches!(op, Bin::And | Bin::Or | Bin::Xor)).then_some(cut(x, n))
                     })(),
                     Op::Cmp(p, a, b) => (|| {
-                        bits(self.type_of(a)).filter(|&n| n == 32)?;
+                        let n = bits(self.type_of(a)).filter(|&n| n > 1)?;
                         let (a, b) = (self.constant_bits(a, known)?, self.constant_bits(b, known)?);
-                        let (sa, sb) = (a as i32, b as i32);
-                        Some(u32::from(match p {
+                        let (sa, sb) = (signed(a, n), signed(b, n));
+                        Some(u64::from(match p {
                             pred::EQ => a == b,
                             pred::NE => a != b,
                             pred::IUGT => a > b,
@@ -1237,15 +1245,20 @@ impl Module {
                             None
                         }
                     }
+                    Op::Cast(op @ (Cast::Trunc | Cast::ZExt | Cast::SExt), a) => (|| {
+                        let (from, to) = (bits(self.type_of(a))?, bits(inst.ty)?);
+                        let a = self.constant_bits(a, known)?;
+                        Some(cut(if op == Cast::SExt { signed(a, from) as u64 } else { a }, to))
+                    })(),
                     // An i32 as the nearest f32, as the CPU converts it.
                     Op::Cast(op @ (Cast::UiToFp | Cast::SiToFp), a) => (|| {
                         let int = self.types[self.type_of(a).0 as usize] == TypeDef::Int(32);
                         let float = self.types[inst.ty.0 as usize] == TypeDef::Float;
                         let a = self.constant_bits(a, known).filter(|_| int && float)?;
                         Some(if op == Cast::UiToFp {
-                            (a as f32).to_bits()
+                            u64::from((a as f32).to_bits())
                         } else {
-                            (a as i32 as f32).to_bits()
+                            u64::from((a as i32 as f32).to_bits())
                         })
                     })(),
                     _ => None,

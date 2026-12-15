@@ -308,6 +308,8 @@ mod image_store_tests;
 #[cfg(all(test, windows))]
 mod image_tests;
 #[cfg(test)]
+mod inline64_tests;
+#[cfg(test)]
 mod lds_float_tests;
 #[cfg(test)]
 mod lds_order_tests;

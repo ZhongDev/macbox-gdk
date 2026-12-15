@@ -215,6 +215,9 @@ pub(crate) struct Lowered {
     /// Whether the module declares `dx.op.waveGetLaneIndex`.
     #[cfg(test)]
     pub uses_lane_index: bool,
+    /// The module's i32 constants.
+    #[cfg(test)]
+    pub i32_constants: Vec<u32>,
     /// Whether the module contains the 32-lane half mask (`!31`).
     #[cfg(test)]
     pub has_half_wave_mask: bool,
@@ -1979,6 +1982,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             uses_lane_index: self.s.m.has_function("dx.op.waveGetLaneIndex"),
             #[cfg(test)]
+            i32_constants: self.s.m.i32_consts(),
+            #[cfg(test)]
             has_half_wave_mask: self.s.m.has_i32_const(!31),
             #[cfg(test)]
             stored_constants: self
@@ -2350,7 +2355,7 @@ impl<'a> Lower<'a> {
         } else {
             self.tail[b].ok_or("a lane mask written after its use")?
         };
-        // Dword `h` of source `k` (inline constants sign-extend).
+        // Dword `h` of source `k`. Only a wave64 mask is a 64-bit operand.
         let word = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             let x = match src.get(k) {
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
@@ -2358,12 +2363,12 @@ impl<'a> Lower<'a> {
                     return l.i32_of(v);
                 }
                 Some(&Operand::Const(c)) => {
-                    let x = crate::resource::inline(c).ok_or(ELSEWHERE)?;
-                    match h {
-                        0 => x,
-                        _ if (x as i32) < 0 => u32::MAX,
-                        _ => 0,
-                    }
+                    let x = if wave64 {
+                        crate::resource::inline64(c)
+                    } else {
+                        crate::resource::inline(c).map(u64::from)
+                    };
+                    (x.ok_or(ELSEWHERE)? >> (32 * h)) as u32
                 }
                 Some(&Operand::Literal(x)) if h == 0 => x,
                 Some(Operand::Literal(_)) => 0,

@@ -2245,12 +2245,42 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
     }
 }
 
+/// The value of an inline constant in a 64-bit operand, whatever the
+/// instruction does with it: integers sign-extended, floats as doubles.
+pub(crate) fn inline64(code: u8) -> Option<u64> {
+    match code {
+        128..=208 => inline(code).map(|x| i64::from(x as i32) as u64),
+        // One below the double nearest to 1/(2 pi), as the hardware has it.
+        248 => Some(0x3FC4_5F30_6DC9_C882),
+        _ => inline(code).map(|x| f64::from(f32::from_bits(x)).to_bits()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::native::RootType::*;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// Inline constants of 64-bit operands: the integers sign-extended, the
+    /// floats as doubles, and 1/(2 pi) as the hardware has it, one below the
+    /// nearest double.
+    #[test]
+    fn inline_constants_of_64_bit_operands() {
+        let floats = [0.5f64, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0];
+        for (code, x) in (240..).zip(floats) {
+            assert_eq!(inline64(code), Some(x.to_bits()), "{code}");
+        }
+        let nearest = (1.0 / std::f64::consts::TAU).to_bits();
+        assert_eq!(inline64(248), Some(nearest - 1));
+        for (code, x) in [(128, 0), (129, 1), (192, 64), (193, -1), (208, -16i64)] {
+            assert_eq!(inline64(code), Some(x as u64), "{code}");
+        }
+        for code in [209, 239, 249, 253, 255] {
+            assert_eq!(inline64(code), None, "{code}");
+        }
+    }
 
     fn track_words(words: &[u32], layout: &[RootParam], stage: HwStage) -> Resources {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
