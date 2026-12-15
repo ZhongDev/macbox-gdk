@@ -39,6 +39,7 @@ static const struct { AudioDeviceID id; const char *uid; } devices[] = {
     {SPEAKERS, "speakers"}, {HEADPHONES, "headphones"}, {MONITOR, "monitor"},
 };
 static AudioDeviceID system_default, unplugged;
+static unsigned device_writes;
 
 struct OpaqueAudioComponent { OSType sub_type; };
 struct ComponentInstanceRecord { OSType sub_type; AudioDeviceID device; };
@@ -108,7 +109,9 @@ OSStatus AudioObjectSetPropertyData(AudioObjectID id, const AudioObjectPropertyA
                                     UInt32 qualifier_size, const void *qualifier, UInt32 size,
                                     const void *data)
 {
-    return kAudioHardwareUnknownPropertyError;
+    CHECK(addr->mSelector == kAudioDevicePropertyVolumeScalar);
+    ++device_writes;
+    return noErr;
 }
 
 AudioComponent AudioComponentFindNext(AudioComponent after, const AudioComponentDescription *desc)
@@ -145,6 +148,10 @@ OSStatus AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id, AudioUnitS
 OSStatus AudioUnitGetProperty(AudioUnit unit, AudioUnitPropertyID id, AudioUnitScope scope,
                               AudioUnitElement element, void *data, UInt32 *size)
 {
+    if (id == kAudioUnitProperty_StreamFormat) { /* asked by capture streams */
+        ((AudioStreamBasicDescription *)data)->mSampleRate = 48000;
+        return noErr;
+    }
     CHECK(id == kAudioOutputUnitProperty_CurrentDevice);
     *(AudioDeviceID *)data = unit->sub_type == kAudioUnitSubType_DefaultOutput ? system_default : unit->device;
     return noErr;
@@ -285,9 +292,129 @@ static void check_default_following(void)
     puts("PASS: streams reopened on the default endpoint follow macOS");
 }
 
+static void set_levels(struct coreaudio_stream *stream, float master, const float *session,
+                        const float *channels)
+{
+    struct set_volumes_params params = {(stream_handle)(UINT_PTR)stream, master, channels, session};
+    unix_set_volumes(&params);
+}
+
+/* Write frames to the stream the way a client does, let CoreAudio pull them,
+ * and compare what it was given. */
+static void expect_render(struct coreaudio_stream *stream, UINT32 frames, const void *samples,
+                          const void *expected)
+{
+    const UINT32 bytes = frames * stream->fmt->nBlockAlign;
+    BYTE *buffer = NULL, output[256];
+    AudioBufferList list = {1, {{stream->fmt->nChannels, sizeof(output), output}}};
+    struct get_render_buffer_params get = {.stream = (stream_handle)(UINT_PTR)stream, .frames = frames,
+                                           .data = &buffer};
+    struct release_render_buffer_params release = {.stream = get.stream, .written_frames = frames};
+    struct start_params start = {.stream = get.stream};
+    struct stop_params stop = {.stream = get.stream};
+
+    CHECK(bytes <= sizeof(output));
+    unix_get_render_buffer(&get);
+    CHECK(get.result == S_OK);
+    memcpy(buffer, samples, bytes);
+    unix_release_render_buffer(&release);
+    CHECK(release.result == S_OK);
+    unix_start(&start);
+    memset(output, 0xa5, sizeof(output));
+    CHECK(ca_render_cb(stream, NULL, NULL, 0, frames, &list) == noErr);
+    unix_stop(&stop);
+    for (UINT32 i = 0; i < sizeof(output); ++i) {
+        BYTE want = i < bytes ? ((const BYTE *)expected)[i] : 0xa5;
+        if (output[i] == want) continue;
+        fprintf(stderr, "format %u, %u bits, %u channels, byte %u: played %02x, expected %02x\n",
+                stream->fmt->wFormatTag, stream->fmt->wBitsPerSample, stream->fmt->nChannels, i, output[i],
+                want);
+        exit(1);
+    }
+}
+
+/* Two stereo frames at 0.5 on the left and 0.125 on the right, then muted,
+ * then back at full volume. */
+static void check_format(WORD tag, WORD bits, const void *samples, const void *quieter, BYTE silence)
+{
+    const WAVEFORMATEX fmt = {tag, 2, 48000, 48000 * 2 * bits / 8, 2 * bits / 8, bits, 0};
+    const float full[] = {1, 1}, half_right[] = {1, 0.5f};
+    struct coreaudio_stream *stream = open_stream("speakers", eRender, &fmt);
+    BYTE silent[16];
+
+    CHECK(stream);
+    memset(silent, silence, sizeof(silent));
+    expect_render(stream, 1, samples, samples); /* No volume was ever set. */
+    set_levels(stream, 0.5f, half_right, half_right);
+    /* Until a pair of frames has straddled the end of the ring of 4800. */
+    for (unsigned i = 0; i < 2401; ++i) expect_render(stream, 2, samples, quieter);
+    expect_render(stream, 2, silent, silent);
+    set_levels(stream, 0, full, full);
+    expect_render(stream, 2, samples, silent);
+    set_levels(stream, 1, full, full);
+    expect_render(stream, 2, samples, samples);
+    close_stream(stream);
+}
+
+static void check_volumes(void)
+{
+    static const WAVEFORMATEXTENSIBLE surround = {
+        {WAVE_FORMAT_EXTENSIBLE, 6, 48000, 1152000, 24, 32, sizeof(surround) - sizeof(surround.Format)},
+        {32}, KSAUDIO_SPEAKER_5POINT1,
+        {3, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}}}; /* KSDATAFORMAT_SUBTYPE_IEEE_FLOAT */
+    const float full[] = {1, 1, 1, 1, 1, 1}, samples[] = {-0.0f, 1, -1, 2, NAN, INFINITY};
+    struct coreaudio_stream *stream, *other;
+
+    system_default = SPEAKERS;
+    check_format(WAVE_FORMAT_PCM, 8, (BYTE[]){0, 255, 255, 0}, (BYTE[]){64, 143, 191, 112}, 128);
+    check_format(WAVE_FORMAT_PCM, 16, (INT16[]){-32768, 32767, -3, -9}, (INT16[]){-16384, 4095, -1, -1}, 0);
+    check_format(WAVE_FORMAT_PCM, 24, (BYTE[]){0, 0, 0x80, 0xff, 0xff, 0x7f, 0xfd, 0xff, 0xff, 0, 0, 0x80},
+                 (BYTE[]){0, 0, 0xc0, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0, 0, 0xf0}, 0);
+    check_format(WAVE_FORMAT_PCM, 32, (INT32[]){INT32_MIN, INT32_MAX, INT32_MAX, INT32_MIN},
+                 (INT32[]){-1073741824, 268435455, 1073741823, -268435456}, 0);
+    check_format(WAVE_FORMAT_IEEE_FLOAT, 32, (float[]){-1, 1, 0.5f, -0.5f},
+                 (float[]){-0.5f, 0.125f, 0.25f, -0.0625f}, 0);
+    check_format(WAVE_FORMAT_ALAW, 8, (BYTE[]){1, 2, 3, 4}, (BYTE[]){1, 2, 3, 4}, 0xd5);
+    check_format(WAVE_FORMAT_MULAW, 8, (BYTE[]){1, 2, 3, 4}, (BYTE[]){1, 2, 3, 4}, 0xff);
+
+    /* Each channel and each stream has its own volume, and one at 1 keeps
+     * every bit. No volume makes a sample louder. */
+    stream = open_stream("speakers", eRender, &surround.Format);
+    other = open_stream("speakers", eRender, &surround.Format);
+    set_levels(other, 0, full, full);
+    set_levels(stream, 1, (float[]){1, 0.5f, 1, 0.5f, 0, 1}, (float[]){1, 1, 0.25f, 0.25f, 1, 0});
+    expect_render(stream, 1, samples, (float[]){-0.0f, 0.5f, -0.25f, 0.25f, 0, 0});
+    expect_render(other, 1, samples, (float[6]){0});
+    set_levels(stream, 0.5f, (float[]){4, -1, NAN, INFINITY, 1, 2}, full);
+    expect_render(stream, 1, full, (float[]){1, 0, 0, 1, 0.5f, 1});
+    close_stream(other);
+    CHECK(!device_writes);
+
+    /* As before: one write for the device and one for each channel. */
+    setenv("MACBOX_AUDIO_LOCAL_GAIN", "0", 1);
+    set_levels(stream, 1, full, full);
+    CHECK(device_writes == 7);
+    close_stream(stream);
+    stream = open_stream("speakers", eRender, &surround.Format);
+    set_levels(stream, 0.5f, full, full);
+    CHECK(device_writes == 14);
+    expect_render(stream, 1, samples, samples);
+    close_stream(stream);
+    unsetenv("MACBOX_AUDIO_LOCAL_GAIN");
+
+    /* A microphone's level is still the device's. */
+    device_writes = 0;
+    stream = open_stream("speakers", eCapture, &stereo_float);
+    set_levels(stream, 0.5f, full, full);
+    CHECK(device_writes == 3);
+    close_stream(stream);
+    puts("PASS: volumes change the stream's samples, not the output device");
+}
+
 int main(void)
 {
     check_default_following();
+    check_volumes();
     return 0;
 }
 PROBE

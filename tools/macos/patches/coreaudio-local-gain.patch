@@ -1,0 +1,158 @@
+winecoreaudio: apply a render stream's volumes to its samples.
+
+WASAPI's session, channel and stream volumes belong to one program's stream.
+Stock winecoreaudio.drv sets them on the output device instead, as its volume
+in the global scope. Where a device has one, that moves the Mac's output for
+every program. Where it has none, as a Mac's built-in speakers have none, a
+program's volume and mute do nothing.
+
+Keep one gain per channel with the stream and multiply the samples by it as
+CoreAudio collects them. A gain of 1 leaves a channel's samples alone. Linear
+PCM of 8, 16, 24 and 32 bits and float are scaled; A-law and mu-law are only
+muted. Capture streams still set the device's level, as render streams do
+again when MACBOX_AUDIO_LOCAL_GAIN=0 is set.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh, after coreaudio-follow-default-output.
+
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -103,6 +103,8 @@
+     INT32 getbuf_last;
+     WAVEFORMATEX *fmt;
+     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
++    BOOL scale; /* some channel's gain is not 1 */
++    float gains[]; /* one per channel, set with scale */
+ };
+ 
+ static const REFERENCE_TIME def_period = 100000;
+@@ -400,6 +402,58 @@
+         memset(buffer, 128, frames * stream->fmt->nBlockAlign);
+     else
+         memset(buffer, 0, frames * stream->fmt->nBlockAlign);
++}
++
++/* Apply the stream's own volumes to samples on their way to the output. A
++ * channel at full volume keeps the samples the client wrote, bit for bit. */
++static void scale_samples(const struct coreaudio_stream *stream, BYTE *data, UINT32 frames)
++{
++    const AudioStreamBasicDescription *desc = &stream->dev_desc;
++    const UINT32 channels = stream->fmt->nChannels, step = stream->fmt->nBlockAlign;
++    const UINT32 bytes = desc->mBitsPerChannel / 8;
++    UINT32 c, i;
++
++    /* Clients can give a plain WAVEFORMATEX any block size. */
++    if(bytes * channels > step) return;
++
++    for(c = 0; c < channels; c++){
++        const float gain = stream->gains[c];
++        BYTE *p = data + c * bytes;
++
++        if(gain == 1.0f) continue;
++
++        if(desc->mFormatID != kAudioFormatLinearPCM){
++            /* A-law and mu-law samples are not numbers to multiply. Mute
++             * them when asked to, and otherwise leave them alone. */
++            if(gain == 0.0f)
++                for(i = 0; i < frames; i++, p += step)
++                    *p = desc->mFormatID == kAudioFormatALaw ? 0xd5 : 0xff;
++        }else if(desc->mFormatFlags & kAudioFormatFlagIsFloat){
++            for(i = 0; i < frames; i++, p += step)
++                *(float *)p = gain == 0.0f ? 0.0f : *(float *)p * gain;
++        }else switch(bytes){
++        case 1: /* unsigned, silent at 128 */
++            for(i = 0; i < frames; i++, p += step)
++                *p = 128 + (int)((*p - 128) * gain);
++            break;
++        case 2:
++            for(i = 0; i < frames; i++, p += step)
++                *(INT16 *)p = *(INT16 *)p * gain;
++            break;
++        case 3:
++            for(i = 0; i < frames; i++, p += step){
++                const INT32 v = (p[0] | p[1] << 8 | (signed char)p[2] * 0x10000) * gain;
++                p[0] = v;
++                p[1] = v >> 8;
++                p[2] = v >> 16;
++            }
++            break;
++        case 4: /* a float cannot hold all of these */
++            for(i = 0; i < frames; i++, p += step)
++                *(INT32 *)p = *(INT32 *)p * (double)gain;
++            break;
++        }
++    }
+ }
+ 
+ /* CA is pulling data from us */
+@@ -425,6 +479,9 @@
+         }else
+             memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
+ 
++        if(stream->scale)
++            scale_samples(stream, data->mBuffers[0].mData, to_copy_frames);
++
+         stream->lcl_offs_frames += to_copy_frames;
+         stream->lcl_offs_frames %= stream->bufsize_frames;
+         stream->held_frames -= to_copy_frames;
+@@ -803,7 +860,7 @@
+ 
+     params->result = S_OK;
+ 
+-    if (!(stream = calloc(1, sizeof(*stream)))) {
++    if (!(stream = calloc(1, sizeof(*stream) + params->fmt->nChannels * sizeof(float)))) {
+         params->result = E_OUTOFMEMORY;
+         return STATUS_SUCCESS;
+     }
+@@ -1823,8 +1880,14 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS unix_set_volumes(void *args)
++static BOOL local_gain(void)
+ {
++    const char *env = getenv("MACBOX_AUDIO_LOCAL_GAIN");
++    return !env || strcmp(env, "0") != 0;
++}
++
++static NTSTATUS set_device_volumes(void *args)
++{
+     struct set_volumes_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     Float32 level = params->master_volume;
+@@ -1852,7 +1915,34 @@
+         if (sc != noErr) {
+             WARN("Couldn't set channel #%u volume: %x\n", i, (int)sc);
+         }
++    }
++
++    return STATUS_SUCCESS;
++}
++
++/* These are the volumes of one session and one stream. Set on the device, they
++ * change what every program plays there, or nothing at all where the device has
++ * no volume in the global scope, as a Mac's own speakers have none. */
++static NTSTATUS unix_set_volumes(void *args)
++{
++    struct set_volumes_params *params = args;
++    struct coreaudio_stream *stream = handle_get_stream(params->stream);
++    UINT32 i;
++
++    if (stream->flow != eRender || !local_gain())
++        return set_device_volumes(args);
++
++    os_unfair_lock_lock(&stream->lock);
++    stream->scale = FALSE;
++    for (i = 0; i < stream->fmt->nChannels; ++i) {
++        float gain = params->master_volume * params->session_volumes[i] * params->volumes[i];
++
++        if (!(gain > 0.0f)) gain = 0.0f; /* not a number, too */
++        if (gain > 1.0f) gain = 1.0f;
++        stream->gains[i] = gain;
++        if (gain != 1.0f) stream->scale = TRUE;
+     }
++    os_unfair_lock_unlock(&stream->lock);
+ 
+     return STATUS_SUCCESS;
+ }
