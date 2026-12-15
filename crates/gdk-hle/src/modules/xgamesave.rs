@@ -601,6 +601,7 @@ impl Update {
         }
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
+            tracing::warn!(container = %self.name, dir = %self.dir.display(), "game save not written: the folder holds another container");
             return NO_ACCESS;
         }
         // The blobs after the update: name → new data or the kept file.
@@ -626,6 +627,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            tracing::warn!(container = %self.name, written, limit = MAX_UPDATE, "game save not written: the update is too big");
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
@@ -636,7 +638,9 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        let used = used_bytes(root);
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            tracing::warn!(container = %self.name, written, replaced, used, quota = QUOTA, disk_free = free, "game save not written: no room");
             return hr;
         }
         let display = self.display.as_deref();
@@ -1078,6 +1082,7 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
+        tracing::warn!(container = %update.name, blob = %name, size, limit = MAX_UPDATE, "game save: the blob is too big for an update");
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
@@ -1102,7 +1107,13 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    let hr = get(update).map_or_else(
+        || {
+            tracing::warn!("game save not written: no update handle");
+            E_INVALIDARG
+        },
+        Update::submit,
+    );
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
