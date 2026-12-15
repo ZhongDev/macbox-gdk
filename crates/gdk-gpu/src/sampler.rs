@@ -81,6 +81,36 @@ fn note_mip_none_min_lod(min: f32) {
     }
 }
 
+/// Whether a sampler's secondary LOD bias counts
+/// (`MACBOX_SECONDARY_BIAS=0`: dropped, as before): asked once.
+fn secondary_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_SECONDARY_BIAS").is_none_or(|v| v != "0"))
+}
+
+/// The LOD bias of a sampler with the console's two bias fields: their sum,
+/// within the host's bounds. The second is the hardware's `LOD_BIAS_SEC`,
+/// signed 1.4 fixed point, so it stays between -2 and 1.9375. What is not
+/// a number counts as 0, and so does a second bias that is not finite.
+fn level_bias(first: f32, second: f32) -> f32 {
+    let first = if first.is_nan() { 0.0 } else { first };
+    let second = if second.is_finite() { second.clamp(-2.0, 31.0 / 16.0) } else { 0.0 };
+    (first + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+/// Counts descriptions with a secondary bias and logs the first three and
+/// then one at each power of two, so a run shows whether a title uses it.
+fn note_secondary_bias(first: f32, second: f32) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if second == 0.0 {
+        return;
+    }
+    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 3 || n.is_power_of_two() {
+        tracing::info!(n, first, second, used = secondary_bias_on(), "sampler with a secondary LOD bias");
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -94,7 +124,8 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     // maximum 2.
     let (mip, mode) = (words[3], words[5]);
     let (anisotropy, compare) = (words[13], words[16]);
-    let bias = f(11);
+    note_secondary_bias(f(11), f(12));
+    let bias = level_bias(f(11), if secondary_bias_on() { f(12) } else { 0.0 });
     let linear = |x: u32| u32::from(x == 1 || x == 3);
     let aniso = mag >= 2 || min >= 2;
     // The console compares when the instruction says so, with the
@@ -126,11 +157,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         AddressU: address_mode(words[6]),
         AddressV: address_mode(words[7]),
         AddressW: address_mode(words[8]),
-        MipLODBias: if bias.is_nan() {
-            0.0
-        } else {
-            bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-        },
+        MipLODBias: bias,
         MaxAnisotropy: if aniso { anisotropy.clamp(1, 16) } else { 1 },
         ComparisonFunc: if reduction == 1 {
             D3D12_COMPARISON_FUNC(compare as i32)
@@ -279,6 +306,33 @@ mod tests {
             (d.MinLOD, d.MaxLOD),
             (-D3D12_FLOAT32_MAX, -D3D12_FLOAT32_MAX)
         );
+    }
+
+    /// The second bias field adds to the first, each within its range.
+    #[test]
+    fn the_secondary_bias_adds_to_the_first() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for (first, second, bias) in [
+            (0.0, -1.5, -1.5),
+            (0.5, -1.5, -1.0),
+            (-0.25, -2.0, -2.25),
+            (0.0, -2.585, -2.0),
+            (1.0, 3.0, 2.9375),
+            (nan, -4.0, -2.0),
+            (0.5, nan, 0.5),
+            (0.5, inf, 0.5),
+            (15.5, 1.0, D3D12_MIP_LOD_BIAS_MAX),
+            (-15.0, -2.0, D3D12_MIP_LOD_BIAS_MIN),
+            // As without the field.
+            (0.3, 0.0, 0.3),
+            (inf, 0.0, D3D12_MIP_LOD_BIAS_MAX),
+            (-inf, 0.0, D3D12_MIP_LOD_BIAS_MIN),
+            (nan, 0.0, 0.0),
+        ] {
+            let mut w = [0u32; 27];
+            (w[11], w[12]) = (first.to_bits(), second.to_bits());
+            assert_eq!(console(&w, true).MipLODBias, bias, "{first} and {second}");
+        }
     }
 
     #[test]
