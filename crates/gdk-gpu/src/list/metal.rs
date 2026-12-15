@@ -1569,6 +1569,10 @@ impl Recording {
                 layers = 1;
             }
         }
+        // A pass's load action clears only the area the pass covers, the
+        // smallest target's: a clear of a larger one keeps a pass of its
+        // own, below.
+        let any_size = crate::mac_switches::clear_fold_any_size();
         let mut colors = Vec::with_capacity(color_meta.len());
         for entry in color_meta {
             let (a, clear_color) = match entry {
@@ -1583,6 +1587,7 @@ impl Recording {
                             && c.a.slice == orig_slice
                             && c.slice_count == slice_count
                             && slice_count == layers
+                            && (c.size == size || any_size)
                     }) {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
@@ -1614,6 +1619,7 @@ impl Recording {
                     && c.a.level == a.level
                     && c.a.slice == orig_slice
                     && c.slice_count == layers
+                    && (c.size == size || any_size)
             }) {
                 let c = self.pending_clears.remove(pos);
                 if c.flags & 1 != 0 {
@@ -4877,6 +4883,41 @@ mod tests {
         list.run(m);
         for (slice, want) in [(0, 7), (1, 9), (2, 9), (3, 7)] {
             assert_eq!(read_slice(m, &tex, slice), [want; 64], "slice {slice}");
+        }
+    }
+
+    /// A clear of a whole target reaches all of it also when the next pass
+    /// is smaller, its other target being smaller: such a pass clears only
+    /// what it covers, so the clear gets a pass of its own.
+    #[test]
+    fn a_clear_before_a_pass_smaller_than_its_target_clears_all_of_it() {
+        let name = "a_clear_before_a_pass_smaller_than_its_target_clears_all_of_it";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        for (colour_side, depth_side) in [(64u32, 32u32), (32, 64), (64, 64)] {
+            // DXGI R8G8B8A8_UNORM and D32_FLOAT_S8X24_UINT.
+            let colour = crate::resource::test_target(u64::from(colour_side), colour_side, 28, 1);
+            let depth = crate::resource::test_target(u64::from(depth_side), depth_side, 20, 2);
+            let slots = [[0u64; 16]; 2];
+            let [rtv, dsv] = [0, 1].map(|i| slots[i].as_ptr() as u64);
+            crate::descriptor::create_rtv(null, colour, null.cast(), rtv);
+            crate::descriptor::create_dsv(null, depth, null.cast(), dsv);
+            clear_rtv(list.list, rtv, &[1.0, 0.0, 0.0, 1.0], 0, null.cast());
+            clear_dsv(list.list, dsv, 3, 0.75, 0x5a, 0, null.cast());
+            with_state(list.list, |r| {
+                r.colors = vec![crate::descriptor::rtv_record(rtv)];
+                r.depth = crate::descriptor::dsv_record(dsv);
+                assert!(r.pass(), "a pass on both targets");
+                r.end_pass();
+                assert!(r.pending_clears.is_empty());
+            });
+            list.run(m);
+            for (res, side, want, what) in [(colour, colour_side, 0xff00_00ff, "colour"), (depth, depth_side, 0.75f32.to_bits(), "depth")] {
+                let tex = crate::metal::texture::texture(res).expect("target");
+                let texels = read_slice(m, &tex, 0);
+                let wrong = texels.iter().position(|&t| t != want).map(|i| (i as u32 % side, i as u32 / side));
+                assert_eq!(wrong, None, "{what} of {side} beside {colour_side} and {depth_side}: the first texel not cleared");
+            }
         }
     }
 

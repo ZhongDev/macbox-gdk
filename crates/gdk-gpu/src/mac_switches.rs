@@ -311,6 +311,22 @@ pub(crate) fn d16_bias_scale() -> bool {
     })
 }
 
+/// Whether a pending clear becomes the load action of a pass smaller than
+/// its target, which clears only part of it, as before:
+/// `MACBOX_METAL_CLEAR_FOLD_ANY_SIZE=1`. By default such a clear gets a
+/// pass of its own. For an A/B.
+#[cfg(windows)]
+pub(crate) fn clear_fold_any_size() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_METAL_CLEAR_FOLD_ANY_SIZE").ok().as_deref().map(str::trim), false);
+        if on {
+            tracing::info!("MACBOX_METAL_CLEAR_FOLD_ANY_SIZE=1: clears join passes smaller than their target, as before");
+        }
+        on
+    })
+}
+
 /// Whether a mesh program declares the maximum primitives of the
 /// console's metadata even where that is more than its group's lanes, as
 /// before (`gdk_shader::emit::Options::mesh_keeps_maxima`):
