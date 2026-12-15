@@ -11,7 +11,8 @@
 //! are removed on sight. Deleting a container renames it away first.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
-//! display name and the blob names (blob `i` is the file `i`), so case,
+//! display name and the blob names (blob `i` is the file `i`; their number
+//! is in the file `blobs`, so a manifest cut short is seen), so case,
 //! characters the host forbids, reserved device names and length never
 //! reach a file name. A container's folder is its name made safe (and
 //! shortened) plus a hash of the exact name, so names differing only in
@@ -65,6 +66,10 @@ const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
+/// How many blobs the manifest names (u32 LE), in a file of its own: the
+/// manifest has no length, so one cut between two names reads as a save
+/// with fewer blobs. Versions without this file are from before it.
+const BLOB_COUNT: &str = "blobs";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -187,7 +192,8 @@ fn version_number(file: &str) -> Option<u64> {
 }
 
 /// The names in version folder `dir`: container, display, blobs. Return
-/// `None` if the manifest is missing or invalid or a listed blob is not a file.
+/// `None` if the manifest is missing or invalid, names another number of
+/// blobs than [`BLOB_COUNT`] says, or a listed blob is not a file.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     let bytes = match std::fs::read(dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
@@ -198,6 +204,12 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
         return Ok(None);
     };
     let blobs = names.split_off(2);
+    match std::fs::read(dir.join(BLOB_COUNT)) {
+        Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     for i in 0..blobs.len() {
         match std::fs::metadata(dir.join(i.to_string())) {
             Ok(info) if info.is_file() => {}
@@ -320,6 +332,8 @@ fn commit(
         step();
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
+    step();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
@@ -1872,6 +1886,52 @@ mod tests {
             // Read again: the new version stays the container.
             assert_eq!(state(root), after, "{what}: second read");
         }
+    }
+
+    /// A newest version whose manifest was cut short (a power loss while it
+    /// was written), at any byte, or whose blob count is damaged does not
+    /// pass for a save with fewer blobs: the last whole version stays.
+    #[test]
+    fn a_torn_manifest_does_not_displace_the_last_whole_save() {
+        let three = |text: &str| -> Vec<(String, String)> {
+            let blob = |n: &str| (n.to_owned(), format!("{text} {n}"));
+            ["a", "b", "c"].map(blob).into()
+        };
+        let whole = manifest("Slot", "two", &["a", "b", "c"]);
+        let manifests = (0..whole.len()).map(|cut| (MANIFEST, whole[..cut].to_vec()));
+        let counts = [vec![], vec![1, 0], vec![2, 0, 0, 0], vec![3, 0, 0, 0, 0]];
+        let counts = counts.into_iter().map(|bytes| (BLOB_COUNT, bytes));
+        for (file, bytes) in manifests.chain(counts) {
+            let dir = tempfile::tempdir().unwrap();
+            let slot = container_dir(dir.path(), "Slot");
+            for (number, display, text) in [(1, "one", "old"), (2, "two", "new")] {
+                let blobs = three(text);
+                let blobs = blobs.iter().map(|(n, d)| (n.as_str(), Source::Data(d.as_bytes())));
+                commit(&slot, number, "Slot", display, &blobs.collect::<Vec<_>>()).unwrap();
+            }
+            std::fs::write(slot.join("v2").join(file), &bytes).unwrap();
+            let left = state(dir.path());
+            assert_eq!(left, Some(("one".into(), three("old"))), "{file}: {bytes:?}");
+            assert!(slot.join("v1").is_dir(), "{file}: {bytes:?}");
+        }
+    }
+
+    /// A version from before the blob count still reads, and an update
+    /// carries it on; a save of no blobs is whole.
+    #[test]
+    fn saves_without_a_blob_count_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        std::fs::remove_file(slot.join("v1").join(BLOB_COUNT)).unwrap();
+        assert_eq!(state(root), old_state());
+        assert_eq!(update(root, "two", &[("a", None)]), S_OK);
+        let b = vec![("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("two".into(), b)));
+        assert_eq!(update(root, "three", &[("b", None)]), S_OK);
+        assert_eq!(state(root), Some(("three".into(), Vec::new())));
+        assert!(!slot.join("v2").exists());
     }
 
     /// With no readable version at all, reads and updates fail and nothing
