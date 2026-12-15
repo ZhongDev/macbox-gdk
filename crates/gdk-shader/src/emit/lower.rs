@@ -73,6 +73,8 @@ pub(crate) use halves::Local as HalvesLocal;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
 #[cfg(test)]
+pub(crate) use compare::class_run;
+#[cfg(test)]
 pub(crate) use f64_sum::count_f64_high;
 #[cfg(test)]
 pub(crate) use mac::early_depth as early_depth_rule;

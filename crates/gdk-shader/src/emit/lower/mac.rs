@@ -324,6 +324,9 @@ pub(crate) struct Mac {
     /// console's metadata does, as before, instead of no more primitives
     /// than its group has lanes (`emit::Options::mesh_keeps_maxima`).
     pub mesh_keeps_maxima: bool,
+    /// `v_cmp_class_f32` with a constant mask works the class out as with
+    /// any other, as before (`emit::Options::no_class_runs`).
+    pub no_class_runs: bool,
 }
 
 thread_local! {

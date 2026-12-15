@@ -1012,6 +1012,21 @@ pub(crate) fn no_g16() -> bool {
     })
 }
 
+/// Whether `v_cmp_class_f32` with a constant mask is translated as before
+/// (`gdk_shader::emit::Options::no_class_runs`): `MACBOX_CLASS_CONST=0`. By
+/// default most such tests (is it NaN, infinite, finite) are an integer
+/// compare, the same result for every operand.
+pub(crate) fn no_class_runs() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = !setting(std::env::var("MACBOX_CLASS_CONST").ok().as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_CLASS_CONST=0: float class tests with a constant mask work the class out, as before");
+        }
+        off
+    })
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdk_shader::emit::Options::wide_loads`): bit 64 of
 /// `MACBOX_SHADER_OPT`, as in 64bitMango 759c4d6b and

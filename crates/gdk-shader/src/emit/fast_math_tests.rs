@@ -308,7 +308,7 @@ const MAX_V1_V1_CLAMP: [u32; 2] = [0xD510_8000, 0x101 | 0x101 << 9];
 /// A one-thread compute program that copies four root constants (s0..s3)
 /// into v1..v4, runs `body`, and stores v0 to a raw buffer, lowered with
 /// `mac`.
-fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
+pub(super) fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
     let mut words = vec![0xBE85_0380, 0xF408_0202, 0xFA00_0000];
     words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
     words.extend_from_slice(body);

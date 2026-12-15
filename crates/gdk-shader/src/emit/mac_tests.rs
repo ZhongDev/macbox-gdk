@@ -174,6 +174,7 @@ const EARLY: Mac = Mac {
     read_marks_verify: false,
     quad_mask: false,
     mesh_keeps_maxima: false,
+    no_class_runs: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -469,6 +470,7 @@ const WRITERS: Mac = Mac {
     read_marks_verify: false,
     quad_mask: false,
     mesh_keeps_maxima: false,
+    no_class_runs: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

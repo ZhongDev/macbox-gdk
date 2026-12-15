@@ -318,6 +318,8 @@ mod lds_rounds_tests;
 mod lockstep;
 mod lower;
 #[cfg(test)]
+mod class_tests;
+#[cfg(test)]
 mod clean_tests;
 #[cfg(test)]
 mod mac_tests;
@@ -1263,6 +1265,14 @@ pub struct Options {
     /// declared (a primitive may name any vertex). For an A/B
     /// (`MACBOX_MESH_CLAMP=0`); the shader cache keys on it. Mac.
     pub mesh_keeps_maxima: bool,
+    /// `v_cmp_class_f32` with a constant mask is translated as with any
+    /// other, as before: the operand's class is worked out (some twenty
+    /// operations) and looked up in the mask. By default a mask whose
+    /// classes are one run of numbers (NaN, infinite, finite, normal, any
+    /// one class) is an integer compare with the run, the same result for
+    /// every operand. For an A/B (`MACBOX_CLASS_CONST=0`); the
+    /// shader cache keys on it. Mac, after srt54558's fork.
+    pub no_class_runs: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1841,6 +1851,7 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             quad_mask: options.quad_mask,
             mesh_keeps_maxima: options.mesh_keeps_maxima,
+            no_class_runs: options.no_class_runs,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

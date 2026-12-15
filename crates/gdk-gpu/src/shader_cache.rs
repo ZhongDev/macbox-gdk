@@ -766,6 +766,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And class tests with a constant mask as before
+    // (`MACBOX_CLASS_CONST=0`); as integer compares (the default), nothing.
+    let key = if options.no_class_runs {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no class runs");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `MACBOX_READ_MARKS=0|host|verify`, `MACBOX_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -895,6 +905,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         mesh_keeps_maxima: crate::mac_switches::mesh_keeps_maxima(),
         fast_flush: crate::mac_switches::fast_flush(),
         no_fast_min_max: crate::mac_switches::no_fast_min_max(),
+        no_class_runs: crate::mac_switches::no_class_runs(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -1853,6 +1864,15 @@ mod tests {
         assert_ne!(translation_build(new), translation_build(old));
         let flush = gdk_shader::emit::Options { fast_flush: true, ..new };
         assert_ne!(translation_build(flush), translation_build(gdk_shader::emit::Options { no_fast_min_max: true, ..flush }));
+    }
+
+    /// Class tests with a constant mask as before (`Options::no_class_runs`)
+    /// change translations, so the cache keys on them; the default, nothing.
+    #[test]
+    fn the_cache_keys_on_no_class_runs() {
+        let runs = gdk_shader::emit::Options::default();
+        let before = gdk_shader::emit::Options { no_class_runs: true, ..runs };
+        assert_ne!(translation_build(runs), translation_build(before));
     }
 
     /// Each kind of mark left out (mac, prep115: `MACBOX_READ_MARKS=0`,

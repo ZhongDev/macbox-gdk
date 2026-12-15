@@ -2,6 +2,34 @@
 
 use super::*;
 
+/// The numbers whose `v_cmp_class_f32` class is in `mask`, where they are
+/// one run: (whether of the number without its sign, its first, its length).
+/// A run of the number itself may go past the last one back to 0. `None` for
+/// more than one run, for no class and for every class.
+pub(crate) fn class_run(mask: u32) -> Option<(bool, u32, u32)> {
+    // From zero up: zeros, denormals, normals, infinity, signalling NaNs,
+    // quiet NaNs; where each starts, and its bit with and without the sign.
+    const STARTS: [u32; 7] =
+        [0, 1, 0x0080_0000, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000, 0x8000_0000];
+    const CLASSES: [[u32; 6]; 2] = [[6, 7, 8, 9, 0, 1], [5, 4, 3, 2, 0, 1]];
+    let has = |i: usize| mask >> CLASSES[i / 6][i % 6] & 1 != 0;
+    let start = |i: usize| (i as u32 / 6) << 31 | STARTS[i % 6];
+    let one = |mut at: Vec<(usize, usize)>| at.pop().filter(|_| at.is_empty());
+    // The run of parts `i..i + n` of a ring of twelve.
+    let ring = (0..12).filter(|&i| has(i) && !has((i + 11) % 12));
+    let ring = ring.map(|i| (i, (1..12).find(|n| !has((i + n) % 12)).unwrap_or(12)));
+    if let Some((i, n)) = one(ring.collect()) {
+        return Some((false, start(i), start((i + n) % 12).wrapping_sub(start(i))));
+    }
+    if (0..6).any(|i| has(i) != has(i + 6)) {
+        return None;
+    }
+    let line = (0..6).filter(|&i| has(i) && (i == 0 || !has(i - 1)));
+    let line = line.map(|i| (i, (i..6).find(|&e| !has(e)).unwrap_or(6)));
+    let (i, e) = one(line.collect())?;
+    (e - i < 6).then(|| (true, STARTS[i], STARTS[e] - STARTS[i]))
+}
+
 impl<'a> Lower<'a> {
     pub(super) fn compare(&mut self, inst: &Inst, rest: &str) -> Result<(), Why> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
@@ -25,6 +53,12 @@ impl<'a> Lower<'a> {
                     self.sign_mods(x, abs, neg, 31)
                 };
                 let mask = self.src(inst, 1)?;
+                if !f16
+                    && let Some(r) = self.class_of_known(x, mask)
+                {
+                    self.lane_bits_for(inst, r);
+                    return Ok(());
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)
@@ -188,6 +222,29 @@ impl<'a> Lower<'a> {
         };
         self.lane_bits_for(inst, r);
         Ok(())
+    }
+
+    /// Whether the class of float bits `x` is in a constant `mask` whose
+    /// classes are one run of numbers ([`class_run`]): an integer compare.
+    fn class_of_known(&mut self, x: V, mask: V) -> Option<V> {
+        if self.x.mac.no_class_runs {
+            return None;
+        }
+        let (size, first, length) = class_run(self.s.m.int_value(mask)? as u32)?;
+        let c = self.cur;
+        let x = self.sign_mods(x, size, false, 31);
+        let (lo, len) = (self.s.m.i32(first), self.s.m.i32(length));
+        let end = if size { 1 << 31 } else { 0 };
+        Some(if length == 1 {
+            self.s.m.cmp(c, pred::EQ, x, lo)
+        } else if first == 0 {
+            self.s.m.cmp(c, pred::IULT, x, len)
+        } else if first.wrapping_add(length) == end {
+            self.s.m.cmp(c, pred::IUGE, x, lo)
+        } else {
+            let x = self.s.m.bin(c, Bin::Sub, x, lo);
+            self.s.m.cmp(c, pred::IULT, x, len)
+        })
     }
 
     pub(super) fn lane(&mut self, inst: &Inst, value: Option<bool>) {
