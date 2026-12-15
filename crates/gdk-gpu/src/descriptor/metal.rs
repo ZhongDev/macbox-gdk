@@ -2511,6 +2511,16 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
                         "metal: a typed buffer view could not be made; its slot reads a stand-in and drops its writes"
                     );
                 }
+                // No copy stands in for these as one does for reads.
+                if unordered && matches!(why, 0 | 2) && TYPED_WRITES_LOST.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(
+                        address = format_args!("{:#x}", at + offset),
+                        size,
+                        dxgi = d[0],
+                        unaligned = why == 2,
+                        "metal: a writable typed buffer view Metal cannot express; its writes are dropped (counted as typed_writes_lost)"
+                    );
+                }
                 return Entry { view: stand, ..entry };
             }
         }
@@ -2562,6 +2572,19 @@ pub(crate) struct TypedView {
     resource_id: u64,
     /// The frame it was last looked up in.
     last_used: AtomicU64,
+    /// What a shadow copies; none for a view over a wrap.
+    source: Option<ShadowSource>,
+}
+
+/// The title memory a shadow is a copy of, and where the copy is.
+#[derive(Clone, Copy)]
+struct ShadowSource {
+    address: u64,
+    bytes: usize,
+    /// The shared Metal buffer's memory.
+    cpu: usize,
+    /// The fourth component of a widened RGB32 element.
+    widen_w: Option<u32>,
 }
 
 impl Drop for TypedView {
@@ -2587,6 +2610,9 @@ static TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// be made (their slots read a stand-in and drop their writes).
 static TYPED_EVICTED: AtomicU64 = AtomicU64::new(0);
 static TYPED_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Writable typed views made for slots that Metal cannot express (three
+/// channels, or a start not on 16 bytes): their writes are dropped.
+static TYPED_WRITES_LOST: AtomicU64 = AtomicU64::new(0);
 
 /// More cached typed views than these (over wraps, shadows) and
 /// [`evict_unused_typed`] takes those no slot holds that went
@@ -2608,30 +2634,152 @@ type ShadowMap = HashMap<u64, HashMap<ShadowKey, Arc<TypedView>>>;
 static SHADOW_TYPED: RwLock<Option<ShadowMap>> = RwLock::new(None);
 static SHADOW_TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Copies (or widens 12->16 B/element when `widen_w` is `Some`) `src_bytes`
-/// from title memory `address` into shared Metal buffer memory `dst_cpu`.
-fn fill_shadow_typed(address: u64, src_bytes: usize, dst_cpu: usize, widen_w: Option<u32>, tmp: &mut Vec<u8>) -> bool {
-    tmp.resize(src_bytes, 0);
-    if !crate::host::read_into(address as *const u8, &mut tmp[..src_bytes]) {
-        return false;
-    }
-    if let Some(w) = widen_w {
-        let count = src_bytes / 12;
-        // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `count * 16` bytes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut u32, count * 4) };
-        for i in 0..count {
-            let s = i * 12;
-            dst[i * 4] = u32::from_le_bytes(tmp[s..s + 4].try_into().unwrap());
-            dst[i * 4 + 1] = u32::from_le_bytes(tmp[s + 4..s + 8].try_into().unwrap());
-            dst[i * 4 + 2] = u32::from_le_bytes(tmp[s + 8..s + 12].try_into().unwrap());
-            dst[i * 4 + 3] = w;
+/// Copies `src`, title memory's bytes, into shared Metal buffer memory
+/// `dst_cpu` (widened from 12 to 16 bytes an element when `widen_w` is
+/// `Some`). Writes only what differs; whether anything did.
+fn write_shadow(src: &[u8], dst_cpu: usize, widen_w: Option<u32>) -> bool {
+    let Some(w) = widen_w else {
+        // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `src.len()` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut u8, src.len()) };
+        let changed = dst != src;
+        if changed {
+            dst.copy_from_slice(src);
         }
-    } else {
-        // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `src_bytes` bytes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut u8, src_bytes) };
-        dst.copy_from_slice(&tmp[..src_bytes]);
+        return changed;
+    };
+    let count = src.len() / 12;
+    // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `count * 16` bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut [u32; 4], count) };
+    let mut changed = false;
+    for (texel, b) in dst.iter_mut().zip(src.chunks_exact(12)) {
+        let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let now = [word(0), word(4), word(8), w];
+        if *texel != now {
+            *texel = now;
+            changed = true;
+        }
     }
-    true
+    changed
+}
+
+/// Fills a new shadow's copy from title memory; left as it is (zeros) where
+/// that cannot be read.
+fn fill_shadow(source: ShadowSource) {
+    let mut bytes = vec![0; source.bytes];
+    if crate::host::read_into(source.address as *const u8, &mut bytes) {
+        write_shadow(&bytes, source.cpu, source.widen_w);
+    }
+}
+
+/// `MACBOX_METAL_SHADOW_REFRESH=1`: shadows heap slots hold are brought up to
+/// date with title memory before each submission. Off, a shadow keeps the
+/// bytes it was made with until its wrap goes or it is evicted.
+fn shadow_refresh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_METAL_SHADOW_REFRESH").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("MACBOX_METAL_SHADOW_REFRESH=1: copies of title memory behind typed buffer views are brought up to date before each submission");
+        }
+        on
+    })
+}
+
+/// Since the last [`take_shadow_stats`]: refreshes, copies looked at, copies
+/// whose memory had changed, reads of title memory, bytes read, copies that
+/// could not be read, and time (ns).
+static SHADOW_REFRESH: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Title memory further apart than this is read apart, and no joined read is
+/// longer than the second.
+const SHADOW_GAP: u64 = 4 << 10;
+const SHADOW_READ: u64 = 1 << 20;
+
+/// Joins `ranges` (address, length; sorted by address) that are near each
+/// other into reads: each read's address, length and the ranges it covers.
+fn shadow_reads(ranges: &[(u64, u64)]) -> Vec<(u64, u64, std::ops::Range<usize>)> {
+    let mut reads: Vec<(u64, u64, std::ops::Range<usize>)> = Vec::new();
+    for (i, &(at, len)) in ranges.iter().enumerate() {
+        let end = at.saturating_add(len);
+        if let Some((start, read, covers)) = reads.last_mut() {
+            let joined = end.max(*start + *read) - *start;
+            if at <= start.saturating_add(*read).saturating_add(SHADOW_GAP) && joined <= SHADOW_READ {
+                *read = joined;
+                covers.end = i + 1;
+                continue;
+            }
+        }
+        reads.push((at, len, i..i + 1));
+    }
+    reads
+}
+
+/// Brings the shadows heap slots hold up to date with title memory, if
+/// [`shadow_refresh_on`]. Called as work goes to the submit worker, after the
+/// heaps are synced, with the queues' lock held: it takes no lock that waits
+/// for that one. A shadow stands for one address, so work still running that reads
+/// it sees the rewrite exactly as it would reading title memory itself. What
+/// the GPU writes to the memory in this submission is not seen.
+pub(crate) fn refresh_shadows() {
+    if shadow_refresh_on() && SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0 {
+        refresh_held_shadows();
+    }
+}
+
+fn refresh_held_shadows() {
+    /// One refresh at a time, so that bytes read earlier never replace later ones.
+    static ONE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    let mut bytes = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let t0 = std::time::Instant::now();
+    // Held: by the map and by a slot (or a lookup under way, which costs one
+    // read). Taken out of the lock first, as reading takes a while.
+    let mut held: Vec<(ShadowSource, Arc<TypedView>)> = Vec::new();
+    if let Some(map) = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for tv in map.values().flat_map(|by_key| by_key.values()) {
+            if let Some(source) = tv.source.filter(|_| Arc::strong_count(tv) > 1) {
+                held.push((source, tv.clone()));
+            }
+        }
+    }
+    held.sort_unstable_by_key(|(s, _)| s.address);
+    let ranges: Vec<(u64, u64)> = held.iter().map(|(s, _)| (s.address, s.bytes as u64)).collect();
+    let (mut changed, mut reads, mut read_bytes, mut failed) = (0, 0, 0, 0);
+    for (at, len, covers) in shadow_reads(&ranges) {
+        let len = len as usize;
+        if bytes.len() < len {
+            bytes.resize(len, 0);
+        }
+        (reads, read_bytes) = (reads + 1, read_bytes + len as u64);
+        let whole = crate::host::read_into(at as *const u8, &mut bytes[..len]);
+        for (source, _) in &held[covers.clone()] {
+            let from = if whole { (source.address - at) as usize } else { 0 };
+            if !whole {
+                // A page between them, or of one of them, cannot be read.
+                (reads, read_bytes) = (reads + 1, read_bytes + source.bytes as u64);
+                if !crate::host::read_into(source.address as *const u8, &mut bytes[..source.bytes]) {
+                    failed += 1;
+                    continue;
+                }
+            }
+            changed += u64::from(write_shadow(&bytes[from..from + source.bytes], source.cpu, source.widen_w));
+        }
+    }
+    let now = [1, held.len() as u64, changed, reads, read_bytes, failed, t0.elapsed().as_nanos() as u64];
+    for (total, n) in SHADOW_REFRESH.iter().zip(now) {
+        total.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// What [`refresh_shadows`] did since the last call, a frame over `frames`
+/// frames (`MACBOX_METAL_STATS`).
+pub(crate) fn take_shadow_stats(frames: f64) -> String {
+    let f = frames.max(1.0);
+    let [runs, held, changed, reads, bytes, failed, ns] = std::array::from_fn(|i| SHADOW_REFRESH[i].swap(0, Ordering::Relaxed) as f64 / f);
+    format!(
+        "shadow_refresh=runs={runs:.1} held={held:.1} changed={changed:.1} reads={reads:.1} kib={:.1} failed={failed:.1} ms={:.3}",
+        bytes / 1024.0,
+        ns / 1e6
+    )
 }
 
 fn shadow_typed_view(
@@ -2666,8 +2814,8 @@ fn shadow_typed_view(
     // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
     let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
     let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
-    let mut tmp = Vec::new();
-    let _ = fill_shadow_typed(address, src_bytes as usize, buf.cpu, widen_w, &mut tmp);
+    let source = ShadowSource { address, bytes: src_bytes as usize, cpu: buf.cpu, widen_w };
+    fill_shadow(source);
     let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {
         crate::metal::memory::bury(buf.handle);
         return Err(4);
@@ -2677,6 +2825,7 @@ fn shadow_typed_view(
         buf_handle: buf.handle,
         resource_id: v.resource_id,
         last_used: AtomicU64::new(frame),
+        source: Some(source),
     });
     let tv = {
         let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
@@ -2836,7 +2985,7 @@ fn typed_view(
         return Ok(hold_typed(tv.clone(), frame, meta));
     }
     let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, place.offset, width, format, bytes)).ok_or(4usize)?;
-    let tv = Arc::new(TypedView { view_handle: v.handle, buf_handle: 0, resource_id: v.resource_id, last_used: AtomicU64::new(frame) });
+    let tv = Arc::new(TypedView { view_handle: v.handle, buf_handle: 0, resource_id: v.resource_id, last_used: AtomicU64::new(frame), source: None });
     by_wrap.insert(key, tv.clone());
     TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
     drop(typed);
@@ -2932,11 +3081,12 @@ fn evict_typed(frame: u64, typed_cap: usize, shadow_cap: usize, wraps: &dyn Fn(u
 /// could not be made (`MACBOX_METAL_STATS`).
 pub(crate) fn typed_stats() -> String {
     format!(
-        "typed={} shadow_typed={} typed_evicted={} typed_failed={}",
+        "typed={} shadow_typed={} typed_evicted={} typed_failed={} typed_writes_lost={}",
         TYPED_COUNT.load(Ordering::Relaxed),
         SHADOW_TYPED_COUNT.load(Ordering::Relaxed),
         TYPED_EVICTED.load(Ordering::Relaxed),
-        TYPED_FAILED.load(Ordering::Relaxed)
+        TYPED_FAILED.load(Ordering::Relaxed),
+        TYPED_WRITES_LOST.load(Ordering::Relaxed)
     )
 }
 
@@ -4712,6 +4862,84 @@ mod tests {
         pages::buffer_released(at, 1 << 16);
         crate::metal::memory::unwrap(at as usize, 0);
         assert_eq!(b_weak.strong_count(), 0, "gone with its wrap");
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn near_shadows_are_read_together() {
+        let got = shadow_reads(&[(0x1000, 0x100), (0x1100, 0x80), (0x2180, 0x10), (0x4000, 0x10), (0x4004, 4)]);
+        assert_eq!(got, [(0x1000, 0x1190, 0..3), (0x4000, 0x10, 3..5)], "gaps of 4 KiB joined, one inside another");
+        let apart = [(0, SHADOW_READ), (SHADOW_READ, 16)];
+        assert_eq!(shadow_reads(&apart), [(0, SHADOW_READ, 0..1), (SHADOW_READ, 16, 1..2)], "no joined read over the limit");
+        assert_eq!(shadow_reads(&[(64, 2 * SHADOW_READ)]), [(64, 2 * SHADOW_READ, 0..1)], "a long one is read whole");
+        assert!(shadow_reads(&[]).is_empty());
+    }
+
+    /// Shadows a slot holds take on what the title writes after they were
+    /// made, widened or not; one no slot holds is left alone, and so is one
+    /// whose memory cannot be read, without keeping its neighbour back.
+    #[test]
+    fn held_shadows_follow_title_memory() {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+        let name = "held_shadows_follow_title_memory";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        pages::name_buffer(at, 1 << 16);
+        let put = |offset: u64, words: [f32; 3]| {
+            // SAFETY: inside the allocation.
+            unsafe { ((at + offset) as *mut [f32; 3]).write_unaligned(words) }
+        };
+        // `n` elements of 4 bytes from element `first`, in DXGI format `dxgi`.
+        let make = |dxgi: u32, first: u32, n: u32| {
+            let mut srv = [0u32; 10];
+            (srv[0], srv[1], srv[4], srv[6]) = (dxgi, 1, first, n);
+            let mut meta = SlotMeta::default();
+            let e = buffer_view(at, 1 << 16, Some(&srv), false, &mut meta);
+            assert!(e.view != 0, "made");
+            let tv = meta.typed_view.take().expect("held");
+            assert!(tv.source.is_some(), "a shadow");
+            tv
+        };
+        let read = |tv: &TypedView| {
+            // SAFETY: the shadow's first 16 bytes.
+            unsafe { *(tv.source.unwrap().cpu as *const [f32; 4]) }
+        };
+        // RGB32 from element 1 (byte 12), R32 from byte 260, RGB32 from byte
+        // 516 (idle) and R32 from byte 8196, on a page of its own.
+        for offset in [12, 260, 516, 8196] {
+            put(offset, [1.0, 2.0, 3.0]);
+        }
+        let (rgb, plain, idle, far) = (make(6, 1, 4), make(41, 65, 3), make(6, 43, 4), make(41, 2049, 3));
+        let idle_at = idle.source.unwrap().cpu;
+        drop(idle);
+        assert_eq!(read(&rgb), [1.0, 2.0, 3.0, 1.0]);
+        assert_eq!(read(&plain)[..3], [1.0, 2.0, 3.0]);
+        for offset in [12, 260, 516, 8196] {
+            put(offset, [4.0, 5.0, 6.0]);
+        }
+        assert_eq!(read(&rgb), [1.0, 2.0, 3.0, 1.0], "a copy until refreshed");
+        let mut was = 0;
+        // SAFETY: the far shadow's page, ours.
+        unsafe { VirtualProtect((at + 8192) as *const _, 4096, PAGE_NOACCESS, &mut was) };
+        refresh_held_shadows();
+        assert_eq!(read(&rgb), [4.0, 5.0, 6.0, 1.0], "the widened copy, its fourth component kept");
+        assert_eq!(read(&plain)[..3], [4.0, 5.0, 6.0], "the unaligned copy");
+        // SAFETY: the map still holds the idle shadow, below its cap.
+        assert_eq!(unsafe { *(idle_at as *const [f32; 4]) }, [1.0, 2.0, 3.0, 1.0], "no slot holds it");
+        assert_eq!(read(&far)[..3], [1.0, 2.0, 3.0], "cannot be read: as it was");
+        // SAFETY: as above.
+        unsafe { VirtualProtect((at + 8192) as *const _, 4096, PAGE_READWRITE, &mut was) };
+        refresh_held_shadows();
+        assert_eq!(read(&far)[..3], [4.0, 5.0, 6.0], "read again once it can be");
+        drop((rgb, plain, far));
+        pages::buffer_released(at, 1 << 16);
+        crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

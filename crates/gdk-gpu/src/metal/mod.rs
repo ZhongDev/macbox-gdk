@@ -720,6 +720,7 @@ impl Metal {
                     cpu = %queue::take_phase_stats(frames),
                     tex = %texture::debug_stats(),
                     mem = %memory::debug_stats(),
+                    shadows = %crate::descriptor::metal::take_shadow_stats(frames),
                     "metal memory breakdown"
                 );
                 tracing::info!(

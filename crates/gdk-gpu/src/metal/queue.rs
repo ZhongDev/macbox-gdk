@@ -486,6 +486,9 @@ fn pump(s: &mut State) -> u32 {
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
     let submit_batch = |items: Vec<(Arc<Segment>, bool)>| {
+        // Here rather than in `execute`: work held behind a wait runs from
+        // other calls, and reads what memory holds by then.
+        crate::descriptor::metal::refresh_shadows();
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
