@@ -57,16 +57,18 @@ verify_source_tar() {
   [[ $VERSION != 26.3.0 ]] ||
     printf '%s  %s\n' ac99c8ca4b3848f3e81784135f023df266b61c2345726ea55a50b3e030dd6872 "$1" | shasum -a 256 -c --quiet
 }
+fetch_source_tar() {
+  [[ ! -f $TAR ]] || ! verify_source_tar "$TAR" || return 0
+  (
+    partial="$(mktemp "$TAR.part.XXXXXX")"
+    trap 'rm -f "$partial"' EXIT
+    curl -fL --retry 3 -o "$partial" "https://media.codeweavers.com/pub/crossover/source/crossover-sources-$VERSION.tar.gz"
+    verify_source_tar "$partial" || { echo "checksum mismatch for ${TAR:t}" >&2; exit 1; }
+    mv "$partial" "$TAR"
+  )
+}
 if [[ ! -d $WORK/sources/wine ]]; then
-  if [[ ! -f $TAR ]] || ! verify_source_tar "$TAR"; then
-    (
-      partial="$(mktemp "$TAR.part.XXXXXX")"
-      trap 'rm -f "$partial"' EXIT
-      curl -fL --retry 3 -o "$partial" "https://media.codeweavers.com/pub/crossover/source/crossover-sources-$VERSION.tar.gz"
-      verify_source_tar "$partial" || { echo "checksum mismatch for ${TAR:t}" >&2; exit 1; }
-      mv "$partial" "$TAR"
-    )
-  fi
+  fetch_source_tar
   tar -xzf "$TAR" -C "$WORK"
 fi
 SRC="$WORK/sources/wine"
@@ -94,14 +96,28 @@ if [[ -x $PREFIX/bin/wine ]]; then
 fi
 
 # Each patch goes in once: one that already reverses cleanly is in. A patch
-# is applied only after a dry run shows all of it applies, and one that
-# neither applies nor reverses stops the build.
-for p in $PATCHES; do
-  patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
-  patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
-  echo "applying ${p:t}"
-  patch -d "$SRC" -p1 -f -s < "$p"
-done
+# is applied only after a dry run shows all of it applies. One that neither
+# applies nor reverses has changed since it went into this source, or a patch
+# to the same file has, so the files the patches change are taken from the
+# source archive again and patched afresh. If it still does not apply, the
+# build stops.
+misfit() {
+  local p
+  for p in $PATCHES; do
+    patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
+    patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { print -r -- "${p:t}"; return; }
+    echo "applying ${p:t}" >&2
+    patch -d "$SRC" -p1 -f -s < "$p" >&2 || { print -r -- "${p:t}"; return; }
+  done
+}
+bad="$(misfit)"
+if [[ -n $bad ]]; then
+  echo "$bad does not fit this source, taking the patched files from ${TAR:t} again"
+  fetch_source_tar
+  tar -xzf "$TAR" -C "$WORK" $(grep -h '^+++ ' "${PATCHES[@]}" | awk '{sub(/^b\//, "sources/wine/", $2); print $2}' | sort -u)
+  bad="$(misfit)"
+  [[ -z $bad ]] || { echo "$bad does not apply to CrossOver $VERSION" >&2; exit 1; }
+fi
 
 cd "$OBJ"
 # Reconfigure a cached build that was made without SDL2.

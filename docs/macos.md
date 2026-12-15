@@ -7,7 +7,7 @@ MacBox GDK runs Xbox Series X|S (GDK) executables on Apple Silicon Macs under Ro
 Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 1. Installs required build tools via Homebrew (`rustup`, `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf`).
 2. Installs the pinned Rust toolchain and `x86_64-pc-windows-gnullvm` target.
-3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, skipping the WASAPI CoreAudio event timer for polling streams, following the macOS default audio output device on live device switches, and making `RtlWakeAddressSingle`/`RtlWakeAddressAll` finish with a waiter's queue entry before releasing it, so a waiter that returns on its own no longer has its stack written by the waker, and bounds-checking DWARF symbol names of 2000 bytes or more in `dbghelp.dll`, so `MiniDumpWriteDump` no longer crashes on `gdk-run.exe`'s long Rust names).
+3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, skipping the WASAPI CoreAudio event timer for polling streams, following the macOS default audio output device on live device switches, also for a stream reopened on the default endpoint after one, and making `RtlWakeAddressSingle`/`RtlWakeAddressAll` finish with a waiter's queue entry before releasing it, so a waiter that returns on its own no longer has its stack written by the waker, and bounds-checking DWARF symbol names of 2000 bytes or more in `dbghelp.dll`, so `MiniDumpWriteDump` no longer crashes on `gdk-run.exe`'s long Rust names).
 4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`.
 5. Signs Wine's loader (`bin/wine` and `lib/wine/x86_64-unix/wine`) ad hoc, because MetalFX temporal upscaling needs a process with a valid code signature.
 6. Builds `gdk-run.exe`.
@@ -16,6 +16,14 @@ To verify the CoreAudio timer patch, run `tools/macos/tests/coreaudio-event-time
 with MinGW-w64 installed and a default audio output device available. Set
 `WINE` to test a specific CrossOver executable. Pass `--expect-unpatched` to
 check the original timer counts on an unpatched CrossOver 26.3.0 runtime.
+
+To verify the other CoreAudio patches, run `tools/macos/tests/coreaudio-mock-devices.sh`
+after Wine was built. It compiles the patched driver against made-up devices, so it
+plays nothing and does not touch the Mac's outputs. Set `CROSSOVER` to test against
+the sources and build in another folder.
+
+`tools/macos/build-crossover-wine.sh` takes the files the patches change from the
+source archive again when a patch is newer than the one in an existing source tree.
 
 ## Running a GDK Executable
 
