@@ -919,6 +919,67 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     m.release(pipeline.handle);
 }
 
+/// What a constant depth bias adds in 32-bit float depth on this GPU:
+/// 2^(e-23) a step, e the exponent of the primitive's depth. So 256 times a
+/// 16-bit depth's bias is the same distance at depths in 0.5..1 and less
+/// nearer, which `GraphicsState::host_rasterizer` counts on.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_depth_bias_counts_in_float_steps_of_the_depth() {
+    use gdk_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+    let name = "a_depth_bias_counts_in_float_steps_of_the_depth";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let depth_format = format::mtl::DEPTH32_FLOAT;
+    let targets = RenderTargets { samples: 1, topology: 3, depth: depth_format, ..Default::default() };
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), None, &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let always = m.depth_state(DepthArgs { compare: 7, write: 1, ..Default::default() }).expect("depth state");
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const STEP_16: f32 = 1.0 / 65536.0;
+    for (z, bias, added) in [
+        (0.75f32, 0.0f32, 0.0f32),
+        (0.75, 10.0, 10.0 * STEP_16 / 256.0),
+        (0.75, 2560.0, 10.0 * STEP_16),
+        (0.75, -2560.0, -10.0 * STEP_16),
+        (0.375, 2560.0, 5.0 * STEP_16),
+        (0.1875, 2560.0, 2.5 * STEP_16),
+    ] {
+        let target = m
+            .texture(TextureArgs { kind: 2, format: depth_format, width: 64, height: 64, usage: 1 | 4, storage: 2, ..Default::default() })
+            .expect("depth");
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[], Some((attachment, 0.0)), None, (64, 64), 1, 1);
+        s.render_pipeline(pipeline.handle, always);
+        s.raster(0, 0, 0, [bias, 0.0, 0.0], 0);
+        // The program's depth is 0: the viewport's nearest.
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, z, 1.0]]);
+        s.scissors(&[[0, 0, 64, 64]]);
+        s.draw(3, 0, 3, 1, 0);
+        s.end_pass();
+        s.barrier();
+        s.download(target.handle, 0, 0, [0; 3], [64, 64, 1], w.handle, 0, 256, 256 * 64);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let got = f32::from_bits(memory.words()[32 * 64 + 32]);
+        println!("depth {z}, bias {bias}: {:e} added, {added:e} expected", got - z);
+        assert!((got - z - added).abs() <= 2.0 * f32::EPSILON * z, "depth {z}, bias {bias}: {got} is not {z} + {added}");
+        m.release(target.handle);
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
 #[cfg(macbox_dxc_metal)]
 const DRAW_RECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-rect.dxil"));
 

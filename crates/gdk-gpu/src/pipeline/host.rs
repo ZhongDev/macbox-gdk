@@ -32,6 +32,9 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(crate) depth_format: DXGI_FORMAT,
+    /// The title named the console's 16-bit depth, for which `depth_format`
+    /// is 32-bit float.
+    depth_was_d16: bool,
     pub(crate) samples: DXGI_SAMPLE_DESC,
 }
 
@@ -60,6 +63,7 @@ impl Clone for GraphicsState {
             topology: self.topology,
             targets: self.targets,
             depth_format: self.depth_format,
+            depth_was_d16: self.depth_was_d16,
             samples: self.samples,
         }
     }
@@ -113,6 +117,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            depth_was_d16: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -261,11 +266,33 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_was_d16 = matches!(f, 118..=120);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => {}
             }
         }
+    }
+
+    /// The rasterizer state the host takes. A constant depth bias counts in
+    /// steps of the depth format: 1/65536 in the title's 16-bit depth, but
+    /// 2^(e-23) in the 32-bit float that stands in for it, where e is the
+    /// exponent of the primitive's largest depth. That is 256 times less
+    /// for depths in 0.5..1, so the bias is multiplied by 256 (the slope and
+    /// the clamp are in depth, not steps).
+    /// shortcut: nearer than 0.5 the float steps halve with each power of
+    /// two, so the bias is still too small there, never too large; a bias
+    /// in the vertex program would be exact.
+    pub(super) fn host_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        self.rasterizer_scaled(crate::mac_switches::d16_bias_scale())
+    }
+
+    fn rasterizer_scaled(&self, scale: bool) -> D3D12_RASTERIZER_DESC {
+        let mut r = self.rasterizer;
+        if scale && self.depth_was_d16 {
+            r.DepthBias = r.DepthBias.saturating_mul(256);
+        }
+        r
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
@@ -292,7 +319,7 @@ impl GraphicsState {
             "{:?} {} {:?} {:?} {inputs:?} {} {} {:?} {} {:?}{depth_bounds}",
             self.blend,
             self.sample_mask,
-            self.rasterizer,
+            self.host_rasterizer(),
             self.depth,
             self.strip_cut.0,
             self.topology.0,
@@ -802,7 +829,7 @@ impl HostPipeline {
             },
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: g.host_rasterizer(),
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),
@@ -940,7 +967,7 @@ fn stream_pipeline<S, D>(
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
         blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
         mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
         depth,
         targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
         dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1241,6 +1268,44 @@ mod tests {
         for (e, n) in copy.inputs.iter().zip(&copy.names) {
             assert_eq!(e.SemanticName.0, n.as_ptr().cast(), "its own strings");
         }
+    }
+
+    /// A bias for the console's 16-bit depth is 256 times as many steps of
+    /// the 32-bit float that stands in for it; other depth keeps its bias,
+    /// and so do the slope and the clamp.
+    #[test]
+    fn a_depth_bias_for_16_bit_depth_is_scaled_for_the_float_that_stands_in() {
+        let state = |format: u32, bias: i32| {
+            let mut s = GraphicsState::default();
+            s.rasterizer.DepthBias = bias;
+            s.rasterizer.SlopeScaledDepthBias = 1.5;
+            s.rasterizer.DepthBiasClamp = 0.01;
+            let subobject = [16u32, format];
+            // SAFETY: a whole subobject 16: its type, then the format.
+            unsafe { s.read(16, subobject.as_ptr().cast()) };
+            s
+        };
+        for (format, bias, host) in [
+            (118, 10, 2560),
+            (118, -3, -768),
+            (118, i32::MAX, i32::MAX),
+            (118, i32::MIN, i32::MIN),
+            (20, 10, 10),
+            (40, 10, 10),
+            (45, 10, 10),
+        ] {
+            let s = state(format, bias);
+            let r = s.rasterizer_scaled(true);
+            assert_eq!((r.DepthBias, r.SlopeScaledDepthBias, r.DepthBiasClamp), (host, 1.5, 0.01), "format {format}");
+            assert_eq!(s.rasterizer_scaled(false), s.rasterizer);
+            assert_eq!(s.clone().rasterizer_scaled(true), r, "a copy");
+        }
+        // Named apart from the same state with the title's number, and
+        // named as before without a bias.
+        if crate::mac_switches::d16_bias_scale() {
+            assert_ne!(state(118, 10).describe(), state(20, 10).describe());
+        }
+        assert_eq!(state(118, 0).describe(), state(20, 0).describe());
     }
 
     fn offsets(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Vec<u32> {

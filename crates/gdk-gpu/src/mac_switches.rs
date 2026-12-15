@@ -295,6 +295,22 @@ pub(crate) fn walk_keeps_stalls() -> bool {
     })
 }
 
+/// Whether a depth bias meant for 16-bit depth is scaled for the 32-bit
+/// float depth that stands in for it (`crate::resource::pc_format`,
+/// `GraphicsState::host_rasterizer`); `MACBOX_D16_BIAS_SCALE=0` gives the
+/// host the title's number, as before.
+#[cfg(windows)]
+pub(crate) fn d16_bias_scale() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_D16_BIAS_SCALE").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_D16_BIAS_SCALE=0: depth biases for 16-bit depth count in 32-bit float steps, as before");
+        }
+        on
+    })
+}
+
 /// Whether a mesh program declares the maximum primitives of the
 /// console's metadata even where that is more than its group's lanes, as
 /// before (`gdk_shader::emit::Options::mesh_keeps_maxima`):

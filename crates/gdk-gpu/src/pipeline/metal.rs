@@ -285,7 +285,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         write_mask: u64::from(d.StencilWriteMask),
         ..Default::default()
     };
-    let r = &g.rasterizer;
+    let r = g.host_rasterizer();
     let raster = Raster {
         cull: match r.CullMode.0 {
             2 => 1,

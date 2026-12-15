@@ -231,8 +231,8 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 /// in, so that depth its shaders write through unordered views
 /// (`crate::twin`) arrives as the very float a draw rasterises; copied into
 /// 24-bit depth it never tested EQUAL against a draw on the RX 6700 XT.
-/// shortcut: a depth bias on such a target counts in float steps, not
-/// 1/65535; scale it if a title's 16-bit depth biased draws show acne.
+/// A depth bias counts in other steps there: see
+/// `crate::pipeline::host::GraphicsState::host_rasterizer`.
 #[cfg(windows)]
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
