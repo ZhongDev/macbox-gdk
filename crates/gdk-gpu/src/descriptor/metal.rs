@@ -1228,24 +1228,7 @@ impl MetalHeap {
             // SAFETY: the stride table holds a dword per slot.
             unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
-        if missed_va != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let page = missed_va >> 16;
-            let retry_now = {
-                note_missed_slot(page, heap_addr, index);
-                crate::metal::memory::wrap_epoch() != epoch_before
-                    && crate::metal::memory::translate(missed_va, 1).is_some()
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(key, Ordering::Release);
-            }
-        } else {
-            self.keys[idx_u].store(key, Ordering::Release);
-        }
+        self.store_key(index, key, missed_va, epoch_before);
         let drop_item = (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth));
         (drop_item, wrap_noted)
     }
@@ -1448,30 +1431,38 @@ impl MetalHeap {
             // SAFETY: the stride table holds a dword per slot.
             unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
-        if meta.missed_va != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let page = meta.missed_va >> 16;
-            let retry_now = {
-                note_missed_slot(page, heap_addr, index);
-                crate::metal::memory::wrap_epoch() != epoch_before
-                    && crate::metal::memory::translate(meta.missed_va, 1).is_some()
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
-            }
-        } else {
-            self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
-        }
+        self.store_key(index, if has_view { key } else { 0 }, meta.missed_va, epoch_before);
         let drop_item = (defer_view || old_tex.is_some() || old_depth.is_some()).then_some((
             if defer_view { view } else { None },
             old_tex,
             old_depth,
         ));
         (drop_item, wrap_noted, cached)
+    }
+
+    /// Stores the key slot `index` was made from, last of its writes. With
+    /// `missed_va` (not 0) its view lacks that address: the slot waits for a
+    /// wrap there ([`wraps_arrived`]), or is made again at once where one
+    /// came since `epoch_before`. The key goes in before the slot joins the
+    /// wait list: a wrap that arrives from then on marks the slot forgotten
+    /// without its stripe's lock, and a key stored after would undo that.
+    fn store_key(&self, index: u32, key: u64, missed_va: u64, epoch_before: u64) {
+        self.keys[index as usize].store(key, Ordering::Release);
+        if missed_va == 0 {
+            return;
+        }
+        note_missed_slot(missed_va >> 16, self as *const MetalHeap as usize, index);
+        let arrived = crate::metal::memory::wrap_epoch() != epoch_before
+            && crate::metal::memory::translate(missed_va, 1).is_some();
+        #[cfg(test)]
+        if let Some(then) = tests::AFTER_WAIT.take() {
+            then();
+        }
+        if arrived {
+            self.keys[index as usize].store(FORGOTTEN_KEY, Ordering::Release);
+            self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+            self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
     }
 
     /// Writes slot `index`'s entry, or has the GPU write it after what was
@@ -4466,6 +4457,47 @@ mod tests {
         assert!(h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).contains(&5));
         crate::metal::memory::unwrap(at as usize + (1 << 16), 0);
         crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    thread_local! {
+        /// Run once by this thread's next [`MetalHeap::store_key`] that
+        /// waits, after it looked whether the page came.
+        pub(super) static AFTER_WAIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The missing page's wrap arrives on another thread while the slot is
+    /// being written, just after the writer looked for it: the slot is still
+    /// made again, not left with the view that lacks the page.
+    #[test]
+    fn a_page_that_arrives_while_its_view_is_written_wakes_the_slot() {
+        let name = "a_page_that_arrives_while_its_view_is_written_wakes_the_slot";
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 3 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let page = move |k: usize| at as usize + (k << 16);
+        crate::metal::memory::wrap(page(0), 1 << 16);
+        let write = || {
+            let epoch = crate::metal::memory::wrap_epoch();
+            let (mut stripe, mut last) = (HashMap::new(), (0u32, 0u64));
+            let _ = h.write_inline_buffer_in_stripe(&mut stripe, 5, 41, at, 3 << 16, 0, false, [0; 4], 0, epoch, &mut last);
+            h.keys[5].load(Ordering::Acquire)
+        };
+        AFTER_WAIT.set(Some(Box::new(move || {
+            std::thread::spawn(move || crate::metal::memory::wrap(page(1), 1 << 16)).join().expect("wrapped");
+        })));
+        assert_eq!(write(), FORGOTTEN_KEY, "the page came during the write: the slot is made again");
+        assert!(h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).contains(&5));
+        assert_eq!(write(), 41, "made again, it waits on the third page");
+        crate::metal::memory::wrap(page(2), 1 << 16);
+        assert_eq!(h.keys[5].load(Ordering::Acquire), FORGOTTEN_KEY, "and is woken by it");
+        for k in [2, 1, 0] {
+            crate::metal::memory::unwrap(page(k), 0);
+        }
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
