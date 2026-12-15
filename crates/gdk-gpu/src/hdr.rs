@@ -62,6 +62,22 @@ pub(crate) fn nits_from(min: Option<&str>, max: Option<&str>, full: Option<&str>
     [least, peak, whole]
 }
 
+/// Whether `MACBOX_HDR_INTERFACE_BLEND`'s `value` asks for `linear`: under
+/// HDR an sRGB interface plane is mixed over the scene in linear light, as
+/// before. By default it is mixed in sRGB's encoding, as without HDR and as
+/// titles draw their translucent panels for.
+#[cfg(any(windows, test))]
+pub(crate) fn linear_blend_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("linear"))
+}
+
+/// [`linear_blend_from`] for this run's variable (read once).
+#[cfg(windows)]
+pub(crate) fn linear_blend() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| linear_blend_from(std::env::var("MACBOX_HDR_INTERFACE_BLEND").ok().as_deref()))
+}
+
 /// The paper white sRGB planes are shown at under HDR, in nits:
 /// `MACBOX_HDR_PAPER_WHITE`, clamped to 80..=500; default 203 (the
 /// graphics white of ITU-R BT.2408).
@@ -229,6 +245,14 @@ mod tests {
         for v in ["force", "FORCE", " force "] {
             assert_eq!(asked(Some(v)), Asked::Force, "{v:?}");
         }
+    }
+
+    #[test]
+    fn the_interface_is_mixed_as_without_hdr_unless_linear_is_asked() {
+        for v in [None, Some(""), Some("0"), Some("gamma")] {
+            assert!(!linear_blend_from(v), "{v:?}");
+        }
+        assert!(linear_blend_from(Some("linear")) && linear_blend_from(Some(" Linear ")));
     }
 
     #[test]

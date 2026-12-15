@@ -83,6 +83,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_HDR_NITS=<nits>` | With `MACBOX_HDR`: the peak luminance the title is told and the layer's HDR10 metadata gives (finite, above 0; default `1000`) |
 | `MACBOX_HDR_FULL_NITS=<nits>` | With `MACBOX_HDR`: the whole-frame peak the title is told (finite, above 0, at most the peak; default the peak) |
 | `MACBOX_HDR_MIN_NITS=<nits>` | With `MACBOX_HDR`: the least luminance the title is told and the metadata gives (finite, at least 0, below the peak; default `0`) |
+| `MACBOX_HDR_INTERFACE_BLEND=linear` | With `MACBOX_HDR`: mix a translucent sRGB interface plane over the scene in linear light, as before, which shows dark panels lighter than without HDR. By default it is mixed in sRGB's encoding relative to the paper white, as without HDR; highlights under it stay above the paper white |
 | `MACBOX_HDR_PAPER_WHITE=<nits>` | With `MACBOX_HDR`: the luminance sRGB planes (interface, boot screens) and the FPS HUD are drawn at, and what a PQ plane is tone-mapped relative to on an SDR display (clamped to `80`-`500`; default `203`, the graphics white of ITU-R BT.2408) |
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |

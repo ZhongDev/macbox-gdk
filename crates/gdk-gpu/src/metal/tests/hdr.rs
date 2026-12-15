@@ -3,7 +3,7 @@
 //! against PQ (SMPTE ST 2084) and sRGB worked out here on the CPU.
 
 use super::bridge;
-use crate::metal::bridge::{PLANE_BASE_PQ, PLANE_OVERLAY_PQ};
+use crate::metal::bridge::{PLANE_BASE_PQ, PLANE_LINEAR_BLEND, PLANE_OVERLAY_PQ};
 use crate::metal::{Metal, TextureArgs, format, texture};
 
 /// Read by shaders, and drawn into.
@@ -110,9 +110,11 @@ fn near(got: [u32; 3], want: [u32; 3], within: u32, what: &str) {
 }
 
 /// A PQ plane passes through to a PQ target as it is; an sRGB overlay is
-/// mixed over it in linear light at the paper white (white opaque: PQ of
-/// 203 nits, 10-bit code 594; half alpha over black: half the nits, not
-/// half the code); an sRGB base is converted from BT.709 to BT.2020.
+/// mixed over it in sRGB's encoding at the paper white (white opaque: PQ of
+/// 203 nits, 10-bit code 594; half alpha over black: the nits of sRGB's
+/// half, as without HDR), or with `PLANE_LINEAR_BLEND` in linear light
+/// (half the nits); a highlight under a translucent panel stays brighter
+/// than paper white; an sRGB base is converted from BT.709 to BT.2020.
 #[test]
 fn hdr_present_passes_pq_through_and_draws_srgb_planes_at_the_paper_white() {
     let Some(m) = bridge("hdr_present_passes_pq_through_and_draws_srgb_planes_at_the_paper_white")
@@ -176,22 +178,25 @@ fn hdr_present_passes_pq_through_and_draws_srgb_planes_at_the_paper_white() {
         }
     }
 
-    // Half alpha over black: the nits are mixed.
-    let mut black = vec![rgb10(0, 0, 0); W as usize];
-    upload(m, base, W, &mut black);
-    let mut half = vec![rgba8(255, 255, 255, 128); W as usize];
-    upload(m, overlay, W, &mut half);
-    assert!(
-        m.present_into(target, base, overlay, PLANE_BASE_PQ, Some(PAPER_WHITE)),
-        "drawn"
-    );
-    let mixed = code(pq(PAPER_WHITE * 128.0 / 255.0), 1023.0);
-    near(
-        codes10(read(m, target, W)[0]),
-        [mixed; 3],
-        1,
-        "half white over black",
-    );
+    // Half alpha over black, paper white and a highlight of four times it,
+    // in sRGB's encoding and in linear light.
+    let half = 128.0 / 255.0;
+    let curve = |l: f64| if l <= 1.0 { srgb_encode(l) } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    for (scene, panel) in [(0.0, 255u8), (1.0, 0), (4.0, 0)] {
+        let under = code(pq(scene * PAPER_WHITE), 1023.0);
+        // What that code stands for.
+        let scene = pq_nits(f64::from(under) / 1023.0) / PAPER_WHITE;
+        upload(m, base, W, &mut vec![rgb10(under, under, under); W as usize]);
+        upload(m, overlay, W, &mut vec![rgba8(panel, panel, panel, 128); W as usize]);
+        let white = f64::from(panel) / 255.0;
+        let encoded = srgb_linear(curve(scene) * (1.0 - half) + white * half);
+        let linear = scene * (1.0 - half) + white * half;
+        for (flags, nits) in [(PLANE_BASE_PQ, encoded), (PLANE_BASE_PQ | PLANE_LINEAR_BLEND, linear)] {
+            assert!(m.present_into(target, base, overlay, flags, Some(PAPER_WHITE)), "drawn");
+            let want = code(pq(nits * PAPER_WHITE), 1023.0);
+            near(codes10(read(m, target, W)[0]), [want; 3], 1, &format!("half {panel} over {scene} paper whites, flags {flags}"));
+        }
+    }
 
     // An sRGB base (a boot screen) with no PQ plane: greys and a red.
     let srgb = new_texture(m, format::mtl::RGBA8_UNORM, W, READ);
@@ -284,6 +289,17 @@ fn hdr_present_tone_maps_pq_planes_into_an_sdr_target() {
             [255; 3],
             "the interface is not tone-mapped"
         );
+    }
+    // Half black: half the plane's code, as without HDR, or half its light.
+    upload(m, overlay, W, &mut vec![rgba8(0, 0, 0, 128); W as usize]);
+    let half = 1.0 - 128.0 / 255.0;
+    for flags in [PLANE_BASE_PQ, PLANE_BASE_PQ | PLANE_LINEAR_BLEND] {
+        assert!(m.present_into(target, base, overlay, flags, Some(PAPER_WHITE)), "drawn");
+        for (i, (&texel, &c)) in read(m, target, W).iter().zip(&levels).enumerate() {
+            let alone = f64::from(tone(c)) / 255.0;
+            let want = if flags & PLANE_LINEAR_BLEND == 0 { alone * half } else { srgb_encode(srgb_linear(alone) * half) };
+            near(rgb8_of_bgra(texel), [code(want, 255.0); 3], 1, &format!("half black over level {i}, flags {flags}"));
+        }
     }
     // A PQ overlay is tone-mapped as the base is.
     let pq_overlay = new_texture(m, format::mtl::RGB10A2_UNORM, W, READ);

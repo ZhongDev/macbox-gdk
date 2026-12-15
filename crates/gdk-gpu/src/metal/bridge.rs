@@ -146,6 +146,9 @@ pub(crate) struct LayerArgs {
 /// space 12), and so is the overlay. Only set under HDR output.
 pub(crate) const PLANE_BASE_PQ: u64 = 1;
 pub(crate) const PLANE_OVERLAY_PQ: u64 = 2;
+/// [`PresentArgs::flags`]: an sRGB overlay is mixed over the plane in linear
+/// light (`crate::hdr::linear_blend`).
+pub(crate) const PLANE_LINEAR_BLEND: u64 = 4;
 
 #[repr(C)]
 #[derive(Default)]
@@ -156,7 +159,7 @@ pub(crate) struct PresentArgs {
     pub(crate) texture: u64,
     /// A texture blended over it by its alpha, or 0.
     pub(crate) overlay: u64,
-    /// [`PLANE_BASE_PQ`], [`PLANE_OVERLAY_PQ`].
+    /// [`PLANE_BASE_PQ`], [`PLANE_OVERLAY_PQ`], [`PLANE_LINEAR_BLEND`].
     pub(crate) flags: u64,
     pub(crate) ok: u64,
     pub(crate) width: u64,

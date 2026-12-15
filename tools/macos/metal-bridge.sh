@@ -1587,14 +1587,17 @@ static NSString *const PRESENT_SOURCE = @
     "}\n";
 
 // HDR output (`apply_layer_mode`), compiled after PRESENT_SOURCE. The planes
-// are drawn in one pass, the overlay mixed over the base by its alpha in
-// linear light: into a PQ target as nits over BT.2020 (a PQ base with no
+// are drawn in one pass, an sRGB overlay mixed over the base by its alpha
+// in sRGB's encoding relative to the paper white, as without HDR (values
+// past white go on along the curve), a PQ one in linear light: into a PQ
+// target as nits over BT.2020 (a PQ base with no
 // overlay as it is; sRGB planes at the paper white), or into an SDR target
 // with a PQ plane converted to BT.709 relative to the paper white and its
 // highlights rolled off past 0.75 towards 1 (the same curve for every
 // title). `HdrPresent.flags`: 1 the base is PQ, 2 an overlay is drawn, 4 the
 // overlay is PQ, 8 the base samples as linear (an sRGB format), 16 so does
-// the overlay, 32 the target is PQ. The FPS HUD is drawn into a PQ target
+// the overlay, 32 the target is PQ, 64 an sRGB overlay is mixed in linear
+// light too (`MACBOX_HDR_INTERFACE_BLEND=linear`). The FPS HUD is drawn into a PQ target
 // at the paper white (`FpsHud.inv_target.w`).
 static NSString *const PRESENT_HDR_SOURCE = @
     "struct HdrPresent { uint flags; float paper_white; float pad0; float pad1; };\n"
@@ -1609,6 +1612,15 @@ static NSString *const PRESENT_HDR_SOURCE = @
     "static float3 linear_to_srgb(float3 c) {\n"
     "    c = saturate(c);\n"
     "    return select(1.055 * powr(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);\n"
+    "}\n"
+    // The same curves past 0..1: the sign kept, nothing cut above 1.
+    "static float3 extended_to_srgb(float3 c) {\n"
+    "    float3 a = abs(c);\n"
+    "    return sign(c) * select(1.055 * powr(a, 1.0 / 2.4) - 0.055, a * 12.92, a <= 0.0031308);\n"
+    "}\n"
+    "static float3 extended_from_srgb(float3 c) {\n"
+    "    float3 a = abs(c);\n"
+    "    return sign(c) * select(powr((a + 0.055) / 1.055, 2.4), a / 12.92, a <= 0.04045);\n"
     "}\n"
     "static float3 pq_to_nits(float3 e) {\n"
     "    float3 p = powr(saturate(e), 1.0 / 78.84375);\n"
@@ -1637,14 +1649,22 @@ static NSString *const PRESENT_HDR_SOURCE = @
     "    bool base_pq = (u.flags & 1u) != 0u, base_lin = (u.flags & 8u) != 0u;\n"
     "    bool over = (u.flags & 2u) != 0u, over_pq = (u.flags & 4u) != 0u, over_lin = (u.flags & 16u) != 0u;\n"
     "    float4 o = over ? overlay.sample(s, v.uv) : float4(0);\n"
+    "    float a = saturate(o.a);\n"
+    "    over = a > 0.0;\n"
+    "    bool encoded = over && !over_pq && (u.flags & 64u) == 0u;\n"
+    "    float3 ui = over_lin ? linear_to_srgb(o.rgb) : saturate(o.rgb);\n"
     "    if ((u.flags & 32u) != 0u) {\n"
     "        if (base_pq && !over) return float4(b, 1);\n"
     "        float3 n = hdr_nits(b, base_pq, base_lin, u.paper_white);\n"
-    "        if (over) n = mix(n, hdr_nits(o.rgb, over_pq, over_lin, u.paper_white), saturate(o.a));\n"
+    "        if (encoded) {\n"
+    "            float3 g = mix(extended_to_srgb(k2020_to_709 * (n / u.paper_white)), ui, a);\n"
+    "            n = max(k709_to_2020 * extended_from_srgb(g), 0.0) * u.paper_white;\n"
+    "        } else if (over) n = mix(n, hdr_nits(o.rgb, over_pq, over_lin, u.paper_white), a);\n"
     "        return float4(nits_to_pq(n), 1);\n"
     "    }\n"
     "    float3 l = sdr_linear(b, base_pq, base_lin, u.paper_white);\n"
-    "    if (over) l = mix(l, sdr_linear(o.rgb, over_pq, over_lin, u.paper_white), saturate(o.a));\n"
+    "    if (encoded) return float4(mix(linear_to_srgb(l), ui, a), 1);\n"
+    "    if (over) l = mix(l, sdr_linear(o.rgb, over_pq, over_lin, u.paper_white), a);\n"
     "    return float4(linear_to_srgb(l), 1);\n"
     "}\n"
     "fragment float4 fps_hud_pq_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
@@ -1900,9 +1920,10 @@ static id<MTLRenderPipelineState> make_hdr_pipeline(MTLPixelFormat format)
 }
 
 // `present_args.flags` (`bridge::PLANE_*`): the shown plane is PQ over
-// BT.2020, and so is the overlay.
+// BT.2020, and so is the overlay; an sRGB overlay is mixed in linear light.
 #define PLANE_BASE_PQ 1u
 #define PLANE_OVERLAY_PQ 2u
+#define PLANE_LINEAR_BLEND 4u
 struct hdr_present_uniform { uint32_t flags; float paper_white, pad0, pad1; };
 
 static int srgb_format(MTLPixelFormat f)
@@ -1930,6 +1951,7 @@ static int draw_planes(id<MTLRenderCommandEncoder> encoder, MTLPixelFormat forma
             else if (srgb_format(overlay.pixelFormat)) u.flags |= 16;
         }
         if (out_pq) u.flags |= 32;
+        if (flags & PLANE_LINEAR_BLEND) u.flags |= 64;
         [encoder setRenderPipelineState:pipeline];
         [encoder setFragmentTexture:src atIndex:0];
         [encoder setFragmentTexture:overlay atIndex:1];

@@ -46,9 +46,11 @@ pub(crate) fn on() -> bool {
 }
 
 /// The present's plane flags (`crate::hdr`): whether the shown plane and
-/// the overlay are PQ over BT.2020.
+/// the overlay are PQ over BT.2020, and how an sRGB overlay is mixed.
 pub(crate) fn plane_flags(base_pq: bool, overlay_pq: bool) -> u64 {
-    (if base_pq { bridge::PLANE_BASE_PQ } else { 0 }) | (if overlay_pq { bridge::PLANE_OVERLAY_PQ } else { 0 })
+    (if base_pq { bridge::PLANE_BASE_PQ } else { 0 })
+        | (if overlay_pq { bridge::PLANE_OVERLAY_PQ } else { 0 })
+        | (if crate::hdr::linear_blend() { bridge::PLANE_LINEAR_BLEND } else { 0 })
 }
 
 /// The Metal device behind the bridge.
