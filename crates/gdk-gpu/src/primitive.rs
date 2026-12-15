@@ -171,11 +171,16 @@ fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// The half nearest `v`, ties to even, as the GPU's own conversion (the
+/// indirect rectangle kernel's) rounds; not a number stays so.
 fn f32_to_half(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    if v.is_nan() {
+        return sign | 0x7e00 | (man >> 13) as u16;
+    }
     if exp >= 31 {
         return sign | 0x7c00; // too large: infinity
     }
@@ -194,10 +199,11 @@ fn f32_to_half(v: f32) -> u16 {
         let m = q + u32::from(r > halfway || (r == halfway && (q & 1) != 0));
         return sign | m as u16;
     }
-    // Rounded to nearest: a carry out of the mantissa is added into the
-    // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
-    let half = (exp as u32) << 10;
-    sign | (half + ((man + 0x1000) >> 13)) as u16
+    // A carry out of the mantissa is added into the exponent (`2 - 2^-12`
+    // is 2.0); at most it reaches infinity, 0x7c00.
+    let (q, r) = (man >> 13, man & 0x1fff);
+    let up = r > 0x1000 || (r == 0x1000 && q & 1 != 0);
+    sign | (((exp as u32) << 10) + q + u32::from(up)) as u16
 }
 
 #[cfg(test)]
@@ -314,6 +320,33 @@ mod tests {
             &[(0, 49), (2, 56), (4, 61), (5, 63), (6, 58)],
         );
         assert_eq!(dst[40..], vertex([15, 255], 10500, 107, -127, -32767));
+    }
+
+    /// Halfway values round to the even half, and not a number is not
+    /// turned into infinity.
+    #[test]
+    fn halves_round_ties_to_even_and_keep_nan() {
+        let step = 2f32.powi(-11); // half a step of a half in 1..2
+        for (v, half) in [
+            (1.0 + step, 0x3c00),
+            (1.0 + 3.0 * step, 0x3c02),
+            (1.0 + step * 1.01, 0x3c01),
+            (1.0 + step * 0.99, 0x3c00),
+            (65504.0, 0x7bff),
+            (f32::INFINITY, 0x7c00),
+        ] {
+            assert_eq!(f32_to_half(v), half, "{v}");
+            assert_eq!(f32_to_half(-v), half | 0x8000, "-{v}");
+        }
+        for bits in [0x7fc0_0000u32, 0xffc0_0000, 0x7f80_0001, 0x7fff_ffff] {
+            let half = f32_to_half(f32::from_bits(bits));
+            assert!(half_to_f32(half).is_nan(), "{bits:#x} became {half:#x}");
+            assert_eq!(u32::from(half >> 15), bits >> 31, "its sign");
+        }
+        // Every half comes back as itself.
+        for h in (0..=u16::MAX).filter(|&h| !half_to_f32(h).is_nan()) {
+            assert_eq!(f32_to_half(half_to_f32(h)), h);
+        }
     }
 
     /// `half_to_f32` reads subnormals, so an f16 rectangle output must be
