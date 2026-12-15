@@ -2671,15 +2671,15 @@ fn fill_shadow(source: ShadowSource) {
     }
 }
 
-/// `MACBOX_METAL_SHADOW_REFRESH=1`: shadows heap slots hold are brought up to
-/// date with title memory before each submission. Off, a shadow keeps the
-/// bytes it was made with until its wrap goes or it is evicted.
+/// Whether shadows heap slots hold are brought up to date with title memory
+/// before each submission. `MACBOX_METAL_SHADOW_REFRESH=0`: a shadow keeps
+/// the bytes it was made with until its wrap goes or it is evicted.
 fn shadow_refresh_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("MACBOX_METAL_SHADOW_REFRESH").is_ok_and(|v| v == "1");
-        if on {
-            tracing::info!("MACBOX_METAL_SHADOW_REFRESH=1: copies of title memory behind typed buffer views are brought up to date before each submission");
+        let on = std::env::var("MACBOX_METAL_SHADOW_REFRESH").map_or(true, |v| v != "0");
+        if !on {
+            tracing::info!("MACBOX_METAL_SHADOW_REFRESH=0: copies of title memory behind typed buffer views keep the bytes they were made with");
         }
         on
     })
