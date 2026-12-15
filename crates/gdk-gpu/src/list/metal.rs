@@ -3006,7 +3006,7 @@ impl Recording {
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)
-            && max == 1
+            && (max == 1 || crate::mac_switches::rect_indirect_records())
             && self.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(self.pipeline as This)
                 .is_some_and(|p| !p.compute && p.geometry.is_none() && !p.rect_inputs.is_empty())
@@ -3064,6 +3064,13 @@ impl Recording {
                 expands.push((slot, place.handle, place.offset, v.stride, src_verts, max_rects, v.address, u64::from(v.size), elems));
             }
             if !expands.is_empty() {
+                if max > 1 {
+                    let slots = expands.iter().map(|e| (e.3, e.5));
+                    let Some(each) = rects_a_record(slots, max) else {
+                        return why(IndirectDrop::RectRecords);
+                    };
+                    expands.iter_mut().for_each(|e| e.5 = each);
+                }
                 for (slot, handle, offset, stride_v, src_verts, max_rects, va, vsize, elems) in expands {
                     self.current.stream.expand_rects_indirect(
                         slot,
@@ -3071,7 +3078,7 @@ impl Recording {
                         offset,
                         stride_v,
                         src_verts,
-                        max_rects,
+                        (max_rects, max),
                         rect_index.map(|(h, o, w, ..)| (h, o, w)),
                         &elems,
                     );
@@ -3309,6 +3316,23 @@ fn depth32_pair(a: u64, b: u64) -> bool {
 /// pipeline has neither a geometry program nor rectangle inputs.
 static DROPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The most vertex memory the rectangles of one indirect draw of several
+/// records are expanded into.
+const RECT_RECORD_BYTES: u64 = 64 << 20;
+
+/// How many rectangles each of `records` records of an indirect rectangle
+/// list may have: the fewest any vertex buffer holds (`slots`: stride, the
+/// rectangles its size has room for), less where that many for every record
+/// would take more than [`RECT_RECORD_BYTES`]. A record says how many it
+/// has only on the GPU, so room is kept for the most. `None` with no room
+/// for one each.
+fn rects_a_record(slots: impl Iterator<Item = (u32, u32)>, records: u32) -> Option<u32> {
+    let (bytes, fewest) = slots.fold((0u64, u32::MAX), |(b, n), (stride, rects)| (b + u64::from(stride) * 6, n.min(rects)));
+    let room = RECT_RECORD_BYTES / (bytes.max(1) * u64::from(records.max(1)));
+    let each = u64::from(fewest).min(room) as u32;
+    (each > 0).then_some(each)
+}
+
 /// Why an indirect call was dropped, the first slot of [`DROPPED`] by reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IndirectDrop {
@@ -3322,6 +3346,8 @@ enum IndirectDrop {
     Count,
     /// A rectangle list's vertices outside it.
     RectVertices,
+    /// A rectangle list of more records than have room to be expanded.
+    RectRecords,
     /// The geometry program's draw could not be made.
     Geometry,
     /// Indices outside the memory the GPU has.
@@ -3333,9 +3359,9 @@ enum IndirectDrop {
 }
 
 impl IndirectDrop {
-    const ALL: [IndirectDrop; 9] = {
+    const ALL: [IndirectDrop; 10] = {
         use IndirectDrop::*;
-        [Signature, Kind, Records, Count, RectVertices, Geometry, Indices, NoIndexBuffer, Topology]
+        [Signature, Kind, Records, Count, RectVertices, RectRecords, Geometry, Indices, NoIndexBuffer, Topology]
     };
 }
 
@@ -4840,6 +4866,16 @@ mod tests {
         m.release(stencil_out.handle);
     }
 
+    /// Room for the rectangles of every record of an indirect list.
+    #[test]
+    fn each_record_of_an_indirect_rectangle_list_has_room_for_the_smallest_buffer() {
+        assert_eq!(rects_a_record([(8, 4), (16, 3)].into_iter(), 2), Some(3));
+        // 64 MiB / (6 vertices * 32 bytes * 64 records).
+        assert_eq!(rects_a_record([(32, 100_000)].into_iter(), 64), Some(5461));
+        assert_eq!(rects_a_record([(8, 0)].into_iter(), 2), None);
+        assert_eq!(rects_a_record([(2048, 9)].into_iter(), 1 << 20), None);
+    }
+
     /// Each reason has a counter of its own, shown once it counts.
     #[test]
     fn indirect_drops_are_counted_by_reason() {
@@ -5915,6 +5951,8 @@ mod tests {
     /// corners (float2 positions, the right angle at each corner in turn)
     /// in the cells of a 64x64 target, drawn plainly, then the last two
     /// picked by 16-bit indices with a base vertex; every pixel checked.
+    /// Then by indirect draws expanded on the GPU, of one and several
+    /// records, plain and indexed, with and without a count.
     #[cfg(macbox_dxc_metal)]
     #[test]
     fn a_triangle_type_pipeline_with_an_input_layout_draws_rectangle_lists() {
@@ -6043,5 +6081,85 @@ mod tests {
             // The segment's expansion buffer goes with it.
             m.release(target.handle);
         }
+        // Vertices at 0, 16-bit indices (twice 0, 1, 2) at 0x400, 32-bit
+        // ones at 0x500, a count at 0x600, the records at 0x800.
+        let data = m.new_buffer(65536).expect("records");
+        // SAFETY: each write is within the buffer, which the GPU reads
+        // only between a submit and its wait.
+        let put = |at: usize, bytes: &[u8]| unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (data.cpu as *mut u8).add(at), bytes.len()) };
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        put(0, &bytes);
+        put(0x400, &[0u16, 1, 2, 0, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
+        put(0x500, &words(&[0, 1, 2, 0, 1, 2]));
+        let elems: Vec<u64> = p
+            .rect_inputs
+            .iter()
+            .map(|&(_, offset, format)| {
+                let (n, code) = crate::primitive::rect_element_spec(format).expect("an element");
+                u64::from(offset) | u64::from(code) << 32 | u64::from(n) << 40
+            })
+            .collect();
+        // Records (a plain draw's four words, an indexed one's five), the
+        // count if any, and which rectangles show.
+        type Case<'a> = (&'a [&'a [u32]], Option<u32>, [bool; 4]);
+        let cases: [Case; 8] = [
+            (&[&[12, 1, 0, 0]], None, [true; 4]),
+            (&[&[6, 1, 6, 0]], None, [false, false, true, true]),
+            (&[&[3, 1, 0, 0], &[6, 1, 6, 0]], None, [true, false, true, true]),
+            (&[&[3, 1, 3, 0], &[0, 1, 0, 0], &[3, 1, 9, 0]], None, [false, true, false, true]),
+            (&[&[3, 1, 0, 0], &[6, 1, 6, 0]], Some(1), [true, false, false, false]),
+            (&[&[3, 1, 0, 6, 0]], None, [false, false, true, false]),
+            (&[&[3, 1, 0, 3, 0], &[3, 1, 3, 9, 0]], None, [false, true, false, true]),
+            (&[&[3, 1, 0, 3, 0], &[3, 1, 3, 9, 0]], Some(1), [false, true, false, false]),
+        ];
+        for (records, count, shown) in cases {
+            let indexed = records[0].len() == 5;
+            for wide in [false, true] {
+                if wide && !indexed {
+                    continue;
+                }
+                let stride = records[0].len() * 4;
+                put(0x800, &vec![0; 256]);
+                records.iter().enumerate().for_each(|(i, r)| put(0x800 + i * stride, &words(r)));
+                put(0x600, &words(&[count.unwrap_or(0)]));
+                let target = m
+                    .texture(TextureArgs { kind: 2, format: mtl::RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+                    .expect("target");
+                let mut s = Stream::default();
+                let attachment = Attachment { texture: target.handle, load: 1, ..Default::default() };
+                s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+                s.render_pipeline(p.handle, p.depth);
+                let r = p.raster;
+                s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
+                s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+                s.scissors(&[[0, 0, 64, 64]]);
+                s.args(RenderStage::Fragment, (0, 0), &colour);
+                let index = (data.handle, if wide { 0x500 } else { 0x400 });
+                let max = records.len() as u32;
+                let bound = if indexed { 2 } else { 4 };
+                s.expand_rects_indirect(0, data.handle, 0, 8, 12, (bound, max), indexed.then_some((index.0, index.1, wide)), &elems);
+                let what = if indexed {
+                    crate::metal::stream::Indirect::Indexed { primitive: 3, wide, index }
+                } else {
+                    crate::metal::stream::Indirect::Draw { primitive: 3 }
+                };
+                s.indirect(what, (data.handle, 0x800), stride as u32, max, count.map(|_| (data.handle, 0x600)), 1 << 20);
+                s.end_pass();
+                let serial = m.submit(&mut s).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+                let mut pixels = vec![0u8; 64 * 64 * 4];
+                m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+                let lit = |x: usize, y: usize| pixels[(y * 64 + x) * 4..][..4] != [0; 4];
+                // Every pixel: the shown cells' centres and nothing else.
+                let wrong = (0..4096).map(|i| (i % 64, i / 64)).find(|&(x, y)| {
+                    let inside = (8..24).contains(&(x % 32)) && (8..24).contains(&(y % 32));
+                    lit(x, y) != (inside && shown[y / 32 * 2 + x / 32])
+                });
+                assert_eq!(wrong, None, "records {records:?}, count {count:?}, wide {wide}: the first wrong pixel");
+                m.release(target.handle);
+            }
+        }
+        m.release(data.handle);
     }
 }

@@ -327,6 +327,22 @@ pub(crate) fn clear_fold_any_size() -> bool {
     })
 }
 
+/// Whether an indirect rectangle list of several records (or a count) is
+/// drawn, each record's rectangles expanded on the GPU;
+/// `MACBOX_METAL_RECT_INDIRECT_RECORDS=0` drops it and draws only those of
+/// one record, as before.
+#[cfg(windows)]
+pub(crate) fn rect_indirect_records() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_METAL_RECT_INDIRECT_RECORDS").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_METAL_RECT_INDIRECT_RECORDS=0: indirect rectangle lists of several records are dropped, as before");
+        }
+        on
+    })
+}
+
 /// Whether a mesh program declares the maximum primitives of the
 /// console's metadata even where that is more than its group's lanes, as
 /// before (`gdk_shader::emit::Options::mesh_keeps_maxima`):

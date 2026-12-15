@@ -3722,7 +3722,7 @@ enum {
     K_TEMPORAL_UPSCALE = 28,
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
-    K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects (a record) | records << 32, elems_len, elems...
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
 // indirect argument buffers, so clamp look-ahead may batch across it while
@@ -4196,13 +4196,16 @@ static const char *EXPAND_RECTS_SOURCE =
     "    return uint(clamp(v, 0, max(int(max_v) - 1, 0)));\n"
     "}\n"
     "kernel void expand_rects_indirect(\n"
-    "    const device uint *args [[buffer(0)]],\n"
+    "    const device uint *all_args [[buffer(0)]],\n"
     "    const device uchar *src [[buffer(1)]],\n"
     "    device uchar *dst [[buffer(2)]],\n"
     "    constant RectExpandParams &p [[buffer(3)]],\n"
     "    const device uchar *ib [[buffer(4)]],\n"
-    "    uint rid [[thread_position_in_grid]]\n"
+    "    uint2 gid [[thread_position_in_grid]]\n"
     ") {\n"
+    // One row of threads a record; each record's vertices follow the last's.
+    "    uint rid = gid.x, rec = gid.y;\n"
+    "    const device uint *args = all_args + rec * 5u;\n"
     "    uint rects = min(args[0] / 3u, p.max_rects);\n"
     "    if (rid >= rects || p.stride == 0 || p.src_verts == 0) return;\n"
     "    uint start_i = args[2];\n"
@@ -4239,7 +4242,7 @@ static const char *EXPAND_RECTS_SOURCE =
     "    uint a = (right + 2u) % 3u, b = (right + 1u) % 3u;\n"
     "    uint sv[3] = { s0, s1, s2 };\n"
     "    uint map[6] = { 0u, 1u, 2u, a, b, a };\n"
-    "    uint db = rid * 6u * p.stride;\n"
+    "    uint db = (rec * p.max_rects + rid) * 6u * p.stride;\n"
     "    for (uint slot = 0; slot < 6u; slot++) {\n"
     "        uint sp = sv[map[slot]], dp = db + slot * p.stride;\n"
     "        for (uint i = 0; i < p.stride; i++) dst[dp + i] = src[sp + i];\n"
@@ -4259,10 +4262,12 @@ static const char *EXPAND_RECTS_SOURCE =
     "        }\n"
     "    }\n"
     "}\n"
-    "kernel void rewrite_rect_indirect(device uint *args [[buffer(0)]], constant RectRewriteParams &rw [[buffer(1)]]) {\n"
+    "kernel void rewrite_rect_indirect(device uint *all_args [[buffer(0)]], constant RectRewriteParams &rw [[buffer(1)]],\n"
+    "                                  uint rec [[thread_position_in_grid]]) {\n"
+    "    device uint *args = all_args + rec * 5u;\n"
     "    uint rects = min(args[0] / 3u, rw.max_rects);\n"
     "    args[0] = rects * 6u;\n"
-    "    args[2] = 0u;\n"
+    "    args[2] = rec * rw.max_rects * 6u;\n"
     "    if (rw.is_indexed != 0u) args[3] = args[4];\n"
     "}\n";
 
@@ -4688,7 +4693,7 @@ static NTSTATUS submit(void *p)
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
-                u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
+                u64 out_b = (w[i + 5] & 0xffffffffu) * (w[i + 5] >> 32) * 6ull * (w[i + 4] & 0xffffffffu);
                 rect_scratch_bytes += (out_b + 15) & ~15ull;
             } else if (k == K_SYNC_DEPTH && l == 6) {
                 u64 smode = w[i + 1];
@@ -5170,12 +5175,14 @@ static NTSTATUS submit(void *p)
                                 if ((h & 0xffff) == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                                     // Find the immediately following K_INDIRECT's clamped slot `k` and rewrite once.
                                     u64 group_start = i, group_end = i;
-                                    u64 min_max_rects = ~0ull;
+                                    u64 min_max_rects = ~0ull, group_records = 1;
                                     uint32_t group_indexed = 0;
                                     while (group_end < a->words) {
                                         u64 gh = w[group_end], gl = (gh >> 16) & 0xffff;
                                         if (gl == 0 || (gh & 0xffff) != K_EXPAND_RECTS_INDIRECT || gl < 9) break;
-                                        if (w[group_end + 5] < min_max_rects) min_max_rects = w[group_end + 5];
+                                        // The slots' bounds are equal when there is more than one record.
+                                        if ((w[group_end + 5] & 0xffffffffu) < min_max_rects) min_max_rects = w[group_end + 5] & 0xffffffffu;
+                                        group_records = w[group_end + 5] >> 32;
                                         if ((w[group_end + 1] >> 33) & 1u) group_indexed = 1;
                                         group_end += gl;
                                     }
@@ -5184,15 +5191,15 @@ static NTSTATUS submit(void *p)
                                         u64 gl = (w[gi] >> 16) & 0xffff;
                                         const u64 *ro = w + gi + 1;
                                         u64 stride = ro[3] & 0xffffffffu, src_verts = ro[3] >> 32;
-                                        u64 max_rects = ro[4], elen = ro[5];
+                                        u64 max_rects = ro[4] & 0xffffffffu, records = ro[4] >> 32, elen = ro[5];
                                         uint32_t is_idx = (uint32_t)((ro[0] >> 33) & 1u);
                                         uint32_t wide_idx = (uint32_t)((ro[0] >> 32) & 1u);
                                         if (elen > 16) elen = 16;
-                                        u64 out_b = (max_rects * 6ull * stride + 15) & ~15ull;
+                                        u64 out_b = (max_rects * records * 6ull * stride + 15) & ~15ull;
                                         u64 out_off = rect_scratch_used;
                                         rect_scratch_used += out_b;
                                         if (rect_prepped < rect_expands) rect_offs[rect_prepped++] = out_off;
-                                        if (ep && args_off && ro[1] && (!is_idx || ro[6]) && max_rects > 0 && stride > 0) {
+                                        if (ep && args_off && ro[1] && (!is_idx || ro[6]) && max_rects > 0 && records > 0 && stride > 0) {
                                             struct rect_expand_params prm = {0};
                                             prm.stride = (uint32_t)stride;
                                             prm.max_rects = (uint32_t)max_rects;
@@ -5211,18 +5218,18 @@ static NTSTATUS submit(void *p)
                                             [compute setBuffer:rect_scratch offset:out_off atIndex:2];
                                             [compute setBytes:&prm length:sizeof(prm) atIndex:3];
                                             [compute setBuffer:(is_idx ? OBJ(ro[6]) : scratch) offset:(is_idx ? ro[7] : 0) atIndex:4];
-                                            [compute dispatchThreadgroups:MTLSizeMake((max_rects + 63) / 64, 1, 1)
+                                            [compute dispatchThreadgroups:MTLSizeMake((max_rects + 63) / 64, records, 1)
                                                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                                         }
                                         gi += gl;
                                     }
-                                    if (rp && args_off && min_max_rects != ~0ull) {
+                                    if (rp && args_off && min_max_rects != ~0ull && group_records) {
                                         struct rect_rewrite_params rw = { (uint32_t)min_max_rects, group_indexed };
                                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                         [compute setComputePipelineState:rp];
                                         [compute setBuffer:scratch offset:args_off atIndex:0];
                                         [compute setBytes:&rw length:sizeof(rw) atIndex:1];
-                                        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                        [compute dispatchThreadgroups:MTLSizeMake(group_records, 1, 1)
                                                 threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
                                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                     }
