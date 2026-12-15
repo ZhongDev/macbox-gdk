@@ -3204,14 +3204,14 @@ static int use_binary_archive(void)
 }
 
 // The blit option that moves a combined depth-stencil texture's depth plane
-// to or from a buffer (Metal refuses such a blit without one); none for any
-// other texture.
-static MTLBlitOption depth_plane_option(id<MTLTexture> t)
+// (or with `stencil` its stencil plane) to or from a buffer (Metal refuses
+// such a blit without one); none for any other texture.
+static MTLBlitOption plane_option(id<MTLTexture> t, int stencil)
 {
     switch (t.pixelFormat) {
     case MTLPixelFormatDepth32Float_Stencil8:
     case MTLPixelFormatDepth24Unorm_Stencil8:
-        return MTLBlitOptionDepthFromDepthStencil;
+        return stencil ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
     default:
         return MTLBlitOptionNone;
     }
@@ -3728,6 +3728,9 @@ enum {
 // indirect argument buffers, so clamp look-ahead may batch across it while
 // the barrier itself still executes at its exact stream position.
 static const u64 K_BARRIER_NO_IND = 1ull << 32;
+// Header bit 32 on K_UPLOAD and K_DOWNLOAD: the copy is of a combined
+// depth-stencil texture's stencil plane, not its depth plane.
+static const u64 K_COPY_STENCIL_PLANE = 1ull << 32;
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -5509,11 +5512,11 @@ static NTSTATUS submit(void *p)
                 BLIT
                 GPROF_TAG(2);
                 // A combined depth-stencil texture takes its depth plane
-                // (the plane D3D12 copies as subresource plane 0).
+                // (D3D12's plane 0), or its stencil plane where the header says.
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
                           sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])
-                             options:depth_plane_option(OBJ(o[4]))];
+                             options:plane_option(OBJ(o[4]), (header & K_COPY_STENCIL_PLANE) != 0)];
                 break;
             case K_COPY_TEXTURE:
                 if (len != 16) { ok = 0; break; }
@@ -5530,7 +5533,7 @@ static NTSTATUS submit(void *p)
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toBuffer:OBJ(o[9]) destinationOffset:o[10]
                destinationBytesPerRow:o[11] destinationBytesPerImage:o[12]
-                              options:depth_plane_option(OBJ(o[0]))];
+                              options:plane_option(OBJ(o[0]), (header & K_COPY_STENCIL_PLANE) != 0)];
                 break;
             case K_VERTEX_BUFFERS: {
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }

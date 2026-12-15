@@ -343,6 +343,20 @@ pub(crate) fn rect_indirect_records() -> bool {
     })
 }
 
+/// Whether copies between a buffer and a depth-stencil texture's stencil
+/// plane are made; `MACBOX_METAL_STENCIL_COPY=0` drops them, as before.
+#[cfg(windows)]
+pub(crate) fn stencil_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_METAL_STENCIL_COPY").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_METAL_STENCIL_COPY=0: buffer copies of stencil planes are dropped, as before");
+        }
+        on
+    })
+}
+
 /// Whether a mesh program declares the maximum primitives of the
 /// console's metadata even where that is more than its group's lanes, as
 /// before (`gdk_shader::emit::Options::mesh_keeps_maxima`):

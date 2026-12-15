@@ -3392,11 +3392,41 @@ pub(crate) fn take_indirect_pass_breaks() -> u64 {
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
 fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
+    let (t, level, slice, format, plane) = texture_plane_at(resource, index)?;
+    if plane != 0 {
+        refuse_plane(&t, plane);
+        return None;
+    }
+    Some((t, level, slice, format))
+}
+
+/// Says (a few times) that a copy of a texture's plane was not made.
+fn refuse_plane(t: &MetalTexture, plane: u32) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 5 {
+        tracing::warn!(plane, format = t.console_format, width = t.width, height = t.height, "metal: a copy of a texture plane was dropped");
+    }
+}
+
+/// Whether a copy between plane `plane` of `t` and a buffer footprint of
+/// `footprint_format` is one of the stencil plane, a byte a texel, as
+/// `GetCopyableFootprints` lays it out
+/// (`MACBOX_METAL_STENCIL_COPY=0`: never, as before).
+fn stencil_footprint(t: &MetalTexture, plane: u32, footprint_format: u32) -> bool {
+    plane == 1
+        && format::has_depth(t.format)
+        && format::has_stencil(t.format)
+        && crate::resource::element(footprint_format) == Some((1, 1))
+        && crate::mac_switches::stencil_copy()
+}
+
+/// [`texture_at`] with the plane, 1 for a stencil plane.
+fn texture_plane_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32, u32)> {
     let (_, desc) = crate::resource::texture_memory(resource)?;
     let t = crate::metal::texture::texture(resource)?;
     let (mips, layers) = (t.mips.max(1), if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) });
     let (level, slice, plane) = (index % mips, index / mips % layers, index / mips / layers);
-    (plane == 0).then_some((t, level, slice, desc.format))
+    Some((t, level, slice, desc.format, plane))
 }
 
 /// A level's size in texels (and depth, for a 3D texture).
@@ -3703,8 +3733,13 @@ impl Recording {
                 true
             }
             (true, false) => {
-                let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                let Some((to, level, slice, _, plane)) = texture_plane_at(dst.resource, dst.footprint.offset as u32) else { return false };
                 let f = &src.footprint;
+                let stencil = stencil_footprint(&to, plane, f.format);
+                if plane != 0 && !stencil {
+                    refuse_plane(&to, plane);
+                    return false;
+                }
                 let Some((base, _)) = crate::resource::buffer_bytes(src.resource) else { return false };
                 let extent = [f.width, f.height, f.depth];
                 let (origin, size) = region(source_box, extent, extent, at, level_size(&to, level));
@@ -3712,16 +3747,22 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
-                if !plain(&to) {
+                if !plain(&to) && !stencil {
                     return false;
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 self.end_pass();
-                let twins = self.twins_before_copy(&to);
+                let twins = if stencil { Vec::new() } else { self.twins_before_copy(&to) };
+                if stencil {
+                    self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
+                }
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
+                    if stencil {
+                        s.stencil_plane();
+                    }
                     s.fix_place(0, 1, base as u64 + offset, bytes);
                     s.barrier();
                 } else {
@@ -3732,6 +3773,9 @@ impl Recording {
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(buf.handle, 0, pitch, image, to.handle, level, slice, at, size);
+                    if stencil {
+                        s.stencil_plane();
+                    }
                     s.barrier();
                     self.current.buffer_uploads.push(BufferUpload {
                         src_va: base as u64 + offset,
@@ -3746,8 +3790,13 @@ impl Recording {
                 true
             }
             (false, true) => {
-                let Some((from, level, slice, _)) = texture_at(src.resource, src.footprint.offset as u32) else { return false };
+                let Some((from, level, slice, _, plane)) = texture_plane_at(src.resource, src.footprint.offset as u32) else { return false };
                 let f = &dst.footprint;
+                let stencil = stencil_footprint(&from, plane, f.format);
+                if plane != 0 && !stencil {
+                    refuse_plane(&from, plane);
+                    return false;
+                }
                 let Some((base, _)) = crate::resource::buffer_bytes(dst.resource) else { return false };
                 let whole = level_size(&from, level);
                 let (origin, size) = region(source_box, whole, whole, at, [f.width, f.height, f.depth]);
@@ -3755,8 +3804,12 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, at, size) else { return false };
-                if !plain(&from) {
+                if !plain(&from) && !stencil {
                     return false;
+                }
+                if stencil {
+                    self.end_pass();
+                    self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
@@ -3765,6 +3818,9 @@ impl Recording {
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, level, slice, origin, size, place.handle, place.offset, pitch, image);
+                    if stencil {
+                        s.stencil_plane();
+                    }
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     s.barrier();
@@ -3778,6 +3834,9 @@ impl Recording {
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, level, slice, origin, size, buf.handle, 0, pitch, image);
+                    if stencil {
+                        s.stencil_plane();
+                    }
                     s.barrier();
                     self.current.buffer_downloads.push(BufferDownload {
                         dst_va: base as u64 + offset,
@@ -4864,6 +4923,112 @@ mod tests {
         }
         m.release(depth_out.handle);
         m.release(stencil_out.handle);
+    }
+
+    /// A depth-stencil texture's stencil plane is copied from a buffer and
+    /// back, a byte a texel, with the texture's depth and the bytes between
+    /// rows left alone; and what a shader wrote into the stencil through an
+    /// unordered view (kept in a twin) is what a copy then reads. Copies of
+    /// the plane with other footprints are refused.
+    #[test]
+    fn the_stencil_plane_copies_to_and_from_a_footprint() {
+        use crate::resource::{PlacedFootprint, test_buffer, test_target};
+        let name = "the_stencil_plane_copies_to_and_from_a_footprint";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const PITCH: usize = 256;
+        // DXGI D32_FLOAT_S8X24_UINT.
+        let ds = test_target(64, 64, 20, 2);
+        let tex = crate::metal::texture::texture(ds).expect("depth target");
+        let [from, to] = [0, 1].map(|_| test_buffer(1 << 16));
+        // SAFETY: each buffer's whole memory, touched with the GPU idle.
+        let bytes = |b: This| unsafe { std::slice::from_raw_parts_mut(buffer_bytes(b).expect("memory").0, PITCH * 64) };
+        let pattern = |x: usize, y: usize| (x * 7 + y * 13) as u8;
+        for (i, b) in bytes(from).iter_mut().enumerate() {
+            let (x, y) = (i % PITCH, i / PITCH);
+            *b = if x < 64 { pattern(x, y) } else { 0xee };
+        }
+        let buffer = |resource, format| super::super::CopyLocation {
+            resource,
+            kind: 1,
+            footprint: PlacedFootprint { offset: 0, format, width: 64, height: 64, depth: 1, row_pitch: PITCH as u32 },
+        };
+        // Subresource 1 of one level and slice: the stencil plane.
+        let plane = || super::super::CopyLocation {
+            resource: ds,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 1, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        // DXGI R8_UINT.
+        const BYTE: u32 = 62;
+        let errors = m.errors();
+        // As `run`, with the copies through the CPU a submission makes for
+        // memory the GPU has not.
+        let submit = |mut r: Recording| {
+            r.close();
+            for segment in &r.done {
+                segment.expand_rects();
+                let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                segment.finish_downloads();
+            }
+        };
+        for wrapped in [false, true] {
+            if wrapped {
+                [from, to].into_iter().for_each(|b| crate::metal::memory::wrap(bytes(b).as_ptr() as usize, 1 << 16));
+            }
+            bytes(to).fill(0x55);
+            let mut r = Recording::default();
+            assert!(!r.copy_region(&plane(), [0; 3], &buffer(from, 28), None), "4 bytes a texel");
+            assert!(!r.copy_region(&buffer(to, 28), [0; 3], &plane(), None), "4 bytes a texel");
+            // Depth 0.75 and stencil 0x11 first.
+            let a = Attachment { texture: tex.handle, load: 1, ..Default::default() };
+            r.use_depth_twin(&tex, crate::metal::texture::DEPTH, true);
+            r.current.stream.pass(&[], Some((a, 0.75)), Some((a, 0x11)), (64, 64), 1, 1);
+            r.current.stream.end_pass();
+            assert!(r.copy_region(&plane(), [0; 3], &buffer(from, BYTE), None), "an upload");
+            assert!(r.copy_region(&buffer(to, BYTE), [0; 3], &plane(), None), "a download");
+            assert_eq!((r.current.buffer_uploads.len(), r.current.buffer_downloads.len()), if wrapped { (0, 0) } else { (1, 1) });
+            submit(r);
+            let wrong = |want: &dyn Fn(usize, usize) -> u8| {
+                let got = bytes(to);
+                // The CPU's copy writes what lies between the rows too, as
+                // for every texture.
+                let columns = if wrapped { PITCH } else { 64 };
+                (0..columns * 64)
+                    .map(|i| (i % columns, i / columns))
+                    .find(|&(x, y)| got[y * PITCH + x] != if x < 64 { want(x, y) } else { 0x55 })
+            };
+            assert_eq!(wrong(&pattern), None, "the first wrong byte after a copy in and out");
+            assert!(read_slice(m, &tex, 0).iter().all(|&d| d == 0.75f32.to_bits()), "the depth plane");
+
+            // Through the twin: a shader's write, then the copy; and back.
+            let twin = tex.depth_twin().expect("depth twin");
+            let p = &twin.planes[1];
+            let view = p.view((p.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("plane view").handle;
+            let mut r = Recording::default();
+            r.use_depth_twin(&tex, crate::metal::texture::TWIN, true);
+            r.current.stream.clear_uav(2, view, 0, 64 | (64 << 32), 1, [0x5a, 0, 0, 0]);
+            assert!(r.copy_region(&buffer(to, BYTE), [0; 3], &plane(), None), "a download after the twin");
+            submit(r);
+            assert_eq!(wrong(&|_, _| 0x5a), None, "the first wrong byte after a write to the twin");
+            let mut r = Recording::default();
+            assert!(r.copy_region(&plane(), [0; 3], &buffer(from, BYTE), None), "an upload before the twin");
+            r.use_depth_twin(&tex, crate::metal::texture::TWIN, false);
+            let out = m.new_buffer(PITCH * 64).expect("buffer");
+            r.current.stream.barrier();
+            r.current.stream.download(p.handle, 0, 0, [0; 3], [64, 64, 1], out.handle, 0, PITCH as u64, (PITCH * 64) as u64);
+            submit(r);
+            // SAFETY: the GPU is done with the buffer.
+            let twin_bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, PITCH * 64) };
+            let bad = (0..64 * 64).map(|i| (i % 64, i / 64)).find(|&(x, y)| twin_bytes[y * PITCH + x] != pattern(x, y));
+            assert_eq!(bad, None, "the twin's first wrong byte after an upload");
+            m.release(out.handle);
+            assert_eq!(m.errors(), errors, "a command buffer ended in an error");
+        }
+        [from, to].into_iter().for_each(|b| crate::metal::memory::unwrap(bytes(b).as_ptr() as usize, 0));
     }
 
     /// Room for the rectangles of every record of an indirect list.

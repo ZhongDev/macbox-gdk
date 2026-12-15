@@ -758,6 +758,19 @@ impl Stream {
         );
     }
 
+    /// Header bit 32 of an upload or a download: it copies the stencil plane
+    /// (`metal-bridge.sh::K_COPY_STENCIL_PLANE`).
+    const COPY_STENCIL_PLANE_BIT: u64 = 1u64 << 32;
+
+    /// The last command, an [`Stream::upload`] or [`Stream::download`] of a
+    /// combined depth-stencil texture, copies its stencil plane, one byte a
+    /// texel, not its depth plane.
+    pub(crate) fn stencil_plane(&mut self) {
+        let header = &mut self.words[self.last_op - 1];
+        debug_assert!([Kind::Upload as u64, Kind::Download as u64].contains(&(*header & 0xffff)));
+        *header |= Self::COPY_STENCIL_PLANE_BIT;
+    }
+
     /// Commands recorded.
     #[cfg(test)]
     pub(crate) fn commands(&self) -> usize {
