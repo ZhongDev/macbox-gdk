@@ -2805,7 +2805,7 @@ impl Tracked {
 
     /// Shaders may write the copy's bytes `[from, to)` until [`Tracked::disarm`]:
     /// pages there written next after they were taken have their bytes kept
-    /// first ([`Tracked::saved`]).
+    /// first ([`Tracked::saved_now`]).
     pub(crate) fn arm(&self, from: usize, to: usize) {
         let (from, to) = (from.max(self.start), to.min(self.end));
         // mac: pages shaders may write are guarded again (`MACBOX_HOT_OPEN`).
@@ -2832,7 +2832,8 @@ impl Tracked {
     }
 
     /// Page `page` (a page number) needs no saving any more: its copy-back
-    /// is under way.
+    /// is under way (tests; [`Tracked::unarm_marked`] does it in a run).
+    #[cfg(test)]
     pub(crate) fn unarm(&self, page: usize) {
         let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
         if saved.armed(page) {
@@ -2862,7 +2863,7 @@ impl Tracked {
     }
 
     /// mac (`MACBOX_RELAY_DECLARE_ALL`): whether page `page` (a page
-    /// number) has bytes saved ([`Tracked::saved`] without taking them).
+    /// number) has bytes saved ([`Tracked::saved_now`]).
     pub(crate) fn has_saved(&self, page: usize) -> bool {
         self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.contains_key(&page)
     }
@@ -2879,6 +2880,8 @@ impl Tracked {
     /// The bytes page `page` (a page number) held when it was first written
     /// since it was taken, if it was armed then (and so changed), with what
     /// the copy took of it since: the copy's bytes before the submission.
+    /// Takes them (tests; [`Tracked::saved_now`] leaves them).
+    #[cfg(test)]
     pub(crate) fn saved(&self, page: usize) -> Option<Box<[u8]>> {
         self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.remove(&page)
     }
@@ -4116,8 +4119,10 @@ impl Tracked {
 }
 
 impl Tracked {
-    /// [`Tracked::saved`] without taking them: the bytes stay for
-    /// [`Tracked::unarm_marked`], which keeps such a page changed.
+    /// The bytes page `page` (a page number) held when it was first written
+    /// since it was taken, if it was armed then, with what the copy took of
+    /// it since. They stay for [`Tracked::unarm_marked`], which keeps such a
+    /// page changed.
     pub(crate) fn saved_now(&self, page: usize) -> Option<Box<[u8]>> {
         self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.get(&page).cloned()
     }
