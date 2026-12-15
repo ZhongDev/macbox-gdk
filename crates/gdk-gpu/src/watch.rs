@@ -452,6 +452,10 @@ static FAULTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn fault(kind: usize) {
     FAULTS[kind].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    if kind == 0 {
+        tests::OPENING_FAULTS.with(|n| n.set(n.get() + 1));
+    }
 }
 
 thread_local! {
@@ -4493,12 +4497,13 @@ pub(crate) mod tests {
         let _ = heap.take(h, h + 16 * PAGE);
         assert!((0..16).all(|k| read_only(h + k * PAGE)));
         LAST_FAULT.with(|c| c.set((0, 0)));
-        let faults_before = FAULTS[0].load(Ordering::Relaxed);
+        // This thread's: other tests fault meanwhile.
+        let faults_before = OPENING_FAULTS.get();
         for k in 0..16 {
             // SAFETY: committed heap pool page.
             unsafe { ((h + k * PAGE) as *mut u8).write_volatile((k + 1) as u8) };
         }
-        let faults_taken = FAULTS[0].load(Ordering::Relaxed) - faults_before;
+        let faults_taken = OPENING_FAULTS.get() - faults_before;
         assert!(
             faults_taken <= 7,
             "sequential 16-page heap write should read-ahead (expected <= 7 faults, got {faults_taken})"
@@ -5240,11 +5245,14 @@ pub(crate) mod tests {
     thread_local! {
         /// `VirtualProtect` calls this thread made in `protect`.
         pub(crate) static PROTECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Write faults of this thread that opened a guarded block.
+        pub(crate) static OPENING_FAULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// `single` views of one page each side by side, as the runtime's page
     /// mappings make them, then one view of `single` pages: the address of
-    /// the first, and of the long one.
+    /// the first, and of the long one. The long one lies in one lock stripe:
+    /// guarding takes a call for each stripe, so across two it takes two.
     fn views_side_by_side(single: usize) -> (usize, usize) {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
@@ -5264,16 +5272,23 @@ pub(crate) mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
-            let base = VirtualAlloc2(
-                GetCurrentProcess(),
-                std::ptr::null(),
-                len,
-                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-                PAGE_NOACCESS,
-                std::ptr::null_mut(),
-                0,
-            ) as usize;
-            assert_ne!(base, 0);
+            let base = loop {
+                let base = VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                assert_ne!(base, 0);
+                let long = base / PAGE + single;
+                if long >> PAGE_STRIPE_SHIFT == (long + single - 1) >> PAGE_STRIPE_SHIFT {
+                    break base;
+                }
+                // Kept, so the next one lies elsewhere.
+            };
             let map = |at: usize, offset: usize, n: usize| {
                 VirtualFree(at as *mut _, n * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
                 let view = MapViewOfFile3(
