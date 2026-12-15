@@ -311,7 +311,11 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair || name.contains("cmpst") || name.contains("mskor") {
+                } else if pair
+                    || name.contains("cmpst")
+                    || name.contains("mskor")
+                    || name.starts_with("ds_wrap")
+                {
                     2
                 } else {
                     1
@@ -886,5 +890,25 @@ mod image_address_tests {
         let w0 = 0x3C << 26 | (0xA2 & 0x7F) << 18 | 0xA2 >> 7 | 1 << 1 | 1 << 3 | 0xF << 8;
         let addr = nsa_addresses([w0, 0x0000_0A01, 0x0009_0507, 0xBF81_0000]);
         assert_eq!(addr, [1, 7, 5, 9].map(|r| vector(r, 1)));
+    }
+
+    /// `ds_wrap_rtn_b32 v4, v1, v2, v3` reads the limit it wraps at (v2) and
+    /// the number it adds below that (v3); `ds_add_rtn_u32` reads v2 alone.
+    #[test]
+    fn a_ds_wrap_takes_two_data_operands() {
+        let data = |op: u32| {
+            let code: Vec<u8> = [0x36 << 26 | op << 18, 0x0403_0201, 0xBF81_0000]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            let list = crate::gfx10::decode(&code).expect("decode");
+            let Fields::Ds { data, .. } = list[0].fields(false) else {
+                panic!("not a DS instruction");
+            };
+            (list[0].name(), data)
+        };
+        let wrap = (Some("ds_wrap_rtn_b32"), vec![vector(2, 1), vector(3, 1)]);
+        assert_eq!(data(0x34), wrap);
+        assert_eq!(data(0x20), (Some("ds_add_rtn_u32"), vec![vector(2, 1)]));
     }
 }
