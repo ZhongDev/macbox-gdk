@@ -171,10 +171,18 @@ fn other_threads(ids: &mut Vec<u32>, limit: usize) -> bool {
     true
 }
 
+/// Held through a dump. Two threads that dump at once (the stall watch and
+/// `MACBOX_STACKS`) can each suspend the other, and then neither resumes.
+fn one_dump() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Every other thread's stack into `file`, as raw addresses (the module
 /// table placed before or after names them), with a line before each step,
 /// so a dump that stops shows where. `at` names the dump.
 pub(crate) fn dump_raw(file: &std::fs::File, at: std::fmt::Arguments, walker: &mut Walker) {
+    let _one = one_dump();
     line(file, format_args!("dump at {at}: taking a thread snapshot"));
     let Walker { ids, frames, copy } = walker;
     if !other_threads(ids, ids.capacity()) {
@@ -243,6 +251,7 @@ struct Aligned(CONTEXT);
 /// Prints every other thread's stack to stderr.
 #[cfg(any(feature = "diagnostics", test))]
 fn dump_stacks(walker: &mut Walker) {
+    let _one = one_dump();
     let mut ids = Vec::new();
     if !other_threads(&mut ids, usize::MAX) {
         return;
