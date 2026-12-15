@@ -2486,10 +2486,9 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             // A typed access must find a texture buffer: id 0 faults the GPU
             // where D3D12's null view takes it. A stand-in of the format's
             // kind reads 0 and takes the writes.
+            // (Where memory is missing, the address it waits on is noted:
+            // the start above, the rest in `typed_view`.)
             Err(why) => {
-                if why == 3 && at + offset != 0 {
-                    meta.missed_va = at + offset;
-                }
                 if why == 4 && TYPED_FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::warn!(
                         address = format_args!("{:#x}", at + offset),
@@ -2769,7 +2768,11 @@ fn typed_view(
     if avail < size {
         // Re-mirror this slot if tail pages arrive later, while reading the valid prefix now.
         if address != 0 {
-            meta.missed_va = address.saturating_add(avail);
+            // Other wraps may hold what follows: it waits on the first page
+            // none does (the next one where that came meanwhile, for the
+            // writer's look at it).
+            let tail = address.saturating_add(avail);
+            meta.missed_va = crate::metal::memory::first_gap(tail, size - avail).unwrap_or(tail);
         }
         if avail < bytes {
             return Err(3);
@@ -4366,6 +4369,47 @@ mod tests {
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A typed view cut short waits on the page that is missing, not on one
+    /// it has: where its first texel lies across the end of what is wrapped
+    /// (no texel can be read yet), and where the pages before the missing one
+    /// are separate wraps. Made again once the page is there, it is whole.
+    #[test]
+    fn a_typed_view_cut_short_waits_on_the_page_that_is_missing() {
+        let name = "a_typed_view_cut_short_waits_on_the_page_that_is_missing";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        // RGB32F, one element, its first 4 bytes the last of page 0; RGBA32F
+        // over three pages.
+        for (what, wrapped, format, first, count, bytes) in
+            [("a texel across two pages", 1usize, 6u32, 5461u32, 1u32, 12u64), ("a third page", 2, 2, 0, 12288, 3 << 16)]
+        {
+            let pages = wrapped + 1;
+            let len = (pages as u64) << 16;
+            // SAFETY: a fresh allocation of ours.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), pages << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            for k in 0..wrapped {
+                crate::metal::memory::wrap(at as usize + (k << 16), 1 << 16);
+            }
+            let desc = [format, 1, 0x1688, 0, first, 0, count, 0, 0, 0];
+            let mut meta = SlotMeta::default();
+            let _ = buffer_view(at, len, Some(&desc), false, &mut meta);
+            assert_eq!(meta.missed_va >> 16, (at >> 16) + wrapped as u64, "{what}: waits on the missing page");
+            crate::metal::memory::wrap(at as usize + (wrapped << 16), 1 << 16);
+            let mut meta = SlotMeta::default();
+            let e = buffer_view(at, len, Some(&desc), false, &mut meta);
+            assert_eq!((meta.missed_va, e.metadata), (0, bytes), "{what}: whole");
+            assert!(meta.typed_view.is_some(), "{what}: not a stand-in");
+            drop(meta);
+            for k in (0..pages).rev() {
+                crate::metal::memory::unwrap(at as usize + (k << 16), 0);
+            }
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
     }
 
     /// The same for a raw or structured view: it is cut at the end of what is
