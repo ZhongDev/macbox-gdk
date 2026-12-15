@@ -259,6 +259,46 @@ fn vop3_accumulator_modifiers_affect_the_lowering() {
     }
 }
 
+/// The half-precision dot products translate, each modifier makes another
+/// program, and forms whose meaning is not known are refused.
+#[test]
+fn half_precision_dot_products_lower() {
+    // v_dot2c_f32_f16 v0, v1, v2, adding to v0 = v3.
+    let dot2c = |op: &[u32]| lower_valu(&[&[0x7E00_0303], op].concat());
+    let l = dot2c(&[0x0400_0501]).unwrap();
+    assert_eq!(l.f16_calls[1], 2, "two multiply-adds");
+    // A literal (both halves are its own) is read, an inline constant not.
+    assert!(dot2c(&[0x0400_04FF, 0x3C00_4000]).is_ok());
+    assert!(dot2c(&[0x0400_04F2]).is_err());
+    // DPP reads src0 from another lane; its neg is refused.
+    assert!(dot2c(&[0x0400_04FA, 0xFF00_B101]).is_ok());
+    assert!(dot2c(&[0x0400_04FA, 0xFF10_B101]).is_err());
+
+    // v_dot2_f32_f16 v0, v1, v2, v3 with op_sel_hi as assemblers write it.
+    let dot2 = |first: u32, second: u32| lower_valu(&[0xCC13_4000 ^ first, 0x1C0E_0501 ^ second]);
+    let plain = dot2(0, 0).unwrap();
+    assert_eq!(plain.f16_calls[1], 2, "two multiply-adds");
+    let mut seen = vec![plain.dxil];
+    for (first, second, what) in [
+        (1 << 11, 0, "op_sel[0]"),
+        (1 << 12, 0, "op_sel[1]"),
+        (0, 1 << 27, "op_sel_hi[0]"),
+        (0, 1 << 28, "op_sel_hi[1]"),
+        (0, 1 << 29, "neg_lo[0]"),
+        (0, 1 << 30, "neg_lo[1]"),
+        (0, 1 << 31, "neg_lo[2]"),
+        (1 << 8, 0, "neg_hi[0]"),
+        (1 << 9, 0, "neg_hi[1]"),
+        (1 << 15, 0, "clamp"),
+    ] {
+        let made = dot2(first, second).unwrap().dxil;
+        assert!(!seen.contains(&made), "{what} was dropped");
+        seen.push(made);
+    }
+    assert!(dot2(1 << 10, 0).is_err(), "neg_hi[2]");
+    assert!(dot2(1 << 13, 0).is_err(), "op_sel[2]");
+}
+
 #[test]
 fn inline_floats_on_16_bit_integer_operands_are_their_f32_bits() {
     let dxil = |body: &[u32]| lower_valu(body).unwrap().dxil;

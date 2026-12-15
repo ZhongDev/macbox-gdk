@@ -491,6 +491,65 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, x, m))
     }
 
+    /// `v_dot2_f32_f16` (VOP3P) and `v_dot2c_f32_f16` (VOP2, its sum in the
+    /// destination): an f32 plus the products of two sources' low and high
+    /// f16 halves. Those products are exact in f32, so it does not matter
+    /// whether the host's multiply-adds are fused.
+    // shortcut: two sums, the low halves' product first, each rounded; the
+    // console's order and whether it rounds between them are not checked.
+    pub(super) fn dot2_f16(&mut self, inst: &Inst) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let c = self.cur;
+        // Of each source, the low product's operands and the high one's.
+        let mut halves = [Vec::new(), Vec::new()];
+        let mut sum = if inst.name() == "v_dot2c_f32_f16" {
+            let Some(Operand::Vector { reg, .. }) = v.dst else {
+                return Err("an accumulator");
+            };
+            if v.opsel != 0 || v.omod != 0 || v.clamp || v.sdwa.is_some() {
+                return Err("modifiers on v_dot2c_f32_f16");
+            }
+            let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+            for k in 0..2 {
+                if matches!(v.src.get(k), Some(Operand::Const(_))) {
+                    // shortcut: as for `v_pk_fmac_f16` ([`Self::fmac_half`]).
+                    return Err("a constant operand of v_dot2c_f32_f16");
+                }
+                let x = self.src(inst, k)?;
+                for (xs, (op, by)) in halves.iter_mut().zip([(Bin::And, low), (Bin::LShr, k16)]) {
+                    let h = self.s.m.bin(c, op, x, by);
+                    xs.push(self.f16_to_f32(c, h));
+                }
+            }
+            let sum = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+            self.as_float(sum)
+        } else {
+            // The third source is a whole f32; what its neg_hi and op_sel
+            // bits do is not checked on the console.
+            if v.omod != 0 || (v.neg_hi | v.opsel) >> 2 & 1 != 0 {
+                return Err("modifiers on v_dot2_f32_f16");
+            }
+            let zero = self.s.m.f32(0x8000_0000);
+            for (xs, (high, neg)) in halves.iter_mut().zip([(false, v.neg), (true, v.neg_hi)]) {
+                for k in 0..2 {
+                    let h = self.packed_src(inst, k, high, true)?;
+                    let mut x = self.f16_to_f32(c, h);
+                    if neg >> k & 1 != 0 {
+                        x = self.s.m.bin(c, Bin::Sub, zero, x);
+                    }
+                    xs.push(x);
+                }
+            }
+            self.fsrc(inst, 2)?
+        };
+        for xs in halves {
+            sum = self.fmad(xs[0], xs[1], sum);
+        }
+        Ok(sum)
+    }
+
     /// Half `high` of source `k` of `v_pk_fmac_f16`, in the low 16 bits: a
     /// VOP2 operation (no op_sel) whose third source is its destination.
     fn fmac_half(&mut self, inst: &Inst, k: usize, high: bool) -> Result<V, Why> {

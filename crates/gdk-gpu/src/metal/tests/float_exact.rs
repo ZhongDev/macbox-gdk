@@ -386,3 +386,137 @@ fn the_ieee_division_sequence_rounds_correctly() {
         assert!(wrong.is_empty(), "{} quotients are not n / d", wrong.len());
     }
 }
+
+/// `v_dot2_f32_f16` and `v_dot2c_f32_f16` on this GPU give, bit for bit, the
+/// f32 sums `gdk_shader`'s `lower::valu16` (`dot2_f16`) means: the sum plus
+/// the low halves' product, rounded, plus the high halves', rounded; f16
+/// denormals kept, f32 denormals zeros of their sign. With each half
+/// picked and negated, the sum negated, the result clamped, and a source
+/// from another lane. How many cases would differ with the high halves
+/// first is printed: the console's own order is not known.
+#[test]
+fn half_precision_dot_products_are_exact() {
+    let name = "half_precision_dot_products_are_exact";
+    let Some(m) = bridge(name) else { return };
+    let widen = |h: u32| {
+        let (e, f) = (h >> 10 & 31, (h & 0x3FF) as f32);
+        let x = match e {
+            0 => f * 2f32.powi(-24),
+            31 if f == 0.0 => f32::INFINITY,
+            31 => f32::NAN,
+            _ => (1024.0 + f) * 2f32.powi(e as i32 - 25),
+        };
+        if h >> 15 & 1 != 0 { -x } else { x }
+    };
+    let flush = |x: f32| if x.is_subnormal() { 0f32.copysign(x) } else { x };
+    let edges = [
+        0x0000, 0x8000, 0x0001, 0x83FF, 0x0400, 0x3C00, 0xBC00, 0x3C01, 0x7BFF, 0xFBFF, 0x7C00,
+        0xFC00, 0x7E00,
+    ];
+    let sums = [0, 0x8000_0000, 1, 0x3F80_0000, 0xC770_0000, 0x3380_0001, 0x7F80_0000];
+    let mut cases = Vec::new();
+    for (i, &a) in edges.iter().enumerate() {
+        for (j, &b) in edges.iter().enumerate() {
+            for (k, &c) in sums.iter().enumerate() {
+                let other = |n: usize| edges[n % edges.len()] << 16;
+                cases.push([a | other(i + j + k), b | other(3 * i + j + 5 * k), c, 0]);
+            }
+        }
+    }
+    let mut bits = Bits(0x1234_5678_9ABC_DEF1);
+    while cases.len() < 1 << 15 {
+        // Halves and sums of sizes near enough to round against each other.
+        let half = |x: u32| x & 0x83FF_83FF | (x >> 4 & 0x0F0F_0F0F) * 4 & 0x3C00_3C00 | 0x2000_2000;
+        let (a, b, c) = (half(bits.next()), half(bits.next()), bits.next());
+        cases.push([a, b, c & 0x807F_FFFF | (104 + (c >> 23 & 31)) << 23, 0]);
+    }
+    /// What a form reads: which half (by source, low product then high),
+    /// its sign, the sum's sign, the clamp, and the lane `a` comes from.
+    #[derive(Clone, Copy)]
+    struct Form {
+        high: [[bool; 2]; 2],
+        neg: [[bool; 2]; 2],
+        neg_sum: bool,
+        clamp: bool,
+        lane: usize,
+    }
+    let plain = Form {
+        high: [[false; 2], [true; 2]],
+        neg: [[false; 2]; 2],
+        neg_sum: false,
+        clamp: false,
+        lane: 0,
+    };
+    let vop3p = |f: Form| {
+        let bit = |b: bool, at: u32| u32::from(b) << at;
+        vec![
+            0xCC13_4000
+                | bit(f.clamp, 15)
+                | bit(f.high[0][0], 11)
+                | bit(f.high[0][1], 12)
+                | bit(f.neg[1][0], 8)
+                | bit(f.neg[1][1], 9),
+            0x040E_0501 // v1, v2, v3
+                | bit(f.high[1][0], 27)
+                | bit(f.high[1][1], 28)
+                | bit(f.neg[0][0], 29)
+                | bit(f.neg[0][1], 30)
+                | bit(f.neg_sum, 31),
+        ]
+    };
+    let modified = Form {
+        high: [[true, false], [false, true]],
+        neg: [[false, true], [true, false]],
+        neg_sum: true,
+        ..plain
+    };
+    let clamped = Form {
+        clamp: true,
+        ..modified
+    };
+    let v0_is_v3 = 0x7E00_0303; // v_mov_b32 v0, v3
+    let neighbour = Form { lane: 1, ..plain };
+    for (what, body, form) in [
+        ("v_dot2_f32_f16", vop3p(plain), plain),
+        ("v_dot2_f32_f16, halves and signs", vop3p(modified), modified),
+        ("v_dot2_f32_f16, clamped", vop3p(clamped), clamped),
+        ("v_dot2c_f32_f16", vec![v0_is_v3, 0x0400_0501], plain),
+        // quad_perm:[1,0,3,2]: src0 of the lane beside.
+        ("v_dot2c_f32_f16, DPP", vec![v0_is_v3, 0x0400_04FA, 0xFF00_B101], neighbour),
+    ] {
+        let Some((got, _)) = run(m, name, &body, &cases, Options::default()) else {
+            return;
+        };
+        let (mut wrong, mut order) = (Vec::new(), 0);
+        for (i, &g) in got.iter().enumerate() {
+            let [_, b, c, _] = cases[i];
+            let srcs = [cases[i ^ form.lane][0], b];
+            let sum = |first: usize| {
+                let mut s = flush(f32::from_bits(c));
+                if form.neg_sum {
+                    s = -s;
+                }
+                for p in [first, 1 - first] {
+                    let x = |k: usize| {
+                        let x = widen(srcs[k] >> if form.high[p][k] { 16 } else { 0 });
+                        if form.neg[p][k] { -x } else { x }
+                    };
+                    s = flush(x(0) * x(1) + s);
+                }
+                if form.clamp { if s > 0.0 { s.min(1.0) } else { 0.0 } } else { s }
+            };
+            let want = sum(0);
+            let same = |x: f32, y: f32| x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan();
+            order += usize::from(!same(want, sum(1)));
+            if !same(want, f32::from_bits(g)) {
+                wrong.push(format!("{:08x?}: {g:#010x}, want {:#010x}", cases[i], want.to_bits()));
+            }
+        }
+        println!(
+            "{what}: {} cases, {} wrong; {order} would differ with the high halves first",
+            got.len(),
+            wrong.len()
+        );
+        assert!(wrong.is_empty(), "{what}:\n{}", wrong[..wrong.len().min(8)].join("\n"));
+    }
+}

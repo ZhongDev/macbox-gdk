@@ -405,6 +405,10 @@ impl<'a> Lower<'a> {
                 let r = self.unary_bits(c, op, a);
                 int(self, r)
             }
+            "v_dot2_f32_f16" | "v_dot2c_f32_f16" => {
+                let r = self.dot2_f16(inst)?;
+                float(self, r)
+            }
             "v_dot4c_i32_i8" => {
                 // D += the dot product of four signed bytes, wrapping: DXIL's
                 // Dot4AddI8Packed.
