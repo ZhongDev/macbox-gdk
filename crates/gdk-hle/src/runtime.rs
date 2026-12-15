@@ -76,6 +76,9 @@ pub fn load_title_dll(file: &str) -> Result<Option<usize>, String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Title {
     pub id: u32,
+    /// The manifest spells the id in a way that was read as 0 until we
+    /// learned it, so the title's data may be under that ([`Title::folder`]).
+    pub read_as_zero: bool,
     /// The store's product id (empty if the manifest has none).
     pub store_id: String,
     /// The languages the manifest declares (`Resources`), in its order.
@@ -97,10 +100,14 @@ impl Title {
                 .find(|e| e.path == path)
                 .map(|e| e.text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
-        let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
+        let id = get("Game/TitleId").unwrap_or_default();
+        let bare = u32::from_str_radix(id, 16).ok();
+        let id = bare.or_else(|| spelled_hex(id)).unwrap_or(0);
+        let storage_mb: Option<u64> =
+            get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
-            id: id.unwrap_or(0),
+            id,
+            read_as_zero: id != 0 && bare.is_none(),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             languages: elements
                 .iter()
@@ -110,14 +117,76 @@ impl Title {
                 .filter(|language| !language.is_empty())
                 .collect(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            // Too many bytes to count are as many whole MB as can be.
+            storage_bytes: storage_mb.unwrap_or(0).min(u64::MAX >> 20) << 20,
         }
+    }
+
+    /// The folder in the data directory `data` for what the title keeps
+    /// (storage, saves, temporary files): its id in hex. A title whose id
+    /// was read as 0 before kept its data under `00000000`, maybe beside
+    /// other such titles', so nothing says what there is whose. While that
+    /// folder holds storage or saves and the title's own holds none, all is
+    /// as before: nothing is moved, copied or removed, and the title's id
+    /// stays 0. A title makes the name its saves are under (the service
+    /// configuration id) and maybe file names from its id, so with another
+    /// id it would not find them in the same folder.
+    pub fn folder(&mut self, data: &Path) -> String {
+        let own = format!("{:08X}", self.id);
+        if !self.read_as_zero {
+            return own;
+        }
+        let holds = |folder: &str| {
+            ["storage", "saves"]
+                .iter()
+                .any(|part| holds_anything(&data.join(folder).join(part)))
+        };
+        let shared = format!("{:08X}", 0);
+        if !holds(&shared) {
+            return own;
+        }
+        let (zero, named) = (data.join(&shared), data.join(&own));
+        if holds(&own) {
+            tracing::warn!(
+                used = %named.display(),
+                other = %zero.display(),
+                "this title's id was read as 0 before; both folders hold data, and the one with the title's id is used (saves missing here may be in the other)"
+            );
+            return own;
+        }
+        tracing::warn!(
+            used = %zero.display(),
+            "this title's id was read as 0 before, and there is data under that: the title goes on with it and with id 0, so that it finds its saves"
+        );
+        self.id = 0;
+        shared
     }
 
     /// Where game saves live: next to persistent local storage, under the
     /// data directory, never the cache.
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
+    }
+}
+
+/// A hex number as manifests also spell it: `0x` in front, or with spaces.
+fn spelled_hex(text: &str) -> Option<u32> {
+    let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let digits = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+        .unwrap_or(&digits);
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// Whether the folder `dir` has anything in it but what Finder leaves in
+/// folders it showed. One that cannot be read may have.
+fn holds_anything(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => {
+            entries.any(|entry| entry.map_or(true, |entry| entry.file_name() != ".DS_Store"))
+        }
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -319,6 +388,80 @@ mod tests {
             </Resources></Game>";
         assert_eq!(Title::from_manifest(text).languages, ["en-US", "fr-FR", "de-DE"]);
         assert!(Title::from_manifest("<Game/>").languages.is_empty());
+    }
+
+    #[test]
+    fn a_title_id_may_have_a_prefix_or_spaces() {
+        let title = |id: &str| Title::from_manifest(&format!("<Game><TitleId>{id}</TitleId></Game>"));
+        for spelled in ["0x00001234", "0X00001234", "0x0000 1234", "0000 1234"] {
+            let t = title(spelled);
+            assert_eq!((t.id, t.read_as_zero), (0x1234, true), "{spelled}");
+        }
+        assert_eq!((title("00001234").id, title("00001234").read_as_zero), (0x1234, false));
+        for none in ["", "0x", "not hex", "0x123456789", "0x0"] {
+            assert_eq!((title(none).id, title(none).read_as_zero), (0, false), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_storage_quota_too_large_to_count_does_not_wrap() {
+        let quota = |mb: u64| {
+            let text = format!(
+                "<Game><PersistentLocalStorage><SizeMB>{mb}</SizeMB></PersistentLocalStorage></Game>"
+            );
+            Title::from_manifest(&text).storage_bytes
+        };
+        assert_eq!(quota(64), 64 << 20);
+        assert_eq!(quota((1 << 44) - 1), !0xF_FFFF);
+        assert_eq!(quota(1 << 44), !0xF_FFFF);
+        assert_eq!(quota((1 << 44) + 1), !0xF_FFFF);
+    }
+
+    /// A title whose id was read as 0 still finds its data, and none of it
+    /// is touched; one with nothing there gets a folder of its own.
+    #[test]
+    fn data_kept_under_id_zero_is_still_found() {
+        let title = Title {
+            id: 0x1234,
+            read_as_zero: true,
+            ..Title::default()
+        };
+        // The folder, and the id the title is then given: 0 with the old
+        // folder, as the names its saves are under come from it.
+        let kept_in = |title: &Title, data: &Path| {
+            let mut title = title.clone();
+            let folder = title.folder(data);
+            assert_eq!(folder, format!("{:08X}", title.id));
+            folder
+        };
+        for part in ["storage", "saves"] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path();
+            assert_eq!(kept_in(&title, data), "00001234", "nothing anywhere");
+            // Every start made these, with nothing in them; Finder adds its own.
+            std::fs::create_dir_all(data.join("00000000/storage")).unwrap();
+            std::fs::create_dir_all(data.join("00000000/temp/x")).unwrap();
+            std::fs::write(data.join("00000000/storage/.DS_Store"), b"").unwrap();
+            assert_eq!(kept_in(&title, data), "00001234", "nothing kept");
+
+            let kept = data.join("00000000").join(part).join("a");
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, b"kept").unwrap();
+            assert_eq!(kept_in(&title, data), "00000000", "{part}");
+            // Empty folders of its own do not hide it, at any later start.
+            std::fs::create_dir_all(data.join("00001234/storage")).unwrap();
+            std::fs::create_dir_all(data.join("00001234/saves")).unwrap();
+            assert_eq!(kept_in(&title, data), "00000000", "{part}");
+            assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+
+            // Titles whose id was always read do not look there.
+            let always = Title { read_as_zero: false, ..title.clone() };
+            assert_eq!(kept_in(&always, data), "00001234");
+            // Data in its own folder goes first, and the other stays.
+            std::fs::write(data.join("00001234/saves/b"), b"own").unwrap();
+            assert_eq!(kept_in(&title, data), "00001234");
+            assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+        }
     }
 
     #[test]

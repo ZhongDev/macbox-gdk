@@ -167,8 +167,9 @@ pub fn run(
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = gdk_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let mut title = gdk_hle::runtime::Title::from_manifest(&manifest);
+    let folder = title.folder(&cfg.data_dir);
+    let storage = cfg.data_subdir(&format!("{folder}/storage"))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -177,7 +178,7 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     gdk_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = cfg.data_subdir(&format!("{folder}/temp"))?;
     gdk_hle::modules::files::mount_at('T', &temp);
     gdk_hle::runtime::set_title(gdk_hle::runtime::Title { storage, ..title });
     gdk_hle::console::set(match console {
