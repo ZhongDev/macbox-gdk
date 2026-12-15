@@ -145,13 +145,31 @@ extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: granted when the quota has room, else declined.
-extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
-    let hr = if bytes <= space().total_free {
-        S_OK
+/// There is nobody to ask: granted when that much can be written now, else
+/// declined, as a user who frees nothing would. The quota alone is not
+/// enough: on a full disk the title was told yes and its save then failed.
+/// `quota_only`: the quota alone, as before.
+fn answer(bytes: u64, space: &SpaceInfo, quota_only: bool) -> HRESULT {
+    let room = if quota_only {
+        space.total_free
     } else {
-        E_ABORT
+        space.available_free
     };
+    if bytes <= room { S_OK } else { E_ABORT }
+}
+
+extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
+    let quota_only = std::env::var("MACBOX_STORAGE_PROMPT_QUOTA").as_deref() == Ok("1");
+    let space = space();
+    let hr = answer(bytes, &space, quota_only);
+    if hr != S_OK {
+        tracing::warn!(
+            bytes,
+            available = space.available_free,
+            quota_left = space.total_free,
+            "the title's request for storage space is declined"
+        );
+    }
     xasync::finished(block, (&raw const PROMPT).cast(), hr)
 }
 
@@ -170,6 +188,35 @@ static VTABLE: Methods<8> = Methods([
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
 ]);
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    /// A prompt is granted only what can be written now, however much of
+    /// the quota is left.
+    #[test]
+    fn a_full_disk_declines_a_prompt_the_quota_would_grant() {
+        let space = |available_free| SpaceInfo {
+            available_free,
+            total_free: 100,
+            used: 20,
+            total: 120,
+        };
+        for (available, bytes, now, before) in [
+            (10, 10, S_OK, S_OK),
+            (10, 11, E_ABORT, S_OK),
+            (10, 101, E_ABORT, E_ABORT),
+            (0, 0, S_OK, S_OK),
+            (0, 1, E_ABORT, S_OK),
+            (100, 100, S_OK, S_OK),
+        ] {
+            let space = space(available);
+            assert_eq!(answer(bytes, &space, false), now, "{bytes} of {available}");
+            assert_eq!(answer(bytes, &space, true), before, "{bytes}, quota only");
+        }
+    }
+}
 
 // The folder lookup in these tests goes through the Windows file layer.
 #[cfg(all(test, windows))]
