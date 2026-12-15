@@ -453,6 +453,25 @@ fn resumed_retries_lower_as_from_the_start() {
     assert!(resumed > 0 || !super::resume_retries(), "nothing resumed");
 }
 
+/// The host catches a translation's panic and goes on to the next one on
+/// the same thread: what the first left there (asked-for exchanges, the
+/// clean-up passes' scope) does not change the next translation.
+#[test]
+fn a_panic_in_a_translation_leaves_the_next_as_it_was() {
+    for (what, words) in [("walked", in_an_if()), ("retried", many_retries(3, 3))] {
+        for mac in [walking(), Mac::default()] {
+            let next = || halves(&words, true, mac).expect("translated").dxil;
+            let before = next();
+            let panicked = std::panic::catch_unwind(|| {
+                let _passes = super::shader::CleanScope::new(u32::MAX);
+                lower::exchanges_wanted(|| panic!("asked to by a test"))
+            });
+            assert!(panicked.is_err());
+            assert!(next() == before, "{what}, {mac:?}");
+        }
+    }
+}
+
 /// The walk without the exchange changes nothing: there is nothing to walk
 /// to.
 #[test]

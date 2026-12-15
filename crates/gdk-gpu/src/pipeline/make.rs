@@ -78,6 +78,9 @@ pub(crate) struct Pending {
     /// How long making it takes in tests, in ms (0: as it does).
     #[cfg(test)]
     make_delay_ms: AtomicU64,
+    /// Whether making it panics in tests.
+    #[cfg(test)]
+    make_panics: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -124,6 +127,8 @@ impl Pending {
             prewarm_waiting: AtomicBool::new(false),
             #[cfg(test)]
             make_delay_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            make_panics: AtomicBool::new(false),
         }
     }
 
@@ -132,6 +137,22 @@ impl Pending {
     /// forms included.
     fn lasting(&self) -> bool {
         self.graphics.is_none() && !self.shaders.is_empty() && self.skipped_shader.is_none()
+    }
+
+    /// What `make` gives, none if it panics: a mistake of ours then costs
+    /// this pipeline's draws, as for one the host refuses, and not the
+    /// worker, its count in [`WAITING`] and the waits for a pipeline that
+    /// never comes.
+    fn or_panicked<T>(&self, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let made = super::caught(|| {
+            #[cfg(test)]
+            assert!(!self.make_panics.load(Ordering::Relaxed), "asked to by a test");
+            make()
+        });
+        made.unwrap_or_else(|panic| {
+            tracing::error!(shaders = ?self.shaders, panic, "making a pipeline panicked; its draws are dropped");
+            None
+        })
     }
 
     fn make(&self) {
@@ -146,20 +167,9 @@ impl Pending {
             }
             let (started, cpu) = (Instant::now(), super::thread_cpu());
             if crate::metal::on() {
-                let made = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let made = self.or_panicked(|| {
                     super::metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
-                })) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let msg = e
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| e.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("?");
-                        tracing::error!(shaders = ?self.shaders, panic = msg, "metal pipeline panicked");
-                        None
-                    }
-                };
+                });
                 tracing::debug!(
                     shaders = ?self.shaders,
                     ms = started.elapsed().as_millis() as u64,
@@ -169,7 +179,7 @@ impl Pending {
                 let _ = self.metal.set(made);
                 return None;
             }
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = self.or_panicked(|| HostPipeline::new(&self.shaders, self.graphics.as_deref()));
             #[cfg(feature = "diagnostics")]
             log_built(&self.key);
             let (user, kernel) = super::thread_cpu_since(cpu);
@@ -1106,6 +1116,34 @@ mod tests {
         assert_eq!(lost.skips.load(Ordering::Relaxed), 3);
         assert!(lost.made.get().is_none());
         made_at_last(&lost);
+    }
+
+    /// A pipeline whose making panics is one the host gives none for, on
+    /// either backend: whoever waits for it sees that, the counts go back,
+    /// and the workers go on to the next. More of them than there are
+    /// workers, as one used to end its worker.
+    #[test]
+    fn a_panic_while_making_a_pipeline_ends_no_worker() {
+        let broken: Vec<_> = (0..32).map(|_| slow("compute", 0)).collect();
+        for p in &broken {
+            p.make_panics.store(true, Ordering::Relaxed);
+            begin_unwaited(p);
+        }
+        let next = slow("compute", 1);
+        begin(&next);
+        for p in broken.iter().chain([&next]) {
+            made_at_last(p);
+            assert!(matches!(p.made.get(), Some(None)));
+        }
+        // Other tests' pipelines count here too, none for long.
+        let started = Instant::now();
+        let counted = || {
+            WAITING.load(Ordering::Relaxed) != 0 || broken.iter().any(|p| p.prewarm_waiting.load(Ordering::Relaxed))
+        };
+        while counted() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::yield_now();
+        }
+        assert!(!counted(), "a pipeline still counts as waiting");
     }
 
     /// Only on Metal, with the switch on, a compute pipeline of one shader

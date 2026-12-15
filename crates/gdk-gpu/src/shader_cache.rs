@@ -1986,6 +1986,23 @@ mod tests {
         assert_eq!(fails.load(Ordering::Relaxed), 1);
     }
 
+    /// A translator that panics leaves nothing on disk, and no lock that
+    /// the next translation of the container trips over: it is translated
+    /// and stored then (a run after a fix, say).
+    #[test]
+    fn a_panic_in_a_translation_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let translate = |works: bool| {
+            let translate = move |_: &[u8]| if works { Ok(shader()) } else { panic!("asked to by a test") };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cached(&cache, &[7; 32], b"container", translate)))
+        };
+        assert!(translate(false).is_err());
+        assert!(walk(dir.path()).is_empty(), "an entry for a panic");
+        assert_eq!(translate(true).unwrap(), (Ok(shader()), false));
+        assert_eq!(translate(false).unwrap(), (Ok(shader()), true), "from the cache");
+    }
+
     /// A translation whose entry cannot be written (the cache folder is
     /// a file now) is handed back as it was made, not made again.
     #[test]

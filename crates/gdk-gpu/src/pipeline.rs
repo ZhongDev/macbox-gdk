@@ -279,12 +279,12 @@ impl Shader {
                     let _ = gdk_shader::emit::code_table_loads();
                     let _ = gdk_shader::emit::halves_order_sites();
                     let _ = gdk_shader::emit::walk_stall_sites();
-                    let done = translate(&container, self.options);
+                    let done = translation_or_panic(self.stage, &self.hash, || {
+                        translate(&container, self.options)
+                    });
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     note_walk_stalls(&self.hash, &done);
-                    // After the translation, not before: if it panics, the
-                    // bytes are still there for the next try.
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
@@ -470,12 +470,50 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
     ((now.0 - then.0) / 10_000, (now.1 - then.1) / 10_000)
 }
 
+/// What `make` gives, or what it panicked with.
+#[cfg(windows)]
+fn caught<T>(make: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).map_err(|e| {
+        let text = e.downcast_ref::<&str>().copied().or_else(|| e.downcast_ref::<String>().map(String::as_str));
+        text.unwrap_or("?").to_owned()
+    })
+}
+
+/// What `translate` gives, where a panic is a translation that failed: a
+/// mistake of ours over one shader costs that shader's draws, once, and not
+/// the thread that asked, nor the same panic at every later use. Around the
+/// shader cache, which keeps a refusal on disk but writes nothing when the
+/// translator panics: the next run tries again. What a translation keeps for
+/// its thread is set back as it unwinds or when the next one starts.
+#[cfg(windows)]
+fn translation_or_panic<T>(
+    stage: &str,
+    hash: &str,
+    translate: impl FnOnce() -> (Result<T, String>, bool),
+) -> (Result<T, String>, bool) {
+    caught(translate).unwrap_or_else(|panic| {
+        tracing::error!(stage, hash, panic, "shader translation panicked");
+        (Err(format!("the translator panicked: {panic}")), false)
+    })
+}
+
+/// Tests: the container whose translation panics, and how often it did.
+#[cfg(all(test, windows))]
+const PANICS: &[u8] = b"a container whose translation panics";
+#[cfg(all(test, windows))]
+static PANICKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The translation, and whether it came from the cache.
 #[cfg(windows)]
 fn translate(
     container: &[u8],
     options: Option<gdk_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
+    #[cfg(test)]
+    if container == PANICS {
+        PANICKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        panic!("asked to by a test");
+    }
     let options = options.unwrap_or_else(crate::runtime_options);
     let (host, cached) = crate::shader_cache::host_shader_with(container, options);
     (host.and_then(|host| with_resources(container, host)), cached)
@@ -631,26 +669,24 @@ pub(crate) fn translate_linked(
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
     let options = crate::runtime_options();
-    let (translated, from_cache) = crate::shader_cache::host_linked(
-        &ms.full_hash,
-        ps.map(|p| &p.full_hash),
-        options,
-        merge_mesh_rows(),
-        || {
-            let load = |s: &Shader| {
-                let mut c = s.container.lock().unwrap_or_else(|e| e.into_inner());
-                if c.is_empty()
-                    && let (Some(full), Some(dir)) = (s.spilled.get(), SPILL_DIR.get())
-                {
-                    *c = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
-                }
-                c.clone()
-            };
-            let mesh_bytes = load(ms);
-            let pixel_bytes = ps.map(load);
-            (mesh_bytes, pixel_bytes)
-        },
-    );
+    let load = || {
+        let load = |s: &Shader| {
+            let mut c = s.container.lock().unwrap_or_else(|e| e.into_inner());
+            if c.is_empty()
+                && let (Some(full), Some(dir)) = (s.spilled.get(), SPILL_DIR.get())
+            {
+                *c = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+            }
+            c.clone()
+        };
+        let mesh_bytes = load(ms);
+        let pixel_bytes = ps.map(load);
+        (mesh_bytes, pixel_bytes)
+    };
+    let (translated, from_cache) = translation_or_panic("linked mesh", &ms.hash, || {
+        let pixel = ps.map(|p| &p.full_hash);
+        crate::shader_cache::host_linked(&ms.full_hash, pixel, options, merge_mesh_rows(), load)
+    });
     let result = match translated {
         Ok((ms_host, ps_host)) => {
             let outputs = gdk_shader::emit::mesh_outputs(&ms_host.dxil);
@@ -2057,5 +2093,7 @@ mod tests {
 mod depth_bounds_test;
 #[cfg(all(test, windows))]
 mod loader_lock_tests;
+#[cfg(all(test, windows))]
+mod panic_tests;
 #[cfg(all(test, windows))]
 mod thread_dispatch_tests;
