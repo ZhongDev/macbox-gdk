@@ -42,6 +42,34 @@ const HEAP_ELEMENT_WAVE32: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// User data: s0 a root constant, s1 the resource heap, s2 a table with a
+/// raw UAV. The buffer at heap index 1 if s0 is 0, else the one at index 2,
+/// joined: each lane stores dword 1 of its element `lane` to dword `lane`
+/// of the UAV.
+const HEAP_JOIN_WAVE32: &[u32] = &[
+    0xBE86_0301, // s_mov_b32 s6, s1
+    0xBE87_0380, // s_mov_b32 s7, 0
+    0xBE8C_0302, // s_mov_b32 s12, s2
+    0xBE8D_0380, // s_mov_b32 s13, 0
+    0xF408_0406,
+    0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0xBF06_8000, // s_cmp_eq_u32 s0, 0
+    0xBF85_0003, // s_cbranch_scc1 -> 0x2c
+    0xF408_0203,
+    0xFA00_0040, // s_load_dwordx4 s[8:11], s[6:7], 0x40
+    0xBF82_0002, // s_branch -> 0x34
+    0xF408_0203,
+    0xFA00_0020, // 0x2c: s_load_dwordx4 s[8:11], s[6:7], 0x20
+    0x3402_0082, // 0x34: v_lshlrev_b32 v1, 2, v0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE030_2004,
+    0x8002_0200, // buffer_load_dword v2, v0, s[8:11], 0 idxen offset:4
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE070_1000,
+    0x8004_0201, // buffer_store_dword v2, v1, s[16:19], 0 offen
+    0xBF81_0000, // s_endpgm
+];
+
 /// User data: s0 a table with a 2x1 texture, s1 a root constant, s2 a table
 /// with a raw UAV. The root constant picks the immediate sampler by a
 /// branch, clamping (non-zero) or wrapping (zero); the program samples the
@@ -308,6 +336,74 @@ fn a_heap_buffer_read_by_element_takes_the_views_stride() {
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
         let want: Vec<u32> = (0..32).map(|l| 200 + l).collect();
         assert_eq!(words[0], want, "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// One of two heap buffers of different strides, chosen by a uniform
+/// branch and joined before the read by element: the element is at its index
+/// times the chosen view's stride.
+#[test]
+fn a_heap_buffer_joined_by_a_uniform_branch_takes_the_chosen_views_stride() {
+    let shader = build(
+        HEAP_JOIN_WAVE32,
+        vec![
+            param(RootType::Constants, 0),
+            param(RootType::ResourceHeap, 1),
+            param(RootType::Table, 2),
+        ],
+        vec![entry(ResourceType::Uav, 4, 2)],
+        32,
+    );
+    assert_eq!(shader.root_srvs, [VIEW_STRIDES]);
+    let two: Vec<u32> = (0..32).flat_map(|e| [100 + e, 200 + e]).collect();
+    let three: Vec<u32> = (0..32).flat_map(|e| [300 + e, 400 + e, 500 + e]).collect();
+    let buffer = |data, stride| View::Buffer {
+        data,
+        stride: Stride::Structured(stride),
+    };
+    let views = [View::RawUav(32), buffer(&two, 8), buffer(&three, 12)];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        for (choice, first) in [(0, 200), (1, 400)] {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match u.root {
+                    RootType::Constants => choice,
+                    RootType::Table => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let strides = Root::View {
+                srv: true,
+                data: vec![4, 8, 12],
+            };
+            let words = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud)), (1, strides)],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            let want: Vec<u32> = (0..32).map(|l| first + l).collect();
+            assert_eq!(words[0], want, "{label}, choice {choice}");
+        }
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");

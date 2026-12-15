@@ -979,6 +979,45 @@ fn descriptors_joined_by_nested_control_flow_lower_to_one_uniform_handle() {
     }
 }
 
+/// A buffer from the resource heap (no used-resource entry, so no stride
+/// there) read by element through a descriptor that nested if/else joins:
+/// its stride is the one the host's table holds for the joined heap index.
+#[test]
+fn a_heap_buffer_joined_by_control_flow_takes_its_stride_from_the_table() {
+    // A root constant at s0, the heap at s1: entry 0 if s0 is 0, else entry
+    // 1 if it is 1, else entry 2, the inner if/else joined first.
+    let words = [
+        0xBE84_0301, // s_mov_b32 s4, s1
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF84_0003, // s_cbranch_scc0 -> 0x1c
+        0xF408_0302,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0x0
+        0xBF82_0008, // s_branch -> 0x3c
+        0xBF06_8100, // 0x1c: s_cmp_eq_u32 s0, 1
+        0xBF84_0003, // s_cbranch_scc0 -> 0x30
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0xBF82_0002, // s_branch -> 0x38
+        0xF408_0302,
+        0xFA00_0040, // 0x30: s_load_dwordx4 s[12:15], s[4:5], 0x40
+        0xBE86_0300, // 0x38: s_mov_b32 s6, s0
+        0xE030_2000, // 0x3c: buffer_load_dword v1, v0, s[12:15], 0 idxen
+        0x8003_0100,
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let layout = vec![root(RootType::Constants, 0, 0), root(RootType::ResourceHeap, 1, 1)];
+    let l = lower_with(&words, layout, vec![]).unwrap();
+    assert!(l.heap);
+    assert_eq!(l.root_srvs, [super::super::VIEW_STRIDES]);
+    // One handle, the same in all lanes.
+    assert_eq!((l.heap_handles, l.nonuniform_handles), (1, 0));
+    // The guard's look at the slot, the stride and the element.
+    assert_eq!(l.shape.loads, 3);
+}
+
 #[test]
 fn descriptors_reloaded_from_a_root_table_share_one_handle() {
     // The view table at s0 (2D textures at entries 0 and 1, a raw UAV at

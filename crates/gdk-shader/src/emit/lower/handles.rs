@@ -51,7 +51,13 @@ impl<'a> Lower<'a> {
         }
         let index = match src {
             Source::Loaded { load, first } => self.heap_index(*load, *first, false)?,
-            Source::Phi { .. } => return Err(WHY),
+            // One chosen by uniform control flow: the index its handle
+            // takes at the join. Held in the table as the handle's is
+            // ([`Self::buffer_guard`]): an edge may bring an index from data.
+            Source::Phi { .. } => {
+                let index = self.uniform_heap_index(src, false)?;
+                self.view_table_index(index)
+            }
             _ => self.lane_heap_index(src, false)?,
         };
         let c = self.cur;
@@ -355,9 +361,7 @@ impl<'a> Lower<'a> {
             return index;
         }
         let c = self.cur;
-        let last = self.s.m.i32(super::super::HEAP_VIEWS - 1);
-        let over = self.s.m.cmp(c, pred::IUGT, index, last);
-        let index = self.s.m.select(c, over, last, index);
+        let index = self.view_table_index(index);
         let four = self.s.m.i32(4);
         let at = self.s.m.bin(c, Bin::Mul, index, four);
         let table = self.s.root_srv_handle(VIEW_STRIDES);
@@ -371,6 +375,14 @@ impl<'a> Lower<'a> {
         let null = super::super::NULL_BUFFER_VIEW - u32::from(props.0 & 0x1000 != 0);
         let null = self.s.m.i32(null);
         self.s.m.select(c, none, null, index)
+    }
+
+    /// Heap index `index`, or the last slot's if it is past the view-stride
+    /// table (a root view, which nothing bounds).
+    fn view_table_index(&mut self, index: V) -> V {
+        let last = self.s.m.i32(super::super::HEAP_VIEWS - 1);
+        let over = self.s.m.cmp(self.cur, pred::IUGT, index, last);
+        self.s.m.select(self.cur, over, last, index)
     }
 
     /// Whether a descriptor comes from the resource heap itself (root type
