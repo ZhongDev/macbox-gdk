@@ -2,8 +2,9 @@
 //! quitting it or launching a new game first constrains it (its
 //! constrained-change routines run), then suspends it (its suspend routines
 //! run, and it has a second to save) and then ends the process. Closing the
-//! title's window does the same here; a new launch then starts `macbox`
-//! again, which waits for this process to be gone.
+//! title's window does the same here, and so does quitting from the host
+//! (Quit in the menu or the Dock, a log-out); a new launch then starts
+//! `macbox` again, which waits for this process to be gone.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -529,6 +530,18 @@ extern "system" fn stand_in_proc(
             end_title("window closed", Box::new(|| {}));
             return 0;
         }
+        // The host quits the program (Quit in the menu or the Dock, a
+        // log-out). Once every window has answered, Wine's Mac driver ends
+        // the process, so this one does not answer: the title is suspended
+        // and `end` ends the process, within `SUSPEND_DEADLINE`. This
+        // thread goes on reading messages until then.
+        wm::WM_ENDSESSION if wparam != 0 && quit_suspends() => {
+            end_title("quit requested", Box::new(|| {}));
+            pump();
+            loop {
+                std::thread::park();
+            }
+        }
         // No window menu from the keyboard (see `window_proc`): here it
         // would stop only this thread, but it takes keys the title wants.
         wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
@@ -543,6 +556,12 @@ extern "system" fn stand_in_proc(
     }
     // SAFETY: the default handling for our window.
     unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Whether a quit from the host suspends the title first
+/// (`MACBOX_QUIT_SUSPENDS=0`: it just ends, as before).
+pub(crate) fn quit_suspends() -> bool {
+    std::env::var("MACBOX_QUIT_SUSPENDS").as_deref() != Ok("0")
 }
 
 /// The message loop of a stand-in's thread, until its window is destroyed.
@@ -831,6 +850,68 @@ mod tests {
         UnregisterAppConstrainedChangeNotification(a);
         let left: Vec<_> = constrained().iter().map(|r| r.0).collect();
         assert_eq!(left, [b]);
+    }
+
+    /// A suspend routine that takes a while to save, as a title's does.
+    extern "system" fn slow_save(_: u8, _: *mut c_void) {
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(std::env::var_os("MACBOX_TEST_SAVED").unwrap(), b"saved").unwrap();
+    }
+
+    /// Run by the test below in a child process; does nothing otherwise.
+    /// Quits as Wine's Mac driver does: asks the window, tells it, then
+    /// ends the process.
+    #[test]
+    fn quit_child() {
+        if std::env::var_os("MACBOX_TEST_SAVED").is_none() {
+            return;
+        }
+        let null = std::ptr::null_mut();
+        let mut id = 0;
+        assert_eq!(RegisterAppStateChangeNotification(Some(slow_save), null, &mut id), 0);
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("quit"),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        let window = stand_in_of(hwnd);
+        assert!(!window.is_null());
+        // SAFETY: our window, whose thread reads its messages; then our own
+        // process.
+        unsafe {
+            assert_eq!(wm::SendMessageW(window, wm::WM_QUERYENDSESSION, 0, 0), 1);
+            // A quit another window refused: nothing happens.
+            assert_eq!(wm::SendMessageW(window, wm::WM_ENDSESSION, 0, 0), 0);
+            wm::SendMessageW(window, wm::WM_ENDSESSION, 1, 0);
+            TerminateProcess(GetCurrentProcess(), 7);
+        }
+    }
+
+    #[test]
+    fn a_quit_from_the_host_suspends_the_title_first() {
+        for (switch, code, saves) in [("1", 0, true), ("0", 7, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let saved = dir.path().join("saved");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::lifecycle::tests::quit_child"])
+                .args(["--test-threads=1"])
+                .env("MACBOX_TEST_SAVED", &saved)
+                .env("MACBOX_QUIT_SUSPENDS", switch)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code), "switch {switch}");
+            assert_eq!(saved.exists(), saves, "switch {switch}");
+        }
     }
 
     /// What `recording_routine` saw: (context, flag) per call, in order.
