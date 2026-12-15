@@ -46,6 +46,14 @@ impl StaticSampler {
         }
     }
 
+    /// The sampler for an instruction that compares. D3D12 has one field for
+    /// plain, comparison, minimum and maximum (bits 7-8), so comparison takes
+    /// the place of a reduction: added to a minimum it read as a maximum, and
+    /// nothing was compared.
+    pub fn comparing(self) -> Self {
+        StaticSampler { filter: self.filter & !0x180 | 0x80, ..self }
+    }
+
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
@@ -198,6 +206,19 @@ mod tests {
         for (raw, expected) in cases {
             let s = StaticSampler::from_words([0, 0, raw, 0]);
             assert_eq!(s.mip_lod_bias, expected, "raw bias {raw:#x}");
+        }
+    }
+
+    /// A comparing instruction gets a comparison sampler whatever
+    /// reduction the words name; the rest of the filter stays.
+    #[test]
+    fn a_comparison_takes_the_place_of_a_reduction() {
+        for (reduction, plain) in [(0u32, 0x15), (1, 0x115), (2, 0x195)] {
+            let words = [reduction << 29 | 0x3000, 0, 0x1850_0000, 0];
+            let s = StaticSampler::from_words(words);
+            assert_eq!(s.filter, plain);
+            let filter = 0x95;
+            assert_eq!(s.comparing(), StaticSampler { filter, ..s }, "reduction {reduction}");
         }
     }
 

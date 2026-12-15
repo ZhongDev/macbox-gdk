@@ -1861,11 +1861,8 @@ fn emit_form_with(
             .iter()
             .enumerate()
             .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
+                let s = StaticSampler::from_words(w);
+                if l.cmp_samplers >> n & 1 != 0 { s.comparing() } else { s }
             })
             .collect(),
         samplers: l.samplers,
