@@ -2180,9 +2180,12 @@ mod tests {
         // stays free.
         assert_eq!(memory_at(0), "nothing mapped there");
         assert_eq!(memory_at(usize::MAX), "outside the address space");
-        // This test's own code: an image page, named by its module.
+        // This test's own code: an image page, named by its module. Its
+        // protection reads as copy-on-write in some runs under Wine.
         let code = memory_at(memory_at_names_what_an_access_hit as *const () as usize);
-        let named = code.starts_with("read-execute, in gdk_loader-");
+        let named = ["read-execute", "copy-on-write, executable"]
+            .iter()
+            .any(|p| code.starts_with(&format!("{p}, in gdk_loader-")));
         assert!(named, "{code}");
     }
 
