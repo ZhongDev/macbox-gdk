@@ -327,8 +327,23 @@ fn commit(
     Ok(())
 }
 
+/// Whether `file` has the form of a container's folder ([`container_dir`]):
+/// something, `~` and 16 hexadecimal digits.
+fn versioned_folder(file: &str) -> bool {
+    file.rsplit_once('~').is_some_and(|(readable, hash)| {
+        !readable.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// The name behind an old-layout file name: only one [`file_name`] would
+/// write, so a file someone else put there is not taken for ours.
+fn old_name(file: &str) -> Option<String> {
+    decode(file).filter(|name| !name.is_empty() && file_name(name) == file)
+}
+
 /// The containers under a provider's root, by exact name; containers in
-/// the old one-file-per-blob layout are converted first.
+/// the old one-file-per-blob layout are converted first. Any other folder
+/// (a copy a player made, say) is neither listed nor touched.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -337,47 +352,116 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if !path.is_dir() {
             continue;
         }
-        if file.ends_with(".gone") {
+        if file.strip_suffix(".gone").is_some_and(versioned_folder) {
             let _ = std::fs::remove_dir_all(&path);
-        } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
+        } else if versioned_folder(&file) {
+            // Only under its own name: a renamed copy is not a container.
+            if let Ok(Some(v)) = current(&path)
+                && container_dir(root, &v.name).file_name() == path.file_name()
+            {
                 out.push((v.name, path));
             }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
-        {
-            out.push((name, dir));
+        } else if let Some(name) = old_name(&file) {
+            match migrate(root, &name, &path) {
+                Ok(Some(dir)) => out.push((name, dir)),
+                Ok(None) => {}
+                Err(e) => stays(&path, &e),
+            }
         }
     }
     out.sort();
+    // The listing may already show a folder a conversion has just made.
+    out.dedup();
     out
 }
 
-/// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
-    let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
-    if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
-        blobs.sort();
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
-            .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+/// Says once per folder why a save of the old layout was not converted:
+/// the containers are listed at every save.
+fn stays(old: &Path, e: &std::io::Error) {
+    static SAID: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|p| p == old) {
+        said.push(old.to_owned());
+        tracing::warn!(dir = %old.display(), %e, "a game save in the old layout could not be read whole; it is kept as it is and tried again later");
     }
-    std::fs::remove_dir_all(old).ok()?;
-    tracing::info!(container = name, "game save moved to the versioned layout");
-    Some(dir)
+}
+
+/// The old-layout folder of container `name`, if there is one. By its exact
+/// name: on a host that ignores case, opening `slot` finds `Slot`.
+fn old_folder(root: &Path, name: &str) -> Option<PathBuf> {
+    let file = file_name(name);
+    let mut entries = std::fs::read_dir(root).ok()?.flatten();
+    let found = entries.find(|e| e.file_name().to_str() == Some(&file))?;
+    Some(found.path()).filter(|p| p.is_dir())
+}
+
+/// Moves a container of the old layout (blob files named by encoded name,
+/// a `.display` file) into a committed version. All of it or nothing: if
+/// anything does not read, nothing is written or removed. Then only the
+/// files that were moved go, and the folder once it is empty.
+///
+/// `None` for a folder that is no such container (no blob file in it). If
+/// the container has a committed version already, files it holds too are
+/// what a conversion that was cut short left; a folder with anything else
+/// is another save, and is renamed aside (`<folder>.kept`), never deleted.
+fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(old)? {
+        let path = entry?.path();
+        let blob = path.file_name().and_then(|f| f.to_str()).and_then(old_name);
+        if let Some(blob) = blob
+            && !path.is_dir()
+        {
+            files.push((blob, path));
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    files.sort();
+    let mut blobs = Vec::new();
+    for (blob, path) in &files {
+        blobs.push((blob.as_str(), std::fs::read(path)?));
+    }
+    let dir = container_dir(root, name);
+    if let Some(v) = current_named(&dir, name)? {
+        let moved = |(blob, data): &(&str, Vec<u8>)| {
+            let i = v.blobs.iter().position(|b| b == blob);
+            i.is_some_and(|i| std::fs::read(v.blob(i)).is_ok_and(|d| d == *data))
+        };
+        if !blobs.iter().all(moved) {
+            let kept = (0..)
+                .map(|n| match n {
+                    0 => old.with_extension("kept"),
+                    n => old.with_extension(format!("kept{n}")),
+                })
+                .find(|p| !p.exists())
+                .expect("a free name");
+            std::fs::rename(old, &kept)?;
+            tracing::warn!(container = name, dir = %kept.display(), "a second save in the old layout, different from the current one: kept aside, not used");
+            return Ok(Some(dir));
+        }
+    } else {
+        let display = match std::fs::read(old.join(".display")) {
+            Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let sources: Vec<_> = blobs.iter().map(|(n, d)| (*n, Source::Data(d))).collect();
+        commit(&dir, 1, name, &display, &sources)?;
+        tracing::info!(container = name, "game save moved to the versioned layout");
+    }
+    // Committed. What is left here is read no more, so as far as it goes.
+    for (blob, path) in &files {
+        let _ = std::fs::remove_file(path);
+        // A write the old layout never finished.
+        let _ = std::fs::remove_file(old.join(format!("{}.new", file_name(blob))));
+        step();
+    }
+    let _ = std::fs::remove_file(old.join(".display"));
+    step();
+    let _ = std::fs::remove_dir(old);
+    Ok(Some(dir))
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -482,11 +566,25 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
-        let current = match current(&self.dir) {
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        let newest = || match current(&self.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            v => v,
+        };
+        let mut current = match newest() {
             Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return io_error(&self.dir, &e),
         };
+        // A save of the old layout that could not be converted yet: an
+        // update on top of nothing would hide it for good.
+        if current.is_none()
+            && let Some(old) = old_folder(root, &self.name)
+        {
+            current = match migrate(root, &self.name, &old).and_then(|_| newest()) {
+                Ok(v) => v,
+                Err(e) => return io_error(&old, &e),
+            };
+        }
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
@@ -523,7 +621,6 @@ impl Update {
                 .filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
             changed.map(|(_, size)| size).sum()
         });
-        let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
             return hr;
@@ -1137,7 +1234,11 @@ mod tests {
             return;
         };
         let root = PathBuf::from(root);
-        let hr = if op == "update" {
+        let hr = if op == "convert" {
+            let _saves = saves_lock();
+            assert_eq!(containers(&root).len(), 1);
+            S_OK
+        } else if op == "update" {
             update(
                 &root,
                 "two",
@@ -1148,6 +1249,184 @@ mod tests {
         };
         assert_eq!(hr, S_OK);
         println!("FINISHED");
+    }
+
+    /// Runs `op` on `root` in a child process ([`crash_child`]) and kills
+    /// it at step `stop`; whether it finished before that step.
+    fn run_until(root: &Path, op: &str, stop: u32) -> bool {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "modules::xgamesave::tests::crash_child",
+                "--nocapture",
+            ])
+            .args(["--test-threads=1"])
+            .env("MACBOX_SAVE_CHILD", root)
+            .env("MACBOX_SAVE_OP", op)
+            .env("MACBOX_SAVE_STOP", stop.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut finished = false;
+        for line in out.lines() {
+            let line = line.unwrap();
+            if line.contains("STOPPED") {
+                break;
+            }
+            finished |= line.contains("FINISHED");
+        }
+        let _ = child.kill();
+        child.wait().unwrap();
+        finished
+    }
+
+    /// An old-layout container `Slot` holding what [`old_state`] says.
+    fn old_layout(root: &Path) -> PathBuf {
+        let old = root.join("Slot");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("a"), b"old a").unwrap();
+        std::fs::write(old.join("b"), b"old b").unwrap();
+        std::fs::write(old.join(".display"), b"one").unwrap();
+        old
+    }
+
+    fn names_in(root: &Path) -> Vec<String> {
+        let _saves = saves_lock();
+        containers(root).into_iter().map(|c| c.0).collect()
+    }
+
+    /// Kills a process at every step of a conversion: the next start has
+    /// the whole save, once, and nothing is set aside as a second one.
+    #[test]
+    fn a_kill_during_a_conversion_loses_nothing() {
+        for stop in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let old = old_layout(root);
+            let finished = run_until(root, "convert", stop);
+            assert_eq!(names_in(root), ["Slot"], "killed at step {stop}");
+            assert_eq!(state(root), old_state(), "killed at step {stop}");
+            assert!(!old.with_extension("kept").exists(), "step {stop}");
+            if finished {
+                assert!(stop > 4, "only {stop} steps");
+                break;
+            }
+        }
+    }
+
+    /// Folders that are not ours in a provider's root: a player's copies of
+    /// a container, plain or inside another folder. Opening the provider
+    /// neither lists, counts nor changes them.
+    #[test]
+    fn copies_a_player_made_are_left_alone() {
+        let saves = tempfile::tempdir().unwrap();
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert_eq!(update(&p.root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(&p.root, "Slot");
+        let name = slot.file_name().unwrap().to_str().unwrap().to_owned();
+        let copies = [
+            p.root.join(format!("{name} copy")),
+            p.root.join("backup").join(&name),
+            p.root.join("Other~0123456789abcdef"),
+            p.root.join("old.gone"),
+        ];
+        for copy in &copies {
+            std::fs::create_dir_all(copy.join("v1")).unwrap();
+            for file in std::fs::read_dir(slot.join("v1")).unwrap().flatten() {
+                std::fs::copy(file.path(), copy.join("v1").join(file.file_name())).unwrap();
+            }
+        }
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert_eq!(names_in(&p.root), ["Slot"]);
+        assert_eq!(used_bytes(&p.root), 10);
+        assert_eq!(state(&p.root), old_state());
+        for copy in &copies {
+            let data = std::fs::read(copy.join("v1").join("0"));
+            assert_eq!(data.ok().as_deref(), Some(&b"old a"[..]), "{}", copy.display());
+        }
+    }
+
+    /// Files in an old-layout container that are not blobs stay behind.
+    #[test]
+    fn a_conversion_removes_only_what_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = old_layout(root);
+        std::fs::write(old.join("a.new"), b"half").unwrap();
+        std::fs::write(old.join("save.bak"), b"mine").unwrap();
+        std::fs::create_dir(old.join("more")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(names_in(root), ["Slot"]);
+            assert_eq!(state(root), old_state());
+        }
+        let mut left: Vec<_> = std::fs::read_dir(&old)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["more", "save.bak"]);
+    }
+
+    /// An old-layout folder beside a container that already has another
+    /// save is set aside whole, whatever is at that name already.
+    #[test]
+    fn a_second_save_in_the_old_layout_is_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+        for kept in ["Slot.kept", "Slot.kept1"] {
+            let old = old_layout(root);
+            for _ in 0..2 {
+                assert_eq!(names_in(root), ["Slot"]);
+            }
+            assert!(!old.exists());
+            assert_eq!(std::fs::read(root.join(kept).join("a")).unwrap(), b"old a");
+            assert_eq!(std::fs::read(root.join(kept).join("b")).unwrap(), b"old b");
+        }
+        let now = ("two".into(), vec![("a".into(), "new a".into())]);
+        assert_eq!(state(root), Some(now));
+    }
+
+    /// An old-layout save with a file that does not read is not converted
+    /// in part, and the title cannot save over it; once it reads, the next
+    /// update is made on top of it.
+    #[test]
+    fn an_old_save_that_does_not_read_is_kept_and_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = old_layout(root);
+        let held = hold(old.join("b"));
+        assert_eq!(names_in(root), [""; 0]);
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
+        assert_eq!(std::fs::read(old.join("a")).unwrap(), b"old a");
+        assert!(!container_dir(root, "Slot").join("v1").exists());
+        drop(held);
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+        let blobs = vec![("a".into(), "new a".into()), ("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("two".into(), blobs)));
+        assert!(!old.exists());
+    }
+
+    /// Makes `path` unreadable until the result is dropped.
+    #[cfg(windows)]
+    fn hold(path: PathBuf) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).share_mode(0).open(path).unwrap()
+    }
+    #[cfg(unix)]
+    fn hold(path: PathBuf) -> impl Drop {
+        use std::os::unix::fs::PermissionsExt;
+        struct Held(PathBuf);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let mode = std::fs::Permissions::from_mode(0o644);
+                let _ = std::fs::set_permissions(&self.0, mode);
+            }
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        Held(path)
     }
 
     /// Kills a process in the middle of an update (and of a deletion) at
@@ -1168,30 +1447,7 @@ mod tests {
                     update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
                     S_OK
                 );
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "modules::xgamesave::tests::crash_child",
-                        "--nocapture",
-                    ])
-                    .args(["--test-threads=1"])
-                    .env("MACBOX_SAVE_CHILD", root)
-                    .env("MACBOX_SAVE_OP", op)
-                    .env("MACBOX_SAVE_STOP", stop.to_string())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                let out = std::io::BufReader::new(child.stdout.take().unwrap());
-                let mut finished = false;
-                for line in out.lines() {
-                    let line = line.unwrap();
-                    if line.contains("STOPPED") {
-                        break;
-                    }
-                    finished |= line.contains("FINISHED");
-                }
-                let _ = child.kill();
-                child.wait().unwrap();
+                let finished = run_until(root, op, stop);
                 let left = state(root);
                 if left == old_state() {
                     seen.0 += 1;
