@@ -558,8 +558,15 @@ extern "system" fn stand_in_proc(
     unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-/// Whether a quit from the host suspends the title first
-/// (`MACBOX_QUIT_SUSPENDS=0`: it just ends, as before).
+/// The window `gdk-gpu` makes for a title that shows none was closed, or
+/// the host quits the program: ends the title like its own window would.
+pub(crate) fn window_closed() {
+    end_title("window closed", Box::new(|| {}));
+}
+
+/// Whether a quit from the host, or closing the window `gdk-gpu` makes for
+/// a title that shows none, suspends the title first
+/// (`MACBOX_QUIT_SUSPENDS=0`: no, as before).
 pub(crate) fn quit_suspends() -> bool {
     std::env::var("MACBOX_QUIT_SUSPENDS").as_deref() != Ok("0")
 }

@@ -272,7 +272,7 @@ pub fn metal_physical_released(base: usize) {
     watch::metal_physical_released(base);
 }
 #[cfg(windows)]
-pub use host::{MeshSupport, host_mesh_support, on_failure};
+pub use host::{MeshSupport, host_mesh_support, on_failure, on_window_close};
 #[cfg(windows)]
 pub use physical_runs::{
     mapped as physical_mapped, mapped_metal as physical_mapped_metal, unmapped as physical_unmapped,

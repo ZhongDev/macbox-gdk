@@ -23,6 +23,10 @@ extern "system" fn create_device(
     gdk_gpu::resource::use_page_mapper(super::xmem::map_alias);
     #[cfg(windows)]
     gdk_gpu::on_failure(host_gpu_failed);
+    #[cfg(windows)]
+    if super::lifecycle::quit_suspends() {
+        gdk_gpu::on_window_close(super::lifecycle::window_closed);
+    }
     device::create(adapter, parameters, iid, out)
 }
 

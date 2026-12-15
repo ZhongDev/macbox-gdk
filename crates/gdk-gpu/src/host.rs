@@ -262,6 +262,16 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// What the runtime does when the player closes the window we made for a
+/// title that shows none, or the host quits the program.
+static ON_WINDOW_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what closing our own window does: `end` suspends the title and then
+/// ends the process, and returns at once. Without one the window just goes.
+pub fn on_window_close(end: fn()) {
+    let _ = ON_WINDOW_CLOSE.set(end);
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`MACBOX_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
@@ -7135,6 +7145,26 @@ extern "system" fn window_proc(
     if let Some(handled) = crate::cursor::hide_over_client(hwnd.0, message, lparam.0) {
         return LRESULT(handled);
     }
+    if let Some(end) = ON_WINDOW_CLOSE.get() {
+        match message {
+            // The default destroys the window, and the title ran on with
+            // nothing to show it or end it.
+            WM_CLOSE => {
+                end();
+                return LRESULT(0);
+            }
+            // Not answered: the process would end before the title has
+            // suspended. `end` ends it; until then messages are read.
+            WM_ENDSESSION if wparam.0 != 0 => {
+                end();
+                pump();
+                loop {
+                    std::thread::park();
+                }
+            }
+            _ => {}
+        }
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
@@ -7185,6 +7215,57 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod window_close {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const CHILD: &str = "MACBOX_TEST_WINDOW_CLOSE";
+
+    /// Run by the test below in a child process (what closing the window
+    /// does is set once per process, and the window is a visible one);
+    /// does nothing otherwise.
+    #[test]
+    fn close_child() {
+        static ENDED: AtomicU32 = AtomicU32::new(0);
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let ended = || ENDED.load(Ordering::SeqCst);
+        on_window_close(|| {
+            ENDED.fetch_add(1, Ordering::SeqCst);
+        });
+        let hwnd = window(320, 200).unwrap();
+        let send = |message, wparam| {
+            // SAFETY: our window; its own thread answers, or the call
+            // times out.
+            unsafe {
+                SendMessageTimeoutW(hwnd, message, WPARAM(wparam), LPARAM(0), SMTO_NORMAL, 500, None).0
+            }
+        };
+        send(WM_CLOSE, 0);
+        assert_eq!(ended(), 1);
+        // SAFETY: a plain query.
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool(), "the window went");
+        assert_eq!(send(WM_QUERYENDSESSION, 0), 1);
+        send(WM_ENDSESSION, 0); // a quit another window refused
+        assert_eq!(ended(), 1);
+        assert_eq!(send(WM_ENDSESSION, 1), 0, "answered before the title ended");
+        assert_eq!(ended(), 2);
+    }
+
+    #[test]
+    fn closing_our_own_window_ends_the_title() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::window_close::close_child"])
+            .args(["--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 }
 
