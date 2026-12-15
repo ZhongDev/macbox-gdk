@@ -15,7 +15,7 @@
 //! barrier between.
 //!
 //! [`analyze`] finds those programs and where a group barrier (with the UAV
-//! fence, `Lower::group_barrier`) orders them: before such a load or atomic
+//! fence, `Lower::uav_barriers`) orders them: before such a load or atomic
 //! in a block every lane of the group runs together ([`super::in_step`]),
 //! or at the end of such a block before code only some lanes run that can
 //! reach one. A load in divergent code that only divergent code's stores
@@ -44,6 +44,9 @@ pub(crate) struct Order {
     /// barrier may precede in the other host wave, with no block every lane
     /// runs together between: no barrier can go there.
     pub unordered: Set<(usize, usize)>,
+    /// Barriers already placed for LDS that UAV writes come before: they
+    /// order those too, and need the UAV fence for it.
+    pub uav_syncs: Set<(usize, usize)>,
 }
 
 impl Order {
@@ -102,19 +105,12 @@ pub(super) fn applies(x: &Parts) -> bool {
 }
 
 /// The used-resource entry a descriptor falls in (`Lower::used_kind`, as a
-/// free function).
+/// free function), for one of [`Source::leaves`].
 fn used_kind<'a>(
     native: &'a NativeProgram,
     scalar: &HashMap<Site, Address>,
     src: &Source,
 ) -> Option<&'a UsedResource> {
-    if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } = src
-    {
-        return used_kind(native, scalar, args.first()?);
-    }
-    if let Source::LanePhi { args, .. } = src {
-        return args.iter().flatten().find_map(|a| used_kind(native, scalar, a));
-    }
     if let Source::Built { address, .. } = src {
         let rp = native.layout.get(address.param)?;
         return native
@@ -154,11 +150,14 @@ fn accesses(
         .filter(|d| d.role != Role::Sampler)
         .map(|d| (d.site, &d.source))
         .collect();
+    // A descriptor picked from several is a UAV when any of them is.
     let uav = |site: Site| {
-        descriptors
-            .get(&site)
-            .and_then(|src| used_kind(native, &scalar, src))
-            .is_some_and(|u| u.kind == ResourceType::Uav)
+        descriptors.get(&site).is_some_and(|src| {
+            src.leaves()
+                .into_iter()
+                .filter_map(|leaf| used_kind(native, &scalar, leaf))
+                .any(|u| u.kind == ResourceType::Uav)
+        })
     };
     // Title memory: loads of it may see stores through views.
     let mutable = |site: Site| {
@@ -284,7 +283,8 @@ impl Since {
 /// Where `p` needs group barriers to keep its UAV order across 32-lane host
 /// waves (the module notes), given barriers already placed (`syncs`, for
 /// LDS: (block, instruction), the block's length for its end). `None`: the
-/// program does not have the pattern.
+/// program does not have the pattern, and no barrier of `syncs` comes after
+/// a UAV write.
 pub(crate) fn analyze(
     p: &Program,
     st: &Structured,
@@ -312,8 +312,8 @@ pub(crate) fn analyze(
             .map(|(b, i, _)| (b, i))
             .collect();
         let order = Order {
-            barriers: Set::default(),
             unordered,
+            ..Order::default()
         };
         return order.needed().then_some(order);
     }
@@ -364,6 +364,9 @@ pub(crate) fn analyze(
                 .iter()
                 .fold(Since::default(), |a, &q| a.or(out[q]));
             for &(i, op) in &ops[b] {
+                if op == Op::Sync && since != Since::default() && syncs.contains(&(b, i)) {
+                    found.uav_syncs.insert((b, i));
+                }
                 if since.stale(op) {
                     if step[b] {
                         found.barriers.insert((b, i));
@@ -387,7 +390,7 @@ pub(crate) fn analyze(
             changed |= std::mem::replace(&mut out[b], since) != since;
         }
         if !changed {
-            return found.needed().then_some(found);
+            return (found.needed() || !found.uav_syncs.is_empty()).then_some(found);
         }
     }
 }

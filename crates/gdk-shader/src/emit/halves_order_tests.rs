@@ -242,4 +242,57 @@ fn the_barrier_is_written() {
     };
     let (off, on) = (lower(false), lower(true));
     assert_eq!(on.barriers, off.barriers + 1);
+    // The group waits, with LDS and the UAVs fenced.
+    assert_eq!(on.barrier_modes, [Some(1 | 2 | 8)]);
+}
+
+/// A barrier already there for LDS that comes between the store and the
+/// load orders them, so none is added, and it is marked for the UAV fence.
+/// One before the store is not.
+#[test]
+fn a_barrier_placed_for_lds_that_orders_uavs_is_marked() {
+    let words = program(&cat(&[&store(0, 0), &load(4, 4), &[S_WAITCNT_VM], &store(4, 8)]));
+    let native = native(&words, 64, 0);
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let find = |syncs: &Set<(usize, usize)>| analyze(&p, &st, &native, &res, syncs);
+    let alone = find(&Set::default()).unwrap();
+    assert_eq!((alone.barriers.len(), alone.uav_syncs.len()), (1, 0));
+    let o = find(&alone.barriers).unwrap();
+    assert!(!o.needed(), "ordered already");
+    assert_eq!(o.uav_syncs, alone.barriers);
+    let first: Set<_> = [(0, 0)].into_iter().collect();
+    let o = find(&first).unwrap();
+    assert_eq!((o.barriers, o.uav_syncs.len()), (alone.barriers, 0));
+}
+
+/// A load through a descriptor that is one of several is a UAV load when
+/// any of them is a UAV, not only the first.
+#[test]
+fn a_load_through_a_descriptor_that_may_be_a_uav_counts() {
+    use crate::resource::Source;
+    let words = program(&cat(&[&store(0, 0), &load(4, 4), &[S_WAITCNT_VM]]));
+    let native = native(&words, 64, 0);
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let want = analyze(&p, &st, &native, &res, &Set::default()).unwrap();
+    let other = Source::Constant(vec![0; 4]);
+    for uav_first in [true, false] {
+        let mut res = res.clone();
+        for d in &mut res.descriptors {
+            let mut args = vec![d.source.clone(), other.clone()];
+            if !uav_first {
+                args.reverse();
+            }
+            d.source = Source::Phi { block: 0, args };
+        }
+        let found = analyze(&p, &st, &native, &res, &Set::default());
+        assert_eq!(found.as_ref(), Some(&want), "the UAV first: {uav_first}");
+        for d in &mut res.descriptors {
+            d.source = other.clone();
+        }
+        assert_eq!(analyze(&p, &st, &native, &res, &Set::default()), None, "no UAV among them");
+    }
 }

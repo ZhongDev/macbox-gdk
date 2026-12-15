@@ -365,6 +365,16 @@ impl<'a> Lower<'a> {
         self.barrier_with(self.cur, mode);
     }
 
+    /// The group barrier placed at `at` for split waves, if one is: with the
+    /// UAV fence where it orders UAV accesses.
+    pub(super) fn split_barrier(&mut self, at: (usize, usize)) {
+        if self.uav_barriers.contains(&at) {
+            self.barrier_with(self.cur, 1 | 2 | 8);
+        } else if self.split_barriers.contains(&at) {
+            self.tgsm_barrier(self.cur);
+        }
+    }
+
     /// Thread-group sync for shared-memory (LDS / exchange slot) ordering only,
     /// without flushing device UAV caches (`dx.op.barrier(1 | 8)`).
     pub(in crate::emit) fn tgsm_barrier(&mut self, at: usize) {

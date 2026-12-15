@@ -195,6 +195,10 @@ pub(crate) struct Lowered {
     /// Group barriers written, of every kind.
     #[cfg(test)]
     pub barriers: usize,
+    /// Their modes (D3D's `DXIL::BarrierMode`): 1 the group waits, 2 UAVs
+    /// are fenced, 8 LDS is.
+    #[cfg(test)]
+    pub barrier_modes: Vec<Option<u32>>,
     /// Exchanges across the halves (`exchange`), and those of them that
     /// hand over lane values.
     #[cfg(test)]
@@ -670,6 +674,9 @@ struct Lower<'a> {
     /// block's end), for a one-wave group split across host waves
     /// ([`split_wave_barriers`]).
     split_barriers: Set<(usize, usize)>,
+    /// Those of them that order UAV accesses, so with the UAV fence
+    /// ([`uav_order`]).
+    uav_barriers: Set<(usize, usize)>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1066,6 +1073,7 @@ impl<'a> Lower<'a> {
         let paired = lockstep.is_some_and(|l| l.paired);
         let (mut halves, mut halves_refused) = (false, None);
         let mut split_barriers = Set::default();
+        let mut uav_barriers = Set::default();
         let mut computed_alike: Option<HashSet<Value>> = None;
         if let StageIo::Cs(cs) = x.native.io {
             let group = cs.threads.iter().product::<u32>();
@@ -1207,8 +1215,9 @@ impl<'a> Lower<'a> {
             // stores do not count for `writes_uavs` above).
             if x.mac.halves_order
                 && let Some(order) = order
-                && !order.barriers.is_empty()
+                && !(order.barriers.is_empty() && order.uav_syncs.is_empty())
             {
+                uav_barriers.extend(order.barriers.iter().chain(&order.uav_syncs).copied());
                 split_barriers.extend(order.barriers);
                 writes_uavs = true;
             }
@@ -1359,6 +1368,7 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             split_barriers,
+            uav_barriers,
             half_outputs: half_outputs(&x.native.io),
             color_outputs: color_exports::color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             mask_data: match x.native.stage {
@@ -1786,9 +1796,7 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                     self.has_discard = true;
                 }
-                if self.split_barriers.contains(&(b, i)) {
-                    self.tgsm_barrier(self.cur);
-                }
+                self.split_barrier((b, i));
                 self.level = self.cur;
                 if self.paired {
                     self.paired_inst(b, i)?;
@@ -1809,9 +1817,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
-            if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.tgsm_barrier(self.cur);
-            }
+            self.split_barrier((b, p.blocks[b].insts.len()));
             // Paired: writes to LDS are fenced before the code goes on.
             if self.lds_last == Some(true) {
                 self.lds_fence();
@@ -1960,6 +1966,8 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(test)]
+            barrier_modes: self.s.m.constant_call_args("dx.op.barrier", 1),
             #[cfg(test)]
             exchanges: self.exchange.made,
             #[cfg(test)]
