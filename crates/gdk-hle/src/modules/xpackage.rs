@@ -259,6 +259,68 @@ extern "system" fn enumerate(
     S_OK
 }
 
+/// The host user's locale, such as `fr-FR` (Wine takes it from macOS).
+fn host_locale() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let mut name = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+        // SAFETY: the buffer and its length.
+        let len = unsafe {
+            windows_sys::Win32::Globalization::GetUserDefaultLocaleName(
+                name.as_mut_ptr(),
+                name.len() as i32,
+            )
+        };
+        // The length counts the NUL.
+        let len = usize::try_from(len).ok()?.checked_sub(1)?;
+        return (len > 0).then(|| String::from_utf16_lossy(&name[..len]));
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// The language for a user of locale `user` among the `declared` ones, by
+/// the documented rules: that locale, else the closest of the same language,
+/// else the first declared; with none declared, the user's own.
+fn closest_locale(user: &str, declared: &[String]) -> String {
+    let parts = |tag: &str| -> Vec<String> {
+        tag.split('-').map(str::to_ascii_lowercase).collect()
+    };
+    // Chinese is written in two ways: a tag names one, or its region implies
+    // it (a player in Hong Kong may have chosen either).
+    let traditional = |tag: &[String]| {
+        let has = |part: &str| tag.iter().any(|p| p == part);
+        has("hant") || (!has("hans") && ["tw", "hk", "mo"].into_iter().any(has))
+    };
+    let wanted = parts(user);
+    let mut best: Option<(&String, (usize, bool))> = None;
+    for language in declared {
+        let tag = parts(language);
+        let same = tag.iter().zip(&wanted).take_while(|(a, b)| a == b).count();
+        if tag == wanted {
+            return language.clone();
+        }
+        let close = (same, traditional(&tag) == traditional(&wanted));
+        if same > 0 && best.is_none_or(|(_, b)| close > b) {
+            best = Some((language, close));
+        }
+    }
+    best.map(|(language, _)| language)
+        .or(declared.first())
+        .cloned()
+        .unwrap_or_else(|| user.to_owned())
+}
+
+/// `XPackageGetUserLocale`: the language the title should show itself in.
+extern "system" fn user_locale(_: This, size: usize, buffer: *mut u8) -> HRESULT {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let user = host_locale().unwrap_or_else(|| "en-US".to_owned());
+    let declared = runtime::title().languages;
+    let locale = closest_locale(&user, &declared);
+    SAID.call_once(|| tracing::info!(locale, user, ?declared, "the title's language"));
+    put_string(&locale, size, buffer, std::ptr::null_mut())
+}
+
 static VTABLE: Methods<40> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -271,7 +333,7 @@ static VTABLE: Methods<40> = Methods([
     missing::<8> as *const (),          // 0x40 update a monitor
     register as *const (),              // 0x48 progress changed (never: complete)
     unregister_progress as *const (),   // 0x50
-    missing::<11> as *const (),         // 0x58 user locale
+    user_locale as *const (),           // 0x58
     find_availability as *const (),     // 0x60
     missing::<13> as *const (),         // 0x68 enumerate chunk availability
     change_order as *const (),          // 0x70
@@ -333,6 +395,52 @@ mod tests {
             assert_ne!(token, 0);
             assert!(unregister(this, monitor(), token, wait));
         }
+    }
+
+    #[test]
+    fn the_user_locale_is_given_as_a_language_tag() {
+        type Locale = extern "system" fn(This, usize, *mut u8) -> HRESULT;
+        let locale = method::<Locale>(&OBJECT, 0x58);
+        let mut buffer = [0xaau8; 85];
+        assert_eq!(locale(&OBJECT, buffer.len(), buffer.as_mut_ptr()), S_OK);
+        let len = buffer.iter().position(|&b| b == 0).unwrap();
+        let tag = std::str::from_utf8(&buffer[..len]).unwrap();
+        println!("user locale {tag}");
+        let language = tag.split('-').next().unwrap();
+        assert!(matches!(language.len(), 2 | 3), "{tag}");
+        assert!(tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        let mut small = [0xaau8; 2];
+        assert_eq!(
+            locale(&OBJECT, small.len(), small.as_mut_ptr()),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        assert_eq!(small, [0xaa; 2]);
+        assert_eq!(
+            locale(&OBJECT, 85, std::ptr::null_mut()),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+    }
+
+    /// The documentation's three examples, and the choice among several
+    /// locales of one language.
+    #[test]
+    fn the_language_is_one_the_title_declares() {
+        let pick = |user: &str, declared: &[&str]| {
+            let declared: Vec<String> = declared.iter().map(|&d| d.to_owned()).collect();
+            closest_locale(user, &declared)
+        };
+        assert_eq!(pick("fr-FR", &["en-US", "fr-FR", "de-DE", "en-GB"]), "fr-FR");
+        assert_eq!(pick("en-GB", &["fr-FR", "en-US", "de-DE"]), "en-US");
+        assert_eq!(pick("fr-FR", &["en-US", "de-DE"]), "en-US");
+        // None declared: the user's own.
+        assert_eq!(pick("fr-CA", &[]), "fr-CA");
+        assert_eq!(pick("DE-de", &["en-US", "de-DE"]), "de-DE");
+        assert_eq!(pick("fr-US", &["en-US", "fr", "fr-CA"]), "fr");
+        assert_eq!(pick("zh-Hant-TW", &["zh-Hans", "zh-Hant"]), "zh-Hant");
+        assert_eq!(pick("zh-HK", &["en-US", "zh-CN", "zh-TW"]), "zh-TW");
+        assert_eq!(pick("zh-SG", &["zh-TW", "zh-CN"]), "zh-CN");
+        assert_eq!(pick("zh-Hans-HK", &["en-US", "zh-TW", "zh-CN"]), "zh-CN");
+        assert_eq!(pick("zh-Hans-HK", &["en-US", "zh-HK", "zh-CN"]), "zh-CN");
     }
 
     #[test]

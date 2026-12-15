@@ -78,6 +78,8 @@ pub struct Title {
     pub id: u32,
     /// The store's product id (empty if the manifest has none).
     pub store_id: String,
+    /// The languages the manifest declares (`Resources`), in its order.
+    pub languages: Vec<String>,
     /// Persistent local storage: our folder for it and the title's quota.
     /// Game saves live beside it ([`Title::saves`]).
     pub storage: PathBuf,
@@ -92,14 +94,21 @@ impl Title {
         let get = |path: &str| {
             elements
                 .iter()
-                .find(|(p, _)| p == path)
-                .map(|(_, text)| text.as_str())
+                .find(|e| e.path == path)
+                .map(|e| e.text.as_str())
         };
         let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
+            languages: elements
+                .iter()
+                .filter(|e| e.path == "Game/Resources/Resource")
+                .filter_map(|e| attribute(e.tag, "Language"))
+                .map(|language| language.trim().to_owned())
+                .filter(|language| !language.is_empty())
+                .collect(),
             storage: PathBuf::new(),
             storage_bytes: storage_mb.unwrap_or(0) << 20,
         }
@@ -138,11 +147,34 @@ fn field_text(rest: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Each element of an XML text as its path from the root (`Game/TitleId`)
-/// and its trimmed text up to the first child, the predefined entities
-/// decoded; comments, CDATA sections, declarations and attributes are
-/// skipped.
-fn elements(text: &str) -> Vec<(String, String)> {
+/// An element of an XML text: its path from the root (`Game/TitleId`), what
+/// its tag says between the angle brackets, and its trimmed text up to the
+/// first child, the predefined entities decoded.
+struct Element<'a> {
+    path: String,
+    tag: &'a str,
+    text: String,
+}
+
+/// The value of a tag's attribute `name`, as written (a language's name has
+/// nothing an entity stands for).
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = tag.split_once(char::is_whitespace)?.1;
+    loop {
+        let (key, value) = rest.split_once('=')?;
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, after) = value[1..].split_once(quote)?;
+        if key.trim() == name {
+            return Some(value);
+        }
+        rest = after;
+    }
+}
+
+/// The elements of an XML text; comments, CDATA sections and declarations
+/// are skipped.
+fn elements(text: &str) -> Vec<Element<'_>> {
     let mut out = Vec::new();
     let mut path: Vec<&str> = Vec::new();
     let mut rest = text;
@@ -178,7 +210,11 @@ fn elements(text: &str) -> Vec<(String, String)> {
         let body = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
             .iter()
             .fold(body, |b, (entity, c)| b.replace(entity, c));
-        out.push((path.join("/"), body));
+        out.push(Element {
+            path: path.join("/"),
+            tag,
+            text: body,
+        });
         if closed {
             path.pop();
         }
@@ -272,6 +308,17 @@ mod tests {
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 1024 << 20));
         assert_eq!(t.store_id, "9&C");
         assert_eq!(Title::from_manifest("").storage_bytes, 0);
+    }
+
+    #[test]
+    fn reads_the_declared_languages_in_order() {
+        let text = "<Game><Resource Language=\"xx\"/><Resources>\
+            <!-- <Resource Language=\"it-IT\"/> -->\
+            <Resource Language=\"en-US\"/><Resource  Note='a=\"b\"' Language = 'fr-FR' />\
+            <Resource/><Resource Language=\"\"/><Resource Language=\"de-DE\"></Resource>\
+            </Resources></Game>";
+        assert_eq!(Title::from_manifest(text).languages, ["en-US", "fr-FR", "de-DE"]);
+        assert!(Title::from_manifest("<Game/>").languages.is_empty());
     }
 
     #[test]
