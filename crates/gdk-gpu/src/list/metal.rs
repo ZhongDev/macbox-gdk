@@ -3969,7 +3969,8 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 };
                 (d[0], d[1], lvl, sl, sls, pl)
             }
-            None => (0, 4, 0, 0, 1, 0),
+            // Every slice (or depth plane) of the first level.
+            None => (0, 4, 0, 0, t.depth_or_layers.max(1), 0),
         };
         let pc = if dxgi == 0 { 0 } else { crate::resource::pc_format(dxgi) };
         let (dst_tex, view_format, int_kind) = if format::has_depth(t.format) || format::has_stencil(t.format) {
@@ -4792,6 +4793,91 @@ mod tests {
         }
         m.release(depth_out.handle);
         m.release(stencil_out.handle);
+    }
+
+    /// A list and its allocator for a test, let go with it; `None` where
+    /// lists do not record for Metal.
+    struct TestList {
+        list: This,
+        allocator: This,
+    }
+
+    impl TestList {
+        fn new(test: &str) -> Option<(&'static crate::metal::Metal, TestList)> {
+            let m = crate::metal::metal().filter(|_| super::super::metal_lists());
+            let Some(m) = m else {
+                println!("SKIPPED {test}: lists do not record for Metal (MACBOX_GPU=metal)");
+                return None;
+            };
+            let null = std::ptr::null();
+            let (mut allocator, mut list) = (null, null);
+            assert_eq!(super::super::create_allocator(null, 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), crate::object::S_OK);
+            assert_eq!(super::super::create_list(null, 0, 0, allocator, null, &super::super::LIST_IIDS[1], &mut list), crate::object::S_OK);
+            Some((m, TestList { list, allocator }))
+        }
+
+        /// Runs what the list recorded so far and waits for it.
+        fn run(&self, m: &crate::metal::Metal) {
+            let errors = m.errors();
+            // SAFETY: the list made above.
+            let recorded = unsafe { &*self.list.cast::<List>() }.metal.lock().unwrap().take();
+            run(m, recorded.expect("something recorded"));
+            assert_eq!(m.errors(), errors, "a command buffer ended in an error");
+        }
+    }
+
+    impl Drop for TestList {
+        fn drop(&mut self) {
+            for o in [self.list, self.allocator] {
+                crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+            }
+        }
+    }
+
+    /// The 4-byte texels of one slice of `tex`'s level 0.
+    fn read_slice(m: &crate::metal::Metal, tex: &MetalTexture, slice: u32) -> Vec<u32> {
+        let (w, h) = (tex.width, tex.height);
+        let (row, image) = (u64::from(w) * 4, u64::from(w * h) * 4);
+        let out = m.new_buffer(1 << 16).expect("buffer");
+        let mut s = Stream::default();
+        s.download(tex.handle, 0, slice, [0; 3], [w, h, 1], out.handle, 0, row, image);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        // SAFETY: the GPU is done; the buffer holds the slice.
+        let texels = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, (w * h) as usize) }.to_vec();
+        m.release(out.handle);
+        texels
+    }
+
+    /// An unordered view with no description is of every slice of the
+    /// texture's first level, so clearing it clears them all.
+    #[test]
+    fn a_clear_of_a_view_without_a_description_clears_every_slice() {
+        let name = "a_clear_of_a_view_without_a_description_clears_every_slice";
+        let Some((m, list)) = TestList::new(name) else { return };
+        // DXGI R32_UINT, four slices, unordered access.
+        let res = crate::resource::test_texture_flagged(8, 8, 42, 1, 4, 1, 4);
+        let tex = crate::metal::texture::texture(res).expect("texture");
+        let null = std::ptr::null();
+        let slot = [0u64; 16];
+        let at = slot.as_ptr() as u64;
+        crate::descriptor::create_uav(null, res, null, null.cast(), at);
+        let clear = |value: u32| clear_unordered_uint(list.list, 0, at, res, &[value, 0, 0, 0], 0, null.cast());
+        clear(7);
+        list.run(m);
+        for slice in 0..4 {
+            assert_eq!(read_slice(m, &tex, slice), [7; 64], "slice {slice}");
+        }
+        // A described view still clears only the slices it names: level 0,
+        // slices 1 and 2.
+        let mut desc = [0u32; 10];
+        (desc[0], desc[1], desc[3], desc[4]) = (42, 5, 1, 2);
+        crate::descriptor::create_uav(null, res, null, &desc, at);
+        clear(9);
+        list.run(m);
+        for (slice, want) in [(0, 7), (1, 9), (2, 9), (3, 7)] {
+            assert_eq!(read_slice(m, &tex, slice), [want; 64], "slice {slice}");
+        }
     }
 
     /// D3D12 makes the pipeline `CreateCommandList` names current, as
