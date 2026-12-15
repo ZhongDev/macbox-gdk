@@ -245,7 +245,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
         iid,
-        File { file, path: name },
+        File {
+            len: file.metadata().ok().map(|m| m.len()),
+            file,
+            path: name,
+        },
     );
     put(out, file)
 }
@@ -437,6 +441,10 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Its length, asked for once: no one can write it while it is open
+    /// ([`open_file`]), and asking before each read costs a round trip to
+    /// the Wine server. `None` where asking failed.
+    len: Option<u64>,
     /// As the title named it (diagnostics).
     path: String,
 }
@@ -1978,6 +1986,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         // SAFETY: the title's source holds `source_size` bytes until completion.
         unsafe { std::slice::from_raw_parts(request.source.cast(), request.source_size as usize) }
     } else {
+        // Before the buffer is made: `source_size` is the title's, up to
+        // 4 GiB.
+        check_range(request).map_err(|hr| fail(hr, "reading the source"))?;
         let buf = source_buf.insert(Scratch::new(request.source_size as usize));
         read_into(request, buf).map_err(|hr| fail(hr, "reading the source"))?;
         buf
@@ -2174,6 +2185,8 @@ impl Scratch {
             Some(i) => pool.swap_remove(i),
             None => {
                 drop(pool);
+                #[cfg(test)]
+                tests::ALLOCATED.set(tests::ALLOCATED.get() + len);
                 vec![0; len]
             }
         };
@@ -2216,6 +2229,18 @@ impl Drop for Scratch {
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the file holds all of a file request's source; what reading
+/// past its end gives, if not.
+fn check_range(request: &Request) -> Result<(), HRESULT> {
+    // SAFETY: a file object we created; the request's `FileHold` keeps it.
+    let len = unsafe { &*request.source.cast::<Instance<File>>() }.state.len;
+    let end = request.offset.checked_add(u64::from(request.source_size));
+    match len {
+        Some(len) if request.source_size != 0 && end.is_none_or(|end| end > len) => Err(END_OF_FILE),
+        _ => Ok(()),
+    }
+}
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -3244,6 +3269,33 @@ mod tests {
             );
             assert_eq!(out, plain);
         }
+    }
+
+    thread_local! {
+        /// Bytes this thread allocated for [`Scratch`] buffers.
+        pub(super) static ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A compressed read that runs past the end of its file fails as before,
+    /// but without a buffer of its size; one up to the end is made.
+    #[test]
+    fn a_compressed_read_past_the_end_allocates_nothing() {
+        let plain = pattern(3000);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut contents = vec![0u8; 7];
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        let mut out = vec![0u8; plain.len()];
+        let to = out.as_mut_ptr().cast();
+        let before = ALLOCATED.get();
+        for (offset, size) in [(7, 64 << 20), (7, packed.len() + 1), (contents.len() as u64, 1), (u64::MAX, 2)] {
+            let r = request(ZLIB, to, plain.len(), file, offset, size);
+            assert_eq!(execute(&r), Err(END_OF_FILE), "{size} bytes at {offset}");
+        }
+        assert_eq!(ALLOCATED.get(), before);
+        assert_eq!(execute(&request(ZLIB, to, plain.len(), file, 7, packed.len())), Ok(()));
+        assert_eq!(out, plain);
+        release_object(file);
     }
 
     /// A file request without a source fails, and logging it does not
