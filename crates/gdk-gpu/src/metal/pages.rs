@@ -14,9 +14,10 @@
 //! (`first + 2 id`, both the wrap's GPU address and length) and the null
 //! pair after them, and has a table ([`Table`]) naming them. Which wrap
 //! holds each page changes as wraps come and go ([`added`], [`unmap`],
-//! under the wraps' lock), and every table is written in place then: a
-//! page's entry changes only where memory was committed or released, which
-//! no GPU work in flight reads. A pair outlives its wrap until its id is
+//! under the wraps' lock), and every table is written in place then. GPU
+//! work in flight can read an entry as it changes (a page named at its
+//! first use, or passed to a wrap that holds more of it), so each is
+//! written in one 8-byte store. A pair outlives its wrap until its id is
 //! freed ([`free_ids`], once no work in flight may index it): work already
 //! committed bakes pair indices into its root views, and keeps reading the
 //! memory it was recorded against.
@@ -156,11 +157,16 @@ impl Table {
     }
 
     /// Entry `entry` (block × BLOCK + page) names wrap `id` at title
-    /// address `va`, or nothing.
+    /// address `va`, or nothing. One store: read half changed, the new
+    /// wrap's view would be used with the old one's address.
     fn name(&self, entry: usize, owner: Option<(u32, u64)>) {
         let (index, low) = owner.map_or((self.null(), 0), |(id, va)| (self.first + 2 * id, va as u32));
-        self.set(LEVEL1 + 2 * entry, index);
-        self.set(LEVEL1 + 2 * entry + 1, low);
+        debug_assert!(LEVEL1 + 2 * entry + 1 < TABLE_DWORDS);
+        const { assert!(LEVEL1.is_multiple_of(2)) };
+        // SAFETY: inside the table, which starts on a 64 KiB boundary, so
+        // with an even `LEVEL1` each entry is 8-byte aligned.
+        let word = unsafe { &*self.dwords.at.cast::<AtomicU64>().add(LEVEL1 / 2 + entry) };
+        word.store(u64::from(index) | u64::from(low) << 32, Ordering::Release);
     }
 
     /// Id `id`'s pair: `len` bytes at GPU address `gpu` (0: null).
@@ -751,6 +757,48 @@ mod tests {
         assert!(!named(0x77_5002_0000));
         buffer_released(0x77_5000_8000, 0x1_0000);
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
+    }
+
+    /// A page's entry passing between two wraps is seen as one or the other,
+    /// never the one's pair with the other's address.
+    #[test]
+    fn a_changing_entry_is_never_read_half_written() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_changing_entry_is_never_read_half_written: no Metal bridge");
+            return;
+        }
+        let mut entries = vec![Entry::default(); PAIR_ENTRIES as usize];
+        let t = table(entries.as_mut_ptr(), 0x100).expect("a table");
+        let (a, b) = ((1u32, 0x7b_1111_0000u64), (2u32, 0x7b_2222_0000u64));
+        let word = |(id, va): (u32, u64)| u64::from(t.pair_index(Some(id))) | (va & 0xffff_ffff) << 32;
+        // SAFETY: entry 3 of the table, which is alive; 8-byte aligned.
+        let entry = unsafe { &*t.dwords.at.cast::<AtomicU64>().add(LEVEL1 / 2 + 3) };
+        t.name(3, Some(a));
+        assert_eq!(entry.load(Ordering::Acquire), word(a), "the pair, then the address");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mixed = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    t.name(3, Some(b));
+                    t.name(3, Some(a));
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let (mut seen, mut mixed) = ([0u32; 2], None);
+            while mixed.is_none() && seen.iter().any(|&n| n < 1_000_000) && std::time::Instant::now() < until {
+                match entry.load(Ordering::Acquire) {
+                    w if w == word(a) => seen[0] += 1,
+                    w if w == word(b) => seen[1] += 1,
+                    w => mixed = Some(w),
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            assert!(mixed.is_some() || seen.iter().all(|&n| n > 0), "both were seen: {seen:?}");
+            mixed
+        });
+        assert_eq!(mixed, None, "half of each");
+        forget(&t);
+        drop(t);
     }
 
     /// A wrap's pair outlives the wrap until its id is freed: work committed
