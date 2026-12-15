@@ -688,6 +688,7 @@ impl Metal {
                 archive_misses = archive.misses,
                 archive_shards = format_args!("{}+{}", archive.shards_loaded, archive.shards_written),
                 dropped = ?crate::list::metal::dropped(),
+                dropped_indirect = %crate::list::metal::dropped_indirect(),
                 indirect_pass_breaks = crate::list::metal::take_indirect_pass_breaks(),
                 barrier_groups = %crate::barrier_groups::take(),
                 // mac (`crate::quad_mask`): masked draws with the form that

@@ -2923,16 +2923,15 @@ impl Recording {
     /// records or a count outside the wraps, geometry pipelines.
     fn indirect(&mut self, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) -> bool {
         use crate::metal::stream::Indirect;
-        static WHY_LOG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
         let topo = self.topology;
-        let why = |idx: usize, msg: &str| -> bool {
-            if WHY_LOG[idx].fetch_add(1, Ordering::Relaxed) < 3 {
-                tracing::warn!(idx, msg, max, offset, count_null = count.is_null(), topology = topo, "metal: indirect dropped");
+        let why = |reason: IndirectDrop| -> bool {
+            if INDIRECT_DROPS[reason as usize].fetch_add(1, Ordering::Relaxed) < 3 {
+                tracing::warn!(?reason, max, offset, count_null = count.is_null(), topology = topo, "metal: indirect dropped");
             }
             false
         };
         let Some((stride, [[kind, ..]])) = crate::signature::layout(signature) else {
-            return why(0, "multi-arg or missing signature");
+            return why(IndirectDrop::Signature);
         };
         // D3D12's kinds: draw 0, indexed 1, dispatch 2 (105, the console's
         // single dispatch), mesh 10.
@@ -2941,7 +2940,7 @@ impl Recording {
             1 => 1,
             2 | 105 => 2,
             10 => 3,
-            _ => return why(1, "unknown kind"),
+            _ => return why(IndirectDrop::Kind),
         };
         if max == 0 {
             return true;
@@ -2953,7 +2952,7 @@ impl Recording {
             .then(|| self.translate_cached(records_va, len).filter(|p| p.left as u64 >= len).map(|p| (p.handle, p.offset)))
             .flatten()
         else {
-            return why(2, "records outside wrap");
+            return why(IndirectDrop::Records);
         };
         let count_va = (!count.is_null()).then(|| address(count, count_offset)).flatten();
         let counted = match count.is_null() {
@@ -2962,7 +2961,7 @@ impl Recording {
                 .and_then(|va| self.translate_cached(va, 4).filter(|p| p.left >= 4).map(|p| (p.handle, p.offset)))
             {
                 Some(c) => Some(c),
-                None => return why(3, "count outside wrap"),
+                None => return why(IndirectDrop::Count),
             },
         };
         // Resolved again at submission: the records (operands 1 and 2) and
@@ -3014,10 +3013,10 @@ impl Recording {
         {
             let rect_index = if kind == 1 {
                 let Some((address, size, format)) = self.index else {
-                    return why(6, "no index buffer");
+                    return why(IndirectDrop::NoIndexBuffer);
                 };
                 let Some(place) = self.translate_cached(address, u64::from(size)) else {
-                    return why(5, "index outside wrap");
+                    return why(IndirectDrop::Indices);
                 };
                 let wide = format == 42;
                 let avail = u64::from(size).min(place.left as u64);
@@ -3051,7 +3050,7 @@ impl Recording {
                     continue;
                 };
                 let Some(place) = self.translate_cached(v.address, u64::from(v.size)) else {
-                    return why(4, "rect vertex outside wrap");
+                    return why(IndirectDrop::RectVertices);
                 };
                 let avail = u64::from(v.size).min(place.left as u64);
                 let src_verts = (avail / u64::from(v.stride)).min(u64::from(u32::MAX)) as u32;
@@ -3100,7 +3099,7 @@ impl Recording {
             3 => None,
             _ => match self.geometry_draw() {
                 Ok(g) => g,
-                Err(()) => return why(4, "geometry draw indirect"),
+                Err(()) => return why(IndirectDrop::Geometry),
             },
         };
         let primitive = primitive(self.topology);
@@ -3109,9 +3108,9 @@ impl Recording {
                 // R32_UINT (42), else R16_UINT.
                 Some((address, size, format)) => match self.translate_cached(address, u64::from(size)) {
                     Some(p) => Some((p.handle, p.offset, p.gpu, format == 42, address, u64::from(size))),
-                    None => return why(5, "index outside wrap"),
+                    None => return why(IndirectDrop::Indices),
                 },
-                None => return why(6, "no index buffer"),
+                None => return why(IndirectDrop::NoIndexBuffer),
             },
             _ => None,
         };
@@ -3126,7 +3125,7 @@ impl Recording {
                 Indirect::Indexed { primitive, wide, index: (handle, offset) }
             }
             (3, _, _, _) if p.mesh => Indirect::Mesh { threads: p.threads },
-            _ => return why(7, "topology or non-mesh mismatch"),
+            _ => return why(IndirectDrop::Topology),
         };
         self.current.stream.indirect(what, at, stride, max, counted, widest);
         fix_indirect(&mut self.current.stream);
@@ -3309,6 +3308,46 @@ fn depth32_pair(a: u64, b: u64) -> bool {
 /// rectangle list]`, the last a direct draw of a rectangle list whose
 /// pipeline has neither a geometry program nor rectangle inputs.
 static DROPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Why an indirect call was dropped, the first slot of [`DROPPED`] by reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndirectDrop {
+    /// No signature, or one of several arguments.
+    Signature,
+    /// An argument that is no draw or dispatch.
+    Kind,
+    /// Records outside the memory the GPU has.
+    Records,
+    /// The count outside it.
+    Count,
+    /// A rectangle list's vertices outside it.
+    RectVertices,
+    /// The geometry program's draw could not be made.
+    Geometry,
+    /// Indices outside the memory the GPU has.
+    Indices,
+    NoIndexBuffer,
+    /// A topology Metal has not, such as a rectangle list whose pipeline
+    /// cannot expand it, or a mesh call without a mesh pipeline.
+    Topology,
+}
+
+impl IndirectDrop {
+    const ALL: [IndirectDrop; 9] = {
+        use IndirectDrop::*;
+        [Signature, Kind, Records, Count, RectVertices, Geometry, Indices, NoIndexBuffer, Topology]
+    };
+}
+
+static INDIRECT_DROPS: [AtomicU64; IndirectDrop::ALL.len()] = [const { AtomicU64::new(0) }; IndirectDrop::ALL.len()];
+
+/// The indirect calls dropped so far by reason, those with any, as
+/// `Records=3 Topology=1`.
+pub(crate) fn dropped_indirect() -> String {
+    let counts = IndirectDrop::ALL.map(|r| (r, INDIRECT_DROPS[r as usize].load(Ordering::Relaxed)));
+    let some: Vec<String> = counts.iter().filter(|(_, n)| *n > 0).map(|(r, n)| format!("{r:?}={n}")).collect();
+    some.join(" ")
+}
 
 /// `(indirect, resolve, other, rectangle list)` commands dropped so far.
 pub(crate) fn dropped() -> [u64; 4] {
@@ -4799,6 +4838,22 @@ mod tests {
         }
         m.release(depth_out.handle);
         m.release(stencil_out.handle);
+    }
+
+    /// Each reason has a counter of its own, shown once it counts.
+    #[test]
+    fn indirect_drops_are_counted_by_reason() {
+        for (i, r) in IndirectDrop::ALL.into_iter().enumerate() {
+            assert_eq!(r as usize, i, "{r:?}");
+        }
+        let name = "indirect_drops_are_counted_by_reason";
+        let Some((_, list)) = TestList::new(name) else { return };
+        let count = || INDIRECT_DROPS[IndirectDrop::Signature as usize].load(Ordering::Relaxed);
+        let (before, dropped_before) = (count(), dropped()[0]);
+        let null = std::ptr::null();
+        execute_indirect(list.list, null, 1, null, 0, null, 0);
+        assert!(count() > before && dropped()[0] > dropped_before);
+        assert!(dropped_indirect().starts_with("Signature="), "{}", dropped_indirect());
     }
 
     /// A list and its allocator for a test, let go with it; `None` where
