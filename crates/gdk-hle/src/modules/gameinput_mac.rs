@@ -128,6 +128,16 @@
 //! once. Each resend is a real HID write (about 1.7 a second while a level
 //! is held); `MACBOX_PAD_RUMBLE=0` stops them with the rest. The cutoff is
 //! read from the sources we build, not measured on a pad.
+//!
+//! `MACBOX_PAD_ACTIVITY=0`: pad input does not count as the player being
+//! there, as before. Nothing in Wine tells macOS about a pad read through
+//! XInput (only its DirectInput does), so with only a pad in use the display
+//! could dim, sleep and lock in the middle of play. By default a new report
+//! from a host pad that is off rest, while our window is in front, tells
+//! macOS so, at most once every `ACTIVITY_EVERY`. That starts the display's
+//! and the sleep timers again and holds nothing: with the pad put down, the
+//! Mac dims and sleeps as ever. Metal backend only (the call is its
+//! bridge's).
 
 use super::{FALLBACK, PADS, PadState};
 
@@ -1120,6 +1130,72 @@ pub(super) fn rumble_resend_on() -> bool {
     })
 }
 
+/// `MACBOX_PAD_ACTIVITY`: how often macOS is told of pad input (µs), well
+/// inside the shortest display timer it offers, a minute.
+#[cfg(any(windows, test))]
+const ACTIVITY_EVERY: u64 = 10_000_000;
+
+/// `MACBOX_PAD_ACTIVITY`: when pad input counts as the player being there;
+/// see the module notes.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(super) struct PadActivity {
+    packets: [Option<u32>; PADS],
+    /// When macOS was last told (µs).
+    told: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl PadActivity {
+    /// Host slot `slot` reads `pad` with XInput's packet number `packet`:
+    /// whether macOS is to be told now. A pad that lies still, or whose
+    /// reports stopped with a stick pushed, has no new packet and does not
+    /// count; neither does the drift of a stick at rest.
+    pub(super) fn due(
+        &mut self,
+        slot: usize,
+        pad: &PadState,
+        packet: u32,
+        focused: bool,
+        now: u64,
+    ) -> bool {
+        let Some(last) = self.packets.get_mut(slot) else {
+            return false;
+        };
+        let new = last.replace(packet) != Some(packet);
+        let due = new
+            && focused
+            && off_rest(pad)
+            && self
+                .told
+                .is_none_or(|at| now.saturating_sub(at) >= ACTIVITY_EVERY);
+        if due {
+            self.told = Some(now);
+        }
+        due
+    }
+}
+
+/// `MACBOX_PAD_ACTIVITY` (its value): only `0` or `off` turns it off.
+#[cfg(any(windows, test))]
+fn pad_activity(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off"))
+}
+
+/// Whether pad input counts as the player being there
+/// (`MACBOX_PAD_ACTIVITY`, on unless `0`); see the module notes.
+#[cfg(windows)]
+pub(super) fn pad_activity_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pad_activity(std::env::var("MACBOX_PAD_ACTIVITY").ok().as_deref());
+        if !on {
+            tracing::info!("pad input does not keep the display awake (MACBOX_PAD_ACTIVITY=0)");
+        }
+        on
+    })
+}
+
 /// `MACBOX_KEYS_FILE`: how often the file is read (µs), well inside a
 /// 0.4 s tap.
 #[cfg(any(windows, test))]
@@ -1372,6 +1448,40 @@ mod tests {
     use super::*;
 
     const A: u32 = 4;
+
+    #[test]
+    fn pad_input_counts_as_activity_off_rest_in_front_and_every_ten_seconds() {
+        const S: u64 = 1_000_000;
+        let rest = PadState {
+            left_x: 0.1,
+            ..Default::default()
+        };
+        let pushed = PadState {
+            left_x: 0.9,
+            ..Default::default()
+        };
+        let mut activity = PadActivity::default();
+        // A stick's drift at rest, however many reports it makes.
+        for packet in 0..5 {
+            assert!(!activity.due(0, &rest, packet, true, u64::from(packet) * 20 * S));
+        }
+        // Another app is in front.
+        assert!(!activity.due(0, &pushed, 5, false, 100 * S));
+        // The same report read again, now in front: nothing new was done.
+        assert!(!activity.due(0, &pushed, 5, true, 100 * S));
+        assert!(activity.due(0, &pushed, 6, true, 101 * S));
+        // Not again for ten seconds, from any pad.
+        assert!(!activity.due(0, &pushed, 7, true, 102 * S));
+        assert!(!activity.due(1, &pushed, 1, true, 110 * S));
+        assert!(activity.due(1, &pushed, 2, true, 111 * S));
+        // A pad frozen with its stick pushed stops counting.
+        assert!(!activity.due(1, &pushed, 2, true, 200 * S));
+        // A clock that went back is not ten seconds.
+        assert!(!activity.due(1, &pushed, 3, true, 50 * S));
+        assert!(!activity.due(PADS, &pushed, 1, true, 900 * S));
+        assert!(pad_activity(None) && pad_activity(Some("1")));
+        assert!(!pad_activity(Some("0")) && !pad_activity(Some(" off ")));
+    }
 
     #[test]
     fn one_pad_takes_every_button_and_the_furthest_axis() {

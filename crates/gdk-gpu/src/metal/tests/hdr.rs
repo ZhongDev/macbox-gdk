@@ -395,3 +395,14 @@ fn the_displays_range_is_asked_through_appkit() {
         None => println!("the displays could not be asked (no display driver in this run)"),
     }
 }
+
+/// Pad input counts as the player being there (`gdk_gpu::user_activity`):
+/// macOS takes it, and again for the same assertion.
+#[test]
+fn macos_takes_user_activity() {
+    let Some(m) = bridge("macos_takes_user_activity") else {
+        return;
+    };
+    assert!(m.user_activity());
+    assert!(m.user_activity());
+}

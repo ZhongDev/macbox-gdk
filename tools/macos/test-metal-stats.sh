@@ -16,7 +16,7 @@ mkdir -p "$out"
 awk '/<<.OBJC.$/{on=1; next} /^OBJC$/{on=0} on' tools/macos/metal-bridge.sh > "$out/bridge.m"
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function \
     -o "$out/stats-check" -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore \
-    -framework Foundation -framework AppKit <<'OBJC'
+    -framework Foundation -framework AppKit -framework IOKit <<'OBJC'
 #include "target/metal-stats/bridge.m"
 
 static u64 make_pipe(id<MTLLibrary> lib, NSString *name, uint8_t fill)

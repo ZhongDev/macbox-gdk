@@ -27,7 +27,7 @@ use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, DisplayArgs, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
+    ActivityArgs, Bridge, Call, DisplayArgs, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
     WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
@@ -59,10 +59,16 @@ pub(crate) struct Metal {
     presenting: Mutex<Presenting>,
 }
 
+static METAL: OnceLock<Option<Metal>> = OnceLock::new();
+
+/// The Metal backend if it has been made already.
+pub(crate) fn made() -> Option<&'static Metal> {
+    METAL.get()?.as_ref()
+}
+
 /// The Metal backend, made on first use; `None` when the bridge or the
 /// device is missing (said once, with why).
 pub(crate) fn metal() -> Option<&'static Metal> {
-    static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL
         .get_or_init(|| match make() {
             Ok(metal) => Some(metal),
@@ -749,6 +755,17 @@ impl Metal {
         let (first, max) = (f64::from_bits(args.first_headroom), f64::from_bits(args.max_headroom));
         tracing::info!(monitors, screens = args.screens, first, max, "metal: the displays' potential EDR headroom");
         Some(max)
+    }
+
+    /// Tells macOS that the player just did something (`crate::user_activity`).
+    pub(crate) fn user_activity(&self) -> bool {
+        let mut args = ActivityArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::UserActivity, &mut args) };
+        if args.ok == 0 {
+            tracing::debug!(code = format_args!("{:#x}", args.code), "metal: macOS did not take the user activity");
+        }
+        args.ok != 0
     }
 
     /// Puts a Metal layer on the title's window, or on a window of ours

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 24;
+pub(crate) const ABI: u64 = 25;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +53,7 @@ pub(crate) enum Call {
     Display = 21,
     #[cfg(test)]
     PresentInto = 22,
+    UserActivity = 23,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -179,6 +180,14 @@ pub(crate) struct DisplayArgs {
     pub(crate) screens: u64,
     pub(crate) first_headroom: u64,
     pub(crate) max_headroom: u64,
+}
+
+/// The player did something (`Call::UserActivity`); `code` is the `IOReturn`.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ActivityArgs {
+    pub(crate) ok: u64,
+    pub(crate) code: u64,
 }
 
 /// Tests: the present pass drawn into texture `target` in place of a

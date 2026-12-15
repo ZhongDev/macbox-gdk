@@ -353,6 +353,17 @@ pub fn photos_possible() -> bool {
     false
 }
 
+/// Tells macOS that the player just did something, as a key press does, so
+/// that the display's and the sleep timers start again; nothing is held
+/// after that. Whether macOS took it: false without the Metal backend, or
+/// before it was made (which this does not do: the input poll calls it).
+pub fn user_activity() -> bool {
+    #[cfg(windows)]
+    return metal::made().is_some_and(metal::Metal::user_activity);
+    #[cfg(not(windows))]
+    false
+}
+
 /// The title was given a fresh reservation `[at, at + len)`: any Metal wrap
 /// still over it is of memory freed without the runtime seeing, and goes.
 #[cfg(windows)]

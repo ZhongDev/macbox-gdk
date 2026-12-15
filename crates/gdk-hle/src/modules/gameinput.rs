@@ -1474,6 +1474,10 @@ mod host {
         hold: super::mac::RumbleHold,
         rearms: u64,
         focused: bool,
+        /// macOS port: `MACBOX_PAD_ACTIVITY`, and whether the first was
+        /// logged.
+        activity: super::mac::PadActivity,
+        activity_said: bool,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1534,6 +1538,17 @@ mod host {
             let pad = convert(&state.Gamepad);
             let packet = state.dwPacketNumber;
             self.watch.pad(slot, Some((pad, packet)), now());
+            if super::mac::pad_activity_on()
+                && self.activity.due(slot, &pad, packet, self.focused, now())
+            {
+                // Not told while there is no Metal backend yet.
+                let told = gdk_gpu::user_activity();
+                if told && !std::mem::replace(&mut self.activity_said, true) {
+                    tracing::info!(
+                        "pad input counts as the player being there, so the display stays on (MACBOX_PAD_ACTIVITY=0: it does not)"
+                    );
+                }
+            }
             self.rearm.pad(slot, Some(Some((pad, packet))), now())
         }
 

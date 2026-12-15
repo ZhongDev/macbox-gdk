@@ -26,7 +26,8 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
+    -framework IOKit <<'OBJC'
 // The unix side of MacBox's Metal backend. Wine calls these entries from
 // gdk-run.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -47,6 +48,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -72,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 24
+#define ABI 25
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -7333,6 +7335,24 @@ static NTSTATUS present_into(void *p)
     return 0;
 }
 
+// 23: tells macOS that the player just did something, as a key press does:
+// the display's and the sleep timers start again, and nothing is held once
+// the calls stop. Given the same assertion each call renews it, so there is
+// only ever one. `code` is the IOReturn.
+struct activity_args { u64 ok, code; };
+static NTSTATUS user_activity(void *p)
+{
+    struct activity_args *a = p;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static IOPMAssertionID assertion = kIOPMNullAssertionID;
+    pthread_mutex_lock(&lock);
+    IOReturn code = IOPMAssertionDeclareUserActivity(CFSTR("MacBox game controller input"), kIOPMUserActiveLocal, &assertion);
+    pthread_mutex_unlock(&lock);
+    a->code = (uint32_t)code;
+    a->ok = code == kIOReturnSuccess;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -7357,6 +7377,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     error_info_entry,
     display_info,
     present_into,
+    user_activity,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null
