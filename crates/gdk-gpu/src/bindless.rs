@@ -189,7 +189,7 @@ type KeptList = (HashMap<usize, (u64, u64)>, Arc<AtomicU64>);
 
 impl Inner {
     fn new(fast: bool) -> Self {
-        let [quick, _] = crate::mac_switches::quick_sync(crate::shader_cache::under_wine);
+        let [quick, _] = crate::mac_switches::quick_sync(crate::under_wine);
         Inner {
             slots: HashMap::with_hasher(Hashing::new(quick)),
             ranges: Counts::new(quick),

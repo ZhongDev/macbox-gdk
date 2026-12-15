@@ -49,7 +49,7 @@ use crate::shadow::{Shadow, Widened};
 
 /// Whether heap syncs make their buffer shader views this way.
 pub(super) fn on() -> bool {
-    crate::mac_switches::quick_sync(crate::shader_cache::under_wine)[1]
+    crate::mac_switches::quick_sync(crate::under_wine)[1]
 }
 
 /// What a slot made from a buffer shader view gets, as [`super::make`] and
