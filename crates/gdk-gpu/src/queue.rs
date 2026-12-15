@@ -1187,10 +1187,22 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
     }
 }
 
+/// `SuspendX(flags)`: the console has the title stop its queues before it
+/// is frozen. Our suspend runs the title's routines and then always ends
+/// the process, so there is nothing to hold here.
+extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
+    S_OK
+}
+
+/// `ResumeX()`: nothing was held ([`suspend_x`]).
+extern "system" fn resume_x(_: This) -> HRESULT {
+    S_OK
+}
+
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1201,6 +1213,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8
+    (22, resume_x as *const ()),             // 0xb0
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
@@ -1376,6 +1390,27 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    /// A title's suspend routine gets no error from its queues, in either
+    /// layout.
+    #[test]
+    fn suspend_and_resume_succeed_in_both_layouts() {
+        for (table, suspend, resume) in [
+            (&FUNCTIONS.0, 0xa8, 0xb0),
+            (&NEWER_FUNCTIONS.0, 0xb8, 0xc0),
+        ] {
+            // SAFETY: both are queue methods of this shape (a missing one
+            // only logs its arguments).
+            let (suspend, resume) = unsafe {
+                (
+                    std::mem::transmute::<*const (), extern "system" fn(This, u32) -> HRESULT>(table[suspend / 8]),
+                    std::mem::transmute::<*const (), extern "system" fn(This) -> HRESULT>(table[resume / 8]),
+                )
+            };
+            assert_eq!(suspend(std::ptr::null(), 0), S_OK);
+            assert_eq!(resume(std::ptr::null()), S_OK);
+        }
     }
 
     #[test]
