@@ -4,8 +4,8 @@
 //! Word 0: address modes x, y, z (bits 0-8, 3 each), log2 of the maximum
 //! anisotropy (9-11), comparison function (12-14), reduction (29-30: 0
 //! filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
-//! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
-//! magnification and minification filters (20-21, 22-23: point, linear,
+//! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8) and a
+//! second one that adds to it (14-19, signed 1.4), magnification and minification filters (20-21, 22-23: point, linear,
 //! anisotropic point, anisotropic linear), mip filter (26-27: none, point,
 //! linear). Word 3: border colour (30-31: transparent black, opaque black,
 //! opaque white, custom).
@@ -70,10 +70,11 @@ impl StaticSampler {
         } else {
             (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
         };
+        let signed = |at: u32, n: u32| ((bits(w[2], at, n) << (32 - n)) as i32 >> (32 - n)) as f32;
         StaticSampler {
             filter,
             address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
-            mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+            mip_lod_bias: signed(0, 14) / 256.0 + signed(14, 6) / 16.0,
             max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
             comparison: bits(w[0], 12, 3) + 1,
             // shortcut: a custom border colour (type 3, a table entry) becomes
@@ -197,6 +198,22 @@ mod tests {
         for (raw, expected) in cases {
             let s = StaticSampler::from_words([0, 0, raw, 0]);
             assert_eq!(s.mip_lod_bias, expected, "raw bias {raw:#x}");
+        }
+    }
+
+    /// The second bias field, signed 1.4, adds to the first.
+    #[test]
+    fn the_secondary_lod_bias_adds_to_the_first() {
+        for (first, second, expected) in [
+            (0u32, 0x20u32, -2.0_f32),
+            (0, 0x1F, 1.9375),
+            (0x3E00, 0x30, -3.0),
+            (0x0080, 0x3F, 0.4375),
+        ] {
+            // Linear mips and filters around it, as the compiler writes.
+            let s = StaticSampler::from_words([0, 0, 0x1850_0000 | second << 14 | first, 0]);
+            assert_eq!(s.mip_lod_bias, expected, "{first:#x}, {second:#x}");
+            assert_eq!(s.filter, 0x15);
         }
     }
 
