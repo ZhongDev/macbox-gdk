@@ -2,7 +2,29 @@
 
 use super::*;
 
+/// A 32-bit float minimum by integer atomics: the DXIL operations and the
+/// value with which each changes nothing. The signed integer minimum serves
+/// the lanes whose value is positive, the unsigned maximum those whose value
+/// is negative (IEEE order of the bits); each is a no-op in the lanes the
+/// other serves.
+// shortcut: a NaN in memory is in that order too, past the infinity of its
+// sign: a minimum's number replaces a positive one but never a negative one,
+// and a maximum's the other way round.
+pub(super) const FLOAT_MIN: [(u32, u32); 2] = [(4, i32::MAX as u32), (7, 0)];
+/// As [`FLOAT_MIN`], the maximum: the signed maximum, then the unsigned
+/// minimum.
+pub(super) const FLOAT_MAX: [(u32, u32); 2] = [(5, i32::MIN as u32), (6, u32::MAX)];
+
 impl<'a> Lower<'a> {
+    /// Whether the float bits `x` are a NaN's. As the value of a float
+    /// minimum or maximum it changes nothing, as in the LDS
+    /// ([`super::lds_float`]): a number wins over it.
+    pub(super) fn nan_bits(&mut self, x: V) -> V {
+        let (abs, inf) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000));
+        let size = self.s.m.bin(self.cur, Bin::And, x, abs);
+        self.s.m.cmp(self.cur, pred::IUGT, size, inf)
+    }
+
     /// A global memory access (`global_*`): loads from the program's
     /// constant table, from a root view at the address the title sets, or
     /// from title memory at an address the program computes; stores and
@@ -179,9 +201,7 @@ impl<'a> Lower<'a> {
         };
         // DXIL atomic operations: add, and, or, xor, signed and unsigned min
         // and max, exchange; subtraction adds the negation. A float minimum
-        // or maximum is the signed integer one where the value is positive
-        // and the reversed unsigned one where negative (IEEE order of the
-        // bits), as two atomics, each a no-op in the lanes the other serves.
+        // or maximum is two ([`FLOAT_MIN`]).
         let ops: Option<&[(u32, u32)]> = match name.strip_prefix("global_atomic_") {
             None => None,
             Some("add" | "sub") => Some(&[(0, 0)]),
@@ -193,8 +213,8 @@ impl<'a> Lower<'a> {
             Some("umin") => Some(&[(6, 0)]),
             Some("umax") => Some(&[(7, 0)]),
             Some("swap") => Some(&[(8, 0)]),
-            Some("fmin") if !cache.glc => Some(&[(4, i32::MAX as u32), (7, 0)]),
-            Some("fmax") if !cache.glc => Some(&[(5, i32::MIN as u32), (6, u32::MAX)]),
+            Some("fmin") => Some(&FLOAT_MIN),
+            Some("fmax") => Some(&FLOAT_MAX),
             Some(_) => return Err(name),
         };
         if ops.is_none() && !name.starts_with("global_store_") {
@@ -275,30 +295,44 @@ impl<'a> Lower<'a> {
         if self.device_sync && returned.is_some() {
             self.barrier_with(self.cur, 2);
         }
-        let mut first = None;
+        // Without the old value a NaN is written as before.
+        let nan = (ops.len() == 2 && cache.glc).then(|| self.nan_bits(x));
+        let mut olds = Vec::new();
         for (k, &(op, neutral)) in ops.iter().enumerate() {
             let value = if ops.len() == 1 {
                 x
             } else {
                 let n = self.s.m.i32(neutral);
                 // The first serves positive values, the second negative ones.
-                if k == 0 {
+                let value = if k == 0 {
                     self.s.m.select(self.cur, negative, n, x)
                 } else {
                     self.s.m.select(self.cur, negative, x, n)
+                };
+                match nan {
+                    Some(nan) => self.s.m.select(self.cur, nan, n, value),
+                    None => value,
                 }
             };
             let op = self.s.m.i32(op);
             let r = self.atomic_bin_op(self.cur, &[h, op, off, iu, iu, value]);
-            first.get_or_insert(r);
+            olds.push(r);
         }
+        let old = match olds[..] {
+            // The old value is what the atomic that serves the lane found:
+            // other lanes may write between the two.
+            [positive, other] if returned.is_some() => {
+                self.s.m.select(self.cur, negative, other, positive)
+            }
+            _ => olds[0],
+        };
         if self.device_sync && returned.is_some() {
             self.barrier_with(self.cur, 2);
         }
         let bytes = self.s.m.i32(4);
         self.mark_view_write(h, off, bytes, None);
         let zero = self.s.m.i32(0);
-        let r = self.end_guarded(at, &[(first.expect("an atomic"), zero)])[0];
+        let r = self.end_guarded(at, &[(old, zero)])[0];
         if let Some(reg) = returned {
             self.write(inst, Reg::V(reg), r, guard);
         }

@@ -25,6 +25,8 @@ mod split_wave_lds;
 mod valu_lanes;
 #[cfg(macbox_dxc_metal)]
 mod float_exact;
+#[cfg(macbox_dxc_metal)]
+mod float_atomics;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();

@@ -2604,6 +2604,46 @@ fn dword_offsets(calls: &[(Option<u32>, Option<u32>)]) -> Vec<u32> {
         .collect()
 }
 
+/// Float minimum and maximum atomics translate with and without their old
+/// value, into title memory and through a buffer view, as two integer
+/// atomics each; the 64-bit forms are refused.
+#[test]
+fn float_minimum_and_maximum_atomics_lower_with_their_old_value() {
+    let atomic = |op: u32, buffer: bool, glc: u32| {
+        let (layout, used) = pointers_and_a_uav();
+        let mut words = vec![0xBE85_0380]; // s_mov_b32 s5, 0
+        words.extend(s_load(2, 8, 4, 0)); // s_load_dwordx4 s[8:11], s[4:5], 0
+        words.push(0x7E02_0202); // v_mov_b32 v1, s2
+        words.extend(if buffer {
+            // buffer_atomic v1, off, s[8:11], 0
+            [0xE000_0000 | op << 18 | glc << 14, 0x8002_0100]
+        } else {
+            let [w, operands] = global_data(op, 1, 0, 1, 0);
+            [w | glc << 16, operands]
+        });
+        words.extend([
+            0xE070_0004, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+            0x8002_0100,
+            S_ENDPGM,
+        ]);
+        lower_with(&words, layout, used)
+    };
+    for op in [63, 64] {
+        for (buffer, glc) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let atomics = |op| match atomic(op, buffer, glc) {
+                Ok(l) => l.shape.atomics.len(),
+                Err(e) => panic!("{op}, {buffer}, {glc}: {e}"),
+            };
+            // Title memory's page marks are atomics too: one more than an
+            // integer minimum (smin) has.
+            assert_eq!(atomics(op), atomics(53) + 1, "{op}, {buffer}, {glc}");
+        }
+    }
+    for op in [62, 95, 96] {
+        assert!(atomic(op, false, 1).is_err() && atomic(op, true, 1).is_err(), "{op}");
+    }
+}
+
 /// Mac: with `wide_loads`, the dwords of one scalar load are read four a
 /// call; without it, a call each.
 #[test]

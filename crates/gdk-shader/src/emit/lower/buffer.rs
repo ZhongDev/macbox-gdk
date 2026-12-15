@@ -244,15 +244,16 @@ impl Lower<'_> {
         let c = self.cur;
         let store = name.starts_with("buffer_store_");
         // DXIL atomic operations: add, and, or, xor, signed and unsigned
-        // min and max, exchange; compare-exchange apart.
+        // min and max, exchange; compare-exchange apart, and a float
+        // minimum or maximum ([`flat::FLOAT_MIN`]), here by its first.
         let atomic = match name.strip_prefix("buffer_atomic_") {
             None => None,
             Some("add") => Some(0),
             Some("and") => Some(1),
             Some("or") => Some(2),
             Some("xor") => Some(3),
-            Some("smin") => Some(4),
-            Some("smax") => Some(5),
+            Some("smin" | "fmin") => Some(4),
+            Some("smax" | "fmax") => Some(5),
             Some("umin") => Some(6),
             Some("umax") => Some(7),
             Some("swap") => Some(8),
@@ -456,6 +457,28 @@ impl Lower<'_> {
                     79,
                     &args,
                 )
+            } else if let Some(ops) = match name {
+                "buffer_atomic_fmin" => Some(flat::FLOAT_MIN),
+                "buffer_atomic_fmax" => Some(flat::FLOAT_MAX),
+                _ => None,
+            } {
+                let (x, zero) = (vals[0], self.s.m.i32(0));
+                let negative = self.s.m.cmp(self.cur, pred::SLT, x, zero);
+                let nan = self.nan_bits(x);
+                let [positive, other] = [0, 1].map(|k| {
+                    let (op, neutral) = ops[k];
+                    let neutral = self.s.m.i32(neutral);
+                    let (set, clear) = if k == 0 { (neutral, x) } else { (x, neutral) };
+                    let x = self.s.m.select(self.cur, negative, set, clear);
+                    let x = self.s.m.select(self.cur, nan, neutral, x);
+                    let mut args = vec![h, self.s.m.i32(op)];
+                    args.extend(coords);
+                    args.push(x);
+                    self.atomic_bin_op(self.cur, &args)
+                });
+                // The old value is what the atomic that serves the lane
+                // found: other lanes may write between the two.
+                self.s.m.select(self.cur, negative, other, positive)
             } else {
                 let mut args = vec![h, self.s.m.i32(op)];
                 args.extend(coords);
