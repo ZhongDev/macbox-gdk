@@ -1997,7 +1997,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let mut packed = None;
     let source: &[u8] = if bc != 0 && options & ZLIB != 0 {
         let packed = packed.insert(Scratch::new(request.intermediate_size as usize));
-        let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = match inflate(source, packed) {
+            Ok(n) => n,
+            Err(hr) => inflate_cut(request, source, packed).ok_or_else(|| fail(hr, "zlib"))?,
+        };
         &packed[..n]
     } else {
         source
@@ -2032,6 +2035,86 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         })
 }
 
+/// Whether a zlib stream that ends inside its checksum is taken where the
+/// rest is right ([`inflate_cut`]): the default.
+/// `MACBOX_DSTORAGE_CUT_TRAILER=0` fails it, as before.
+fn cut_trailer_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("MACBOX_DSTORAGE_CUT_TRAILER").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("MACBOX_DSTORAGE_CUT_TRAILER=0: a zlib stream cut inside its checksum fails");
+        }
+        on
+    })
+}
+
+/// Zlib streams taken though cut inside their checksum (diagnostics).
+static CUT_STREAMS: AtomicU32 = AtomicU32::new(0);
+
+/// For a zlib stream [`inflate`] refused: inflates it into `out` if all that
+/// is wrong is that the source size leaves off some or all of the 4-byte
+/// checksum at its end. `None` unless the stream's last block ends, what it
+/// holds fills `out` exactly, and the checksum's bytes that are there are
+/// right. `out` must be a buffer of ours: with the whole checksum missing,
+/// nothing would show that a byte changed there during the inflate.
+fn inflate_cut(request: &Request, source: &[u8], out: &mut [u8]) -> Option<usize> {
+    if !cut_trailer_on() {
+        return None;
+    }
+    let n = inflate_without_trailer(source, out)?;
+    let streams = CUT_STREAMS.fetch_add(1, Ordering::Relaxed) + 1;
+    if streams.is_power_of_two() {
+        tracing::info!(
+            streams,
+            file = file_name(request),
+            offset = request.offset,
+            source_size = request.source_size,
+            size = n,
+            "dstorage: a zlib stream ends inside its checksum; the rest is right, taken"
+        );
+    }
+    Some(n)
+}
+
+/// [`inflate_cut`]'s inflate.
+fn inflate_without_trailer(source: &[u8], out: &mut [u8]) -> Option<usize> {
+    use miniz_oxide::inflate::{TINFLStatus, core};
+    // The header: deflate, a window of at most 32 KiB, its check bits, no
+    // preset dictionary.
+    let (&[method, flags], deflated) = source.split_first_chunk()?;
+    if method & 15 != 8
+        || method >> 4 > 7
+        || !u16::from_be_bytes([method, flags]).is_multiple_of(31)
+        || flags & 0x20 != 0
+    {
+        return None;
+    }
+    let whole = core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let (status, read, n) = core::decompress(&mut core::DecompressorOxide::new(), deflated, out, 0, whole);
+    let trailer = &deflated[read..];
+    (status == TINFLStatus::Done
+        && n == out.len()
+        && trailer.len() < 4
+        && adler32(out).to_be_bytes().starts_with(trailer))
+    .then_some(n)
+}
+
+/// The Adler-32 checksum zlib streams end with (RFC 1950).
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    // As many bytes as cannot overflow `b` before the remainder.
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    b << 16 | a
+}
+
 /// Whether a zlib stream whose inflate into its destination fails is
 /// inflated again beside it: the default. `MACBOX_DSTORAGE_ZLIB_RETRY=0`
 /// fails the request at once, as before.
@@ -2056,7 +2139,8 @@ static ZLIB_RETRIES: AtomicU32 = AtomicU32::new(0);
 /// the stream, and the damage stays. With `retry`, a stream that fails in
 /// place is inflated again into a buffer of ours: if that passes, exactly
 /// the bytes it produced are copied in, and the hit is logged; if not, the
-/// first failure stands, with the bytes inflated in place left as they
+/// first failure stands (unless the stream is only cut inside its
+/// checksum, [`inflate_cut`]), with the bytes inflated in place left as they
 /// are. A stream that inflates in place costs nothing more. `failed` sees
 /// the inflate's failure (not the destination's, which logs its own).
 fn inflate_into(
@@ -2080,6 +2164,12 @@ fn inflate_into(
         return first.map_err(failed);
     }
     let mut beside = Scratch::new(size);
+    if let Some(n) = inflate_cut(request, source, &mut beside) {
+        return into_destination(request, n, |out| {
+            out.copy_from_slice(&beside);
+            Ok(n)
+        });
+    }
     let Ok(n) = decode(source, &mut beside) else {
         return first.map_err(failed);
     };
@@ -3268,6 +3358,73 @@ mod tests {
                 Err(INVALID_DATA)
             );
             assert_eq!(out, plain);
+        }
+    }
+
+    /// A zlib stream whose source size leaves off some or all of its
+    /// checksum inflates; one cut further, damaged, with a wrong checksum
+    /// (whole or cut), or that does not fill its destination still fails.
+    #[test]
+    fn a_zlib_stream_cut_inside_its_checksum_inflates() {
+        let plain = pattern(70_000);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let whole = packed.len();
+        assert_eq!(adler32(&plain).to_be_bytes(), packed[whole - 4..]);
+        let run = |packed: &[u8], size: usize| {
+            let mut out = vec![0u8; size];
+            let done = execute(&zlib_from(packed, &mut out));
+            done.map(|()| out)
+        };
+        for cut in 0..=4 {
+            assert!(run(&packed[..whole - cut], plain.len()) == Ok(plain.clone()), "{cut} bytes cut");
+        }
+        let bad = Err(INVALID_DATA);
+        for cut in [5, 6, 100, whole - 2, whole - 1] {
+            assert!(run(&packed[..whole - cut], plain.len()) == bad, "{cut} bytes cut");
+        }
+        for (at, cut) in [(whole - 4, 0), (whole - 1, 0), (whole - 4, 3), (whole - 2, 1), (1, 4), (0, 4)] {
+            let mut damaged = packed[..whole - cut].to_vec();
+            damaged[at] ^= 0x10;
+            assert!(run(&damaged, plain.len()) == bad, "byte {at} changed, {cut} cut");
+        }
+        // A changed byte inside, where part of the checksum is there to see it.
+        let mut damaged = packed[..whole - 1].to_vec();
+        damaged[whole / 2] ^= 0x10;
+        assert!(run(&damaged, plain.len()) == bad, "a byte inside changed");
+        for size in [plain.len() - 1, plain.len() + 1] {
+            assert!(run(&packed[..whole - 4], size) == bad, "{size} bytes wanted");
+        }
+    }
+
+    /// The same for a stream that holds BCPack data, and for one into pages
+    /// that do not follow each other.
+    #[test]
+    fn cut_zlib_streams_reach_bcpack_and_scattered_pages() {
+        use crate::modules::xmem;
+        with_test_tables();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        for (cut, want) in [(1, Ok(())), (4, Ok(())), (5, Err(INVALID_DATA))] {
+            let (_dir, file) = file_with(&packed);
+            let mut out = [0u8; 16];
+            let mut r = request(ZLIB | 4 << 1, out.as_mut_ptr().cast(), 16, file, 0, packed.len() - cut);
+            r.intermediate_size = BC4_STREAM.len() as u32;
+            assert_eq!(execute(&r), want, "{cut} bytes cut");
+            assert_eq!(out == bc4_blocks(), want.is_ok());
+            release_object(file);
+        }
+        let plain = pattern(PAGE + 5000);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (mut pages, mut given) = ([0usize; 2], 2);
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()), 1);
+        pages.reverse();
+        let (_dir, file) = file_with(&packed);
+        let to = pages.as_mut_ptr().cast();
+        let r = request(ZLIB | PAGE_DESTINATION, to, plain.len(), file, 0, packed.len() - 3);
+        assert_eq!(execute(&r), Ok(()));
+        release_object(file);
+        for (k, part) in plain.chunks(PAGE).enumerate() {
+            let mut window = xmem::page_window(&pages[k..=k], 0, part.len()).expect("one page");
+            assert!(*window.bytes() == *part, "page {k}");
         }
     }
 
