@@ -357,6 +357,22 @@ pub(crate) fn stencil_copy() -> bool {
     })
 }
 
+/// Whether the descriptors waiting for a texture's upload are taken for a
+/// submission before the uploads are (`crate::descriptor::metal::take_late`):
+/// the default. `MACBOX_LATE_FIRST=0` takes them after, as before: one made
+/// in between could reach the GPU ahead of its texture's first upload.
+#[cfg(windows)]
+pub(crate) fn late_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_LATE_FIRST").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_LATE_FIRST=0: waiting descriptors are taken after the uploads, as before");
+        }
+        on
+    })
+}
+
 /// Whether a mesh program declares the maximum primitives of the
 /// console's metadata even where that is more than its group's lanes, as
 /// before (`gdk_shader::emit::Options::mesh_keeps_maxima`):

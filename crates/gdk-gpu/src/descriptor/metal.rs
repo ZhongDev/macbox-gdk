@@ -1784,17 +1784,30 @@ fn forget_late(heap: usize) {
     }
 }
 
+/// Late entries taken for a submission ([`take_late`]), with their heaps,
+/// which stay alive until the entries are written.
+pub(crate) struct Late {
+    entries: Vec<LateEntry>,
+    heaps: HashMap<usize, Arc<MetalHeap>>,
+}
+
+/// The late entries made so far, to be written with [`write_late`]. A slot's
+/// texture is queued for its upload before its entry is made late, so taken
+/// before the queued uploads are, each entry's upload is among those.
+pub(crate) fn take_late() -> Late {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    let heaps = entries.iter().filter_map(|&(h, ..)| Some((h, live.as_ref()?.get(&h)?.upgrade()?))).collect();
+    Late { entries, heaps }
+}
+
 /// Records into `stream`, after the uploads it holds, the GPU's writes of
-/// the late entries: each slot's last. The staging memory to keep until
-/// the GPU ran it.
-pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::metal::texture::Staging> {
-    let (late, heaps) = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
-        let heaps: HashMap<usize, Arc<MetalHeap>> =
-            late.iter().filter_map(|&(h, ..)| Some((h, live.as_ref()?.get(&h)?.upgrade()?))).collect();
-        (late, heaps)
-    };
+/// the entries `late` holds: each slot's last. The staging memory to keep
+/// until the GPU ran it.
+pub(crate) fn write_late(
+    Late { entries: late, heaps }: Late,
+    stream: &mut crate::metal::Stream,
+) -> Option<crate::metal::texture::Staging> {
     if late.is_empty() {
         return None;
     }
@@ -4565,8 +4578,9 @@ mod tests {
         assert_eq!(read(5), entry(10), "a later entry waits behind the late one");
         h.set(6, entry(40), false, None);
         assert_eq!(read(6), entry(40), "other slots are written at once");
+        let _only = crate::metal::queue::UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut stream = crate::metal::Stream::default();
-        if let Some(staging) = take_late(&mut stream) {
+        if let Some(staging) = write_late(take_late(), &mut stream) {
             let serial = m.submit(&mut stream).expect("submitted");
             assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
             drop(staging);
@@ -4580,6 +4594,41 @@ mod tests {
         assert!(!late(), "and the slot takes entries at once again");
         h.set(5, entry(50), false, None);
         assert_eq!(read(5), entry(50));
+    }
+
+    /// An entry made late while a submission's uploads are being taken (its
+    /// own texture's may have been queued after those were) is not written
+    /// by that submission but by the next, which has its upload.
+    #[test]
+    fn an_entry_made_late_while_the_uploads_are_taken_waits_for_the_next() {
+        use crate::metal::queue::{AFTER_UPLOADS, UPLOAD_LOCK, take_uploads};
+        let name = "an_entry_made_late_while_the_uploads_are_taken_waits_for_the_next";
+        let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let _only = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = |v: u64| Entry { gpu: v, view: v + 1, metadata: v + 2 };
+        // SAFETY: inside the entries, which the GPU is done with.
+        let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
+        let submit = || {
+            let (mut stream, staging) = take_uploads(crate::frame::current(), false);
+            if !stream.is_empty() {
+                let serial = m.submit(&mut stream).expect("submitted");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            }
+            drop(staging);
+        };
+        let unwritten = read(5);
+        h.set(4, entry(10), true, None);
+        let meanwhile = h.clone();
+        AFTER_UPLOADS.set(Some(Box::new(move || meanwhile.set(5, entry(20), true, None))));
+        submit();
+        assert_eq!(read(4), entry(10), "made before: written");
+        assert_eq!(read(5), unwritten, "made meanwhile: not ahead of its upload");
+        assert!(has_late(), "it waits");
+        submit();
+        assert_eq!(read(5), entry(20), "the next submission writes it");
     }
 
     #[test]

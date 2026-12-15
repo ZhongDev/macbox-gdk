@@ -670,7 +670,36 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// blank for a frame.
 /// Serializes `upload_viewed` so a concurrent `execute` thread waits until
 /// the frame's `SubmitJob::Uploads` is enqueued before submitting its batch.
-static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next [`take_uploads`], after it took the
+    /// queued uploads and before it writes the late entries.
+    pub(crate) static AFTER_UPLOADS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The uploads textures heaps view need (`full`: the frame's first pass over
+/// all of them, else only those newly queued), then the GPU's writes of the
+/// descriptors that waited for them; under [`UPLOAD_LOCK`].
+pub(crate) fn take_uploads(frame: u64, full: bool) -> (super::Stream, Vec<super::texture::Staging>) {
+    let mut uploads = super::Stream::default();
+    // Before the uploads are taken: an entry made while they are, whose own
+    // upload may have come too late for them, waits for the next call.
+    let late = crate::mac_switches::late_first().then(crate::descriptor::metal::take_late);
+    let mut staging = if full {
+        super::texture::refresh_viewed(frame, &mut uploads)
+    } else {
+        super::texture::refresh_untried(frame, &mut uploads)
+    };
+    #[cfg(test)]
+    if let Some(then) = AFTER_UPLOADS.take() {
+        then();
+    }
+    let late = late.unwrap_or_else(crate::descriptor::metal::take_late);
+    staging.extend(crate::descriptor::metal::write_late(late, &mut uploads));
+    (uploads, staging)
+}
 
 fn upload_viewed() {
     let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -691,13 +720,7 @@ fn upload_viewed() {
         return;
     }
     let started = std::time::Instant::now();
-    let mut uploads = super::Stream::default();
-    let mut staging = if full {
-        super::texture::refresh_viewed(frame, &mut uploads)
-    } else {
-        super::texture::refresh_untried(frame, &mut uploads)
-    };
-    staging.extend(crate::descriptor::metal::take_late(&mut uploads));
+    let (uploads, staging) = take_uploads(frame, full);
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     if stats_timing_on() {
