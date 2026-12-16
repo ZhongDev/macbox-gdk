@@ -39,6 +39,89 @@ static double wait_ms(u64 serial, u64 timeout_ms, u64 *done)
     return (double)(now_ns() - t0) / 1e6;
 }
 
+// A barrier recorded inside a render pass also stands between that pass and
+// the next: the next waits with its vertices, not only its fragments, whether
+// the pass was the first after compute work or followed another pass. Without
+// a barrier the vertices may overlap the pass before.
+static u64 passes_overlapped(int compute_first, int barrier_in, int barrier_after, int only_clear)
+{
+    static u64 pipe, tex, comp, buf;
+    if (!pipe) {
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
+             "fragment float4 f() { return 1; }\n"
+             "kernel void k(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] += 1; }\n"
+            options:nil error:&e];
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib newFunctionWithName:@"v"];
+        d.fragmentFunction = [lib newFunctionWithName:@"f"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        pipe = hand_out([device newRenderPipelineStateWithDescriptor:d error:&e]);
+        comp = hand_out([device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&e]);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:16 height:16 mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> t = [device newTextureWithDescriptor:td];
+        make_resident(t);
+        tex = hand_out(t);
+        id<MTLBuffer> b = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        make_resident(b);
+        buf = hand_out(b);
+    }
+    u64 w[256] = {0}, at = 0;
+#define PUT(k, l) (w[at] = (u64)(k) | ((u64)(l) << 16), at += (l), w + at - (l) + 1)
+    if (compute_first) {
+        u64 d[11] = { comp, buf, 0, 0, 0, 1, 1, 1, 64, 1, 1 };
+        memcpy(PUT(K_DISPATCH, 12), d, sizeof(d));
+    } else {
+        // A pass before, with a barrier after it as by default.
+        u64 *o = PUT(K_PASS, 53);
+        o[0] = tex; o[48] = o[49] = 16;
+        PUT(K_END_PASS, 1);
+        PUT(K_BARRIER, 1);
+    }
+    for (int i = 0; i < 2; i++) {
+        u64 *o = PUT(K_PASS, 53);
+        o[0] = tex; o[48] = o[49] = 16;
+        if (i == 0 && only_clear) {
+            o[2] = 1; // load action: clear
+        } else {
+            PUT(K_RENDER_PIPELINE, 3)[0] = pipe;
+            o = PUT(K_DRAW, 6);
+            o[0] = MTLPrimitiveTypeTriangle; o[2] = 3; o[3] = 1;
+        }
+        if (i == 0 && barrier_in) PUT(K_BARRIER, 1);
+        PUT(K_END_PASS, 1);
+        if (i == 0 && barrier_after) PUT(K_BARRIER, 1);
+    }
+    u64 before = gstats.render_pipelined;
+    struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = at };
+    submit(&sa);
+    CHECK(sa.ok, "refused at word %llu", sa.bad);
+    u64 done = 0;
+    wait_ms(sa.serial, 5000, &done);
+    CHECK(done >= sa.serial && !atomic_load(&errors), "done %llu of %llu, %llu errors", done, sa.serial, (u64)atomic_load(&errors));
+    return gstats.render_pipelined - before;
+}
+
+static void check_barrier(void)
+{
+    setenv("MACBOX_METAL_STATS", "1", 1);
+    start(NULL);
+    for (int first = 0; first < 2; first++) {
+        u64 n = passes_overlapped(first, 0, 0, 0);
+        CHECK(n == 1, "no barrier (compute first: %d): %llu passes overlap, not 1", first, n);
+        n = passes_overlapped(first, 1, 0, 0);
+        CHECK(n == 0, "a barrier in the pass (compute first: %d): %llu passes overlap", first, n);
+        n = passes_overlapped(first, 0, 1, 0);
+        CHECK(n == 0, "a barrier after the pass (compute first: %d): %llu passes overlap", first, n);
+        n = passes_overlapped(first, 1, 0, 1);
+        CHECK(n == 0, "a barrier in a pass that only clears (compute first: %d): %llu passes overlap", first, n);
+    }
+}
+
 // The GPU's event is at the serial and the completion word lags: the wait
 // ends when the word gets there, or at the time limit it was given, and says
 // what the event said either way.
@@ -487,6 +570,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "drawable")) check_drawable();
         else if (!strcmp(what, "content")) check_content();
         else if (!strcmp(what, "idle")) check_idle();
+        else if (!strcmp(what, "barrier")) check_barrier();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -502,7 +586,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack drawable content idle}
+checks=${*:-wait cache pack drawable content idle barrier}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

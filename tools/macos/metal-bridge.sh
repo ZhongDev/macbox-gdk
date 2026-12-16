@@ -5319,7 +5319,9 @@ static NTSTATUS submit(void *p)
                     st_br++;
                     render_dirty = 0;
                 }
-                if (rfence_armed) render_barrier_pending = 1;
+                // Between an open pass and the next too (it may have drawn or only
+                // cleared), which otherwise waits for it with its fragments only.
+                if (render || rfence_armed) render_barrier_pending = 1;
                 END_BLIT
                 break;
             case K_COPY:
