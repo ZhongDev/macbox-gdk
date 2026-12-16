@@ -422,6 +422,17 @@ pub fn run(
     Ok(())
 }
 
+/// Which of the warm-up's counts a container adds to: 0 already cached, 1
+/// translated now, 2 refused. The cache keeps refusals too, so one answered
+/// from it is still refused.
+fn warmed(ok: bool, cached: bool) -> usize {
+    match (ok, cached) {
+        (false, _) => 2,
+        (true, true) => 0,
+        (true, false) => 1,
+    }
+}
+
 /// The warm-up (`--cache`): every distinct container found goes through
 /// the shader cache `run` reads (`<cache>/shaders`), by the same code, so
 /// a run finds it translated or refused.
@@ -434,7 +445,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let threads = thread_count(jobs);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
-    // Containers already cached, translated now, refused now.
+    // Containers by `warmed`: already cached, translated now, refused.
     let counts = [const { AtomicUsize::new(0) }; 3];
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
@@ -466,16 +477,9 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                     continue;
                                 }
                                 let one = std::time::Instant::now();
-                                let (done, cached) =
-                                    gdk_gpu::shader_cache::host_shader(container);
-                                let k = if cached {
-                                    0
-                                } else if done.is_ok() {
-                                    1
-                                } else {
-                                    2
-                                };
-                                counts[k].fetch_add(1, Ordering::Relaxed);
+                                let (done, cached) = gdk_gpu::shader_cache::host_shader(container);
+                                counts[warmed(done.is_ok(), cached)]
+                                    .fetch_add(1, Ordering::Relaxed);
                                 tracing::debug!(
                                     hash = %&hash.to_hex()[..16],
                                     ms = one.elapsed().as_millis() as u64,
@@ -1000,6 +1004,16 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// A refusal counts as one in the run that makes it and in later ones.
+    #[test]
+    fn a_cached_refusal_counts_as_refused() {
+        use super::warmed;
+        assert_eq!(warmed(false, false), 2);
+        assert_eq!(warmed(false, true), 2);
+        assert_eq!(warmed(true, true), 0);
+        assert_eq!(warmed(true, false), 1);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {
