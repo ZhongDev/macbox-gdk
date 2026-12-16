@@ -323,7 +323,7 @@ fn a_count_where_only_some_lanes_ran_is_handed_over() {
 }
 
 /// [`under_a_group_branch`] with a tail that makes the lowering start over
-/// once: an SCC joined from a compare and from `s_absdiff_i32`'s (which
+/// once: an SCC joined from a compare and from `s_bcnt0_i32_b32`'s (which
 /// does not lower here), read by `s_cselect_b32` into a value nothing
 /// stores.
 fn with_a_retry() -> Vec<u32> {
@@ -332,7 +332,7 @@ fn with_a_retry() -> Vec<u32> {
     w.extend([
         0xBF06_8000, // s_cmp_eq_u32 s0, 0
         scc1(1),
-        0x9614_8100,    // s_absdiff_i32 s20, s0, 1
+        0xBE94_0D00,    // s_bcnt0_i32_b32 s20, s0
         0x8515_8081,    // s_cselect_b32 s21, 1, 0
         vop1(5, 1, 21), // v_mov_b32 v5, s21
         S_ENDPGM,
@@ -356,7 +356,7 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         .collect();
     for want in [
         "s_cmp_eq_u32 s0, 0",
-        "s_absdiff_i32 s20, s0, 1",
+        "s_bcnt0_i32_b32 s20, s0",
         "s_cselect_b32 s21, 1, 0",
         "v_mov_b32 v5, s21",
     ] {
@@ -400,7 +400,7 @@ fn a_retry_back_to_a_loop_header() -> Vec<u32> {
         0x8017_8115,         // s_add_u32 s23, s21, 1 (the header reads s21)
         0xBF06_8000,         // s_cmp_eq_u32 s0, 0
         scc1(1),
-        0x9614_8100,    // s_absdiff_i32 s20, s0, 1
+        0xBE94_0D00,    // s_bcnt0_i32_b32 s20, s0
         0x8515_8081,    // s_cselect_b32 s21, 1, 0
         0x8016_8116,    // s_add_u32 s22, s22, 1
         0xBF0A_8416,    // s_cmp_lt_u32 s22, 4
@@ -1248,7 +1248,7 @@ fn many_retries(tails: usize, between: usize) -> Vec<u32> {
         w.extend([
             0xBF06_8000, // s_cmp_eq_u32 s0, 0
             scc1(1),
-            0x9614_8100,    // s_absdiff_i32 s20, s0, 1
+            0xBE94_0D00,    // s_bcnt0_i32_b32 s20, s0
             0x8515_8081,    // s_cselect_b32 s21, 1, 0
             vop1(5, 1, 21), // v_mov_b32 v5, s21
         ]);

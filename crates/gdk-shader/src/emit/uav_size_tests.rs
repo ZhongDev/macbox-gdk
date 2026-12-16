@@ -185,7 +185,7 @@ fn size_queries_on_writable_images_are_counted_where_the_size_is_used() {
 }
 
 /// A size query in a program that starts its lowering over (an SCC joined
-/// from a compare and from `s_absdiff_i32`'s, read into a value nothing
+/// from a compare and from `s_bcnt0_i32_b32`'s, read into a value nothing
 /// stores) lowers as with fresh program-only analyses for each retry
 /// (`exchange::Kept`: the descriptor's uses and whether its dwords are read
 /// as numbers), and counts the same queries.
@@ -197,7 +197,7 @@ fn a_size_query_lowers_alike_with_analyses_kept_across_retries() {
         .chain([
             0xBF06_8000, // s_cmp_eq_u32 s0, 0
             0xBF85_0001, // s_cbranch_scc1 over the next
-            0x9614_8100, // s_absdiff_i32 s20, s0, 1
+            0xBE94_0D00, // s_bcnt0_i32_b32 s20, s0
             0x8515_8081, // s_cselect_b32 s21, 1, 0
             v_mov(5, 21),
             S_ENDPGM,

@@ -310,6 +310,8 @@ mod image_tests;
 #[cfg(test)]
 mod inline64_tests;
 #[cfg(test)]
+mod ldexp_tests;
+#[cfg(test)]
 mod lds_float_tests;
 #[cfg(test)]
 mod lds_order_tests;

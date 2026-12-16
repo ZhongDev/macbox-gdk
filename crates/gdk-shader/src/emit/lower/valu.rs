@@ -551,6 +551,11 @@ impl<'a> Lower<'a> {
                 };
                 float(self, r)
             }
+            "v_ldexp_f32" => {
+                let (a, n) = (f(self, 0)?, s(self, 1)?);
+                let r = self.ldexp(a, n);
+                float(self, r)
+            }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 // On Apple GPUs the converter's division is the correctly rounded

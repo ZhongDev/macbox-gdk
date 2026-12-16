@@ -1310,6 +1310,39 @@ fn arithmetic_probes() -> Vec<Probe> {
     p
 }
 
+/// `v_ldexp_f32`: `a * 2^b`, `b` a signed integer (RDNA2 ISA), exact unless
+/// it leaves the normal numbers.
+fn ldexp(a: u32, b: u32) -> u32 {
+    if nan(a) || ftz(a) & 0x7FFF_FFFF == 0 {
+        return ftz(a);
+    }
+    out64(f64::from(fl(a)) * 2f64.powi((b as i32).clamp(-400, 400)))
+}
+
+#[test]
+fn scales_by_a_power_of_two_match_the_hardware() {
+    let exponents = [
+        0, 1, 2, 23, 64, 126, 127, 128, 149, 253, 254, 255, 256, 0x200, 0x0100_0001, 0x7FFF_FFFF, 0x8000_0000,
+    ];
+    let exponents: Vec<u32> = exponents.iter().flat_map(|&n: &u32| [n, n.wrapping_neg()]).collect();
+    let inputs = pairs(F32_EDGES, &exponents);
+    let mut p = Vec::new();
+    for m in [NONE].into_iter().chain(source_mods()).chain(output_mods()) {
+        // The exponent takes no modifiers.
+        if (m.abs | m.neg) >> 1 != 0 {
+            continue;
+        }
+        let mut inputs = inputs.clone();
+        if m.omod == 3 {
+            // Half of this rounds up to the smallest normal: not public
+            // whether the output multiplier flushes it (see `close`).
+            inputs.retain(|i| ldexp(i[0], i[1]) & 0x7FFF_FFFF != 0x00FF_FFFF);
+        }
+        p.push(vop3_f2(0x362, m, ldexp, inputs, tolerant(0, m)));
+    }
+    assert_clean(check(&passing(p)));
+}
+
 #[test]
 fn arithmetic_matches_the_hardware() {
     assert_clean(check(&passing(arithmetic_probes())));
@@ -2907,6 +2940,17 @@ fn scalar_probes() -> Vec<Probe> {
         sop1_probe(0x34, unary(U32_EDGES), |a| {
             let r = (a as i32).wrapping_abs() as u32;
             (r, Some(r != 0))
+        }),
+        sop1_probe(0x19, unary(U32_EDGES), |a| {
+            (a as u8 as i8 as i32 as u32, None)
+        }),
+        sop1_probe(0x1A, unary(U32_EDGES), |a| {
+            (a as u16 as i16 as i32 as u32, None)
+        }),
+        // The difference wraps, so its size can be 0x80000000.
+        sop2_probe(0x2C, ab.clone(), |a, b| {
+            let r = a.wrapping_sub(b) as i32;
+            (r.unsigned_abs(), Some(r != 0))
         }),
     ];
     let bfe_u: fn(u32, u32) -> (u32, Option<bool>) = |a, b| {

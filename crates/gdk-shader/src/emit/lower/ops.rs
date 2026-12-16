@@ -494,6 +494,42 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, over, k, r)
     }
 
+    /// `x * 2^n` for a signed integer `n`, on the bits (DXIL has no such
+    /// operation, and `2^n` alone can overflow where the product does not).
+    /// `n` is added to the exponent field, which is exact. Past its top the
+    /// result is an infinity; at 0 or below, a zero of `x`'s sign: the
+    /// console's float mode flushes denormal results, and reads a denormal
+    /// `x` as a zero. Zeros, infinities and NaNs stay themselves.
+    /// shortcut: a program that turns denormals on (`s_denorm_mode`) gets
+    /// zeros too, as from any other float operation here.
+    pub(super) fn ldexp(&mut self, x: V, n: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(x);
+        let m = &mut self.s.m;
+        let (sign_mask, inf, zero) = (m.i32(0x8000_0000), m.i32(0x7F80_0000), m.i32(0));
+        let (k23, k255) = (m.i32(23), m.i32(255));
+        let sign = m.bin(c, Bin::And, bits, sign_mask);
+        let exp = m.bin(c, Bin::And, bits, inf);
+        let e = m.bin(c, Bin::LShr, exp, k23);
+        // `e + n` is compared without being added, which could wrap.
+        let top = m.bin(c, Bin::Sub, k255, e);
+        let over = m.cmp(c, pred::SGE, n, top);
+        let bottom = m.bin(c, Bin::Sub, zero, e);
+        let under = m.cmp(c, pred::SLE, n, bottom);
+        let tiny = m.cmp(c, pred::EQ, exp, zero);
+        let under = m.bin(c, Bin::Or, under, tiny);
+        let special = m.cmp(c, pred::EQ, exp, inf);
+        let step = m.bin(c, Bin::Shl, n, k23);
+        let moved = m.bin(c, Bin::Add, bits, step);
+        let infinity = m.bin(c, Bin::Or, sign, inf);
+        let r = m.select(c, over, infinity, moved);
+        let r = m.select(c, under, sign, r);
+        let r = m.select(c, special, bits, r);
+        let r = self.as_float(r);
+        self.note_flushed(r);
+        r
+    }
+
     /// Sine, or cosine, of an angle in turns, as the hardware takes it. The
     /// whole turns are taken off first (`x - round_even(x)`, exact, within
     /// half a turn), so a large angle keeps its fraction; scaling to radians

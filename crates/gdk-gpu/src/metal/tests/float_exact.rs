@@ -520,3 +520,51 @@ fn half_precision_dot_products_are_exact() {
         assert!(wrong.is_empty(), "{what}:\n{}", wrong[..wrong.len().min(8)].join("\n"));
     }
 }
+
+/// `v_ldexp_f32` (`gdk_shader`'s `Lower::ldexp`, all on the bits) over every
+/// pair of edge values and exponents, and random ones: exact, with denormal
+/// operands and results as zeros of their sign and overflows as infinities.
+#[test]
+fn scaling_by_a_power_of_two_is_exact() {
+    let name = "scaling_by_a_power_of_two_is_exact";
+    let Some(m) = bridge(name) else { return };
+    let sizes = [
+        0, 1, 0x007F_FFFF, 0x0080_0000, 0x0080_0001, 0x00FF_FFFF, 0x3F80_0000, 0x3FC0_0001, 0x7F00_0000, 0x7F7F_FFFF,
+        0x7F80_0000, 0x7F80_0001, 0x7FC0_0000,
+    ];
+    let steps = [0, 1, 2, 24, 126, 127, 128, 149, 252, 253, 254, 255, 256, 0x0100_0001, i32::MAX];
+    let mut cases = Vec::new();
+    for x in sizes.into_iter().flat_map(|x: u32| [x, x | 0x8000_0000]) {
+        for n in steps.into_iter().flat_map(|n: i32| [n, -n]).chain([i32::MIN]) {
+            cases.push([x, n as u32, 0, 0]);
+        }
+    }
+    let mut bits = Bits(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..8192 {
+        cases.push([bits.next(), (bits.next() as i32 >> 23) as u32, 0, 0]);
+    }
+    let model = |x: u32, n: i32| {
+        let (sign, exp) = (x & 0x8000_0000, x & 0x7F80_0000);
+        if exp == 0x7F80_0000 {
+            return x;
+        }
+        let r = f64::from(f32::from_bits(x)) * 2f64.powi(n.clamp(-400, 400));
+        if exp == 0 || r.abs() < f64::from(f32::MIN_POSITIVE) {
+            sign
+        } else if r.abs() > f64::from(f32::MAX) {
+            sign | 0x7F80_0000
+        } else {
+            (r as f32).to_bits()
+        }
+    };
+    for fast in [false, true] {
+        let options = Options { fast_math: fast, fast_flush: fast, ..Default::default() };
+        let Some((got, _)) = run(&m, name, &vop3(0x362, 0, v(1), v(2), 0), &cases, options) else {
+            return;
+        };
+        for (case, &got) in cases.iter().zip(&got) {
+            let (x, n) = (case[0], case[1] as i32);
+            assert_eq!(got, model(x, n), "fast {fast}: {x:#010x} * 2^{n}");
+        }
+    }
+}
