@@ -39,6 +39,11 @@
 //! denormal constant as no zero; here a constant's exponent bits decide, as
 //! the lowering's own tests do.
 //!
+//! A median with the constants +0 and 1 is the clamp to [0, 1], which takes
+//! two compares and two selects, exact on any host ([`Lower::med3_unit`]).
+//! It is no part of [`Mac::fast_math`]; only [`Mac::no_fast_min_max`]
+//! leaves it out.
+//!
 //! # Values known flushed
 //!
 //! Mac ([`Mac::fast_flush`], `emit::Options::fast_flush`,
@@ -228,6 +233,35 @@ impl Lower<'_> {
             return Some(self.binary(op, x, y));
         }
         None
+    }
+
+    /// [`Lower::med3`] of the constants +0 and 1 and a third operand, in any
+    /// order: the operand where it is at least the smallest normal, else +0
+    /// (for a denormal, either zero, what is below them, and a NaN, which
+    /// leaves the minimum of the constants), and 1 from 1 up. `None` for
+    /// other operands (a constant -0, or one with modifiers on it, is
+    /// another), and with [`Mac::no_fast_min_max`].
+    pub(super) fn med3_unit(&mut self, operands: [V; 3]) -> Option<V> {
+        if self.x.mac.no_fast_min_max {
+            return None;
+        }
+        let at = |bits: u32| {
+            let consts = &self.known.consts;
+            operands.iter().position(|v| consts.get(v) == Some(&bits))
+        };
+        let (zero, one) = (at(0)?, at(0x3F80_0000)?);
+        let x = operands[3 - zero - one];
+        let (zero, one) = (operands[zero], operands[one]);
+        let c = self.cur;
+        let m = &mut self.s.m;
+        // Not compared with zero: a host may find a denormal above it.
+        let least = m.f32(0x0080_0000);
+        let past = m.cmp(c, pred::OGE, x, least);
+        let r = m.select(c, past, x, zero);
+        let full = m.cmp(c, pred::OGE, x, one);
+        let r = m.select(c, full, one, r);
+        self.note_flushed(r);
+        Some(r)
     }
 
     /// [`Lower::legacy_mul`] where an operand decides it (the module notes);

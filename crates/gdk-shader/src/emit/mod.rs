@@ -1180,7 +1180,8 @@ pub struct Options {
     /// default) two operands the host compares equal decide the fix-up
     /// for zeros of opposite signs (four instructions where it took six),
     /// a maximum with +0 (minimum with -0) is a compare and a select under
-    /// [`Options::fast_math`], and under [`Options::fast_flush`] the
+    /// [`Options::fast_math`], a median with the constants 0 and 1 is two
+    /// compares and two selects, and under [`Options::fast_flush`] the
     /// lowering takes the host to read denormals as zeros in compares and
     /// adds and to flush the denormal results of its float arithmetic, as
     /// Apple GPUs do (`lower::ops`, `Lower::daz`; upstream#81). The

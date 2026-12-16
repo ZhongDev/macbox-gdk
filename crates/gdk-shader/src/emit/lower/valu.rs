@@ -547,7 +547,10 @@ impl<'a> Lower<'a> {
                         let t = self.max_min(false, a, bb);
                         self.max_min(false, t, cc)
                     }
-                    _ => self.med3(a, bb, cc),
+                    _ => match self.med3_unit([a, bb, cc]) {
+                        Some(r) => r,
+                        None => self.med3(a, bb, cc),
+                    },
                 };
                 float(self, r)
             }

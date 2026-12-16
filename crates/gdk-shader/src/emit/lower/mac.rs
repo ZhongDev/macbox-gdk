@@ -298,7 +298,8 @@ pub(crate) struct Mac {
     /// (Apple GPUs; [`Lower::daz`]), so this is exact on such a host only.
     pub fast_flush: bool,
     /// Minimums, maximums, medians and the flush as before the forms for
-    /// hosts that read denormals as zeros ([`Lower::daz`]; `lower::ops`,
+    /// hosts that read denormals as zeros ([`Lower::daz`]; `lower::ops`) and
+    /// the short median with 0 and 1 ([`Lower::med3_unit`];
     /// `emit::Options::no_fast_min_max`, `MACBOX_FAST_MIN_MAX=0`).
     pub no_fast_min_max: bool,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture

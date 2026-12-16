@@ -353,6 +353,11 @@ fn apple_gpus_read_denormals_as_zeros_and_flush_float_results() {
         ("v_max_f32", vop3(max, 0, v(1), v(2), 0).to_vec()),
         ("v_min_f32", vop3(min, 0, v(1), v(2), 0).to_vec()),
         ("v_med3_f32", vop3(med3, 0, v(1), v(2), v(3)).to_vec()),
+        ("v_med3_f32 with 0 and 1", vop3(med3, 0, v(1), 128, 242).to_vec()),
+        (
+            "v_med3_f32 of a difference with 1 and 0",
+            arith(&[(sub, 4, v(1), v(2))], vop3(med3, 0, 242, 128, v(4))),
+        ),
         ("v_max3_f32", vop3(max3, 0, v(1), v(2), v(3)).to_vec()),
         ("v_max_f32 with 0", vop3(max, 0, v(1), 128, 0).to_vec()),
         (

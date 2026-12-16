@@ -1213,8 +1213,16 @@ impl Module {
                         (n > 1 || matches!(op, Bin::And | Bin::Or | Bin::Xor)).then_some(cut(x, n))
                     })(),
                     Op::Cmp(p, a, b) => (|| {
-                        let n = bits(self.type_of(a)).filter(|&n| n > 1)?;
+                        let float = self.types[self.type_of(a).0 as usize] == TypeDef::Float;
+                        let n = bits(self.type_of(a)).filter(|&n| n > 1);
                         let (a, b) = (self.constant_bits(a, known)?, self.constant_bits(b, known)?);
+                        // Of floats, the one compare the tests read, as a
+                        // host that keeps denormals answers.
+                        if float {
+                            let (a, b) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                            return (p == pred::OGE).then_some(u64::from(a >= b));
+                        }
+                        let n = n?;
                         let (sa, sb) = (signed(a, n), signed(b, n));
                         Some(u64::from(match p {
                             pred::EQ => a == b,

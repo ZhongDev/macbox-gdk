@@ -1366,6 +1366,13 @@ fn min_max_probes() -> Vec<Probe> {
         vop3_f3(0x157, NONE, med3, med3, abc.clone(), F32).shows(MED3_ZERO, |i| {
             i[..3].contains(&0) && i[..3].contains(&0x8000_0000)
         }),
+        // The constants 0 and 1 (`Lower::med3_unit`).
+        probe(vop3(0x157, 5, [v(1), int(0), 242], NONE), unary(F32_EDGES), F32, |i| {
+            vec![med3(i[0], 0, 0x3F80_0000)]
+        }),
+        probe(vop3(0x157, 5, [242, v(1), int(0)], NONE), unary(F32_EDGES), F32, |i| {
+            vec![med3(0x3F80_0000, i[0], 0)]
+        }),
         vop3_f3(0x154, NONE, max3, max3, abc.clone(), F32),
         vop3_f3(0x151, NONE, min3, min3, abc, F32),
     ];

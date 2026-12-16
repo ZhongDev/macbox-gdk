@@ -952,6 +952,8 @@ fn max_min_and_med3_reading_denormals_as_zeros_match_the_flushing_lowering() {
         ("v_max_f32", vop3(0x110, 0, v(1), v(2), v(3)).to_vec()),
         ("v_min_f32", vop3(0x10F, 0, v(1), v(2), v(3)).to_vec()),
         ("v_med3_f32", vop3(0x157, 0, v(1), v(2), v(3)).to_vec()),
+        ("v_med3_f32 with 0 and 1", vop3(0x157, 0, v(1), 128, 242).to_vec()),
+        ("v_med3_f32 with 1 and 0", vop3(0x157, 0, 242, v(1), 128).to_vec()),
         ("v_max3_f32", vop3(0x154, 0, v(1), v(2), v(3)).to_vec()),
         ("v_max_f32 0", vop3(0x110, 0, v(1), 128, v(3)).to_vec()),
         ("v_max_f32 of a sum and v3", arith(&[(add, 4, v(1), v(2))], vop3(0x110, 0, v(4), v(3), 0))),

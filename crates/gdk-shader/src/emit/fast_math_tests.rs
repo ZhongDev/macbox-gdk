@@ -540,3 +540,87 @@ fn minimums_and_maximums_take_fewer_instructions_than_before() {
         assert!(now < before, "{what}: {before} -> {now}");
     }
 }
+
+// ---- a median with 0 and 1 ----
+
+/// `v_med3_f32 v0` of three source operands.
+const fn med3(src: [u32; 3]) -> [u32; 2] {
+    [0xD557_0000, src[0] | src[1] << 9 | src[2] << 18]
+}
+
+/// Every order of 0, 1.0 and `x`.
+fn unit_orders(x: u32) -> [[u32; 3]; 6] {
+    [[x, ZERO, ONE], [x, ONE, ZERO], [ZERO, x, ONE], [ONE, x, ZERO], [ZERO, ONE, x], [ONE, ZERO, x]]
+}
+
+/// The console's `v_med3_f32`: operands flushed, -0 below +0, and with a
+/// NaN among them the smallest number.
+fn med3_model(a: u32, b: u32, c: u32) -> u32 {
+    let mut v: Vec<u32> = [a, b, c].into_iter().map(ftz).filter(|&x| !is_nan(x)).collect();
+    v.sort_by(|&x, &y| f32::from_bits(x).total_cmp(&f32::from_bits(y)));
+    if v.len() == 3 { v[1] } else { v[0] }
+}
+
+/// The translation of a median with 0 and 1 gives the model's bits (read
+/// from the constants it stores, which the general form's host operations
+/// would not be), in every order and with each setting.
+#[test]
+fn a_median_with_0_and_1_is_the_models() {
+    let mut values = edges();
+    values.extend([0x3F7F_FFFF, 0x3F80_0001, 0xBF7F_FFFF, 0xBF80_0001, 0x00C0_0000, 0x80C0_0000]);
+    let mut seed = 0x9E37_79B9_u32;
+    for _ in 0..64 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        values.push(seed);
+        // As many of them between 0 and 1, where the operand itself is it.
+        values.push(seed % 0x3F80_0000);
+    }
+    for mac in [Mac::default(), fast(), flush(), Mac { fast_math: true, ..flush() }] {
+        for order in 0..6 {
+            let mut body = Vec::new();
+            for (i, &x) in (1..).zip(&values) {
+                body.extend([0x7E02_02FF, x]); // v_mov_b32 v1, <x>
+                body.extend(med3(unit_orders(vg(1))[order]));
+                body.extend([0xE070_0000 | (4 * i), 0x8002_0000]); // stores v0
+            }
+            let got = lowered(&body, mac).stored_constants;
+            for (&x, got) in values.iter().zip(got) {
+                assert_eq!(got, Some(med3_model(x, 0, 0x3F80_0000)), "{x:#010x}, order {order}");
+            }
+        }
+    }
+}
+
+/// It takes fewer instructions than the general form, which
+/// `Mac::no_fast_min_max` brings back and any other bounds keep: -0, 2.0,
+/// two registers, and the constants with a modifier on one.
+#[test]
+fn only_a_median_with_0_and_1_takes_the_short_form() {
+    let old = |mac: Mac| Mac { no_fast_min_max: true, ..mac };
+    let count = |body: &[u32], mac| lowered(body, mac).shape.instructions;
+    let all = Mac { fast_math: true, ..flush() };
+    let mut short = 0;
+    for mac in [Mac::default(), all] {
+        for src in unit_orders(vg(1)) {
+            let (before, now) = (count(&med3(src), old(mac)), count(&med3(src), mac));
+            println!("{src:?}: {before} -> {now} DXIL instructions");
+            assert!(now + 10 < before, "{src:?}: {before} -> {now}");
+            short = now;
+        }
+    }
+    let minus_one = [med3([vg(1), ZERO, ONE])[0], med3([vg(1), ZERO, ONE])[1] | 4 << 29];
+    let minus_zero = [0x7E04_02FF, SIGN]; // v_mov_b32 v2, -0.0
+    for (what, body) in [
+        ("2.0", med3([vg(1), ZERO, 244]).to_vec()),
+        ("0.5", med3([vg(1), ZERO, HALF]).to_vec()),
+        ("-0", [minus_zero, med3([vg(1), vg(2), ONE])].concat()),
+        ("-(1.0)", minus_one.to_vec()),
+        ("registers", med3([vg(1), vg(2), vg(3)]).to_vec()),
+        ("integer 1", med3([vg(1), ZERO, 129]).to_vec()),
+    ] {
+        for mac in [Mac::default(), all] {
+            let now = count(&body, mac);
+            assert!(now > short + 5, "{what}: {now} instructions");
+        }
+    }
+}
