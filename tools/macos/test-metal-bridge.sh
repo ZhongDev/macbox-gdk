@@ -148,6 +148,108 @@ static void check_cache(void)
     CHECK(!astray, "%d of 800 starts at once went astray", astray);
 }
 
+static float from_bits(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
+static uint32_t to_bits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
+
+// RGB9E5 as D3D defines the conversion, in doubles; what is no finite number
+// above 0 counts as 0.
+static uint32_t model_rgb9e5(const float v[3])
+{
+    double c[3], top = 0;
+    for (int i = 0; i < 3; i++) {
+        c[i] = isfinite(v[i]) && v[i] > 0 ? fmin(v[i], 65408.0) : 0;
+        top = fmax(top, c[i]);
+    }
+    int e = top > 0 ? (int)fmax(-16, ilogb(top)) + 16 : 0;
+    if (floor(ldexp(top, 24 - e) + 0.5) == 512) e++;
+    uint32_t m[3];
+    for (int i = 0; i < 3; i++) m[i] = (uint32_t)floor(ldexp(c[i], 24 - e) + 0.5);
+    return m[0] | m[1] << 9 | m[2] << 18 | (uint32_t)e << 27;
+}
+
+// Runs `pipe` over `in` (RGBA32F, one read a pixel) into a texture of `out_format`.
+static void run_texels(id<MTLComputePipelineState> pipe, const float *in, uint32_t w, uint32_t h, MTLPixelFormat out_format, NSUInteger out_texel, void *out)
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> src = [device newTextureWithDescriptor:d];
+    d.pixelFormat = out_format;
+    d.usage = MTLTextureUsageShaderWrite;
+    id<MTLTexture> dst = [device newTextureWithDescriptor:d];
+    [src replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:in bytesPerRow:w * 16];
+    id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    struct mfx_finish_args args = { w, h, 0, 0 };
+    [enc setComputePipelineState:pipe];
+    [enc setTexture:src atIndex:0];
+    [enc setTexture:dst atIndex:1];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "the GPU refused the texels");
+    [dst getBytes:out bytesPerRow:w * out_texel fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+}
+
+// The shared-exponent packer on every edge and a million values between, and
+// the kernels' tests for what is not a number.
+static void check_pack(void)
+{
+    start(NULL);
+    id<MTLComputePipelineState> finish = mfx_finish_pipeline(1), exposure = mfx_finish_pipeline(2);
+    CHECK(finish && exposure && spatial_upscale_pipeline(0) && spatial_upscale_pipeline(1), "a pipeline is missing");
+    if (failures) return;
+    static float edge[4096];
+    int n = 0;
+    const uint32_t odd[] = { 0, 0x80000000u, 1, 0x007fffff, 0x80000001u, 0x00800000, 0x7f7fffff, 0x7f800000, 0xff800000u,
+                             0x7fc00000, 0xffc00000u, 0x7f800001, 0x7fffffff, 0xbf800000u, 0x477f8000 /* 65408 */ };
+    for (size_t i = 0; i < sizeof(odd) / sizeof(*odd); i++)
+        for (int by = -1; by <= 1; by++) edge[n++] = from_bits(odd[i] + (uint32_t)by);
+    // Each power of two, and where its first, middle and last mantissas round.
+    for (int e = -28; e <= 17; e++) {
+        const double at[] = { 1, 256.5 / 256, 257.5 / 256, 384.5 / 256, 510.5 / 256, 511.5 / 256 };
+        for (int i = 0; i < 6; i++)
+            for (int by = -1; by <= 1; by++) edge[n++] = from_bits(to_bits((float)ldexp(at[i], e)) + (uint32_t)by);
+    }
+    const uint32_t w = 2048, h = 1024;
+    float *in = calloc((size_t)w * h, 16);
+    uint32_t *out = calloc((size_t)w * h, 4);
+    srandom(1);
+    u64 at = 0;
+#define TEXEL(r, g, b) do { float *t = in + 4 * at++; t[0] = (r); t[1] = (g); t[2] = (b); t[3] = 1; } while (0)
+    for (int i = 0; i < n; i++) {
+        TEXEL(edge[i], 0, 0); TEXEL(0, edge[i], 0); TEXEL(0, 0, edge[i]);
+        for (int j = 0; j < n; j++) TEXEL(edge[i], edge[j], edge[(i * 31 + j * 17) % n]);
+    }
+    while (at < (u64)w * h) {
+        float v[3];
+        int near = (int)(random() % 34) - 18;
+        for (int i = 0; i < 3; i++) v[i] = (float)ldexp(1 + (double)random() / 2147483648.0, near - (int)(random() % 12));
+        TEXEL(v[0], v[1], v[2]);
+    }
+    run_texels(finish, in, w, h, MTLPixelFormatR32Uint, 4, out);
+    u64 wrong = 0;
+    for (u64 i = 0; i < (u64)w * h; i++) {
+        uint32_t want = model_rgb9e5(in + 4 * i);
+        if (out[i] == want) continue;
+        if (wrong++ < 8)
+            fprintf(stderr, "(%a, %a, %a) packs to %08x, not %08x\n", in[4 * i], in[4 * i + 1], in[4 * i + 2], out[i], want);
+    }
+    CHECK(!wrong, "%llu of %u texels pack wrong (%d edge values)", wrong, w * h, n);
+    const uint32_t exposures[][2] = { { 0x40000000, 0x4000 }, { 0, 0x3c00 }, { 0x80000000u, 0x3c00 }, { 0xc0000000u, 0x3c00 }, { 0x7f800000, 0x3c00 },
+                                      { 0xff800000u, 0x3c00 }, { 0x7fc00000, 0x3c00 }, { 0x7f800001, 0x3c00 }, { 0x7f7fffff, 0x7bff } };
+    for (size_t i = 0; i < sizeof(exposures) / sizeof(*exposures); i++) {
+        float one[4] = { from_bits(exposures[i][0]) };
+        uint16_t got = 0;
+        run_texels(exposure, one, 1, 1, MTLPixelFormatR16Float, 2, &got);
+        CHECK(got == exposures[i][1], "exposure %08x became %04x, not %04x", exposures[i][0], got, exposures[i][1]);
+    }
+    free(in);
+    free(out);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -155,6 +257,7 @@ int main(int argc, char **argv)
         if (argc > 2) scratch = [NSString stringWithUTF8String:argv[2]];
         if (!strcmp(what, "wait")) check_wait();
         else if (!strcmp(what, "cache")) check_cache();
+        else if (!strcmp(what, "pack")) check_pack();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -170,7 +273,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache}
+checks=${*:-wait cache pack}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

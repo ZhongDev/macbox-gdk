@@ -4007,23 +4007,39 @@ static const char *CLEAR_UAV_SOURCE =
     "    if (p.x < a.w && p.y < a.h && p.z < a.slices) { uint3 c = uint3(a.x0 + p.x, a.y0 + p.y, a.z0 + p.z); d.write(d.read(c) * as_type<float>(a.v.x), c); }\n"
     "}\n";
 
+// What the upscaling kernels share, ahead of their own source. They are built
+// with fast math, under which the compiler may take it that no value is
+// infinite or NaN and drop an isfinite(), so these look at the bits.
+//
+// pack_rgb9e5: negative, infinite and NaN channels are 0 and the rest is
+// capped at 65408, after which bits order as the values do. The largest
+// channel's exponent field gives the shared exponent; one that rounds up to
+// 512 needs the next. Rounding is half up, done in integers: in floats, 0.5
+// added to the number just below 0.5 makes 1.
+static NSString *const MFX_SHARED_MSL =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "static inline float3 finite_or_zero(float3 v) {\n"
+    "    return select(float3(0.0f), v, (as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u);\n"
+    "}\n"
+    "static inline uint pack_rgb9e5(float3 v) {\n"
+    "    uint3 bits = as_type<uint3>(v);\n"
+    "    bits = select(uint3(0u), min(bits, 0x477f8000u), bits < 0x7f800000u);\n"
+    "    uint e = uint(max(int(max3(bits.r, bits.g, bits.b) >> 23u) - 111, 0));\n"
+    // 2 to the (25 - e): mantissas in halves, so that the last bit rounds.
+    "    uint3 m = (uint3(as_type<float3>(bits) * as_type<float>((152u - e) << 23u)) + 1u) >> 1u;\n"
+    "    if (max3(m.r, m.g, m.b) == 512u) {\n"
+    "        e += 1u;\n"
+    "        m = (uint3(as_type<float3>(bits) * as_type<float>((152u - e) << 23u)) + 1u) >> 1u;\n"
+    "    }\n"
+    "    return m.r | (m.g << 9u) | (m.b << 18u) | (e << 27u);\n"
+    "}\n";
+
 static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
 {
     static id<MTLComputePipelineState> pipelines[2];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
-            "static inline uint pack_rgb9e5(float3 v) {"
-            "float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));"
-            "float max_c = max(c.r, max(c.g, c.b));"
-            "int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;"
-            "float denom = exp2(float(exp_shared - 24));"
-            "int max_m = int(floor(max_c / denom + 0.5f));"
-            "if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }"
-            "uint r = min(511u, uint(floor(c.r / denom + 0.5f)));"
-            "uint g = min(511u, uint(floor(c.g / denom + 0.5f)));"
-            "uint b = min(511u, uint(floor(c.b / denom + 0.5f)));"
-            "return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u); }\n"
+        NSString *source = [MFX_SHARED_MSL stringByAppendingString:@""
             "kernel void upscale(texture2d<float,access::sample> src [[texture(0)]],"
             "texture2d<float,access::write> dst [[texture(1)]],constant uint4 &size [[buffer(0)]],"
             "uint2 p [[thread_position_in_grid]]) {"
@@ -4037,7 +4053,7 @@ static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
             "if (any(p >= size.zw)) return;"
             "constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);"
             "float2 uv = clamp((float2(p)+0.5f)*float2(size.xy)/float2(size.zw), float2(0.5f), float2(size.xy)-0.5f);"
-            "dst.write(uint4(pack_rgb9e5(src.sample(s, uv).rgb), 0u, 0u, 0u), p); }";
+            "dst.write(uint4(pack_rgb9e5(src.sample(s, uv).rgb), 0u, 0u, 0u), p); }"];
         NSError *error = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
         NSString *names[2] = { @"upscale", @"upscale_rgb9e5" };
@@ -4058,22 +4074,10 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
     static id<MTLComputePipelineState> pipelines[3];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        NSString *source = [MFX_SHARED_MSL stringByAppendingString:@""
             "struct Args { uint w; uint h; float sharpness; float pad; };\n"
-            "static inline uint pack_rgb9e5(float3 v) {\n"
-            "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
-            "    float max_c = max(c.r, max(c.g, c.b));\n"
-            "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
-            "    float denom = exp2(float(exp_shared - 24));\n"
-            "    int max_m = int(floor(max_c / denom + 0.5f));\n"
-            "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n"
-            "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n"
-            "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n"
-            "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
-            "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
-            "}\n"
             "static inline float luma(float3 v) { return dot(max(v, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)); }\n"
-            "static inline float3 to_perceptual(float3 v) { float3 c = max(select(float3(0.0f), v, isfinite(v)), 0.0f); return c / (1.0f + luma(c)); }\n"
+            "static inline float3 to_perceptual(float3 v) { float3 c = max(finite_or_zero(v), 0.0f); return c / (1.0f + luma(c)); }\n"
             "static inline float3 from_perceptual(float3 v) { return v / max(1.0f - luma(v), 1e-4f); }\n"
             "static inline float3 cas_sample(texture2d<float, access::read> src, uint2 p, Args a) {\n"
             "    float3 c = src.read(p).rgb;\n"
@@ -4109,9 +4113,9 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
             "                              uint2 p [[thread_position_in_grid]]) {\n"
             "    if (p.x != 0u || p.y != 0u) return;\n"
             "    float e = src.read(uint2(0u, 0u)).r;\n"
-            "    if (!isfinite(e) || e <= 0.0f) e = 1.0f;\n"
+            "    if (as_type<uint>(e) - 1u >= 0x7f7fffffu) e = 1.0f;\n" // not above 0 and finite
             "    dst.write(half4(half(clamp(e, 1e-4f, 65504.0f)), 0.0h, 0.0h, 1.0h), uint2(0u, 0u));\n"
-            "}\n";
+            "}\n"];
         NSError *error = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
         NSString *names[3] = { @"mfx_finish", @"mfx_finish_rgb9e5", @"mfx_copy_exposure" };
