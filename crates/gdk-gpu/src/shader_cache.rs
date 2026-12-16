@@ -50,8 +50,8 @@ pub fn counts() -> (u64, u64) {
 }
 
 /// What a translation depends on besides its container: the translator
-/// (`gdk_shader::SOURCE_HASH`: its sources, manifest, the lock file and
-/// the compiler), the entry's encoding (this file's text) and the
+/// (`gdk_shader::SOURCE_HASH`: its sources, manifest, locked dependencies
+/// and the compiler), the entry's encoding (this file's text) and the
 /// translation settings (the loop limit, which a diagnostics build can
 /// change at run time, and whether the host's waves are 32 lanes at most,
 /// [`host_wave32`]).

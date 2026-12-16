@@ -25,9 +25,9 @@ pub use native::{
 
 /// A hash of what this translator is built from: its sources (but the
 /// modules only its tests compile, `build.rs`), manifest and build script,
-/// the workspace's lock file and the compiler's version. Caches of
-/// translations key on it, so a changed translator never serves an old
-/// translation.
+/// the packages it depends on as the workspace locks them, and the
+/// compiler's version. Caches of translations key on it, so a changed
+/// translator never serves an old translation.
 pub const SOURCE_HASH: &str = env!("MACBOX_SHADER_SOURCE_HASH");
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
