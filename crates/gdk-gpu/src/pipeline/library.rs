@@ -692,6 +692,21 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Runs `write` if `changed` is set, and clears it; one that fails leaves it
+/// set, so that a later save tries again. Cleared before the write: a change
+/// that comes during it is for the next save.
+fn write_changed<T>(
+    changed: &AtomicBool,
+    write: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
+    if !changed.swap(false, Ordering::Relaxed) {
+        return Ok(None);
+    }
+    write()
+        .map(Some)
+        .inspect_err(|_| changed.store(true, Ordering::Relaxed))
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`); the early list alone if
 /// that is all that changed.
@@ -711,16 +726,16 @@ pub(crate) fn save(now: bool) {
     let Some(library) = library() else {
         // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
         // early-pipelines list so subsequent runs pre-warm Metal PSOs upfront.
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        let used = used().as_ref().map(Used::list).unwrap_or_default();
-        if let Err(e) = crate::make_dir(dir)
-            .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]))
-        {
-            tracing::warn!(error = %e, "early pipeline list not saved");
-        } else {
-            tracing::info!(early = used.len(), "saved early pipeline list");
+        let write = || {
+            let used = used().as_ref().map(Used::list).unwrap_or_default();
+            crate::make_dir(dir)?;
+            write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()])?;
+            Ok(used.len())
+        };
+        match write_changed(&USED_CHANGED, write) {
+            Ok(Some(early)) => tracing::info!(early, "saved early pipeline list"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "early pipeline list not saved"),
         }
         return;
     };
@@ -796,7 +811,12 @@ pub(crate) fn save(now: bool) {
             shaders_translated,
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            // The early list may be what was not written: a later save
+            // writes it again.
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline library not saved");
+        }
     }
 }
 
@@ -1129,6 +1149,22 @@ mod tests {
         let again = Used::read(&list.join("\n"));
         assert!(used.now.iter().all(|k| again.before[k] < used.now.len()));
         assert!(again.before[&key(0)] < again.before[&key(1)]);
+    }
+
+    /// A list that could not be written is written by a later save, with
+    /// nothing new in it.
+    #[test]
+    fn a_failed_write_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let changed = AtomicBool::new(true);
+        let save = |to: &str| {
+            let file = dir.path().join(to).join(EARLY_FILE);
+            write_changed(&changed, || write_atomically(&file, &[b"key"]))
+        };
+        assert!(save("missing").is_err());
+        assert!(save("").unwrap().is_some(), "written by the next save");
+        assert_eq!(std::fs::read(dir.path().join(EARLY_FILE)).unwrap(), b"key");
+        assert!(save("").unwrap().is_none(), "then nothing is left to write");
     }
 
     /// The pre-build's list holds only for the library bytes it was
