@@ -250,6 +250,92 @@ static void check_pack(void)
     free(out);
 }
 
+// A layer that gives out `give` drawables and then none, and keeps the last.
+static int give;
+static id<CAMetalDrawable> given;
+@interface ShortLayer : CAMetalLayer
+@end
+@implementation ShortLayer
+- (id<CAMetalDrawable>)nextDrawable
+{
+    if (give <= 0) return nil;
+    give--;
+    given = [super nextDrawable];
+    return given;
+}
+@end
+
+// A resident texture of `w` x `h` texels of `bytes` each, filled from `fill`.
+static id<MTLTexture> texture_of(MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger bytes, void (^fill)(NSUInteger x, NSUInteger y, void *texel))
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    id<MTLTexture> t = [device newTextureWithDescriptor:d];
+    uint8_t *texels = calloc(w * h, bytes);
+    for (NSUInteger y = 0; y < h; y++)
+        for (NSUInteger x = 0; x < w; x++) fill(x, y, texels + (y * w + x) * bytes);
+    [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:texels bytesPerRow:w * bytes];
+    free(texels);
+    make_resident(t);
+    return t;
+}
+
+static void start_fg(void)
+{
+    setenv("MACBOX_METALFX_FG", "1", 1);
+    setenv("MACBOX_METAL_FPS_OVERLAY", "0", 1);
+    start(NULL);
+    if (!mfx_fg_enabled) { fprintf(stderr, "no frame interpolator on this Mac\n"); exit(3); }
+    ShortLayer *l = [ShortLayer new];
+    l.device = device;
+    l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    l.framebufferOnly = NO;
+    l.drawableSize = CGSizeMake(256, 256);
+    layer = l;
+}
+
+static id<MTLTexture> plain(uint32_t rgba)
+{
+    return texture_of(MTLPixelFormatRGBA8Unorm, 256, 256, 4, ^(NSUInteger x, NSUInteger y, void *texel) { memcpy(texel, &rgba, 4); });
+}
+
+static struct present_args show(id<MTLTexture> picture, int drawables)
+{
+    static u64 frame;
+    struct present_args a = { .frame = ++frame, .texture = (u64)(uintptr_t)(__bridge void *)picture };
+    give = drawables;
+    given = nil;
+    present(&a);
+    // Everything before this on the queue has run once this has.
+    id<MTLCommandBuffer> last = [queue commandBuffer];
+    [last commit];
+    [last waitUntilCompleted];
+    return a;
+}
+
+// Only one drawable to be had with frame generation on: it shows the title's
+// frame, not nothing, and the history starts again from that frame.
+static void check_drawable(void)
+{
+    start_fg();
+    id<MTLTexture> red = plain(0xff0000ffu), green = plain(0xff00ff00u);
+    CHECK(show(red, 2).ok, "a plain present");
+    for (int given_out = 0; given_out <= 2; given_out++) {
+        fg_prev_color = green;
+        fg_prev_ready = 1;
+        fg_snap_valid = 1;
+        struct present_args a = show(red, given_out);
+        CHECK(a.ok == (given_out > 0), "%d drawables: presented %llu", given_out, a.ok);
+        if (!given_out) continue;
+        CHECK(a.width == 256 && give == 0, "%d drawables: %llu wide, %d left", given_out, a.width, give);
+        uint32_t texel = 0;
+        [given.texture getBytes:&texel bytesPerRow:4 fromRegion:MTLRegionMake2D(128, 128, 1, 1) mipmapLevel:0];
+        CHECK(texel == 0xffff0000u, "%d drawables: the last shows %08x", given_out, texel);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -258,6 +344,7 @@ int main(int argc, char **argv)
         if (!strcmp(what, "wait")) check_wait();
         else if (!strcmp(what, "cache")) check_cache();
         else if (!strcmp(what, "pack")) check_pack();
+        else if (!strcmp(what, "drawable")) check_drawable();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -273,7 +360,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack}
+checks=${*:-wait cache pack drawable}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

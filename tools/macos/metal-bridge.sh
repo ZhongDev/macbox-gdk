@@ -2331,8 +2331,13 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
-        if (!drawable) {
+        // No second drawable: the one meant for the made frame shows the
+        // title's frame, which is then the start of a new history.
+        if (!drawable && drawable_interp) {
+            drawable = drawable_interp;
             drawable_interp = nil;
+        }
+        if (!drawable) {
             a->cpu_ns = now_ns() - start;
             return 0;
         }
