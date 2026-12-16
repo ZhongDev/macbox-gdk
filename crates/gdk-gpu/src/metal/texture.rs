@@ -1777,6 +1777,12 @@ pub(crate) fn copy_between(
             return true;
         }
     }
+    // A packed 16-bit target is kept as RGBA8: no raw copy turns its texels
+    // into another format's, and the rows below are laid out in the title's
+    // smaller ones.
+    if !format::same_texel_size(f.format, t.format) {
+        return false;
+    }
     let Some((element, block)) = crate::resource::element(f.console_format) else {
         return false;
     };
@@ -2271,8 +2277,10 @@ impl MetalTexture {
     /// that is all of it in its own format with identity swizzle.
     pub(crate) fn view(&self, key: ViewKey) -> Option<Object> {
         let (format, kind, level, levels, slice, slices, swizzle) = key;
-        // Metal stops the process on a view it does not make.
-        if !format::view_compatible(self.format, format) {
+        // Metal stops the process on a view it does not make, and makes none
+        // between texels of two sizes (a packed 16-bit target kept as RGBA8
+        // read as another 16-bit format).
+        if !format::view_compatible(self.format, format) || !format::same_texel_size(self.format, format) {
             return None;
         }
         let full_slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers };

@@ -216,6 +216,32 @@ pub(crate) fn compressed(f: u64) -> bool {
     (130..=153).contains(&f)
 }
 
+/// Bytes of a texel (a block, for compressed formats) of colour format `f`
+/// as Metal's blits move them to and from a buffer; none for depth and
+/// stencil formats, whose planes are copied apart.
+pub(crate) fn texel_bytes(f: u64) -> Option<u64> {
+    use mtl::*;
+    Some(match f {
+        A8_UNORM..=R8_SINT => 1,
+        R16_UNORM..=BGR5A1_UNORM => 2,
+        R32_UINT..=RGB9E5_FLOAT => 4,
+        RG32_UINT..=RGBA16_FLOAT => 8,
+        RGBA32_UINT..=RGBA32_FLOAT => 16,
+        BC1_RGBA | BC1_RGBA_SRGB | BC4_R_UNORM | BC4_R_SNORM => 8,
+        _ if compressed(f) => 16,
+        _ => return None,
+    })
+}
+
+/// Whether texels of colour formats `a` and `b` take the same bytes; true
+/// where one is a depth or stencil format, which the callers tell apart.
+pub(crate) fn same_texel_size(a: u64, b: u64) -> bool {
+    match (texel_bytes(a), texel_bytes(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
 /// A compressed format with its sRGB twin folded in: the class of formats
 /// Metal makes views between (`f` itself for others).
 pub(crate) fn view_class(f: u64) -> u64 {
@@ -232,8 +258,8 @@ pub(crate) fn view_class(f: u64) -> u64 {
 /// Whether Metal makes a view in format `view` of a texture in `of`:
 /// compressed formats only of their own class (the sRGB twin); Metal stops
 /// the process on any other (D3D12 takes block formats of one block size
-/// as castable, and the title reads memory so). Uncompressed ones of a
-/// size are the caller's to check.
+/// as castable, and the title reads memory so). Uncompressed ones' sizes are
+/// the caller's to check ([`same_texel_size`]).
 pub(crate) fn view_compatible(of: u64, view: u64) -> bool {
     if compressed(of) || compressed(view) {
         return view_class(of) == view_class(view);
@@ -293,6 +319,26 @@ mod tests {
         assert!(!view_compatible(142, BC7_RGBA_UNORM_SRGB), "BC5 as BC7: Metal stops the process");
         assert!(!view_compatible(BC1_RGBA, RGBA8_UNORM), "block as plain");
         assert!(view_compatible(RGBA8_UNORM, RGBA16_FLOAT), "plain formats: the caller checks sizes");
+    }
+
+    /// Copies between textures and buffers count in the title's texels, so
+    /// Metal's must take the same bytes: all do but the two packed 16-bit
+    /// formats' targets, kept as RGBA8.
+    #[test]
+    fn only_packed_16_colour_targets_hold_texels_of_another_size() {
+        for dxgi in 1..=191 {
+            let f = pixel(crate::resource::pc_format(dxgi));
+            if f == mtl::INVALID || has_depth(f) || has_stencil(f) {
+                assert_eq!(texel_bytes(f), None, "DXGI {dxgi}");
+                continue;
+            }
+            let title = crate::resource::element(dxgi).expect("a size").0;
+            assert_eq!(texel_bytes(f), Some(title), "DXGI {dxgi}");
+        }
+        assert!(!same_texel_size(mtl::RGBA8_UNORM, pixel(86)));
+        assert!(!same_texel_size(mtl::RGBA8_UNORM, pixel(115)));
+        assert!(same_texel_size(mtl::RGBA8_UNORM, mtl::R32_UINT));
+        assert!(same_texel_size(mtl::BC3_RGBA, mtl::BC7_RGBA_UNORM));
     }
 
     #[test]

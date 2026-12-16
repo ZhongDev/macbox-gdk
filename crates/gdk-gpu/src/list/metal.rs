@@ -3458,6 +3458,34 @@ fn footprint_span(f: &crate::resource::PlacedFootprint, at: [u32; 3], size: [u32
     Some((offset, bytes, pitch, image))
 }
 
+/// Whether the texels a blit moves between `t` and a buffer, `size` of them
+/// at the footprint's pitches, stay in the `bytes` [`footprint_span`] gave.
+/// Those are counted in the title's texels: a packed 16-bit target is kept
+/// as RGBA8 (`crate::metal::texture`), whose rows would run into each other
+/// and the last one past the range, into whatever the title keeps there.
+/// Such a copy is refused, and said a few times.
+fn footprint_holds(t: &MetalTexture, size: [u32; 3], pitch: u64, image: u64, bytes: u64) -> bool {
+    // Depth and stencil planes are copied on their own terms.
+    let Some(texel) = format::texel_bytes(t.format) else { return true };
+    let block = if format::compressed(t.format) { 4 } else { 1 };
+    let blocks = |texels: u32| u64::from(texels).div_ceil(block);
+    let moved = u64::from(size[2]).saturating_sub(1) * image + blocks(size[1]).saturating_sub(1) * pitch + blocks(size[0]) * texel;
+    if moved <= bytes {
+        return true;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 5 {
+        tracing::warn!(
+            format = t.console_format,
+            metal_format = t.format,
+            width = t.width,
+            height = t.height,
+            "metal: a copy between a texture and a buffer was dropped: its Metal texels are larger than the footprint's"
+        );
+    }
+    false
+}
+
 impl Recording {
     /// Brings copy source `t` up to date with what the title wrote into its
     /// memory, as before a draw reads it (bypassing the once-per-frame check
@@ -3687,8 +3715,10 @@ impl Recording {
                         Some(v) => Some(v.handle),
                         // Block formats Metal makes no views between, of one
                         // block size (BC3 and BC7): through a buffer
-                        // (`MACBOX_METAL_COPY_TWINS`).
-                        None if same && crate::copy_twins::on() => None,
+                        // (`MACBOX_METAL_COPY_TWINS`). Not a packed 16-bit
+                        // target kept as RGBA8: its texels are not the
+                        // title's.
+                        None if same && format::same_texel_size(from.format, to.format) && crate::copy_twins::on() => None,
                         None => {
                             static LOG_C1: AtomicU64 = AtomicU64::new(0);
                             if LOG_C1.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -3747,7 +3777,7 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
-                if !plain(&to) && !stencil {
+                if !plain(&to) && !stencil || !footprint_holds(&to, size, pitch, image, bytes) {
                     return false;
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
@@ -3804,7 +3834,7 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, at, size) else { return false };
-                if !plain(&from) && !stencil {
+                if !plain(&from) && !stencil || !footprint_holds(&from, size, pitch, image, bytes) {
                     return false;
                 }
                 if stencil {
@@ -3896,6 +3926,11 @@ impl Recording {
         };
         let is_depth = crate::metal::format::has_depth(from.format);
         if mtl_fmt != 0 && crate::metal::format::has_depth(mtl_fmt) != is_depth {
+            return false;
+        }
+        // The bridge would view one in the other's format (a packed 16-bit
+        // target kept as RGBA8 and a texture only sampled).
+        if !crate::metal::format::same_texel_size(from.format, to.format) {
             return false;
         }
         self.flush_clears_for(src);
@@ -5431,6 +5466,77 @@ mod tests {
         for &buffer in &rows {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
         }
+    }
+
+    /// Targets of the packed 16-bit formats are kept as RGBA8, twice the
+    /// title's texel. A copy of one to or from a buffer is refused, and
+    /// nothing is written past the range the title's footprint names (or in
+    /// it); so are copies to and from a texture of the same title format
+    /// that is only sampled, a view of other 16-bit texels, a resolve, and
+    /// the copy back to title memory. Between two such targets copies run.
+    #[test]
+    fn copies_of_packed_16_bit_targets_write_nothing_past_their_footprint() {
+        use crate::metal::format::mtl;
+        let name = "copies_of_packed_16_bit_targets_write_nothing_past_their_footprint";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const PITCH: u32 = 256;
+        // The bytes 64 rows of 64 two-byte texels take at that pitch.
+        const SPAN: usize = 63 * PITCH as usize + 64 * 2;
+        for format in [86, 115] {
+            let [target, other] = [(); 2].map(|_| crate::resource::test_target(64, 64, format, 1));
+            let sampled = test_texture(64, 64, format, 1);
+            let [a, b, s] = [target, other, sampled].map(|t| crate::metal::texture::texture(t).expect("texture"));
+            assert_eq!((a.format, s.format), (mtl::RGBA8_UNORM, format::pixel(format)));
+            let footprint = PlacedFootprint { offset: 0, format, width: 64, height: 64, depth: 1, row_pitch: PITCH };
+            // A wrapped buffer, and one only a buffer of ours stands in for.
+            for wrapped in [true, false] {
+                let rows = test_buffer(1 << 16);
+                let (at, len) = buffer_bytes(rows).expect("buffer memory");
+                // SAFETY: the buffer's bytes.
+                unsafe { std::slice::from_raw_parts_mut(at, len as usize) }.fill(0x5a);
+                if wrapped {
+                    crate::metal::memory::wrap(at as usize, len as usize);
+                }
+                let mut r = Recording::default();
+                let down = r.copy_region(&CopyLocation::placed(rows, footprint), [0; 3], &CopyLocation::whole(target), None);
+                let up = r.copy_region(&CopyLocation::whole(target), [0; 3], &CopyLocation::placed(rows, footprint), None);
+                assert!(r.current.buffer_downloads.is_empty(), "nothing to land later");
+                run(m, r);
+                // SAFETY: as above; the GPU is done.
+                let got = unsafe { std::slice::from_raw_parts(at.cast_const(), len as usize) };
+                let past = got[SPAN..].iter().filter(|&&b| b != 0x5a).count();
+                assert_eq!(past, 0, "DXGI {format}, wrapped {wrapped}: bytes written past the footprint");
+                assert!(got[..SPAN].iter().all(|&b| b == 0x5a), "DXGI {format}: bytes in it");
+                assert!(!down && !up, "DXGI {format}: refused, so counted");
+                if wrapped {
+                    crate::metal::memory::unwrap(at as usize, 0);
+                }
+            }
+            let mut r = Recording::default();
+            assert!(!r.copy_region(&CopyLocation::whole(sampled), [0; 3], &CopyLocation::whole(target), None));
+            assert!(!r.copy_region(&CopyLocation::whole(target), [0; 3], &CopyLocation::whole(sampled), None));
+            assert!(!r.resolve_subresource(sampled, 0, target, 0, format));
+            assert!(r.copy_region(&CopyLocation::whole(other), [0; 3], &CopyLocation::whole(target), None));
+            let mut asked = 0;
+            let mut buffer = |bytes: usize| {
+                asked += bytes;
+                None
+            };
+            let stream = &mut r.current.stream;
+            let (whole, at) = ([64, 64, 1], [0; 3]);
+            assert!(!texture::copy_between(stream, (&a, 0, 0, at), (&s, 0, 0, at), whole, &mut buffer));
+            assert!(!texture::copy_between(stream, (&s, 0, 0, at), (&a, 0, 0, at), whole, &mut buffer));
+            assert!(texture::copy_between(stream, (&a, 0, 0, at), (&b, 0, 0, at), whole, &mut buffer));
+            assert_eq!(asked, 0, "no buffer of the title's texels");
+            run(m, r);
+            assert!(a.view((mtl::R16_UINT, a.kind, 0, 1, 0, 1, 0)).is_none(), "16-bit texels of an RGBA8 texture");
+            assert!(a.view((mtl::R32_UINT, a.kind, 0, 1, 0, 1, 0)).is_some());
+            assert!(crate::texback::MetalTarget::new(target).is_none(), "not copied back");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     }
 
     /// A copy into one level of a texture keeps that level from uploads of

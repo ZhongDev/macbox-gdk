@@ -1068,6 +1068,13 @@ impl MetalTarget {
             refused(format_args!("its layout ({:?}) cannot be tiled", layout.desc.swizzle));
             return None;
         }
+        // A packed 16-bit target is kept as RGBA8 (`metal::texture::pixel`):
+        // its texels are not the title's, and take more room than
+        // `record_metal` gives them.
+        if crate::metal::format::texel_bytes(texture.format) != Some(u64::from(layout.desc.element_bytes)) {
+            refused(format_args!("kept in Metal format {}, of another texel size", texture.format));
+            return None;
+        }
         let end = at.checked_add(size).filter(|_| at != 0 && size != 0)?;
         // Mark GPU-written so our tiled write-back to title memory is never
         // mistaken for a title CPU write and re-uploaded to Metal.
