@@ -239,12 +239,13 @@ impl Stream {
     fn keep(&mut self, arguments: &[u8]) -> usize {
         let at = self.bytes.len();
         self.last_kept = at;
-        let units = arguments.len().div_ceil(16);
-        self.bytes.resize(at + units, 0);
-        // SAFETY: `bytes` has `units * 16` bytes from `at`; u128 has no
-        // invalid bit patterns.
-        unsafe {
-            std::ptr::copy_nonoverlapping(arguments.as_ptr(), self.bytes.as_mut_ptr().add(at).cast::<u8>(), arguments.len());
+        let (whole, tail) = arguments.as_chunks::<16>();
+        // Only the last, partial unit has bytes to zero.
+        self.bytes.extend(whole.iter().map(|unit| u128::from_ne_bytes(*unit)));
+        if !tail.is_empty() {
+            let mut unit = [0; 16];
+            unit[..tail.len()].copy_from_slice(tail);
+            self.bytes.push(u128::from_ne_bytes(unit));
         }
         at
     }
@@ -905,6 +906,25 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Argument bytes are kept as they are, the rest of their last 16 zero,
+    /// also in memory a stream used before.
+    #[test]
+    fn kept_arguments_are_padded_with_zeros() {
+        let mut s = Stream::default();
+        let arguments: Vec<u8> = (0..4097usize).map(|i| (i % 255) as u8 + 1).collect();
+        for len in (0..=65).chain([127, 128, 129, 4095, 4096, 4097]) {
+            s.bytes.clear();
+            s.bytes.resize(300, u128::MAX);
+            s.bytes.truncate(3);
+            let at = s.keep(&arguments[..len]);
+            assert_eq!((at, s.last_kept, s.bytes.len()), (3, 3, 3 + len.div_ceil(16)), "{len}");
+            let kept: Vec<u8> = s.bytes[at..].iter().flat_map(|unit| unit.to_ne_bytes()).collect();
+            assert_eq!(kept[..len], arguments[..len], "{len}");
+            assert!(kept[len..].iter().all(|&b| b == 0), "{len}: the padding");
+            assert!(s.bytes[..at].iter().all(|&unit| unit == u128::MAX), "{len}: what was there");
+        }
+    }
 
     #[test]
     fn title_addresses_resolve_again_at_submission() {
