@@ -346,6 +346,9 @@ pub(crate) struct Recording {
     stencil: u32,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
+    /// The bound depth target the open pass was opened without
+    /// ([`pass_samples`]).
+    pass_left_out: Option<(usize, [u32; 7])>,
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
     thread_counts: [u32; 3],
     /// The title's vertex buffers by slot (pipelines with input layouts).
@@ -808,7 +811,7 @@ impl Recording {
             let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
                 let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
                 let s = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..base };
-                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
+                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, c.tex.samples, layers);
                 stream.end_pass();
             };
             if layered && first == 0 {
@@ -828,19 +831,19 @@ impl Recording {
         } else {
             a.load = 1;
             if layered && first == 0 {
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, c.tex.samples, c.slice_count);
                 self.current.stream.end_pass();
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, c.tex.samples, c.slice_count);
                 self.current.stream.end_pass();
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
+                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, c.tex.samples, 1);
                     self.current.stream.end_pass();
                 }
             }
@@ -1488,6 +1491,12 @@ impl Recording {
 
     /// Opens the render pass the targets need, unless it is open.
     fn pass(&mut self) -> bool {
+        self.pass_for(|r| crate::pipeline::metal_pipeline(r.pipeline as This).is_none_or(|p| p.depth_target))
+    }
+
+    /// [`Self::pass`] for a pipeline that was made with a depth target or
+    /// not, asked only where that matters.
+    fn pass_for(&mut self, uses_depth: impl Fn(&Self) -> bool) -> bool {
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
             no_target_size = self
@@ -1503,12 +1512,16 @@ impl Recording {
                 })
                 .unwrap_or((0, 0));
         }
-        let key = PassKey {
+        let mut key = PassKey {
             colors: std::array::from_fn(|i| self.colors.get(i).copied().flatten().map(|r| r.key())),
             depth: self.depth.map(|r| r.key()),
             no_target_size,
         };
         if self.pass == Some(key) {
+            return true;
+        }
+        // Opened without this depth target, and still not used.
+        if key.depth.is_some() && self.pass_left_out == key.depth && self.pass == Some(PassKey { depth: None, ..key }) && !uses_depth(self) {
             return true;
         }
         self.end_pass();
@@ -1537,13 +1550,29 @@ impl Recording {
         for res in back_colors {
             self.note_texback(res);
         }
-        let depth = self.depth.and_then(|r| {
+        let mut depth = self.depth.and_then(|r| {
             let (_, words) = r.key();
             let (a, t, dims, slice_count, view_format) = attachment(&r, true)?;
             let has_stencil = format::has_stencil(t.format);
             let read_only = words[0] != 0 && (words[3] & 1 != 0) && (!has_stencil || (words[3] & 2 != 0));
             Some((a, t, dims, slice_count, view_format, has_stencil, !read_only))
         });
+        // Before any pending clear is taken: they stay for a pass that can run.
+        let counts: Vec<u32> = color_meta.iter().flatten().map(|(_, t, ..)| t.samples).collect();
+        let samples = pass_samples(&counts, depth.as_ref().map(|(_, t, ..)| t.samples), || uses_depth(self));
+        let Some((samples, with_depth)) = samples else {
+            if MIXED_SAMPLES.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!("metal: a draw to targets of different sample counts dropped");
+            }
+            return false;
+        };
+        let mut left_out = None;
+        if !with_depth {
+            // The pass is that of no depth target: a draw that uses it opens
+            // its own.
+            depth = None;
+            left_out = key.depth.take();
+        }
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
@@ -1660,10 +1689,11 @@ impl Recording {
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
             depth.as_ref().and_then(|&(_, _, s)| s),
             size,
-            1,
+            samples,
             layers,
         );
         self.pass = Some(key);
+        self.pass_left_out = left_out;
         self.reset_pass_state();
         true
     }
@@ -1949,6 +1979,30 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
     };
     let size = ((t.width >> level).max(1), (t.height >> level).max(1));
     Some((Attachment { texture, level: level as u16, slice: slice as u16, load: 0, store: 0 }, t, size, slice_count, view_format))
+}
+
+/// Draws dropped because their targets' sample counts differ.
+static MIXED_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// The sample count a pass on targets of `counts` samples has: theirs, 1
+/// with no target, `None` if they differ. It must be the targets' own: a pass
+/// given 1 with a 4x target made the GPU fail the command buffer.
+fn common_samples(mut counts: impl Iterator<Item = u32>) -> Option<u32> {
+    let first = counts.next().map_or(1, |n| n.max(1));
+    counts.all(|n| n.max(1) == first).then_some(first)
+}
+
+/// [`common_samples`] of a pass's colour targets and its depth target, and
+/// whether the pass takes the depth target. One of another count than the
+/// colour targets, left bound after a resolve say, is left out for a pipeline
+/// made without depth, which draws the same without it; `uses_depth` is asked
+/// only then.
+fn pass_samples(colors: &[u32], depth: Option<u32>, uses_depth: impl FnOnce() -> bool) -> Option<(u32, bool)> {
+    if let Some(all) = common_samples(colors.iter().copied().chain(depth)) {
+        return Some((all, true));
+    }
+    let colors = common_samples(colors.iter().copied())?;
+    (!uses_depth()).then_some((colors, false))
 }
 
 /// The smaller of two sizes in each dimension, (0, 0) taken as none yet.
@@ -5210,6 +5264,101 @@ mod tests {
                 assert_eq!(wrong, None, "{what} of {side} beside {colour_side} and {depth_side}: the first texel not cleared");
             }
         }
+    }
+
+    /// A pass has its targets' sample count, or none if they differ.
+    #[test]
+    fn a_pass_takes_the_sample_count_its_targets_share() {
+        let common = |counts: &[u32]| common_samples(counts.iter().copied());
+        assert_eq!(common(&[]), Some(1), "no target");
+        assert_eq!(common(&[0, 1]), Some(1), "0 is 1");
+        assert_eq!(common(&[4, 4, 4]), Some(4));
+        assert_eq!(common(&[4, 1]), None);
+        assert_eq!(common(&[1, 4]), None);
+        let pass = |colors: &[u32], depth, uses_depth| pass_samples(colors, depth, || uses_depth);
+        assert_eq!(pass(&[4], Some(4), true), Some((4, true)));
+        assert_eq!(pass(&[], Some(4), true), Some((4, true)), "depth alone");
+        assert_eq!(pass(&[1], Some(4), false), Some((1, false)), "a depth target the pipeline does not use");
+        assert_eq!(pass(&[4], Some(1), false), Some((4, false)));
+        assert_eq!(pass(&[1], Some(4), true), None);
+        assert_eq!(pass(&[4, 1], Some(4), false), None, "colour targets that differ");
+    }
+
+    /// Multisampled targets cleared and drawn to through a list: the clear
+    /// pass and the draw pass carry 4 samples, the GPU runs them without an
+    /// error (given 1 it failed the command buffer), and the resolve holds
+    /// the clear's colour. A pass on a 4x colour and a 1x depth target is
+    /// refused and leaves both their clears pending.
+    #[test]
+    fn multisampled_targets_clear_and_resolve_with_their_own_sample_count() {
+        use crate::metal::stream::Kind;
+        let name = "multisampled_targets_clear_and_resolve_with_their_own_sample_count";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        // DXGI R8G8B8A8_UNORM, D32_FLOAT_S8X24_UINT.
+        let colour = crate::resource::test_texture_sampled(32, 32, 28, 1, 1, 1, 1, 4);
+        let depth = crate::resource::test_texture_sampled(32, 32, 20, 1, 1, 1, 2, 4);
+        let single = crate::resource::test_target(32, 32, 20, 2);
+        let resolved = crate::resource::test_target(32, 32, 28, 1);
+        let slots = [[0u64; 16]; 3];
+        let [rtv, dsv, single_dsv] = [0, 1, 2].map(|i| slots[i].as_ptr() as u64);
+        crate::descriptor::create_rtv(null, colour, null.cast(), rtv);
+        crate::descriptor::create_dsv(null, depth, null.cast(), dsv);
+        crate::descriptor::create_dsv(null, single, null.cast(), single_dsv);
+        // The sample counts of the passes recorded, in order.
+        let samples = |r: &Recording| {
+            let words = r.current.stream.words();
+            let (mut out, mut i) = (Vec::new(), 0);
+            while i < words.len() {
+                if words[i] & 0xffff == Kind::Pass as u64 {
+                    out.push(words[i + 51]);
+                }
+                i += (words[i] >> 16).max(1) as usize;
+            }
+            out
+        };
+        for joined in [false, true] {
+            clear_rtv(list.list, rtv, &[0.0, 1.0, 51.0 / 255.0, 1.0], 0, null.cast());
+            clear_dsv(list.list, dsv, 3, 0.75, 0x5a, 0, null.cast());
+            with_state(list.list, |r| {
+                if !joined {
+                    r.flush_pending_clears();
+                    assert_eq!(samples(r), [4, 4], "each clear's own pass");
+                }
+                r.colors = vec![crate::descriptor::rtv_record(rtv)];
+                r.depth = crate::descriptor::dsv_record(dsv);
+                assert!(r.pass(), "a pass on both targets");
+                r.end_pass();
+                assert_eq!(samples(r).last(), Some(&4), "the draw pass");
+                assert!(r.resolve_subresource(resolved, 0, colour, 0, 28));
+            });
+            list.run(m);
+            let tex = crate::metal::texture::texture(resolved).expect("resolve target");
+            assert_eq!(read_slice(m, &tex, 0), [0xff33_ff00; 32 * 32], "joined {joined}");
+        }
+        clear_rtv(list.list, rtv, &[1.0; 4], 0, null.cast());
+        clear_dsv(list.list, single_dsv, 3, 0.5, 0, 0, null.cast());
+        with_state(list.list, |r| {
+            r.colors = vec![crate::descriptor::rtv_record(rtv)];
+            r.depth = crate::descriptor::dsv_record(single_dsv);
+            assert!(!r.pass(), "4 samples beside 1");
+            assert!(r.pass.is_none());
+            assert_eq!(r.pending_clears.len(), 2, "the clears wait for a pass that can run");
+            // A pipeline made without depth draws without that target, all
+            // its draws in one pass.
+            let before = samples(r).len();
+            for _ in 0..3 {
+                assert!(r.pass_for(|_| false), "a pass without the depth target");
+            }
+            let passes = samples(r);
+            assert_eq!(passes.len() - before, 2, "the depth clear's and the draws'");
+            assert_eq!(passes.last(), Some(&4));
+            assert!(!r.pass_for(|_| true), "a draw that uses it does not take that pass");
+            assert!(r.pass.is_none());
+        });
+        list.run(m);
+        let tex = crate::metal::texture::texture(colour).expect("colour target");
+        assert_eq!(tex.samples, 4);
     }
 
     /// D3D12 makes the pipeline `CreateCommandList` names current, as

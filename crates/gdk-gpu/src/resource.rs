@@ -3265,6 +3265,22 @@ pub(crate) fn test_target(width: u64, height: u32, format: u32, flags: u32) -> T
 /// [`test_texture_shape`] with resource `flags` (4: unordered access).
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture_flagged(width: u64, height: u32, format: u32, layout: u32, layers: u16, mips: u16, flags: u32) -> This {
+    test_texture_sampled(width, height, format, layout, layers, mips, flags, 1)
+}
+
+/// [`test_texture_flagged`] of `samples` samples.
+#[cfg(all(test, windows))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_texture_sampled(
+    width: u64,
+    height: u32,
+    format: u32,
+    layout: u32,
+    layers: u16,
+    mips: u16,
+    flags: u32,
+    samples: u32,
+) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3280,7 +3296,7 @@ pub(crate) fn test_texture_flagged(width: u64, height: u32, format: u32, layout:
         depth_or_array_size: layers,
         mip_levels: mips,
         format,
-        sample_count: 1,
+        sample_count: samples,
         sample_quality: 0,
         layout,
         flags,
