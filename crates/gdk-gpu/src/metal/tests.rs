@@ -356,15 +356,28 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     // pipelines is refused once.
     let refuse = format!(r"{split}\macbox-test-archive-refuse-once");
     std::fs::write(&refuse, b"").unwrap();
+    let mut last = "";
     for (phase, cache) in [
         ("write", &good),
         ("hit", &good),
         ("grow", &good),
         ("hit-all", &good),
+        // The folder under the name it had before it carried the converter:
+        // it is renamed, and its shards serve as they did.
+        ("hit-all", &good),
         ("split", &split),
         ("split-hit", &split),
         ("blocked", &blocked),
     ] {
+        let renamed = (phase == last).then(|| {
+            let folder = cache_folder(cache);
+            let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+            let (old, _) = name.rsplit_once("-m").expect("the name carries the converter");
+            let old = folder.with_file_name(old);
+            std::fs::rename(&folder, &old).unwrap();
+            (folder, old)
+        });
+        last = phase;
         let out = std::process::Command::new(&exe)
             .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
             .env(ARCHIVE_PHASE, phase)
@@ -379,6 +392,12 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
             outcome = Err(format!("phase {phase} failed:\n{text}"));
             break;
         }
+        if let Some((folder, old)) = renamed
+            && (!folder.exists() || old.exists())
+        {
+            outcome = Err(format!("{old:?} was not taken over as {folder:?}:\n{text}"));
+            break;
+        }
     }
     let _ = std::fs::remove_dir_all(&root);
     outcome.unwrap_or_else(|e| panic!("{e}"));
@@ -387,19 +406,25 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
 #[cfg(macbox_dxc_metal)]
 const ARCHIVE_PHASE: &str = "MACBOX_TEST_ARCHIVE_PHASE";
 
+/// The bridge's own folder in the cache (named for the GPU family, the
+/// converter's flags and the converter).
+#[cfg(macbox_dxc_metal)]
+fn cache_folder(cache: &str) -> std::path::PathBuf {
+    std::fs::read_dir(cache)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("metal-cache-")))
+        .expect("the bridge made its cache folder")
+}
+
 /// One phase of the archive test, in a child process with its own cache.
 #[cfg(macbox_dxc_metal)]
 fn archive_phase(phase: &str) {
     let draw = || draw_triangle("archive phase", false, None, format::mtl::RGBA8_UNORM);
     let m = metal().expect("the child has the bridge");
     let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
-    // The bridge's own folder in the cache (named for the GPU family).
-    let folder = std::fs::read_dir(&cache)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("metal-cache-")))
-        .expect("the bridge made its cache folder");
+    let folder = cache_folder(&cache);
     let shard = folder.join("pipelines.metallib");
     let before = m.archive_stats(false);
     assert_eq!(before.enabled, 1, "{before:?}");

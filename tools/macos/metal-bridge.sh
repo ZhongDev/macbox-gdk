@@ -218,6 +218,75 @@ static BOOL external_cache_path(NSString *path)
 
 static uint64_t ir_compat_flags(void);
 
+// Which converter MACBOX_MSC_LIB names: its size and the version its
+// framework's Info.plist gives (beside it in D3DMetal.framework), or its
+// change time when there is no such file (a library set by hand). Not the
+// time alone: installing the same toolkit again changes that. nil: no file.
+static NSString *converter_id(void)
+{
+    const char *path = getenv("MACBOX_MSC_LIB");
+    struct stat st;
+    if (!path || stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return nil;
+    NSString *plist = [[[NSString stringWithUTF8String:path] stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:@"Info.plist"];
+    id version = plist ? [NSDictionary dictionaryWithContentsOfFile:plist][@"CFBundleVersion"] : nil;
+    if (![version isKindOfClass:[NSString class]] || ![(NSString *)version length])
+        return [NSString stringWithFormat:@"%llx-t%llx", (u64)st.st_size, (u64)st.st_mtimespec.tv_sec];
+    char safe[33];
+    size_t n = 0;
+    for (const char *c = [(NSString *)version UTF8String]; *c && n + 1 < sizeof(safe); c++)
+        safe[n++] = (*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '.' ? *c : '_';
+    safe[n] = 0;
+    return [NSString stringWithFormat:@"%llx-v%s", (u64)st.st_size, safe];
+}
+
+// The folder in `base` for this GPU family, these converter flags and this
+// converter: programs another converter made are not read.
+//
+// Folders made before the name carried the converter are taken over, once,
+// by renaming them: they hold thousands of programs, and the converter
+// installed now most likely made them. Not when a folder of another
+// converter is there, which says the toolkit changed since. rename() is one
+// step, so of two processes starting at once one renames and the other finds
+// the new name; if it fails while the new name is still missing, this run
+// uses the old folder rather than start cold.
+static NSString *choose_cache_root(NSString *base)
+{
+    NSString *old_name = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx", gpu_family, (unsigned long long)ir_compat_flags()];
+    NSString *converter = converter_id();
+    NSString *old = [base stringByAppendingPathComponent:old_name];
+    if (!converter) return old;
+    NSString *name = [old_name stringByAppendingFormat:@"-m%@", converter];
+    NSString *root = [base stringByAppendingPathComponent:name];
+    if (!external_cache_path(root)) return root;
+    NSString *suffix = [@"-m" stringByAppendingString:converter];
+    NSMutableArray<NSString *> *others = [NSMutableArray new];
+    int other_converter = 0;
+    for (NSString *entry in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:nil]) {
+        if (![entry hasPrefix:@"metal-cache-v"] || [entry isEqualToString:name]) continue;
+        [others addObject:entry];
+        if ([entry rangeOfString:@"-m"].location != NSNotFound && ![entry hasSuffix:suffix]) other_converter = 1;
+    }
+    struct stat st;
+    if (!other_converter && stat(root.fileSystemRepresentation, &st) != 0 && errno == ENOENT
+        && stat(old.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (rename(old.fileSystemRepresentation, root.fileSystemRepresentation) == 0) {
+            fprintf(stderr, "macbox_metal: cache folder %s is now %s\n", old_name.UTF8String, name.UTF8String);
+        } else {
+            int why = errno;
+            if (stat(root.fileSystemRepresentation, &st) != 0 && stat(old.fileSystemRepresentation, &st) == 0) {
+                fprintf(stderr, "macbox_metal: cache folder %s keeps its name this run (%s)\n", old_name.UTF8String, strerror(why));
+                return old;
+            }
+        }
+    }
+    if (stat(old.fileSystemRepresentation, &st) != 0) [others removeObject:old_name];
+    if (others.count)
+        fprintf(stderr, "macbox_metal: cache folders this run does not read (other converters, flags or GPUs; delete them if not needed): %s\n",
+                [[others sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "].UTF8String);
+    return root;
+}
+
 // `raw`: the cache folder the caller found in its environment (empty: none).
 static int is_transient_compiler_error(NSError *error);
 
@@ -234,8 +303,7 @@ static void init_cache(const char *raw)
     buf[o] = 0;
     if (raw[i] || buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx", gpu_family, (unsigned long long)ir_compat_flags()];
-    NSString *root = [base stringByAppendingPathComponent:tag];
+    NSString *root = choose_cache_root(base);
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
     NSError *err = nil;
