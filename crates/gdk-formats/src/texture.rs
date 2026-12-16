@@ -1535,6 +1535,23 @@ fn scan_changed_block(
     }
 }
 
+/// Whether two slices hold the same bytes, as `==` answers, tested 256 bytes
+/// at a step in code the compiler turns into vector instructions. `==` calls
+/// the C runtime's `memcmp`, and under Wine that one goes 8 bytes at a step.
+fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
+    let (a_steps, a_rest) = a.as_chunks::<256>();
+    let (b_steps, b_rest) = b.as_chunks::<256>();
+    let equal_step = |(a, b): (&[u8; 256], &[u8; 256])| {
+        let (a, _) = a.as_chunks::<8>();
+        let (b, _) = b.as_chunks::<8>();
+        let differing = a.iter().zip(b).fold(0, |bits, (a, b)| {
+            bits | (u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b))
+        });
+        differing == 0
+    };
+    a.len() == b.len() && a_steps.iter().zip(b_steps).all(equal_step) && a_rest == b_rest
+}
+
 /// The compare core of an untracked texture refresh: the runs of bytes
 /// that differ between `kept`, the bytes the memory last compared equal,
 /// and `fresh`, a chunk of it just read (`at` the chunk's offset in the
@@ -1556,11 +1573,11 @@ pub fn changed_runs(at: usize, kept: &mut [u8], fresh: &[u8], runs: &mut Vec<(us
     let mut outer = 0;
     while outer < n {
         let outer_end = (outer + OUTER).min(n);
-        if kept[outer..outer_end] != fresh[outer..outer_end] {
+        if !equal_bytes(&kept[outer..outer_end], &fresh[outer..outer_end]) {
             let mut offset = outer;
             while offset < outer_end {
                 let end = (offset + INNER).min(outer_end);
-                if kept[offset..end] != fresh[offset..end] {
+                if !equal_bytes(&kept[offset..end], &fresh[offset..end]) {
                     scan_changed_block(
                         at + offset,
                         &mut kept[offset..end],
@@ -2137,6 +2154,25 @@ mod tests {
         walk_changed(40, &mut walked[40..], &fresh[40..], &mut walk_runs);
         assert_eq!(walk_runs, runs);
         assert_eq!(walked, fresh);
+    }
+
+    /// Every byte counts: one that differs in any place of the first steps,
+    /// at the last step's edges or in the rest, and the length.
+    #[test]
+    fn equal_bytes_sees_one_differing_byte_anywhere() {
+        let a: Vec<u8> = (0..65_536 + 300).map(|i| (i % 253) as u8).collect();
+        let mut b = a.clone();
+        for len in [0, 1, 8, 255, 256, 257, 520, 4096, 65_536, a.len()] {
+            assert!(equal_bytes(&a[..len], &b[..len]), "{len} bytes");
+            let last = len.saturating_sub(257)..len;
+            for at in (0..len.min(520)).chain(last) {
+                b[at] ^= 1 << (at % 8);
+                assert!(!equal_bytes(&a[..len], &b[..len]), "byte {at} of {len}");
+                b[at] = a[at];
+            }
+        }
+        assert!(!equal_bytes(&a[..256], &a[..255]));
+        assert!(!equal_bytes(&a[..256], &a[..512]));
     }
 
     #[test]
