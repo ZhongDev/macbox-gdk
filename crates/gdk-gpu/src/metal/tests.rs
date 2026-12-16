@@ -617,7 +617,11 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         words[0x8000 / 4 + i] = 7 * i as u32;
     }
     // The top-level argument buffer, as the converter's reflection lays it
-    // out: 16 user-data dwords, then each root view's GPU address.
+    // out: 16 user-data dwords, each root view's GPU address, then the static
+    // samplers' table (`descriptor::metal::static_sampler_table`), here the
+    // sampler heap's one entry. A shader that takes its static sampler from
+    // the table read a null pointer without it; whether one does is the
+    // converter's choice.
     let mut arguments = [0u8; 128];
     for (i, v) in [5u32, 3, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -625,6 +629,7 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    arguments[112..120].copy_from_slice(&(ws.gpu + 3 * std::mem::size_of::<Entry>() as u64).to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
