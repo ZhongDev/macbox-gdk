@@ -2156,38 +2156,31 @@ fn set_copied(words: &[AtomicU64], count: usize, bit: usize) -> bool {
 }
 
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 2)` (never 0 or 1).
+/// else `hash | 4` (never 0, 1 or 2, which mark other states).
+///
+/// Eight words at a time, each into a lane of its own: a lane's multiply
+/// waits for the one before it, so more lanes keep the multiplier busy.
 fn hash_bytes(bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0100_0000_01b3;
-    let mut h0 = 0xcbf2_9ce4_8422_2325u64;
-    let mut h1 = 0xaf63_dc4c_8601_ec8cu64;
-    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
-    let mut h3 = 0x517c_c1b7_2722_0a95u64;
-    let mut nz = 0u64;
-    let mut blocks = bytes.chunks_exact(32);
-    for b in &mut blocks {
-        let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        nz |= w0 | w1 | w2 | w3;
-        h0 = (h0 ^ w0).wrapping_mul(PRIME);
-        h1 = (h1 ^ w1).wrapping_mul(PRIME);
-        h2 = (h2 ^ w2).wrapping_mul(PRIME);
-        h3 = (h3 ^ w3).wrapping_mul(PRIME);
+    let step = |h: u64, w: u64| (h ^ w).wrapping_mul(PRIME);
+    // Any odd-looking starts do, as long as the lanes' differ.
+    let mut lanes: [u64; 8] = std::array::from_fn(|i| 0xcbf2_9ce4_8422_2325u64.rotate_left(i as u32 * 11));
+    let mut any = 0u64;
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for block in blocks {
+        for (lane, word) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            let word = u64::from_le_bytes(*word);
+            any |= word;
+            *lane = step(*lane, word);
+        }
     }
-    let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let mut tail = blocks.remainder().chunks_exact(8);
-    for c in &mut tail {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
-        nz |= w;
-        h = (h ^ w).wrapping_mul(PRIME);
+    let mut h = lanes.iter().fold(0, |h: u64, &lane| step(h.rotate_left(23), lane));
+    let (words, tail) = rest.as_chunks::<8>();
+    for word in words.iter().map(|w| u64::from_le_bytes(*w)).chain(tail.iter().map(|&b| u64::from(b))) {
+        any |= word;
+        h = step(h, word);
     }
-    for &b in tail.remainder() {
-        nz |= u64::from(b);
-        h = (h ^ u64::from(b)).wrapping_mul(PRIME);
-    }
-    if nz == 0 { 1 } else { h | 4 }
+    if any == 0 { 1 } else { h | 4 }
 }
 
 fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool {
@@ -3170,6 +3163,41 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the length, zeros hash to their marker and anything else to
+    /// none of the markers, and one byte changed anywhere (in a lane, in the
+    /// words after the last whole block, in the bytes after those) or two
+    /// words changing places changes the hash.
+    #[test]
+    fn the_page_hash_sees_every_byte_and_keeps_its_markers_free() {
+        for len in [1, 7, 8, 9, 63, 64, 65, 120, 127, 128, 200, 4096, crate::watch::PAGE - 1, crate::watch::PAGE] {
+            let mut bytes = vec![0u8; len];
+            assert_eq!(hash_bytes(&bytes), 1, "{len} zeros");
+            let step = (len / 200).max(1) | 1;
+            for at in (0..len).step_by(step).chain([len - 1]) {
+                bytes[at] = 0x80;
+                assert!(hash_bytes(&bytes) > 2, "byte {at} of {len} alone");
+                bytes[at] = 0;
+            }
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (i * 7 % 251) as u8;
+            }
+            bytes[len - 1] |= 1;
+            let whole = hash_bytes(&bytes);
+            assert!(whole & 4 != 0);
+            for at in (0..len).step_by(step).chain([len - 1]) {
+                bytes[at] ^= 0x10;
+                assert_ne!(hash_bytes(&bytes), whole, "byte {at} of {len}");
+                bytes[at] ^= 0x10;
+            }
+            assert_eq!(hash_bytes(&bytes), whole, "the same bytes, the same hash");
+            if len >= 16 {
+                let (first, second) = bytes.split_at_mut(8);
+                first.swap_with_slice(&mut second[..8]);
+                assert_ne!(hash_bytes(&bytes), whole, "two words of {len} changed places");
+            }
+        }
+    }
 
     /// Each level and slice a copy writes is one bit (`slice * mips +
     /// mip`, a 3D texture's at slice 0), and only the last of them makes
