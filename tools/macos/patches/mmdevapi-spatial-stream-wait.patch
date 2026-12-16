@@ -1,0 +1,207 @@
+mmdevapi: let a spatial audio update wait for room in a full buffer.
+
+A program that plays spatial audio fills one period each time the stream's
+event is set. Windows sets it once a period is free. winecoreaudio.drv sets it
+by the computer's clock, whatever the buffer holds, while CoreAudio empties the
+buffer by the device's. After a hitch, or when the two clocks drift apart, the
+buffer is still full, and BeginUpdatingAudioObjects fails at once with
+AUDCLNT_E_BUFFER_TOO_LARGE. A program can take that for a broken stream and
+open a new one, again and again.
+
+With MACBOX_AUDIO_SPATIAL_WAIT=<ms> set, such an update is tried again each
+millisecond for about that long before the error is returned. No lock is held
+between tries, so the stream's other calls go on, and a Stop or the last
+Release ends the wait. A stream that is not playing does not wait, as nothing
+empties its buffer. Unset or 0, the default, an update fails at once as in
+stock Wine: the wait holds up the program's mixer thread, and one player of
+another project heard crackling from one of up to 40 ms.
+
+With the switch on, the log says so once, and for each stream how many updates
+found the buffer full, how many still failed and the longest wait: at the
+first one, then at most every 20 s and at the stream's end.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh, after mmdevapi-spatial-stream-release.
+
+diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
+--- a/dlls/mmdevapi/spatialaudio.c
++++ b/dlls/mmdevapi/spatialaudio.c
+@@ -120,6 +120,16 @@
+     UINT32 static_object_map[17];
+ 
+     struct list objects;
++
++    /* Between Start and Stop: only then does the buffer drain. */
++    LONG playing;
++
++    /* MACBOX_AUDIO_SPATIAL_WAIT, and what it did for this stream: updates that
++     * found the buffer full, those that still failed after the wait, the
++     * longest wait, and when the log last had them. */
++    UINT32 wait_ms;
++    UINT32 waits, refused, waits_logged;
++    UINT64 longest_us, logged_us;
+ };
+ 
+ struct SpatialAudioImpl {
+@@ -288,7 +298,41 @@
+     SAO_SetPosition,
+     SAO_SetVolume,
+ };
++
++/* MACBOX_AUDIO_SPATIAL_WAIT=<ms>: how long an update waits for a full buffer to
++ * drain before it fails, at most a second. 0, the default, does not wait. */
++static UINT32 wait_for_room_ms(void)
++{
++    static LONG logged;
++    WCHAR value[16];
++    DWORD len = GetEnvironmentVariableW(L"MACBOX_AUDIO_SPATIAL_WAIT", value, ARRAY_SIZE(value));
++    int ms = len && len < ARRAY_SIZE(value) ? _wtoi(value) : 0;
+ 
++    if(ms <= 0)
++        return 0;
++    ms = min(ms, 1000);
++    if(!InterlockedExchange(&logged, 1))
++        MESSAGE("spatial audio: an update waits up to %d ms for a full buffer (MACBOX_AUDIO_SPATIAL_WAIT)\n", ms);
++    return ms;
++}
++
++static UINT64 now_us(void)
++{
++    LARGE_INTEGER count, freq;
++
++    QueryPerformanceCounter(&count);
++    QueryPerformanceFrequency(&freq);
++    return count.QuadPart / freq.QuadPart * 1000000 + count.QuadPart % freq.QuadPart * 1000000 / freq.QuadPart;
++}
++
++static void log_waits(SpatialAudioStreamImpl *stream)
++{
++    stream->waits_logged = stream->waits;
++    MESSAGE("spatial audio: stream %p: %u updates found the buffer full, %u still failed after the wait, longest wait %u.%u ms\n",
++            stream, stream->waits, stream->refused,
++            (UINT32)(stream->longest_us / 1000), (UINT32)(stream->longest_us % 1000 / 100));
++}
++
+ static HRESULT WINAPI SAORS_QueryInterface(ISpatialAudioObjectRenderStream *iface,
+         REFIID riid, void **ppv)
+ {
+@@ -336,6 +380,8 @@
+         if(This->update_frames != ~0 && This->update_frames > 0)
+             IAudioRenderClient_ReleaseBuffer(This->render, This->update_frames, 0);
+         IAudioRenderClient_Release(This->render);
++        if(This->waits != This->waits_logged)
++            log_waits(This);
+         IAudioClient_Release(This->client);
+         if(This->params.NotifyObject)
+             ISpatialAudioObjectRenderStreamNotify_Release(This->params.NotifyObject);
+@@ -377,6 +423,7 @@
+         WARN("IAudioClient::Start failed: %08lx\n", hr);
+         return hr;
+     }
++    InterlockedExchange(&This->playing, TRUE);
+ 
+     return S_OK;
+ }
+@@ -388,6 +435,9 @@
+ 
+     TRACE("(%p)->()\n", This);
+ 
++    /* Ends a wait for room in another thread. */
++    InterlockedExchange(&This->playing, FALSE);
++
+     hr = IAudioClient_Stop(This->client);
+     if(FAILED(hr)){
+         WARN("IAudioClient::Stop failed: %08lx\n", hr);
+@@ -404,18 +454,19 @@
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderStream *iface,
+-        UINT32 *dyn_count, UINT32 *frames)
++static HRESULT begin_update(SpatialAudioStreamImpl *This, UINT32 *dyn_count, UINT32 *frames)
+ {
+     static BOOL fixme_once = FALSE;
+-    SpatialAudioStreamImpl *This = impl_from_ISpatialAudioObjectRenderStream(iface);
+     SpatialAudioObjectImpl *object;
+     HRESULT hr;
+ 
+-    TRACE("(%p)->(%p, %p)\n", This, dyn_count, frames);
+-
+     EnterCriticalSection(&This->lock);
+ 
++    if(This->released){
++        LeaveCriticalSection(&This->lock);
++        return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
++    }
++
+     if(This->update_frames != ~0){
+         LeaveCriticalSection(&This->lock);
+         return SPTLAUDCLNT_E_OUT_OF_ORDER;
+@@ -448,6 +499,58 @@
+     return S_OK;
+ }
+ 
++/* The buffer had no room for a period. CoreAudio empties it by the device's
++ * clock, while the event that asks for an update comes by the computer's, so
++ * try again each millisecond for as long as MACBOX_AUDIO_SPATIAL_WAIT says. No
++ * lock is held between tries. Stop and the last Release end the wait. */
++static HRESULT begin_update_when_room(SpatialAudioStreamImpl *This, UINT32 *dyn_count, UINT32 *frames)
++{
++    const UINT64 start = now_us();
++    HRESULT hr = AUDCLNT_E_BUFFER_TOO_LARGE;
++    UINT64 waited = 0;
++    BOOL log = FALSE;
++
++    /* The structure and its lock outlive a Release in another thread. */
++    InterlockedIncrement(&This->users);
++
++    while(hr == AUDCLNT_E_BUFFER_TOO_LARGE && ReadAcquire(&This->playing) &&
++            waited + 1000 <= This->wait_ms * 1000){
++        Sleep(1);
++        waited = now_us() - start;
++        hr = begin_update(This, dyn_count, frames);
++    }
++
++    EnterCriticalSection(&This->lock);
++    ++This->waits;
++    if(FAILED(hr))
++        ++This->refused;
++    This->longest_us = max(This->longest_us, waited);
++    if(!This->released && (!This->logged_us || start - This->logged_us >= 20000000)){
++        This->logged_us = start;
++        log = TRUE;
++    }
++    LeaveCriticalSection(&This->lock);
++
++    if(log)
++        log_waits(This);
++    stream_drop_user(This);
++    return hr;
++}
++
++static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderStream *iface,
++        UINT32 *dyn_count, UINT32 *frames)
++{
++    SpatialAudioStreamImpl *This = impl_from_ISpatialAudioObjectRenderStream(iface);
++    HRESULT hr;
++
++    TRACE("(%p)->(%p, %p)\n", This, dyn_count, frames);
++
++    hr = begin_update(This, dyn_count, frames);
++    if(hr == AUDCLNT_E_BUFFER_TOO_LARGE && This->wait_ms && ReadAcquire(&This->playing))
++        hr = begin_update_when_room(This, dyn_count, frames);
++    return hr;
++}
++
+ static void mix_static_object(SpatialAudioStreamImpl *stream, SpatialAudioObjectImpl *object)
+ {
+     float *in = object->buf, *out;
+@@ -859,6 +962,8 @@
+             TRACE("EventHandle: %p\n", obj->params.EventHandle);
+             TRACE("NotifyObject: %p\n", obj->params.NotifyObject);
+         }
++
++        obj->wait_ms = wait_for_room_ms();
+ 
+         hr = activate_stream(obj);
+         if(FAILED(hr)){
