@@ -420,9 +420,11 @@ const BLOCK_256_2D: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
 const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4], [2, 2, 4]];
 const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
 
-impl Layout {
-    pub fn new(desc: &Desc) -> Result<Layout, Error> {
-        let d = *desc;
+impl Desc {
+    /// The block size (log2) of its swizzle mode, if it describes a surface
+    /// that can be laid out.
+    fn check(&self) -> Result<u32, Error> {
+        let d = self;
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
             && (1..=MAX_EXTENT).contains(&d.height)
@@ -438,9 +440,14 @@ impl Layout {
             && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
-        if !valid {
-            return Err(Error::Invalid);
-        }
+        if valid { Ok(block_log2) } else { Err(Error::Invalid) }
+    }
+}
+
+impl Layout {
+    pub fn new(desc: &Desc) -> Result<Layout, Error> {
+        let d = *desc;
+        let block_log2 = d.check()?;
         if block_log2 == 0 {
             Ok(Layout::linear(d))
         } else {
@@ -1689,6 +1696,46 @@ pub struct TextureDesc {
     pub swizzle: Swizzle,
 }
 
+impl TextureDesc {
+    /// Whether [`Texture::new`] lays it out: its checks alone, for callers
+    /// that need no layout (its planes keep the swizzle mode asked for).
+    pub fn is_valid(&self) -> bool {
+        // A stencil plane differs in its element only, of a byte: as good.
+        format(self.format).is_some_and(|f| self.plane(f, f.bytes).check().is_ok())
+    }
+
+    /// Its plane of `bytes` an element in format `f`.
+    fn plane(&self, f: Format, bytes: u32) -> Desc {
+        let depth3d = if self.dimension == Dimension::Tex3d {
+            self.depth_or_array
+        } else {
+            1
+        };
+        let mips = match self.mips {
+            0 => {
+                32 - self
+                    .width
+                    .max(self.height)
+                    .max(depth3d)
+                    .max(1)
+                    .leading_zeros()
+            }
+            n => n,
+        };
+        Desc {
+            dimension: self.dimension,
+            width: self.width,
+            height: self.height,
+            depth: self.depth_or_array,
+            mips,
+            element_bytes: bytes,
+            block: f.block,
+            samples: self.samples.max(1),
+            swizzle: self.swizzle,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plane {
     /// From the start of the texture.
@@ -1715,40 +1762,13 @@ pub struct Texture {
 impl Texture {
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
-        let depth3d = if desc.dimension == Dimension::Tex3d {
-            desc.depth_or_array
-        } else {
-            1
-        };
-        let mips = match desc.mips {
-            0 => {
-                32 - desc
-                    .width
-                    .max(desc.height)
-                    .max(depth3d)
-                    .max(1)
-                    .leading_zeros()
-            }
-            n => n,
-        };
-        let plane = |bytes| Desc {
-            dimension: desc.dimension,
-            width: desc.width,
-            height: desc.height,
-            depth: desc.depth_or_array,
-            mips,
-            element_bytes: bytes,
-            block: f.block,
-            samples: desc.samples.max(1),
-            swizzle: desc.swizzle,
-        };
         let mut planes = vec![Plane {
             offset: 0,
             stencil: false,
-            layout: Layout::new(&plane(f.bytes))?,
+            layout: Layout::new(&desc.plane(f, f.bytes))?,
         }];
         if f.stencil {
-            let layout = Layout::new(&plane(1))?;
+            let layout = Layout::new(&desc.plane(f, 1))?;
             let offset = planes[0].layout.size.next_multiple_of(layout.alignment);
             planes.push(Plane {
                 offset,
@@ -1770,6 +1790,46 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`TextureDesc::is_valid`] says what [`Texture::new`] does, and the
+    /// layout keeps the swizzle mode asked for: over every format and mode,
+    /// with sizes, mips and samples in and out of range.
+    #[test]
+    fn a_descriptions_check_agrees_with_its_layout() {
+        let (mut laid_out, mut refused) = (0, 0);
+        for dxgi in 0..=192 {
+            for mode in 0..=32 {
+                for dimension in [Dimension::Tex1d, Dimension::Tex2d, Dimension::Tex3d] {
+                    for (width, height, depth_or_array) in [(64, 1, 1), (100, 60, 6), (0, 4, 1), (MAX_EXTENT + 1, 1, 1), (4, 4, 0)] {
+                        for (mips, samples) in [(1, 1), (0, 1), (3, 0), (1, 4), (2, 4), (1, 3), (1, 16), (MAX_MIPS + 1, 1)] {
+                            let d = TextureDesc {
+                                dimension,
+                                width,
+                                height,
+                                depth_or_array,
+                                mips,
+                                format: dxgi,
+                                samples,
+                                swizzle: Swizzle(mode),
+                            };
+                            match Texture::new(&d) {
+                                Ok(t) => {
+                                    laid_out += 1;
+                                    assert!(d.is_valid(), "{d:?}");
+                                    assert!(t.planes.iter().all(|p| p.layout.desc.swizzle == d.swizzle), "{d:?}");
+                                }
+                                Err(_) => {
+                                    refused += 1;
+                                    assert!(!d.is_valid(), "{d:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(laid_out > 10_000 && refused > 10_000, "{laid_out} laid out, {refused} refused");
+    }
 
     #[test]
     fn render_xor_plane_tiles_and_detiles_on_both_consoles() {

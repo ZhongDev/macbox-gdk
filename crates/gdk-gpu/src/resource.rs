@@ -136,6 +136,19 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// gives it (`gdk-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    texture::Texture::new(&layout_desc(desc)?).ok()
+}
+
+/// The swizzle mode of [`texture_layout`]'s layout, without making it (every
+/// lookup of a texture by its memory asks); the description's own layout
+/// field where it has none.
+#[cfg(any(windows, test))]
+fn layout_swizzle(desc: &ResourceDesc) -> u32 {
+    layout_desc(desc).filter(texture::TextureDesc::is_valid).map_or(desc.layout, |d| d.swizzle.0)
+}
+
+/// What [`texture_layout`] lays out.
+fn layout_desc(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -156,7 +169,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -166,7 +179,6 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -1363,7 +1375,7 @@ pub(crate) fn memory_key(address: u64, desc: &ResourceDesc) -> Option<MemoryKey>
         depth_or_array: desc.depth_or_array_size,
         mips: mip_count(desc),
         samples: desc.sample_count.max(1),
-        swizzle: texture_layout(desc).map_or(desc.layout, |t| t.planes[0].layout.desc.swizzle.0),
+        swizzle: layout_swizzle(desc),
         element: element(desc.format)?,
         depth: desc.flags & DEPTH != 0,
     })
@@ -2600,7 +2612,7 @@ pub(crate) fn alias_source(placed: This) -> Option<This> {
     let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
     let bytes = |d: &ResourceDesc| {
         let (size, block) = element(d.format)?;
-        let swizzle = texture_layout(d).map_or(d.layout, |t| t.planes[0].layout.desc.swizzle.0);
+        let swizzle = layout_swizzle(d);
         let rows = u64::from(d.height).div_ceil(block);
         Some((d.dimension, d.width.div_ceil(block) * size, rows, d.depth_or_array_size, d.sample_count, swizzle))
     };
@@ -3340,6 +3352,35 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The swizzle mode a texture's memory is looked up by is its layout's,
+    /// or the description's field where it has no layout.
+    #[test]
+    fn a_textures_swizzle_is_found_without_its_layout() {
+        for format in 0..=192 {
+            for layout in [0, 1, 2, 0x100, 0x105, 0x109, 0x11b, 0x1ff, 0x10000] {
+                for (dimension, flags) in [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2), (3, 4), (4, 0), (4, 1), (5, 0)] {
+                    for (width, sample_count, mip_levels) in [(64, 1, 1), (100, 0, 0), (64, 4, 1), (64, 4, 3), (0, 1, 1), (1 << 33, 1, 1)] {
+                        let d = ResourceDesc {
+                            dimension,
+                            alignment: 0,
+                            width,
+                            height: 32,
+                            depth_or_array_size: 4,
+                            mip_levels,
+                            format,
+                            sample_count,
+                            sample_quality: 0,
+                            layout,
+                            flags,
+                        };
+                        let laid_out = texture_layout(&d).map_or(d.layout, |t| t.planes[0].layout.desc.swizzle.0);
+                        assert_eq!(layout_swizzle(&d), laid_out, "{d:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]
