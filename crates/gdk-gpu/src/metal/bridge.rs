@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 26;
+pub(crate) const ABI: u64 = 27;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +54,16 @@ pub(crate) enum Call {
     #[cfg(test)]
     PresentInto = 22,
     UserActivity = 23,
+    Thread = 24,
+}
+
+/// What the calling thread does for the title (`note_thread`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadArgs {
+    /// 1: submits, 2: presents.
+    pub(crate) job: u64,
+    pub(crate) ok: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).

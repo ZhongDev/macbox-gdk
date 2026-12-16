@@ -334,6 +334,9 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    if stats_timing_on() {
+        note_thread(PRESENTS);
+    }
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if needs_refit {
         flush_submits();
@@ -347,8 +350,12 @@ pub(crate) fn present(
     }
     {
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let full = (*pending >= 2 && stats_timing_on()).then(std::time::Instant::now);
         while *pending >= 2 {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(full) = full {
+            PRESENT_WAIT_NS.fetch_add(full.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         *pending += 1;
     }
@@ -641,8 +648,10 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
     let timed = stats_timing_on();
+    let entered = timed.then(std::time::Instant::now);
     if timed {
         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+        note_thread(SUBMITS);
     }
     // Pay completed GPU work first so `finish_downloads` / `texback` writes
     // are visible to `sync_heaps` and `upload_viewed` on this same frame.
@@ -670,8 +679,34 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
         }
     }
     pump(&mut s);
+    drop(s);
+    if let Some(entered) = entered {
+        EXEC_NS.fetch_add(entered.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
+/// What a thread of the title's does, for [`note_thread`].
+const SUBMITS: u64 = 1;
+const PRESENTS: u64 = 2;
+
+/// Has the bridge's thread times name this thread by what it does, once a
+/// thread and job.
+fn note_thread(job: u64) {
+    thread_local! {
+        static NOTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    if NOTED.get() & job == 0
+        && let Some(m) = super::metal()
+    {
+        NOTED.set(NOTED.get() | job);
+        m.note_thread(job);
+    }
+}
+
+/// Time inside [`execute`], waits included, and presents' wait for the ones
+/// before them (ns).
+static EXEC_NS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 /// CPU time in [`upload_viewed`] (ns).
 static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
 static COMPLETE_NS: AtomicU64 = AtomicU64::new(0);
@@ -708,11 +743,13 @@ pub(crate) fn take_phase_stats(frames: f64) -> String {
     let reaper_max = REAPER_MAX_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
     let graves = super::memory::graves();
     let exec_n = EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / f;
+    let exec_ms = EXEC_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let present_wait = PRESENT_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let sub_wait = SUBMIT_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let held_poll = POLL_RUNS.swap(0, Ordering::Relaxed) as f64 / f;
     let empty_turns = EMPTY_TURNS.swap(0, Ordering::Relaxed) as f64 / f;
     format!(
-        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms reaper={reaper:.2}ms(max {reaper_max:.1}, {graves} left) sub_wait={sub_wait:.2}ms held_poll={held_poll:.1} empty_turns={empty_turns:.1}"
+        "exec={exec_n:.1} exec_all={exec_ms:.2}ms present_wait={present_wait:.2}ms comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms reaper={reaper:.2}ms(max {reaper_max:.1}, {graves} left) sub_wait={sub_wait:.2}ms held_poll={held_poll:.1} empty_turns={empty_turns:.1}"
     )
 }
 

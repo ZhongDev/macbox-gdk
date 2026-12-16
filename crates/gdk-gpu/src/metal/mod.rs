@@ -28,7 +28,7 @@ use bridge::ArchiveStatsArgs;
 use bridge::RegionArgs;
 use bridge::{
     ActivityArgs, Bridge, Call, DisplayArgs, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
-    WaitArgs, WrapArgs,
+    ThreadArgs, WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
@@ -758,6 +758,15 @@ impl Metal {
         let (first, max) = (f64::from_bits(args.first_headroom), f64::from_bits(args.max_headroom));
         tracing::info!(monitors, screens = args.screens, first, max, "metal: the displays' potential EDR headroom");
         Some(max)
+    }
+
+    /// Names the calling thread in the thread times of `MACBOX_METAL_STATS`:
+    /// it does `job` (1: submits, 2: presents) for the title.
+    pub(crate) fn note_thread(&self, job: u64) -> bool {
+        let mut args = ThreadArgs { job, ok: 0 };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Thread, &mut args) };
+        args.ok != 0
     }
 
     /// Tells macOS that the player just did something (`crate::user_activity`).

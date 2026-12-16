@@ -73,6 +73,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -81,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 26
+#define ABI 27
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -930,6 +931,93 @@ static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot, u64 *out_cap)
     return nil;
 }
 
+// Threads of the title's seen doing a job (bits: 1 submits, 2 presents), by
+// their system-wide thread id (entry 24). Never removed: ids are not reused.
+static os_unfair_lock jobs_lock = OS_UNFAIR_LOCK_INIT;
+static struct { u64 tid, jobs; } thread_jobs[64];
+static int thread_jobs_n;
+
+static u64 jobs_of(u64 tid)
+{
+    u64 jobs = 0;
+    os_unfair_lock_lock(&jobs_lock);
+    for (int i = 0; i < thread_jobs_n; i++)
+        if (thread_jobs[i].tid == tid) jobs = thread_jobs[i].jobs;
+    os_unfair_lock_unlock(&jobs_lock);
+    return jobs;
+}
+
+struct thread_cpu { u64 tid, jobs; double ms; char name[MAXTHREADNAMESIZE]; };
+
+static int by_jobs_then_cpu(const void *x, const void *y)
+{
+    const struct thread_cpu *a = x, *b = y;
+    if (!a->jobs != !b->jobs) return a->jobs ? -1 : 1;
+    return a->ms < b->ms ? 1 : a->ms > b->ms ? -1 : 0;
+}
+
+// The CPU time each thread of the process ran since the last call, in ms a
+// frame and as a share of the `wall_ns` between: a thread near 100% never
+// waited, so it sets the pace. The title's submitting and presenting threads
+// come first, then the busiest ten. `total` also has threads that ended
+// meanwhile. With no frames only takes the times to compare with next.
+static void report_threads(u64 frames, u64 wall_ns)
+{
+    static NSMutableDictionary<NSNumber *, NSNumber *> *before;
+    static u64 total_before;
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t n = 0;
+    if (task_threads(mach_task_self(), &threads, &n) != KERN_SUCCESS) return;
+    NSMutableDictionary<NSNumber *, NSNumber *> *after = [NSMutableDictionary dictionaryWithCapacity:n];
+    struct thread_cpu *rows = calloc(n ? n : 1, sizeof(*rows));
+    int count = 0;
+    for (mach_msg_type_number_t i = 0; i < n; i++) {
+        thread_identifier_info_data_t id;
+        thread_extended_info_data_t ext;
+        mach_msg_type_number_t id_n = THREAD_IDENTIFIER_INFO_COUNT, ext_n = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(threads[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&id, &id_n) == KERN_SUCCESS
+            && thread_info(threads[i], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &ext_n) == KERN_SUCCESS) {
+            u64 ns = ext.pth_user_time + ext.pth_system_time;
+            u64 was = before[@(id.thread_id)].unsignedLongLongValue;
+            after[@(id.thread_id)] = @(ns);
+            if (rows && frames) {
+                struct thread_cpu *row = &rows[count++];
+                row->tid = id.thread_id;
+                row->jobs = jobs_of(id.thread_id);
+                row->ms = ns > was ? (ns - was) * 1e-6 / (double)frames : 0;
+                memcpy(row->name, ext.pth_name, sizeof(row->name));
+                row->name[sizeof(row->name) - 1] = 0;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)threads, n * sizeof(*threads));
+    before = after;
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    u64 total = (u64)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000000ull
+        + (u64)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1000ull;
+    if (rows && frames && wall_ns) {
+        static const char *const job_names[4] = { "", " [submits]", " [presents]", " [submits, presents]" };
+        double wall = wall_ns * 1e-6 / (double)frames;
+        qsort(rows, (size_t)count, sizeof(*rows), by_jobs_then_cpu);
+        char line[4096];
+        size_t at = 0;
+        int others = 0;
+        for (int i = 0; i < count && at < sizeof(line) - 160; i++) {
+            if (!rows[i].jobs && (others++ == 10 || rows[i].ms * 100 < wall)) break;
+            at += (size_t)snprintf(line + at, sizeof(line) - at, "; %s%s #%llu %.2fms %.0f%%",
+                                   rows[i].name[0] ? rows[i].name : "unnamed", job_names[rows[i].jobs & 3],
+                                   rows[i].tid, rows[i].ms, rows[i].ms * 100 / wall);
+        }
+        line[at] = 0;
+        fprintf(stderr, "macbox_metal: threads/frame (n=%llu frame=%.2fms): total=%.2fms in %d threads%s\n",
+                frames, wall, (total - total_before) * 1e-6 / (double)frames, count, line);
+    }
+    total_before = total;
+    free(rows);
+}
+
 static void stats_maybe_report_locked(void)
 {
     int st = stats_enabled();
@@ -938,6 +1026,7 @@ static void stats_maybe_report_locked(void)
     u64 now = now_ns();
     if (!gstats.last_report_ns) {
         gstats.last_report_ns = now;
+        report_threads(0, 0);
         return;
     }
     u64 dt_ns = now - gstats.last_report_ns;
@@ -981,6 +1070,7 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
             atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures),
             atomic_load(&archive_dropped));
+    report_threads(gstats.frames, dt_ns);
     {
         u64 n[2][4], b[2][4];
         for (int r = 0; r < 2; r++)
@@ -7724,6 +7814,27 @@ static NTSTATUS user_activity(void *p)
     return 0;
 }
 
+// 24: the calling thread does `job` (1: submits, 2: presents) for the title,
+// so the thread times of MACBOX_METAL_STATS name it.
+struct thread_args { u64 job, ok; };
+static NTSTATUS note_thread(void *p)
+{
+    struct thread_args *a = p;
+    u64 tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    os_unfair_lock_lock(&jobs_lock);
+    int i = 0;
+    while (i < thread_jobs_n && thread_jobs[i].tid != tid) i++;
+    if (i < (int)(sizeof(thread_jobs) / sizeof(thread_jobs[0]))) {
+        if (i == thread_jobs_n) thread_jobs_n++;
+        thread_jobs[i].tid = tid;
+        thread_jobs[i].jobs |= a->job & 3;
+        a->ok = 1;
+    }
+    os_unfair_lock_unlock(&jobs_lock);
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -7749,6 +7860,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     display_info,
     present_into,
     user_activity,
+    note_thread,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

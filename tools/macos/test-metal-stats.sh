@@ -78,6 +78,24 @@ int main(int argc, char **argv)
         if (a0[i] != (uint32_t)rounds || a1[i] != 2u * (uint32_t)rounds || a2[i] != (uint32_t)(rounds - 1)) good = 0;
     printf("results %s\n", good ? "ok" : "wrong");
     fflush(stdout);
+    // Thread times: this thread presents and then runs for 300 ms of its
+    // own CPU time; the one named "idle" sleeps meanwhile.
+    struct thread_args ta = { .job = 2 };
+    note_thread(&ta);
+    dispatch_semaphore_t up = dispatch_semaphore_create(0);
+    [NSThread detachNewThreadWithBlock:^{
+        pthread_setname_np("idle");
+        dispatch_semaphore_signal(up);
+        sleep(60);
+    }];
+    dispatch_semaphore_wait(up, DISPATCH_TIME_FOREVER);
+    report_threads(0, 0);
+    // Not by CLOCK_THREAD_CPUTIME_ID: under Rosetta it counts ticks as ns.
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+#define RAN_MS ((ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1e3 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1e-3)
+    double from = RAN_MS;
+    while (RAN_MS - from < 300) getrusage(RUSAGE_SELF, &ru);
     // The report as after 5 s of one frame.
     pthread_mutex_lock(&submit_lock);
     gstats.frames = 0;
@@ -96,6 +114,10 @@ hot=$(grep 'gpu_hot/frame' "$out/log") || fail "no gpu_hot line"
 case "$hot" in *multi*) fail "a pipeline shares an encoder with another or a helper" ;; esac
 case "$hot" in *'uniq_c=2 '*'drop=0e/0d '*) ;; *) fail "expected two compute entries and nothing dropped" ;; esac
 [ "$(printf '%s\n' "$hot" | grep -o '600\.0e/600\.0d' | wc -l)" -eq 2 ] || fail "expected 600 encoders and dispatches per pipeline"
+# Of a frame of 6 s, the presenting thread ran 300 ms or little more.
+threads=$(grep 'threads/frame' "$out/log") || fail "no threads line"
+printf '%s\n' "$threads" | grep -Eq ' \[presents\] #[0-9]+ 3[0-4][0-9]\.[0-9]+ms [56]%' || fail "expected 300 ms on the presenting thread"
+case "$threads" in *'idle #'*) fail "a thread that slept is listed as busy" ;; esac
 grep -q 'residency churn.*added wrap=0/0M buf=3/' "$out/log" || fail "expected three buffers added in the churn line"
 # Past one command buffer's timestamps (8192 or 4096 samples, two per
 # compute encoder): the rest is counted as dropped.
