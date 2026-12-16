@@ -237,6 +237,10 @@ const HELD_POLL: Duration = Duration::from_millis(1);
 const IDLE_POLL: Duration = Duration::from_millis(50);
 static HOLDING: AtomicBool = AtomicBool::new(false);
 static POLL_RUNS: AtomicU64 = AtomicU64::new(0);
+/// Turns of the completion thread that waited for a serial and then paid
+/// nothing: the wait timed out, another thread had paid already, or the wait
+/// ended before the completion word moved (then they come by the thousand).
+static EMPTY_TURNS: AtomicU64 = AtomicU64::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -649,8 +653,9 @@ pub(crate) fn take_phase_stats(frames: f64) -> String {
     let exec_n = EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / f;
     let sub_wait = SUBMIT_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let held_poll = POLL_RUNS.swap(0, Ordering::Relaxed) as f64 / f;
+    let empty_turns = EMPTY_TURNS.swap(0, Ordering::Relaxed) as f64 / f;
     format!(
-        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms sub_wait={sub_wait:.2}ms held_poll={held_poll:.1}"
+        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms sub_wait={sub_wait:.2}ms held_poll={held_poll:.1} empty_turns={empty_turns:.1}"
     )
 }
 
@@ -1021,6 +1026,8 @@ fn workers() {
                 if complete() {
                     let mut s = state();
                     pump(&mut s);
+                } else {
+                    EMPTY_TURNS.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });

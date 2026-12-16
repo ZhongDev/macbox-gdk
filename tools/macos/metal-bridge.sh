@@ -6759,12 +6759,25 @@ static NTSTATUS submit(void *p)
 
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
 // `done` is the last serial finished.
+//
+// The GPU signals the event before Metal runs the command buffer's completed
+// handler, which raises the completion word as its last act. The completion
+// thread pays by that word, so a wait that ended on the event alone had it
+// find nothing to pay and wait again at once, round and round until the
+// handler was through. The rest of the wait sleeps until the word is there
+// too, inside the same time limit. The word is not raised here: the handler
+// also holds what the command buffer used until then.
+// Fences are paid after this wait, so its steps are short: the word mostly
+// comes some tens of microseconds after the event.
+enum { WAIT_WORD_STEP_US = 5 };
 struct wait_args { u64 serial, timeout_ms, done; };
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        u64 start = now_ns(), limit = a->timeout_ms > UINT64_MAX / 1000000ull ? UINT64_MAX : a->timeout_ms * 1000000ull;
+        if ([event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms] && completion_word)
+            while (atomic_load(completion_word) < a->serial && now_ns() - start < limit) usleep(WAIT_WORD_STEP_US);
         a->done = event.signaledValue;
     }
     return 0;

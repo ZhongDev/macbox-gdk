@@ -369,8 +369,9 @@ impl Metal {
         ERRORS.load(Ordering::Relaxed)
     }
 
-    /// Waits until the GPU has finished `serial` or `timeout` passed; the
-    /// last serial finished.
+    /// Waits until the GPU has finished `serial` and [`Metal::completed`]
+    /// says so, or `timeout` passed; the last serial the GPU finished, which
+    /// may be ahead of `completed` when the time ran out between the two.
     pub(crate) fn wait(&self, serial: u64, timeout: Duration) -> u64 {
         let mut a = WaitArgs { serial, timeout_ms: timeout.as_millis() as u64, done: 0 };
         // SAFETY: the entry's struct.

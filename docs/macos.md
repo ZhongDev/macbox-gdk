@@ -245,9 +245,12 @@ tools/macos/test-metal.sh
 
 # The bridge's MACBOX_METAL_STATS report (no Wine needed)
 tools/macos/test-metal-stats.sh
+
+# Parts of the bridge that no Wine test reaches (no Wine needed)
+tools/macos/test-metal-bridge.sh
 ```
 
-`test-metal-stats.sh` builds the bridge's macOS source with a small driver that submits two alternating compute pipelines with a UAV clear between them and prints one stats report; it checks that results match at levels 0 and 3, that at level 3 each pipeline is ranked on its own with its encoders and dispatches, and that work past a command buffer's timestamps is counted as dropped. The Metal test runner requires the local bridge, Wine, a shader compiler and Apple's Metal Shader Converter. It checks the full test count and reports missing hardware cases as failures. Set `WINE` for a custom Wine build; its `lib/wine/x86_64-unix/wine` loader must have a valid code signature (an ad hoc one, `codesign -f -s -`, is enough), or the runner stops. For a separately installed toolkit, set `DXC_LIB` and `MACBOX_MSC_LIB` to its compiler and converter libraries.
+`test-metal-stats.sh` builds the bridge's macOS source with a small driver that submits two alternating compute pipelines with a UAV clear between them and prints one stats report; it checks that results match at levels 0 and 3, that at level 3 each pipeline is ranked on its own with its encoders and dispatches, and that work past a command buffer's timestamps is counted as dropped. `test-metal-bridge.sh` builds the same source with another driver and runs each check in a process of its own: that a wait for the GPU ends once the completion word is at its serial, and never past its time limit. The Metal test runner requires the local bridge, Wine, a shader compiler and Apple's Metal Shader Converter. It checks the full test count and reports missing hardware cases as failures. Set `WINE` for a custom Wine build; its `lib/wine/x86_64-unix/wine` loader must have a valid code signature (an ad hoc one, `codesign -f -s -`, is enough), or the runner stops. For a separately installed toolkit, set `DXC_LIB` and `MACBOX_MSC_LIB` to its compiler and converter libraries.
 
 To check Wine's NT object-directory enumeration under Rosetta, run the synthetic probe:
 

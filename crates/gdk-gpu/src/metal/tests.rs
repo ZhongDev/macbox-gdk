@@ -221,6 +221,32 @@ fn the_completion_word_moves_with_no_wait() {
     m.release(w.handle);
 }
 
+/// A wait for a serial ends with the completion word there too, not only the
+/// GPU's event: the completion thread pays by the word, and would ask again
+/// and again until it moved. A wait for a serial that never comes still ends
+/// at its time limit.
+#[test]
+fn a_wait_ends_with_the_completion_word_at_its_serial() {
+    let Some(m) = bridge("a_wait_ends_with_the_completion_word_at_its_serial") else { return };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let mut serial = 0;
+    let mut behind = 0;
+    for i in 0..200u8 {
+        let mut s = Stream::default();
+        s.fill(w.handle, 0, 4096, i);
+        serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        behind += u32::from(m.completed() < serial);
+    }
+    assert_eq!(behind, 0, "waits that ended before the completion word moved");
+    let start = Instant::now();
+    assert!(m.wait(serial + 1000, Duration::from_millis(50)) < serial + 1000);
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(40) && took < Duration::from_secs(2), "waited {took:?}");
+    m.release(w.handle);
+}
+
 /// The converter's compatibility flags by GPU family and
 /// `MACBOX_METAL_FAST_IR` level, and `MACBOX_METAL_IR_FLAGS`, a whole mask
 /// that replaces them when it is a number (so bounds checks, bit 1, can be
