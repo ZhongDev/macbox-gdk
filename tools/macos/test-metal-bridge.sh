@@ -336,6 +336,123 @@ static void check_drawable(void)
     }
 }
 
+static float as_shown(double x, double y)
+{
+    return (float)(0.5 + 0.16 * sin(x * 0.11) * cos(y * 0.07) + 0.16 * sin(x * 0.043 + y * 0.061) + 0.12 * cos(x * 0.19 - y * 0.13));
+}
+
+// The title's upscale command for pictures of `in` x `in` rendered into the
+// corner of these textures (mode 2: no scaler is needed for the snapshot).
+static u64 upscale_flags = 8;
+static void upscale(id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> dst, uint32_t in_w, uint32_t in_h)
+{
+#define H(t) (u64)(uintptr_t)(__bridge void *)(t)
+    u64 w[15] = { (u64)K_TEMPORAL_UPSCALE | 15ull << 16, H(color), H(depth), H(motion), 0, 0, H(dst),
+                  in_w | (u64)in_h << 32, 256 | 256ull << 32, 0, 0, to_bits(1) | (u64)to_bits(1) << 32, to_bits(1), 2ull << 18 | upscale_flags, 0 };
+    struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = 15 };
+    submit(&sa);
+    CHECK(sa.ok, "the upscale was refused at word %llu", sa.bad);
+}
+
+// What rendered the picture of one frame: the part of the textures in use.
+struct part { uint32_t w, h; };
+
+// A picture moving 12 pixels right and 6 down a frame, rendered into a part of
+// textures of `size` and shown at 256x256: the mean error of the last made
+// frame against the picture halfway between, away from the edges. With
+// `shown` the motion is of the size shown, as with flag 2: over the whole of
+// its texture and in pixels of the picture.
+static double interpolate(struct part size, const struct part *parts, int frames, int shown)
+{
+    upscale_flags = shown ? 8 | 2 : 8;
+    const double dx = 12, dy = 6;
+    id<MTLTexture> color = plain(0xff000000u), dst = plain(0);
+    for (int k = 0; k < frames; k++) {
+        struct part in = parts[k];
+        // Outside the part: what another frame left there.
+        id<MTLTexture> depth = texture_of(MTLPixelFormatR32Float, size.w, size.h, 4, ^(NSUInteger x, NSUInteger y, void *t) {
+            *(float *)t = x < in.w && y < in.h ? 0.5f : 1.0f;
+        });
+        id<MTLTexture> motion = texture_of(MTLPixelFormatRG16Float, size.w, size.h, 4, ^(NSUInteger x, NSUInteger y, void *t) {
+            int rendered = shown || (x < in.w && y < in.h);
+            ((_Float16 *)t)[0] = rendered ? (_Float16)(-dx * (shown ? size.w : in.w) / 256) : (_Float16)30;
+            ((_Float16 *)t)[1] = rendered ? (_Float16)(-dy * (shown ? size.h : in.h) / 256) : (_Float16)-30;
+        });
+        upscale(color, depth, motion, dst, in.w, in.h);
+        show(texture_of(MTLPixelFormatRGBA16Float, 256, 256, 8, ^(NSUInteger x, NSUInteger y, void *t) {
+            _Float16 v = (_Float16)as_shown((double)x - dx * k, (double)y - dy * k), four[4] = { v, v, v, 1 };
+            memcpy(t, four, 8);
+        }), 2);
+    }
+    id<MTLBuffer> back = [device newBufferWithLength:256 * 256 * 8 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    attach_residency(cb);
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:fg_interp_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(256, 256, 1)
+                 toBuffer:back destinationOffset:0 destinationBytesPerRow:256 * 8 destinationBytesPerImage:256 * 256 * 8];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const _Float16 *got = back.contents;
+    double sum = 0;
+    u64 n = 0;
+    for (int y = 48; y < 208; y++)
+        for (int x = 48; x < 208; x++, n++)
+            sum += fabs((double)got[(y * 256 + x) * 4] - as_shown(x - dx * (frames - 1.5), y - dy * (frames - 1.5)));
+    return sum / (double)n;
+}
+
+static int interpolators(void)
+{
+    int n = 0;
+    for (int i = 0; i < MFX_FG_CACHE_CAP; i++) n += mfx_fg_cache[i].used;
+    return n;
+}
+
+// Dynamic resolution with frame generation: a made frame is as good from a
+// part of the textures as from textures of that size, and no interpolator is
+// made for another part.
+static void check_content(void)
+{
+    start_fg();
+    if (!mfx_fg_content_ok()) { fprintf(stderr, "not run: this macOS takes no part of the input\n"); return; }
+    enum { FRAMES = 6 };
+    const struct part size = { 256, 192 };
+    struct part exact[FRAMES], same[FRAMES], moving[FRAMES], whole[FRAMES];
+    for (int k = 0; k < FRAMES; k++) {
+        exact[k] = same[k] = (struct part){ 160, 112 };
+        moving[k] = (struct part){ 240 - 16 * (uint32_t)k, 180 - 12 * (uint32_t)k };
+        whole[k] = size;
+    }
+    double of_exact = interpolate(exact[0], exact, FRAMES, 0), of_whole = interpolate(size, whole, FRAMES, 0);
+    int made = interpolators();
+    double of_same = interpolate(size, same, FRAMES, 0), of_moving = interpolate(size, moving, FRAMES, 0);
+    fprintf(stderr, "mean error: textures of the size %.4f, whole textures %.4f, a part %.4f, a changing part %.4f\n", of_exact, of_whole, of_same, of_moving);
+    // Good ones are near 0.0001; with the part not told to the interpolator
+    // they were 0.0005 and more.
+    const double good = 0.0003;
+    CHECK(of_exact < good && of_whole < good, "the interpolator itself is off");
+    CHECK(of_same < good, "a part of the textures");
+    CHECK(of_moving < good, "a part that changes every frame");
+    CHECK(interpolators() == made, "%d interpolators became %d", made, interpolators());
+    // Motion of the size shown is all in use, whatever was rendered.
+    const struct part full = { 256, 256 };
+    struct part half[FRAMES];
+    for (int k = 0; k < FRAMES; k++) half[k] = (struct part){ 128, 128 };
+    double of_shown = interpolate(full, half, FRAMES, 1);
+    upscale_flags = 8;
+    fprintf(stderr, "mean error with motion of the size shown %.4f\n", of_shown);
+    CHECK(of_shown < good, "motion of the size shown was cut to the part rendered");
+    // The largest part rendered in a frame wins, not the largest texture.
+    id<MTLTexture> color = plain(0xff000000u), dst = plain(0);
+    void (^zero)(NSUInteger, NSUInteger, void *) = ^(NSUInteger x, NSUInteger y, void *t) { memset(t, 0, 4); };
+    id<MTLTexture> large_d = texture_of(MTLPixelFormatR32Float, 256, 256, 4, zero), large_m = texture_of(MTLPixelFormatRG16Float, 256, 256, 4, zero);
+    id<MTLTexture> small_d = texture_of(MTLPixelFormatR32Float, 192, 192, 4, zero), small_m = texture_of(MTLPixelFormatRG16Float, 192, 192, 4, zero);
+    upscale(color, small_d, small_m, dst, 192, 192);
+    upscale(color, large_d, large_m, dst, 96, 96);
+    CHECK(fg_snap_w == 192 && fg_snap_cw == 192 && fg_snap_ch == 192, "a small part of a large texture replaced the frame's: %lu of %lu", (unsigned long)fg_snap_cw, (unsigned long)fg_snap_w);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -345,6 +462,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "cache")) check_cache();
         else if (!strcmp(what, "pack")) check_pack();
         else if (!strcmp(what, "drawable")) check_drawable();
+        else if (!strcmp(what, "content")) check_content();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -360,7 +478,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack drawable}
+checks=${*:-wait cache pack drawable content}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

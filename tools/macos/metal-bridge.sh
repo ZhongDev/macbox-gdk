@@ -45,6 +45,13 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #else
 #define MACBOX_HAVE_MFX_FG 0
 #endif
+// A frame interpolator can be told the part of its input in use from the
+// macOS 27 SDK on.
+#if MACBOX_HAVE_MFX_FG && defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+#define MACBOX_HAVE_MFX_FG_CONTENT 1
+#else
+#define MACBOX_HAVE_MFX_FG_CONTENT 0
+#endif
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
@@ -2104,6 +2111,8 @@ static u64 fg_curr_w, fg_curr_h, fg_curr_fmt, fg_curr_usage;
 static id<MTLTexture> fg_interp_out;
 static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
 static NSUInteger fg_snap_w, fg_snap_h;
+// The part of the snapshot this frame rendered to, from its top left corner.
+static NSUInteger fg_snap_cw, fg_snap_ch;
 static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
 static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
@@ -2113,6 +2122,19 @@ static int fg_need_reset = 1;
 static u64 fg_interp_count;
 static id<MTLComputePipelineState> fg_depth_pso;
 static int fg_depth_pso_failed;
+
+// Whether a frame interpolator takes a part of its input textures
+// (`contentWidth`, macOS 27). An interpolator is made for one input size, so
+// cutting the snapshot to the rendered part instead would make another one,
+// with the submit lock held, at every step of a title's dynamic resolution:
+// where this is missing the snapshot stays whole, as before.
+static int mfx_fg_content_ok(void)
+{
+#if MACBOX_HAVE_MFX_FG_CONTENT
+    if (@available(macOS 27.0, *)) return 1;
+#endif
+    return 0;
+}
 
 static int mfx_is_depth_format(MTLPixelFormat f)
 {
@@ -2379,8 +2401,11 @@ static NTSTATUS present(void *p)
         if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
             int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
             NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
+            NSUInteger snap_cw = fg_snap_cw, snap_ch = fg_snap_ch;
             fg_snap_w = 0;
             fg_snap_h = 0;
+            fg_snap_cw = 0;
+            fg_snap_ch = 0;
             if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
 #if MACBOX_HAVE_MFX_FG
                 if (@available(macOS 26.0, *)) {
@@ -2480,6 +2505,13 @@ static NTSTATUS present(void *p)
                                 fg.outputTexture = out_c;
                                 fg.motionVectorScaleX = mv_sx;
                                 fg.motionVectorScaleY = mv_sy;
+#if MACBOX_HAVE_MFX_FG_CONTENT
+                                // Set at every use: interpolators are kept and shared by sizes.
+                                if (@available(macOS 27.0, *)) {
+                                    fg.contentWidth = snap_cw;
+                                    fg.contentHeight = snap_ch;
+                                }
+#endif
                                 // `src` at present() has already been de-jittered by K_TEMPORAL_UPSCALE
                                 // (MTLFXTemporalScaler), so pass 0 jitter to MTLFXFrameInterpolator.
                                 fg.jitterOffsetX = 0.0f;
@@ -2504,9 +2536,9 @@ static NTSTATUS present(void *p)
                                 u64 fg_seq = ++fg_interp_count;
                                 if (fg_seq == 1) {
                                     fprintf(stderr,
-                                            "macbox_metal: MetalFX Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, drawable=%lux%lu)\n",
+                                            "macbox_metal: MetalFX Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu of %lux%lu, mv_scale=%.2f,%.2f, drawable=%lux%lu)\n",
                                             (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
-                                            (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
+                                            (unsigned long)snap_cw, (unsigned long)snap_ch, (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
                                             (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
                                 }
 
@@ -2595,7 +2627,7 @@ static NTSTATUS present(void *p)
                     drawable_interp = nil;
                 }
 #else
-                (void)snap_w; (void)snap_h;
+                (void)snap_w; (void)snap_h; (void)snap_cw; (void)snap_ch;
                 drawable_interp = nil;
 #endif
             } else {
@@ -6105,12 +6137,24 @@ static NTSTATUS submit(void *p)
                 // MetalFX Frame Interpolation (`MACBOX_METALFX_FG=1`) before later
                 // passes can reuse or clear those transient textures. Keep the largest
                 // viewport snapshot per frame so smaller secondary passes don't clobber it.
+                // The snapshot has the textures' size; only the part the title rendered
+                // (its dynamic resolution) is copied and, where `mfx_fg_content_ok`,
+                // interpolated from: the rest is another frame's or never written, and
+                // taken whole the motion would be stretched against the picture.
                 if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
                     && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
                     && depth_tex.width >= 64 && depth_tex.height >= 64) {
                     NSUInteger sw = depth_tex.width, sh = depth_tex.height;
+                    NSUInteger cw = sw, ch = sh;
+                    // Motion at the size shown (flag 2) covers its whole texture. The
+                    // interpolator takes one size for both, so such a title's depth
+                    // is read whole too, as before, though it may cover only a part.
+                    if (mfx_fg_content_ok() && in_w && in_h && !(uflags & 0x2)) {
+                        cw = MIN((NSUInteger)in_w, sw);
+                        ch = MIN((NSUInteger)in_h, sh);
+                    }
                     int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
-                    if (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h) {
+                    if (!snap_active || (u64)cw * (u64)ch >= (u64)fg_snap_cw * (u64)fg_snap_ch) {
                         if (!cb_retain) cb_retain = [NSMutableArray new];
                         id<MTLTexture> snap_d = mfx_ensure_private_tex(
                             &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
@@ -6124,7 +6168,7 @@ static NTSTATUS submit(void *p)
                             if (depth_tex.pixelFormat == MTLPixelFormatR32Float) {
                                 BLIT
                                 [blit copyFromTexture:depth_tex sourceSlice:0 sourceLevel:0
-                                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(sw, sh, 1)
+                                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, 1)
                                             toTexture:snap_d destinationSlice:0 destinationLevel:0
                                     destinationOrigin:MTLOriginMake(0, 0, 0)];
                                 d_ok = 1;
@@ -6139,7 +6183,7 @@ static NTSTATUS submit(void *p)
                                     RESET_COMPUTE_CACHE();
                                     [compute setTexture:depth_tex atIndex:0];
                                     [compute setTexture:snap_d atIndex:1];
-                                    [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
+                                    [compute dispatchThreadgroups:MTLSizeMake((cw + 15) / 16, (ch + 15) / 16, 1)
                                             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                                     compute_dirty = 1;
                                     d_ok = 1;
@@ -6148,11 +6192,13 @@ static NTSTATUS submit(void *p)
                             if (d_ok) {
                                 BLIT
                                 [blit copyFromTexture:motion_tex sourceSlice:0 sourceLevel:0
-                                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(sw, sh, 1)
+                                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, 1)
                                             toTexture:snap_m destinationSlice:0 destinationLevel:0
                                     destinationOrigin:MTLOriginMake(0, 0, 0)];
                                 fg_snap_w = sw;
                                 fg_snap_h = sh;
+                                fg_snap_cw = cw;
+                                fg_snap_ch = ch;
                                 fg_snap_mv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
                                 fg_snap_mv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
