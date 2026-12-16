@@ -318,6 +318,24 @@ enum Value {
     Keys(Vec<KeyState>),
 }
 
+impl Value {
+    /// Whether a title that reads this has seen what the input latch holds
+    /// in `newest`: the same buttons, and no trigger much further in. A
+    /// trigger being pulled has another value in every reading, so a little
+    /// further is the same pull.
+    fn shows(&self, newest: &Value) -> bool {
+        const PULL: f32 = 0.25;
+        match (self, newest) {
+            (Value::Pad(seen), Value::Pad(new)) => {
+                seen.buttons == new.buttons
+                    && new.left_trigger <= seen.left_trigger + PULL
+                    && new.right_trigger <= seen.right_trigger + PULL
+            }
+            _ => false,
+        }
+    }
+}
+
 #[repr(C)]
 pub struct Reading {
     vtable: &'static Table<25>,
@@ -1018,8 +1036,18 @@ extern "system" fn temporal_reading(
     };
     let mut state = hub.state();
     let history = &state.slots[index].history;
-    let hr = hand(out, history.iter().rev().find(|r| r.timestamp <= time));
-    if hr == S_OK {
+    let found = history.iter().rev().find(|r| r.timestamp <= time);
+    // The title has seen what the latch holds only if this reading shows it:
+    // one from before a tap must not use the tap up. What is pressed is
+    // compared, not the reading itself, for a title that asks for a time a
+    // little back while a stick moves or a trigger is being pulled: it never
+    // gets the newest one, and its taps would stay down all that time.
+    let shown = match (found, history.back()) {
+        (Some(found), Some(newest)) => found.value.shows(&newest.value),
+        _ => false,
+    };
+    let hr = hand(out, found);
+    if hr == S_OK && shown {
         state.mac.handed(index, now());
     }
     hr
@@ -2545,6 +2573,128 @@ mod tests {
         set(0);
         hub.poll();
         assert_eq!(read(), 0);
+    }
+
+    /// The device's reading at a time, as the title asks for it.
+    fn at(hub: &Hub, time: u64, device: usize) -> Result<*const Reading, HRESULT> {
+        type At = extern "system" fn(This, u64, *const Device, Out) -> HRESULT;
+        let mut out = std::ptr::null();
+        let hr =
+            slot::<At, _>(&hub.object, 0x38)(&hub.object, time, &hub.devices[device], &mut out);
+        result(hr, out)
+    }
+
+    /// Pad 1 as the host reports it from one poll on; each reading gets a
+    /// time of its own.
+    fn set_pad(hub: &Hub, host: &Mutex<FakeHost>, buttons: u32, left_x: f32) {
+        host.lock().unwrap().pads[1] = Some(PadState {
+            buttons,
+            left_x,
+            ..Default::default()
+        });
+        hub.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    /// The buttons a reading shows.
+    fn buttons(reading: Result<*const Reading, HRESULT>) -> u32 {
+        let reading = reading.unwrap();
+        let buttons = pad(reading).buttons;
+        release(reading);
+        buttons
+    }
+
+    #[test]
+    fn a_reading_from_before_a_tap_leaves_the_tap_latched() {
+        let (hub, host) = fake();
+        hub.state().mac = mac::latch_for_tests(0);
+        set_pad(hub, &host, 0, 0.1);
+        assert_eq!(buttons(current(hub, GAMEPAD_KIND, 1)), 0);
+        let before = now();
+        std::thread::sleep(Duration::from_millis(2));
+        for state in [0, A, 0] {
+            set_pad(hub, &host, state, 0.1);
+        }
+        assert_eq!(buttons(at(hub, before, 1)), 0, "from before the tap");
+        hub.poll();
+        assert_eq!(buttons(current(hub, GAMEPAD_KIND, 1)), A, "the tap");
+        hub.poll();
+        assert_eq!(buttons(current(hub, GAMEPAD_KIND, 1)), 0, "once");
+    }
+
+    /// A title that asks for a time a little back never gets the newest
+    /// reading while a stick moves; one that shows the tap uses it up.
+    #[test]
+    fn a_tap_read_a_little_late_while_a_stick_moves_is_let_go() {
+        let (hub, host) = fake();
+        hub.state().mac = mac::latch_for_tests(0);
+        set_pad(hub, &host, 0, 0.1);
+        assert_eq!(buttons(current(hub, GAMEPAD_KIND, 1)), 0);
+        for (state, x) in [(0, 0.2), (A, 0.3), (0, 0.4), (0, 0.5)] {
+            set_pad(hub, &host, state, x);
+        }
+        let newest = hub.state().slots[1].history.back().unwrap().timestamp;
+        assert_eq!(buttons(at(hub, newest - 1, 1)), A, "the tap");
+        set_pad(hub, &host, 0, 0.6);
+        assert_eq!(buttons(current(hub, GAMEPAD_KIND, 1)), 0, "once");
+    }
+
+    /// The same while a trigger is being pulled: each reading has another
+    /// value of it, and the tap must not stay down for the whole pull.
+    #[test]
+    fn a_tap_read_a_little_late_while_a_trigger_is_pulled_is_let_go() {
+        let (hub, host) = fake();
+        hub.state().mac = mac::latch_for_tests(0);
+        let set = |buttons: u32, right_trigger: f32| {
+            host.lock().unwrap().pads[1] = Some(PadState {
+                buttons,
+                right_trigger,
+                ..Default::default()
+            });
+            hub.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        set(0, 0.1);
+        assert_eq!(buttons(current(hub, GAMEPAD_KIND, 1)), 0);
+        for (state, pull) in [(0, 0.2), (A, 0.3), (0, 0.4), (0, 0.5)] {
+            set(state, pull);
+        }
+        let newest = hub.state().slots[1].history.back().unwrap().timestamp;
+        assert_eq!(buttons(at(hub, newest - 1, 1)), A, "the tap");
+        set(0, 0.6);
+        assert_eq!(buttons(current(hub, GAMEPAD_KIND, 1)), 0, "once");
+    }
+
+    /// A trigger that does not rest at 0, pulled and let go after the time
+    /// asked for: the pull is still to be seen.
+    #[test]
+    fn a_reading_from_before_a_trigger_pull_leaves_the_pull_latched() {
+        let (hub, host) = fake();
+        hub.state().mac = mac::latch_for_tests(0);
+        let set = |right_trigger: f32| {
+            host.lock().unwrap().pads[1] = Some(PadState {
+                right_trigger,
+                ..Default::default()
+            });
+            hub.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let pulled = |reading: Result<*const Reading, HRESULT>| {
+            let reading = reading.unwrap();
+            let pull = pad(reading).right_trigger;
+            release(reading);
+            pull
+        };
+        set(0.02);
+        assert_eq!(pulled(current(hub, GAMEPAD_KIND, 1)), 0.02);
+        let before = now();
+        std::thread::sleep(Duration::from_millis(2));
+        for pull in [1.0, 0.02] {
+            set(pull);
+        }
+        assert_eq!(pulled(at(hub, before, 1)), 0.02, "from before the pull");
+        hub.poll();
+        assert_eq!(pulled(current(hub, GAMEPAD_KIND, 1)), 1.0, "the pull");
     }
 
     #[test]
