@@ -27,7 +27,7 @@
 //! none. Without them shaders indexing the heap read past its end (wild
 //! descriptors) and found no buffer view at computed indices.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -2518,25 +2518,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             // (Where memory is missing, the address it waits on is noted:
             // the start above, the rest in `typed_view`.)
             Err(why) => {
-                if why == 4 && TYPED_FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(
-                        address = format_args!("{:#x}", at + offset),
-                        size,
-                        dxgi = d[0],
-                        unordered,
-                        "metal: a typed buffer view could not be made; its slot reads a stand-in and drops its writes"
-                    );
-                }
-                // No copy stands in for these as one does for reads.
-                if unordered && matches!(why, 0 | 2) && TYPED_WRITES_LOST.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(
-                        address = format_args!("{:#x}", at + offset),
-                        size,
-                        dxgi = d[0],
-                        unaligned = why == 2,
-                        "metal: a writable typed buffer view Metal cannot express; its writes are dropped (counted as typed_writes_lost)"
-                    );
-                }
+                note_refused(why, at + offset, size, d[0], unordered);
                 return Entry { view: stand, ..entry };
             }
         }
@@ -2622,13 +2604,90 @@ type TypedKey = (Handle, u64, u64, u64);
 type TypedMap = HashMap<u64, HashMap<TypedKey, Arc<TypedView>>>;
 static TYPED: [RwLock<Option<TypedMap>>; TYPED_SHARDS] = [const { RwLock::new(None) }; TYPED_SHARDS];
 static TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Typed views [`evict_unused_typed`] took, and typed views that could not
-/// be made (their slots read a stand-in and drop their writes).
+/// Typed views [`evict_unused_typed`] took.
 static TYPED_EVICTED: AtomicU64 = AtomicU64::new(0);
-static TYPED_FAILED: AtomicU64 = AtomicU64::new(0);
-/// Writable typed views made for slots that Metal cannot express (three
-/// channels, or a start not on 16 bytes): their writes are dropped.
-static TYPED_WRITES_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Why [`typed_view`] gave a slot no view: it reads a stand-in's zeros and
+/// drops its writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// The view holds no element: nothing to read or write, as on D3D12.
+    Empty,
+    /// No Metal texture buffer has its format; for reads the three-channel
+    /// ones have a copy instead.
+    Format,
+    /// A writable view whose start is not on 16 bytes.
+    Unaligned,
+    /// Its memory is not wrapped yet: the slot waits for it.
+    Unmapped,
+    /// Metal made no buffer or view.
+    Failed,
+    /// Only a copy could stand in, and it would be over 16 MiB.
+    TooLarge,
+}
+
+/// Views refused for good ([`note_refused`]) by address, size, format and
+/// whether writable, and why: a title that writes the same descriptor again
+/// every frame counts once. Each cause keeps its own, no more than
+/// [`REFUSED_CAP`], so that one a title meets at ever new addresses hides no
+/// other.
+static REFUSED: [RwLock<BTreeMap<RefusedKey, Refused>>; 5] = [const { RwLock::new(BTreeMap::new()) }; 5];
+type RefusedKey = (u64, u64, u32, bool);
+const REFUSED_CAP: usize = 4096;
+
+/// Counts a typed view refused for `why`, and says the first few. Views that
+/// hold nothing and those waiting for their memory are none of these.
+fn note_refused(why: Refused, address: u64, size: u64, dxgi: u32, unordered: bool) {
+    let kept = match why {
+        Refused::Empty | Refused::Unmapped => return,
+        Refused::Failed => &REFUSED[0],
+        Refused::Unaligned => &REFUSED[1],
+        Refused::Format if unordered => &REFUSED[2],
+        Refused::Format => &REFUSED[3],
+        Refused::TooLarge => &REFUSED[4],
+    };
+    let key = (address, size, dxgi, unordered);
+    {
+        let seen = kept.read().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= REFUSED_CAP || seen.contains_key(&key) {
+            return;
+        }
+    }
+    let mut seen = kept.write().unwrap_or_else(|e| e.into_inner());
+    if seen.insert(key, why).is_none() && seen.len() <= 4 {
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            size,
+            dxgi,
+            unordered,
+            ?why,
+            "metal: no typed buffer view; its slot reads zeros and drops its writes"
+        );
+    }
+}
+
+/// Every view [`note_refused`] keeps.
+fn refused() -> BTreeMap<RefusedKey, Refused> {
+    let mut all = BTreeMap::new();
+    for kept in &REFUSED {
+        all.extend(kept.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, why)| (*k, *why)));
+    }
+    all
+}
+
+/// `seen` in numbers, for [`typed_stats`]; at [`REFUSED_CAP`] a cause has
+/// stopped counting.
+fn refused_stats(seen: &BTreeMap<RefusedKey, Refused>) -> String {
+    let count = |of: Refused, writable: bool| seen.iter().filter(|&(k, &why)| why == of && k.3 == writable).count();
+    let [unaligned, no_format] = [Refused::Unaligned, Refused::Format].map(|why| count(why, true));
+    let [too_large, unread] = [Refused::TooLarge, Refused::Format].map(|why| count(why, false));
+    format!(
+        "typed_failed={} typed_writes_lost={} (unaligned={unaligned} format={no_format}) typed_reads_lost={} (too_large={too_large} format={unread})",
+        count(Refused::Failed, false) + count(Refused::Failed, true),
+        unaligned + no_format,
+        too_large + unread
+    )
+}
 
 /// More cached typed views than these (over wraps, shadows) and
 /// [`evict_unused_typed`] takes those no slot holds that went
@@ -2808,11 +2867,14 @@ fn shadow_typed_view(
     dst_elem_bytes: u64,
     widen_w: Option<u32>,
     meta: &mut SlotMeta,
-) -> Result<u64, usize> {
+) -> Result<u64, Refused> {
     const MAX_SHADOW_BYTES: u64 = 16 << 20;
-    let dst_bytes = texels.checked_mul(dst_elem_bytes).ok_or(0usize)?;
-    if src_bytes == 0 || dst_bytes == 0 || dst_bytes > MAX_SHADOW_BYTES {
-        return Err(0);
+    let dst_bytes = texels.checked_mul(dst_elem_bytes).ok_or(Refused::TooLarge)?;
+    if src_bytes == 0 || dst_bytes == 0 {
+        return Err(Refused::Empty);
+    }
+    if dst_bytes > MAX_SHADOW_BYTES {
+        return Err(Refused::TooLarge);
     }
     let key = (address, src_bytes, dxgi);
     let frame = crate::frame::current();
@@ -2826,15 +2888,15 @@ fn shadow_typed_view(
     {
         return Ok(hold_typed(tv, frame, meta));
     }
-    let m = crate::metal::metal().ok_or(4usize)?;
+    let m = crate::metal::metal().ok_or(Refused::Failed)?;
     // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
     let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
-    let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
+    let buf = m.new_buffer(alloc_len).ok_or(Refused::Failed)?;
     let source = ShadowSource { address, bytes: src_bytes as usize, cpu: buf.cpu, widen_w };
     fill_shadow(source);
     let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {
         crate::metal::memory::bury(buf.handle);
-        return Err(4);
+        return Err(Refused::Failed);
     };
     let made = Arc::new(TypedView {
         view_handle: v.handle,
@@ -2912,15 +2974,15 @@ fn typed_view(
     dxgi: u32,
     unordered: bool,
     meta: &mut SlotMeta,
-) -> Result<u64, usize> {
+) -> Result<u64, Refused> {
     use crate::metal::format;
     let pc = crate::resource::pc_format(dxgi);
-    let (bytes, block) = crate::resource::element(dxgi).ok_or(0usize)?;
+    let (bytes, block) = crate::resource::element(dxgi).ok_or(Refused::Format)?;
     if bytes == 0 || size < bytes {
-        return Err(0);
+        return Err(Refused::Empty);
     }
     if block != 1 {
-        return Err(1);
+        return Err(Refused::Format);
     }
     let Some(place) = place else {
         if address >= 0x10000 && crate::unwrapped_views::note() {
@@ -2940,7 +3002,7 @@ fn typed_view(
                 "metal: a typed view outside any wrap"
             );
         }
-        return Err(3);
+        return Err(Refused::Unmapped);
     };
     let avail = place.left as u64;
     if avail < size {
@@ -2953,7 +3015,7 @@ fn typed_view(
             meta.missed_va = crate::metal::memory::first_gap(tail, size - avail).unwrap_or(tail);
         }
         if avail < bytes {
-            return Err(3);
+            return Err(Refused::Unmapped);
         }
     }
     let effective = size.min(avail);
@@ -2961,7 +3023,7 @@ fn typed_view(
     // Metal has no 96-bit texture buffer format, so widen to RGBA32 (matching D3D12).
     if matches!(pc, 6..=8) {
         if unordered {
-            return Err(0);
+            return Err(Refused::Format);
         }
         let (mtl_fmt, w) = match pc {
             6 => (format::mtl::RGBA32_FLOAT, 1.0f32.to_bits()),
@@ -2973,12 +3035,12 @@ fn typed_view(
     }
     let format = format::pixel(pc);
     if format == format::mtl::INVALID {
-        return Err(0);
+        return Err(Refused::Format);
     }
     let width = effective / bytes;
     if place.offset % 16 != 0 {
         if unordered {
-            return Err(2);
+            return Err(Refused::Unaligned);
         }
         return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None, meta);
     }
@@ -3000,7 +3062,7 @@ fn typed_view(
     if let Some(tv) = by_wrap.get(&key) {
         return Ok(hold_typed(tv.clone(), frame, meta));
     }
-    let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, place.offset, width, format, bytes)).ok_or(4usize)?;
+    let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, place.offset, width, format, bytes)).ok_or(Refused::Failed)?;
     let tv = Arc::new(TypedView { view_handle: v.handle, buf_handle: 0, resource_id: v.resource_id, last_used: AtomicU64::new(frame), source: None });
     by_wrap.insert(key, tv.clone());
     TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3097,12 +3159,11 @@ fn evict_typed(frame: u64, typed_cap: usize, shadow_cap: usize, wraps: &dyn Fn(u
 /// could not be made (`MACBOX_METAL_STATS`).
 pub(crate) fn typed_stats() -> String {
     format!(
-        "typed={} shadow_typed={} typed_evicted={} typed_failed={} typed_writes_lost={}",
+        "typed={} shadow_typed={} typed_evicted={} {}",
         TYPED_COUNT.load(Ordering::Relaxed),
         SHADOW_TYPED_COUNT.load(Ordering::Relaxed),
         TYPED_EVICTED.load(Ordering::Relaxed),
-        TYPED_FAILED.load(Ordering::Relaxed),
-        TYPED_WRITES_LOST.load(Ordering::Relaxed)
+        refused_stats(&refused())
     )
 }
 
@@ -4546,6 +4607,74 @@ mod tests {
                 assert_ne!(size, 0);
             }
         }
+    }
+
+    /// Typed views no texture buffer stands for are counted by why, each
+    /// address, size and format once however often its slot is written:
+    /// writable ones that start off 16 bytes or hold three channels, and
+    /// readable ones whose copy would be over 16 MiB. A view of no element,
+    /// one of memory not wrapped and one read through a copy are not.
+    #[test]
+    fn typed_views_replaced_by_a_stand_in_are_counted_once() {
+        let name = "typed_views_replaced_by_a_stand_in_are_counted_once";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const LEN: usize = 32 << 20;
+        const R32_UINT: u32 = 42;
+        const RGB32_UINT: u32 = 7;
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, LEN);
+        pages::name_buffer(at, LEN as u64);
+        let view = |dxgi: u32, first: u32, elements: u32, unordered: bool| {
+            let mut d = [0u32; 10];
+            (d[0], d[1]) = (dxgi, 1);
+            let words = if unordered { 2 } else { 4 };
+            (d[words], d[words + 2]) = (first, elements);
+            let e = buffer_view(at, LEN as u64, Some(&d), unordered, &mut SlotMeta::default());
+            e.view == stand_in(dxgi).expect("a stand-in")
+        };
+        let (elements, large) = (64, (17 << 20) / 4);
+        for _ in 0..3 {
+            assert!(view(R32_UINT, 1, elements, true), "a writable view 4 bytes in");
+            assert!(view(R32_UINT, 2, elements, true), "another, 8 bytes in");
+            assert!(view(RGB32_UINT, 0, elements, true), "a writable view of three channels");
+            assert!(view(R32_UINT, 1, large, false), "a copy of 17 MiB");
+            assert!(view(R32_UINT, 0, 0, true), "no element");
+            assert!(!view(R32_UINT, 4, elements, true), "16 bytes in: a view");
+            assert!(!view(R32_UINT, 1, elements, false), "a copy");
+        }
+        // Other tests' views are at other addresses.
+        let ours: BTreeMap<_, _> = refused().into_iter().filter(|(k, _)| (at..at + LEN as u64).contains(&k.0)).collect();
+        let want = [
+            ((at, 64 * 12, RGB32_UINT, true), Refused::Format),
+            ((at + 4, 64 * 4, R32_UINT, true), Refused::Unaligned),
+            ((at + 4, 17 << 20, R32_UINT, false), Refused::TooLarge),
+            ((at + 8, 64 * 4, R32_UINT, true), Refused::Unaligned),
+        ];
+        assert_eq!(ours, BTreeMap::from(want));
+        assert_eq!(
+            refused_stats(&ours),
+            "typed_failed=0 typed_writes_lost=3 (unaligned=2 format=1) typed_reads_lost=1 (too_large=1 format=0)"
+        );
+        // One cause at ever new addresses stops at its cap and leaves the
+        // others theirs. These addresses hold no title memory.
+        let nowhere = 1u64 << 60;
+        for i in 0..REFUSED_CAP as u64 + 8 {
+            note_refused(Refused::Unaligned, nowhere + i * 4, 16, R32_UINT, true);
+        }
+        note_refused(Refused::TooLarge, nowhere, 17 << 20, R32_UINT, false);
+        assert_eq!(REFUSED[1].read().unwrap().len(), REFUSED_CAP);
+        assert!(refused().contains_key(&(nowhere, 17 << 20, R32_UINT, false)), "another cause still counts");
+        for kept in &REFUSED {
+            kept.write().unwrap().retain(|k, _| k.0 < nowhere && !ours.contains_key(k));
+        }
+        pages::buffer_released(at, LEN as u64);
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
