@@ -690,8 +690,10 @@ fn select_evictable_spans(
 
 /// Evicts subsumed and cold owned spans that have no live descriptor-heap uses,
 /// keeping `MTLResidencySet` bounded during long streaming / driving sessions
-/// without ever invalidating active descriptor slots.
-fn evict_cold_spans(frame: u64) {
+/// without ever invalidating active descriptor slots. Takes `slice` of them
+/// at a time, so a submission or a heap sync waiting for [`BUILDING`] gets in
+/// between.
+fn evict_cold_spans(frame: u64, slice: usize) {
     const OWNED_BYTES_LIMIT: u64 = 64 << 20;
     const OWNED_COUNT_LIMIT: usize = 32;
     const MAX_EVICT: usize = 256;
@@ -712,9 +714,16 @@ fn evict_cold_spans(frame: u64) {
         let mut is_pinned = |s: usize, l: usize| spans.get(&(s, l)).is_some_and(|w| crate::descriptor::metal::has_live_uses(w.wrap_id));
         select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT, &mut is_pinned)
     };
-    if candidates.is_empty() {
-        return;
+    for (i, keys) in candidates.chunks(slice.max(1)).enumerate() {
+        if i > 0 {
+            std::thread::yield_now();
+        }
+        remove_cold_spans(frame, keys);
     }
+}
+
+/// Removes the spans `keys` of [`evict_cold_spans`] that are still cold.
+fn remove_cold_spans(frame: u64, keys: &[(usize, usize)]) {
     let mut retired: Vec<Wrap> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
     let mut views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>> = Vec::new();
@@ -723,8 +732,8 @@ fn evict_cold_spans(frame: u64) {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        for key in candidates {
-            let Some(w) = spans.get(&key) else { continue };
+        for key in keys {
+            let Some(w) = spans.get(key) else { continue };
             let min_age = if w.owned { 4 } else { 30 };
             if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < min_age {
                 continue;
@@ -732,7 +741,7 @@ fn evict_cold_spans(frame: u64) {
             if crate::descriptor::metal::has_live_uses(w.wrap_id) {
                 continue;
             }
-            if let Some(w) = spans.remove(&key) {
+            if let Some(w) = spans.remove(key) {
                 views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
                 if let Some(id) = w.id {
                     ids.push(id);
@@ -1635,7 +1644,7 @@ pub(crate) fn bury_memory(at: *mut u8) {
 }
 
 /// Objects lists or in-flight submissions still name, under one lock so
-/// `bury`, `Pins::drop` and `reap` cannot race between pin counts and the
+/// `bury`, `Pins::drop` and `release` cannot race between pin counts and the
 /// buried set.
 #[derive(Default)]
 struct PinState {
@@ -1783,7 +1792,8 @@ fn collect(handle: super::Handle, wrap_id: u64) {
     });
 }
 
-/// Each present's frame and the serial submitted by then, oldest first.
+/// Each present's frame and the serial submitted by then, oldest first,
+/// until the GPU has run that serial ([`keep_house`]).
 static PRESENTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Page-table ids removed from unmapped wraps whose GPU work has not yet
@@ -1827,45 +1837,112 @@ fn drain_deferred_ids() {
     }
 }
 
-/// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
-/// a frame whose submitted work the GPU has run (it runs frames behind:
-/// waiting for all of it to be done, the grave never emptied).
-pub(crate) fn reap(frame: u64, last_serial: u64) {
-    if frame.is_multiple_of(30) && frame > 0 {
+/// How [`keep_house`] goes about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pace {
+    /// Time for releases at one call; what is left waits for the next one
+    /// ([`keep_house`] says if any may be).
+    /// None: all at once.
+    release: Option<Duration>,
+    /// Spans removed under one hold of [`BUILDING`].
+    spans: usize,
+}
+
+impl Pace {
+    /// On the thread that presents (`MACBOX_METAL_REAP_THREAD=0`), as before.
+    pub(crate) const AT_ONCE: Pace = Pace { release: None, spans: usize::MAX };
+    /// On a thread of its own. Nobody waits for it, but releases take locks
+    /// in Metal that the threads making and encoding work also take.
+    pub(crate) const IN_SLICES: Pace = Pace { release: Some(Duration::from_millis(2)), spans: 32 };
+}
+
+/// Objects released before the clock and the pins are looked at again.
+const RELEASE_SLICE: usize = 32;
+/// More than this many waiting in [`GRAVE`]: releases go on past their time,
+/// so that the grave cannot grow without end.
+const MOST_WAITING: usize = 8192;
+
+/// The newest present whose work the GPU has all run, +1 (0: none yet).
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// At presents (`presents`: each one's frame and the serial submitted by
+/// then, oldest first): evicts what the caches no longer need, every 30
+/// frames, and releases what went [`GRAVE_FRAMES`] frames or more before a
+/// frame whose submitted work the GPU has run (it runs frames behind: waiting
+/// for all of it to be done, the grave never emptied). True if releases
+/// stopped at their time: call again, with no presents if there are none.
+pub(crate) fn keep_house(presents: &[(u64, u64)], pace: Pace) -> bool {
+    let due = |at: u64| presents.iter().rev().map(|p| p.0).find(|&f| f > 0 && f % 30 == at);
+    if let Some(frame) = due(0) {
         super::texture::evict_unused(frame);
-        evict_cold_spans(frame);
+        evict_cold_spans(frame, pace.spans);
     }
-    if frame % 30 == 20 {
+    if let Some(frame) = due(20) {
         crate::descriptor::metal::evict_unused_typed(frame);
     }
-    let Some(m) = super::metal() else { return };
+    let Some(m) = super::metal() else { return false };
     let done = m.completed();
     drain_deferred_ids();
-    // The newest present whose work has all run.
-    let mut finished = None;
     {
-        let mut presents = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        presents.push_back((frame, last_serial));
-        while presents.front().is_some_and(|&(_, serial)| serial <= done) {
-            finished = presents.pop_front().map(|(f, _)| f);
-        }
-    }
-    let Some(finished) = finished else { return };
-    let mut popped = Vec::new();
-    {
-        let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-        while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
-            if let Some((_, item)) = grave.pop_front() {
-                popped.push(item);
+        let mut waiting = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.extend(presents);
+        while waiting.front().is_some_and(|&(_, serial)| serial <= done) {
+            if let Some((frame, _)) = waiting.pop_front() {
+                FINISHED.store(frame + 1, Ordering::Relaxed);
             }
         }
     }
-    if popped.is_empty() {
-        return;
+    let Some(finished) = FINISHED.load(Ordering::Relaxed).checked_sub(1) else { return false };
+    let started = std::time::Instant::now();
+    in_slices(
+        pace.release,
+        || take_finished(&mut GRAVE.lock().unwrap_or_else(|e| e.into_inner()), finished, RELEASE_SLICE),
+        |gone| release(m, gone),
+        || started.elapsed(),
+    )
+}
+
+/// What [`GRAVE`] holds now.
+pub(crate) fn graves() -> usize {
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// The oldest `most` of `grave` that went [`GRAVE_FRAMES`] frames or more
+/// before frame `finished`, and how many it still holds.
+fn take_finished(grave: &mut VecDeque<(u64, Gone)>, finished: u64, most: usize) -> (Vec<Gone>, usize) {
+    let mut out = Vec::new();
+    while out.len() < most && grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
+        out.extend(grave.pop_front().map(|(_, gone)| gone));
     }
+    (out, grave.len())
+}
+
+/// Hands what `take` gives to `release` until it gives nothing, `limit` has
+/// passed (none: no limit) and no more than [`MOST_WAITING`] are left. True
+/// if it stopped for `limit`.
+fn in_slices<T>(
+    limit: Option<Duration>,
+    mut take: impl FnMut() -> (Vec<T>, usize),
+    mut release: impl FnMut(Vec<T>),
+    elapsed: impl Fn() -> Duration,
+) -> bool {
+    loop {
+        let (some, left) = take();
+        if some.is_empty() {
+            return false;
+        }
+        release(some);
+        if left <= MOST_WAITING && limit.is_some_and(|limit| elapsed() >= limit) {
+            return true;
+        }
+    }
+}
+
+/// Releases what no list may name any more.
+fn release(m: &super::Metal, gone: Vec<Gone>) {
     let mut objects = Vec::new();
     let mut memories = Vec::new();
-    for item in popped {
+    for item in gone {
         match item {
             Gone::Object(h) => objects.push(h),
             Gone::Memory(at) => memories.push(at),
@@ -2452,6 +2529,51 @@ pub(crate) fn debug_stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grave_gives_up_only_what_is_old_enough_oldest_first() {
+        let mut grave: VecDeque<_> = [1, 1, 2, 3, 9].into_iter().zip(0..).map(|(f, h)| (f, Gone::Object(h))).collect();
+        let handles = |gone: Vec<Gone>| -> Vec<u64> {
+            gone.into_iter().map(|g| if let Gone::Object(h) = g { h } else { unreachable!() }).collect()
+        };
+        let (out, left) = take_finished(&mut grave, GRAVE_FRAMES, 8);
+        assert_eq!((handles(out), left), (vec![], 5));
+        let (out, left) = take_finished(&mut grave, 2 + GRAVE_FRAMES, 2);
+        assert_eq!((handles(out), left), (vec![0, 1], 3));
+        let (out, left) = take_finished(&mut grave, 2 + GRAVE_FRAMES, 2);
+        assert_eq!((handles(out), left), (vec![2], 2));
+        let (out, left) = take_finished(&mut grave, 100, 8);
+        assert_eq!((handles(out), left), (vec![3, 4], 0));
+    }
+
+    /// `waiting` things released in slices of 32, a millisecond each: how
+    /// many went, and whether the time stopped it.
+    fn released(waiting: usize, limit: Option<Duration>) -> (usize, bool) {
+        let (left, gone) = (std::cell::Cell::new(waiting), std::cell::Cell::new(0));
+        let stopped = in_slices(
+            limit,
+            || {
+                let n = left.get().min(RELEASE_SLICE);
+                left.set(left.get() - n);
+                (vec![(); n], left.get())
+            },
+            |some| gone.set(gone.get() + some.len()),
+            || Duration::from_millis((gone.get() / RELEASE_SLICE) as u64),
+        );
+        (gone.get(), stopped)
+    }
+
+    #[test]
+    fn releases_stop_at_their_time_unless_too_many_wait() {
+        let limit = Pace::IN_SLICES.release;
+        assert_eq!(limit, Some(Duration::from_millis(2)));
+        assert_eq!(released(0, limit), (0, false));
+        assert_eq!(released(20, limit), (20, false));
+        assert_eq!(released(1000, limit), (2 * RELEASE_SLICE, true));
+        assert_eq!(released(1000, Pace::AT_ONCE.release), (1000, false));
+        // Past the most that may wait, until that many are left.
+        assert_eq!(released(MOST_WAITING + 1000, limit), (1000_usize.next_multiple_of(RELEASE_SLICE), true));
+    }
 
     #[test]
     fn neighbours_of_an_unwrapped_address_are_the_closest_wraps_either_side() {

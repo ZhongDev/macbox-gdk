@@ -255,18 +255,69 @@ fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
 }
 
 /// At a present of frame `frame` (called on `macbox metal submit` or after
-/// `flush_submits`, so all prior submissions are already committed): reaps
-/// finished deferred frees.
+/// `flush_submits`, so all prior submissions are already committed): has the
+/// caches trimmed and finished deferred frees reaped
+/// ([`super::memory::keep_house`]), by default on a thread of its own. Here
+/// the present and every submission behind it waited for it: 10 to 17 ms
+/// every 30th frame in one open-world title, and again when what the caches
+/// gave up was released 5 and 6 frames later.
 fn note_present_on_submit(frame: u64) {
     if super::metal().is_none() {
         return;
     }
     let t0 = stats_timing_on().then(std::time::Instant::now);
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
-    super::memory::reap(frame, last);
+    if reaper() {
+        REAP.lock().unwrap_or_else(|e| e.into_inner()).push((frame, last));
+        REAP_CV.notify_one();
+    } else {
+        super::memory::keep_house(&[(frame, last)], super::memory::Pace::AT_ONCE);
+    }
     if let Some(t0) = t0 {
         REAP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+}
+
+/// The presents `macbox metal reap` has not seen: frame and last serial.
+static REAP: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static REAP_CV: Condvar = Condvar::new();
+
+/// Between turns of `macbox metal reap` while more waits to be released: the
+/// other threads get at Metal's locks, and what a scene left behind (thousands
+/// of objects) is still gone within a second or so.
+const REAP_PAUSE: Duration = Duration::from_millis(4);
+
+/// Whether `macbox metal reap` runs; starts it at the first call, unless
+/// `MACBOX_METAL_REAP_THREAD=0`.
+fn reaper() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("MACBOX_METAL_REAP_THREAD").is_none_or(|v| v != "0")
+            && std::thread::Builder::new()
+                .name("macbox metal reap".into())
+                .spawn(|| {
+                    let mut more = false;
+                    loop {
+                        if more {
+                            std::thread::sleep(REAP_PAUSE);
+                        }
+                        // All that came while the last ones were seen to.
+                        let presents = {
+                            let mut q = REAP.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() && !more {
+                                q = REAP_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            std::mem::take(&mut *q)
+                        };
+                        let t0 = std::time::Instant::now();
+                        more = super::memory::keep_house(&presents, super::memory::Pace::IN_SLICES);
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        REAPER_NS.fetch_add(ns, Ordering::Relaxed);
+                        REAPER_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+                    }
+                })
+                .is_ok()
+    })
 }
 
 /// Enqueues a present onto the async Metal submit worker so `PresentX` never
@@ -631,6 +682,9 @@ static UPLOAD_UNTRIED_CALLS: AtomicU64 = AtomicU64::new(0);
 static RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
 static RESOLVE_SEGS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
+/// Time `macbox metal reap` was busy, and its longest turn.
+static REAPER_NS: AtomicU64 = AtomicU64::new(0);
+static REAPER_MAX_NS: AtomicU64 = AtomicU64::new(0);
 static EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -650,12 +704,15 @@ pub(crate) fn take_phase_stats(frames: f64) -> String {
     let res = RESOLVE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let res_n = RESOLVE_SEGS.swap(0, Ordering::Relaxed) as f64 / f;
     let reap = REAP_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let reaper = REAPER_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let reaper_max = REAPER_MAX_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+    let graves = super::memory::graves();
     let exec_n = EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / f;
     let sub_wait = SUBMIT_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let held_poll = POLL_RUNS.swap(0, Ordering::Relaxed) as f64 / f;
     let empty_turns = EMPTY_TURNS.swap(0, Ordering::Relaxed) as f64 / f;
     format!(
-        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms sub_wait={sub_wait:.2}ms held_poll={held_poll:.1} empty_turns={empty_turns:.1}"
+        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms reaper={reaper:.2}ms(max {reaper_max:.1}, {graves} left) sub_wait={sub_wait:.2}ms held_poll={held_poll:.1} empty_turns={empty_turns:.1}"
     )
 }
 

@@ -7140,7 +7140,11 @@ static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
-static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p)
+// Takes empty heaps past the first `keep` out of `pool` into `gone`, for the
+// caller to let go once it has unlocked: freeing one gives tens of megabytes
+// back, and every thread making a texture waits for the lock.
+static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p,
+                                   NSMutableArray *gone)
 {
     if (!pool || pool.count <= keep) return;
     for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
@@ -7154,6 +7158,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             [residency removeAllocation:eh];
             residency_removed++;
             os_unfair_lock_unlock(&residency_lock);
+            [gone addObject:eh];
             [pool removeObjectAtIndex:(NSUInteger)k];
         }
     }
@@ -7182,13 +7187,15 @@ static void heap_pool_usage(u64 used[3], u64 size[3])
 
 static void prune_empty_tex_heaps(void)
 {
+    NSMutableArray *gone = [NSMutableArray new];
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, 2, &res_th_cnt, &res_th_bytes);
-    prune_heap_pool_locked(rt_heaps, 1, &res_rh_cnt, &res_rh_bytes);
+    prune_heap_pool_locked(tex_heaps, 2, &res_th_cnt, &res_th_bytes, gone);
+    prune_heap_pool_locked(rt_heaps, 1, &res_rh_cnt, &res_rh_bytes, gone);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
+    prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes, gone);
     os_unfair_lock_unlock(&buf_heap_lock);
+    [gone removeAllObjects];
 }
 
 static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
@@ -7196,6 +7203,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    NSMutableArray *gone = nil;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
@@ -7213,7 +7221,8 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     if (!t) {
-        prune_heap_pool_locked(pool, is_rt ? 1 : 2, is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes);
+        gone = [NSMutableArray new];
+        prune_heap_pool_locked(pool, is_rt ? 1 : 2, is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes, gone);
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -7235,6 +7244,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     os_unfair_lock_unlock(&tex_heap_lock);
+    [gone removeAllObjects];
     return t;
 }
 
@@ -7443,6 +7453,7 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
+        NSMutableArray *gone = nil;
         // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
         // heaps; verify 16 KiB page alignment required by mach_vm_remap.
         if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
@@ -7463,7 +7474,8 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 if (!b) {
-                    prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
+                    gone = [NSMutableArray new];
+                    prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes, gone);
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
                     hd.type = MTLHeapTypeAutomatic;
                     hd.storageMode = MTLStorageModeShared;
@@ -7484,6 +7496,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 os_unfair_lock_unlock(&buf_heap_lock);
+                [gone removeAllObjects];
             }
         }
         if (pooled) {
