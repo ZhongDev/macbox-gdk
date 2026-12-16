@@ -521,9 +521,10 @@ impl Hub {
         hub.state().mac = mac::Mac::from_env();
         hub.poll();
         std::thread::spawn(move || {
+            let mut panics = 0;
             loop {
                 std::thread::sleep(POLL);
-                hub.poll();
+                hub.poll_again(&mut panics);
             }
         });
         if mac::rumble_thread_from_env() {
@@ -638,6 +639,28 @@ impl Hub {
 
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// The poll thread's [`Hub::poll`], which one panic must not end: the
+    /// title would get no more input for the rest of the run. The poll that
+    /// panicked is lost and the next one reads the host afresh. The first
+    /// few are logged.
+    fn poll_again(&self, panics: &mut u32) {
+        const LOGGED: u32 = 5;
+        // Unwind safe: what a poll changes sits behind our locks, which
+        // tolerate poisoning. A callback cannot unwind into us.
+        let poll = std::panic::AssertUnwindSafe(|| self.poll());
+        if let Err(payload) = std::panic::catch_unwind(poll) {
+            *panics = panics.saturating_add(1);
+            if *panics <= LOGGED {
+                let panic = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic");
+                tracing::error!(panic, n = *panics, "input poll panicked; input goes on");
+            }
+        }
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
@@ -1804,6 +1827,8 @@ mod tests {
         refuse: bool,
         /// A send waits for this lock (as for a slow HID write).
         hold: Option<Arc<Mutex<()>>>,
+        /// The next look at the keys panics.
+        panic: bool,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1813,6 +1838,8 @@ mod tests {
             self.0.lock().unwrap().pads[slot]
         }
         fn keys(&mut self) -> Vec<KeyState> {
+            let panic = std::mem::take(&mut self.0.lock().unwrap().panic);
+            assert!(!panic, "this look at the keys panics");
             self.0.lock().unwrap().keys.clone()
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
@@ -2573,6 +2600,27 @@ mod tests {
         set(0);
         hub.poll();
         assert_eq!(read(), 0);
+    }
+
+    /// The poll thread outlives a panic in a poll.
+    #[test]
+    fn a_panic_in_one_poll_does_not_end_input() {
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let hub = Hub::start(Box::new(Fake(Arc::clone(&host))));
+        {
+            let mut h = host.lock().unwrap();
+            h.panic = true;
+            h.pads[1] = Some(PadState {
+                buttons: A,
+                ..Default::default()
+            });
+        }
+        let started = Instant::now();
+        while current(hub, GAMEPAD_KIND, 1).map(|r| buttons(Ok(r))) != Ok(A) {
+            assert!(started.elapsed() < Duration::from_secs(10), "no input");
+            std::thread::sleep(POLL);
+        }
+        assert!(!host.lock().unwrap().panic, "a poll panicked");
     }
 
     /// The device's reading at a time, as the title asks for it.
