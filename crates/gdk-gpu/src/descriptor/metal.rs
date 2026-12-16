@@ -2217,13 +2217,22 @@ fn note_placed_miss(resource: &[u32; 14], desc: &[u32; 16]) {
     }
 }
 
+/// Whether DXGI format `dxgi`, read in Metal format `format`, has no alpha
+/// though its texels have a byte there: the B8G8R8X8 formats (88, 92 and 93),
+/// kept as Metal's BGRA8. D3D12 reads their alpha as 1.
+fn no_alpha(dxgi: u32, format: u64) -> bool {
+    use crate::metal::format::mtl;
+    matches!(crate::resource::pc_format(dxgi), 88 | 92 | 93) && matches!(format, mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB)
+}
+
 /// D3D12 `Shader4ComponentMapping` plus format channel-order differences as
 /// Metal's packed `ViewArgs.swizzle` (0 for identity; bit 32 marks a non-identity
-/// swizzle so an all-zero channel map is not mistaken for identity).
-fn srv_swizzle(format: u64, mapping: u32) -> u64 {
+/// swizzle so an all-zero channel map is not mistaken for identity). With
+/// `opaque` ([`no_alpha`]) the format's alpha is 1 wherever it is mapped.
+fn srv_swizzle(format: u64, mapping: u32, opaque: bool) -> u64 {
     use crate::metal::format::mtl;
     // MTLTextureSwizzle: Zero=0, One=1, Red=2, Green=3, Blue=4, Alpha=5.
-    let base: [u8; 4] = match format {
+    let mut base: [u8; 4] = match format {
         // D3D12 X32_TYPELESS_G8X24_UINT / X24_TYPELESS_G8_UINT places stencil in G;
         // Metal X32_Stencil8 places stencil in R.
         mtl::X32_STENCIL8 => [0, 2, 0, 1],
@@ -2231,6 +2240,9 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
         mtl::ABGR4_UNORM => [3, 4, 5, 2],
         _ => [2, 3, 4, 5],
     };
+    if opaque {
+        base[3] = 1;
+    }
     let m = if mapping == 0 { 0x1688 } else { mapping };
     let mut ch = [0u8; 4];
     for (c, out) in ch.iter_mut().enumerate() {
@@ -2334,10 +2346,13 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             && t.format == format::mtl::R32_UINT
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
+    // The format a view without one of its own reads: the resource's, not
+    // that of the resource at this memory that made the Metal texture first.
+    let own_format = || crate::resource::texture_memory(resource).map_or(0, |(_, rd)| rd.format);
     let Some(d) = desc else {
         crate::metal::texture::note_viewed_mip(&t, 0);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
-        let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
+        let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688, no_alpha(own_format(), format)) };
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
             let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
@@ -2427,7 +2442,8 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     } else {
         format::view_of(t.format, requested)
     };
-    let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2]) };
+    let read_as = if dxgi == 0 { own_format() } else { dxgi };
+    let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2], no_alpha(read_as, format)) };
     let Some(view) = t.view((format, kind, level, levels, slice, slices, swizzle)) else {
         static VIEW_FAILS: AtomicU64 = AtomicU64::new(0);
         if VIEW_FAILS.fetch_add(1, Ordering::Relaxed) < 12 {
@@ -3871,7 +3887,7 @@ mod tests {
         // minimum LOD in word 6, an array's first face and cubes in 6 and 7.
         let cube = [0, 9, 0x1688, 0, 0, 1, 0, 0, 0, 0];
         let array = [0, 10, 0x1688, 0, 0, 1, 6, 2, 0, 0];
-        let swizzle = srv_swizzle(t.format, 0x1688);
+        let swizzle = srv_swizzle(t.format, 0x1688, false);
         for (desc, slice, slices) in [(cube, 0, 6), (array, 6, 12)] {
             let e = texture_entry(resource, Some(&desc), false, &mut SlotMeta::default()).expect("a view");
             let want = t.view((t.format, 6, 0, 1, slice, slices, swizzle)).expect("a cube array view");
@@ -4267,13 +4283,43 @@ mod tests {
     #[cfg(macbox_dxc_metal)]
     const SAMPLER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-sampler.dxil"));
 
-    /// Runs sampler-test.hlsl: an R32 float texture `size` texels square
-    /// whose level n holds `levels[n]`, sampled at its centre through heap
-    /// samplers made from each D3D12 description (as the title's are,
-    /// `sampler_entry`) at each of `lods`. Value `[s][l]` is sampler `s`
-    /// at `lods[l]`; `None` without the bridge.
+    /// [`sample_view`] of an R32 float texture `size` texels square whose
+    /// level n holds `levels[n]`.
     #[cfg(macbox_dxc_metal)]
     fn sample_through_heap(name: &str, size: u32, levels: &[&[f32]], samplers: &[[u32; 13]], lods: [f32; 4]) -> Option<Vec<[f32; 4]>> {
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return None;
+        };
+        let texture = m
+            .texture(crate::metal::TextureArgs {
+                kind: 2,
+                format: crate::metal::format::mtl::R32_FLOAT,
+                width: u64::from(size),
+                height: u64::from(size),
+                levels: levels.len() as u64,
+                usage: 1,
+                storage: 0,
+                ..Default::default()
+            })
+            .expect("texture");
+        for (level, texels) in levels.iter().enumerate() {
+            let side = (size >> level).max(1);
+            assert_eq!(texels.len(), (side * side) as usize, "level {level}");
+            let mut texels = texels.to_vec();
+            m.texture_level_region(texture.handle, level as u32, true, (side, side), texels.as_mut_ptr().cast(), side as usize * 4);
+        }
+        let values = sample_view(name, Entry { gpu: 0, view: texture.resource_id, metadata: 0 }, samplers, lods);
+        m.release(texture.handle);
+        values
+    }
+
+    /// Runs sampler-test.hlsl: the red channel of texture view `view`
+    /// sampled at its centre through heap samplers made from each D3D12
+    /// description (as the title's are, `sampler_entry`) at each of `lods`.
+    /// Value `[s][l]` is sampler `s` at `lods[l]`; `None` without the bridge.
+    #[cfg(macbox_dxc_metal)]
+    fn sample_view(name: &str, view: Entry, samplers: &[[u32; 13]], lods: [f32; 4]) -> Option<Vec<[f32; 4]>> {
         use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
         assert!(samplers.len() <= 4);
         let Some(m) = crate::metal::metal() else {
@@ -4294,30 +4340,12 @@ mod tests {
             }
             Err(e) => panic!("pipeline: {e}"),
         };
-        let texture = m
-            .texture(crate::metal::TextureArgs {
-                kind: 2,
-                format: crate::metal::format::mtl::R32_FLOAT,
-                width: u64::from(size),
-                height: u64::from(size),
-                levels: levels.len() as u64,
-                usage: 1,
-                storage: 0,
-                ..Default::default()
-            })
-            .expect("texture");
-        for (level, texels) in levels.iter().enumerate() {
-            let side = (size >> level).max(1);
-            assert_eq!(texels.len(), (side * side) as usize, "level {level}");
-            let mut texels = texels.to_vec();
-            m.texture_level_region(texture.handle, level as u32, true, (side, side), texels.as_mut_ptr().cast(), side as usize * 4);
-        }
         // SAFETY: fresh allocations of ours.
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
         let (out, views, samplers_heap) = (alloc(), alloc(), alloc());
         crate::metal::memory::wrap(out as usize, 1 << 16);
         pages::name_buffer(out, 1 << 16);
-        let entries = [Entry { gpu: 0, view: texture.resource_id, metadata: 0 }, buffer(out, 64, &mut SlotMeta::default())];
+        let entries = [view, buffer(out, 64, &mut SlotMeta::default())];
         let sampler_entries: Vec<Entry> = samplers.iter().map(|w| sampler_entry(*w)).collect();
         assert!(sampler_entries.iter().all(|e| e.gpu != 0), "samplers made");
         // SAFETY: the heaps' first entries.
@@ -4340,7 +4368,7 @@ mod tests {
         let values = unsafe { std::slice::from_raw_parts(out as *const f32, 16) }.to_vec();
         pages::buffer_released(out, 1 << 16);
         crate::metal::memory::unwrap(out as usize, 0);
-        for h in [view_wrap.handle, sampler_wrap.handle, texture.handle, pipeline.handle] {
+        for h in [view_wrap.handle, sampler_wrap.handle, pipeline.handle] {
             m.release(h);
         }
         for at in [out, views, samplers_heap] {
@@ -4357,6 +4385,79 @@ mod tests {
     #[cfg(macbox_dxc_metal)]
     fn d3d12_sampler(filter: u32) -> [u32; 13] {
         [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, f32::MAX.to_bits()]
+    }
+
+    /// B8G8R8X8 textures have no alpha: 1 in the channel map wherever the
+    /// title maps it, the typeless and sRGB forms too. B8G8R8A8 ones keep
+    /// theirs, also read through the same Metal format.
+    #[test]
+    fn formats_without_alpha_read_it_as_one() {
+        use crate::metal::format::{mtl, pixel};
+        const ONE: u64 = 1;
+        // Alpha in every channel, and D3D12's default mapping.
+        const ALPHA: u32 = 0x1000 | 3 | 3 << 3 | 3 << 6 | 3 << 9;
+        let map = |dxgi: u32, mapping: u32| srv_swizzle(pixel(dxgi), mapping, no_alpha(dxgi, pixel(dxgi)));
+        for dxgi in [88, 92, 93] {
+            assert_eq!(map(dxgi, 0x1688), 2 | 3 << 8 | 4 << 16 | ONE << 24 | 1 << 32, "DXGI {dxgi}");
+            assert_eq!(map(dxgi, ALPHA), ONE | ONE << 8 | ONE << 16 | ONE << 24 | 1 << 32, "DXGI {dxgi}");
+        }
+        for dxgi in [87, 90, 91, 28] {
+            assert_eq!(map(dxgi, 0x1688), 0, "DXGI {dxgi}");
+            assert_eq!(map(dxgi, ALPHA), 5 | 5 << 8 | 5 << 16 | 5 << 24 | 1 << 32, "DXGI {dxgi}");
+        }
+        assert!(!no_alpha(88, mtl::R32_UINT), "read as other texels");
+    }
+
+    /// The same on the GPU: texels of a B8G8R8X8 texture whose fourth byte
+    /// is 0, their alpha sampled through a view that maps it to red. A
+    /// B8G8R8A8 texture placed at the same memory shares the Metal texture
+    /// and reads the byte, by its own format where the view names none.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn textures_without_alpha_sample_it_as_one() {
+        let name = "textures_without_alpha_sample_it_as_one";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        const BGRA: u32 = 87;
+        const BGRX: u32 = 88;
+        let opaque = crate::resource::test_texture(4, 4, BGRX, 1);
+        let (memory, mut d) = crate::resource::texture_memory(opaque).expect("title memory");
+        // SAFETY: the texture's four linear rows, 256 bytes apart.
+        for texel in unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), 3 * 256 + 4 * 4) }.chunks_exact_mut(4) {
+            texel.copy_from_slice(&[0x40, 0x80, 0xc0, 0]);
+        }
+        let t = crate::metal::texture::texture(opaque).expect("a Metal texture");
+        d.format = BGRA;
+        let mut words = [0u32; 14];
+        // SAFETY: 56 bytes in the description's layout.
+        unsafe { words.as_mut_ptr().cast::<crate::resource::ResourceDesc>().write_unaligned(d) };
+        let alpha = crate::resource::texture_at(memory as u64, &words).expect("a placed texture");
+        assert!(Arc::ptr_eq(&t, &crate::metal::texture::texture(alpha).expect("a Metal texture")), "one Metal texture");
+        let mut s = crate::metal::Stream::default();
+        let staging = t.refresh_now(crate::frame::current(), &mut s);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert!(staging.is_some(), "uploaded");
+        // Alpha, then D3D12's default mapping's red, in the view's red.
+        let view = |resource, dxgi, mapping| {
+            let desc = [dxgi, 4, mapping, 0, 0, 1, 0, 0, 0, 0];
+            let e = texture_entry(resource, Some(&desc), false, &mut SlotMeta::default()).expect("a view");
+            sample_view(name, e, &[d3d12_sampler(0)], [0.0; 4]).map(|v| v[0][0])
+        };
+        const ALPHA_TO_RED: u32 = 0x1688 | 3;
+        let Some(read) = view(opaque, BGRX, ALPHA_TO_RED) else { return };
+        assert_eq!(read, 1.0, "the view's format has no alpha");
+        assert_eq!(view(opaque, 0, ALPHA_TO_RED), Some(1.0), "nor has the resource's");
+        assert_eq!(view(opaque, 0, 0x1688), Some(f32::from(0xc0u8) / 255.0), "red is red");
+        assert_eq!(view(alpha, 0, ALPHA_TO_RED), Some(0.0), "the resource at the same memory that has alpha");
+        assert_eq!(view(opaque, BGRA, ALPHA_TO_RED), Some(0.0), "a view that has alpha");
+        // No description: the texture itself only where its alpha is read.
+        let whole = |resource| texture_entry(resource, None, false, &mut SlotMeta::default()).expect("a view").view;
+        assert_ne!(whole(opaque), t.resource_id);
+        assert_eq!(whole(alpha), t.resource_id);
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     }
 
     /// Minimum and maximum samplers reduce a texel's footprint on Metal: a
