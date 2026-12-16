@@ -453,6 +453,29 @@ static void check_content(void)
     CHECK(fg_snap_w == 192 && fg_snap_cw == 192 && fg_snap_ch == 192, "a small part of a large texture replaced the frame's: %lu of %lu", (unsigned long)fg_snap_cw, (unsigned long)fg_snap_w);
 }
 
+// What keeps frame generation from making frames, each twice: the log says
+// each once (counted by the script).
+static void check_idle(void)
+{
+    start_fg();
+    id<MTLTexture> color = plain(0xff000000u), dst = plain(0);
+    void (^zero)(NSUInteger, NSUInteger, void *) = ^(NSUInteger x, NSUInteger y, void *t) { memset(t, 0, 4); };
+    id<MTLTexture> (^of)(MTLPixelFormat, NSUInteger) = ^(MTLPixelFormat format, NSUInteger side) { return texture_of(format, side, side, 4, zero); };
+    const MTLPixelFormat d = MTLPixelFormatR32Float, m = MTLPixelFormatRG16Float;
+    id<MTLTexture> depth = of(d, 128), motion = of(m, 128);
+    for (int i = 0; i < FG_IDLE_FRAMES + 10; i++) show(color, 1);
+    for (int i = 0; i < 2; i++) {
+        upscale(color, nil, motion, dst, 128, 128);
+        upscale(color, depth, nil, dst, 128, 128);
+        upscale(color, depth, of(m, 256), dst, 128, 128);
+        upscale(color, of(d, 32), of(m, 32), dst, 32, 32);
+        upscale(color, of(MTLPixelFormatR32Uint, 128), motion, dst, 128, 128);
+        CHECK(!fg_snap_valid, "a snapshot was taken of what cannot be used");
+    }
+    upscale(color, depth, motion, dst, 128, 128);
+    CHECK(fg_snap_valid, "no snapshot of a whole upscale");
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -463,6 +486,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "pack")) check_pack();
         else if (!strcmp(what, "drawable")) check_drawable();
         else if (!strcmp(what, "content")) check_content();
+        else if (!strcmp(what, "idle")) check_idle();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -478,10 +502,16 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack drawable content}
+checks=${*:-wait cache pack drawable content idle}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;
+    idle)
+        run "$check" "$check"
+        for why in 'run no temporal upscale' 'no depth texture' 'motion 256x256' 'only 32x32' 'cannot be read'; do
+            [ "$(grep 'generation idle' "$out/log" | grep -c "$why")" -eq 1 ] || { echo "test-metal-bridge: idle: not once: $why" >&2; cat "$out/log" >&2; exit 1; }
+        done
+        [ "$(grep -c 'generation idle' "$out/log")" -eq 5 ] || { echo "test-metal-bridge: idle: other reasons" >&2; cat "$out/log" >&2; exit 1; } ;;
     *) run "$check" "$check" ;;
     esac
     echo "test-metal-bridge: $check ok"

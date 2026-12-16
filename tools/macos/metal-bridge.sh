@@ -2136,6 +2136,29 @@ static int mfx_fg_content_ok(void)
     return 0;
 }
 
+// Why frame generation, switched on, makes no frame: each reason is told
+// once. Under `submit_lock`.
+enum { FG_IDLE_MISSING, FG_IDLE_SIZES, FG_IDLE_SMALL, FG_IDLE_FORMAT, FG_IDLE_TEXTURES, FG_IDLE_USAGE, FG_IDLE_NO_UPSCALE };
+// Frames presented before the last is told, about 30 s at 60 fps: menus and
+// loading screens run no upscaler either.
+enum { FG_IDLE_FRAMES = 1800 };
+static int fg_upscales_seen;
+static u64 fg_presents;
+
+static void fg_idle(int reason, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void fg_idle(int reason, const char *fmt, ...)
+{
+    static unsigned said;
+    if (said & (1u << reason)) return;
+    said |= 1u << reason;
+    char why[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(why, sizeof(why), fmt, args);
+    va_end(args);
+    fprintf(stderr, "macbox_metal: frame generation idle: %s\n", why);
+}
+
 static int mfx_is_depth_format(MTLPixelFormat f)
 {
     return f == MTLPixelFormatDepth32Float
@@ -2399,6 +2422,8 @@ static NTSTATUS present(void *p)
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
         if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
+            if (!fg_upscales_seen && ++fg_presents == FG_IDLE_FRAMES)
+                fg_idle(FG_IDLE_NO_UPSCALE, "%d frames shown and the title has run no temporal upscale yet, whose depth and motion it needs", FG_IDLE_FRAMES);
             int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
             NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
             NSUInteger snap_cw = fg_snap_cw, snap_ch = fg_snap_ch;
@@ -2617,10 +2642,14 @@ static NTSTATUS present(void *p)
                                 fg_pace_dt = half_dt;
                                 drawable_interp = nil;
                             } else {
+                                fg_idle(FG_IDLE_TEXTURES, "no memory for its textures (%lux%lu)", (unsigned long)out_w, (unsigned long)out_h);
                                 drawable_interp = nil;
                             }
                         }
                     } else {
+                        // `mfx_get_frame_interpolator` told why there is none.
+                        if (fg) fg_idle(FG_IDLE_USAGE, "the interpolator needs a texture usage the depth and motion copies lack (%#lx, %#lx)",
+                                        (unsigned long)fg.depthTextureUsage, (unsigned long)fg.motionTextureUsage);
                         drawable_interp = nil;
                     }
                 } else {
@@ -6141,9 +6170,16 @@ static NTSTATUS submit(void *p)
                 // (its dynamic resolution) is copied and, where `mfx_fg_content_ok`,
                 // interpolated from: the rest is another frame's or never written, and
                 // taken whole the motion would be stretched against the picture.
-                if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
-                    && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
-                    && depth_tex.width >= 64 && depth_tex.height >= 64) {
+                int fg_on = mfx_fg_enabled && mfx_fg_ok;
+                if (fg_on) fg_upscales_seen = 1;
+                if (fg_on && (!depth_tex || !motion_tex)) {
+                    fg_idle(FG_IDLE_MISSING, "an upscale came with no %s texture", depth_tex ? "motion" : motion_tex ? "depth" : "depth or motion");
+                } else if (fg_on && (depth_tex.width != motion_tex.width || depth_tex.height != motion_tex.height)) {
+                    fg_idle(FG_IDLE_SIZES, "an upscale's depth is %lux%lu and its motion %lux%lu",
+                            (unsigned long)depth_tex.width, (unsigned long)depth_tex.height, (unsigned long)motion_tex.width, (unsigned long)motion_tex.height);
+                } else if (fg_on && (depth_tex.width < 64 || depth_tex.height < 64)) {
+                    fg_idle(FG_IDLE_SMALL, "an upscale's depth and motion are only %lux%lu", (unsigned long)depth_tex.width, (unsigned long)depth_tex.height);
+                } else if (fg_on) {
                     NSUInteger sw = depth_tex.width, sh = depth_tex.height;
                     NSUInteger cw = sw, ch = sh;
                     // Motion at the size shown (flag 2) covers its whole texture. The
@@ -6204,7 +6240,12 @@ static NTSTATUS submit(void *p)
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
                                 fg_snap_reset = reset ? 1 : 0;
                                 atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
+                            } else {
+                                fg_idle(FG_IDLE_FORMAT, "an upscale's depth (format %lu, usage %#lx) cannot be read",
+                                        (unsigned long)depth_tex.pixelFormat, (unsigned long)depth_tex.usage);
                             }
+                        } else {
+                            fg_idle(FG_IDLE_TEXTURES, "no memory for its copies of depth and motion (%lux%lu)", (unsigned long)sw, (unsigned long)sh);
                         }
                     }
                 }
