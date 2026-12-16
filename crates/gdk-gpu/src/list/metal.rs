@@ -31,7 +31,7 @@ use super::{List, list_table};
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
 use crate::hold::ValueWait;
-use crate::metal::stream::{Attachment, RenderStage};
+use crate::metal::stream::{Attachment, RectClear, RenderStage};
 use crate::metal::texture::{self, MetalTexture};
 use crate::metal::{Handle, Stream, format};
 use crate::object::This;
@@ -949,6 +949,17 @@ impl Recording {
             }
         }
         self.pending_clears = keep;
+    }
+
+    /// Clears `rects` of `slices` slices of `t` from `at.slice` on, keeping
+    /// the rest: after the clears of `t` still pending, in passes of its own
+    /// (one a slice for all the rectangles), so an open pass ends.
+    fn clear_rects(&mut self, t: Arc<MetalTexture>, at: Attachment, slices: u32, what: RectClear, rects: &[[u32; 4]]) {
+        self.end_pass();
+        self.flush_clears_for_handle(t.handle);
+        self.current.stream.clear_rects(at, slices, what, rects);
+        self.current.keep.push(t);
+        RECT_CLEARS.fetch_add(1, Ordering::Relaxed);
     }
 
     fn open_pass_uses_handle(&self, handle: Handle) -> bool {
@@ -2776,6 +2787,41 @@ fn uint_clear_floats(view_format: u64, values: [u32; 4]) -> [u32; 4] {
     })
 }
 
+/// How the channels of `view_format` hold numbers: 0 as floats, 1 as
+/// unsigned and 2 as signed integers.
+fn channel_kind(view_format: u64) -> u64 {
+    match view_format {
+        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+        _ => 0,
+    }
+}
+
+/// What a clear's rectangles cover of a level of `size`: `None` is all of
+/// it (no rectangles, or one around everything), else each as x, y, width
+/// and height inside the level, empty ones left out.
+fn partial_rects(rects: &[super::Rect], size: (u32, u32)) -> Option<Vec<[u32; 4]>> {
+    let inside = |v: i32, most: u32| (v.max(0) as u32).min(most);
+    let boxes = || rects.iter().map(|r| [inside(r.left, size.0), inside(r.top, size.1), inside(r.right, size.0), inside(r.bottom, size.1)]);
+    if rects.is_empty() || boxes().any(|b| b == [0, 0, size.0, size.1]) {
+        return None;
+    }
+    Some(boxes().filter(|b| b[2] > b[0] && b[3] > b[1]).map(|b| [b[0], b[1], b[2] - b[0], b[3] - b[1]]).collect())
+}
+
+/// Clears of rectangles drawn ([`Recording::clear_rects`]), since the last
+/// frame summary.
+static RECT_CLEARS: AtomicU64 = AtomicU64::new(0);
+
+/// The clears of rectangles drawn since the last call.
+pub(crate) fn take_rect_clears() -> u64 {
+    RECT_CLEARS.swap(0, Ordering::Relaxed)
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -2784,17 +2830,18 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, false) {
+            let parts = partial_rects(rects, size);
+            if parts.as_ref().is_some_and(Vec::is_empty) && crate::mac_switches::rect_clears() {
+                return;
+            }
             t.written.store(crate::frame::current(), Ordering::Relaxed);
             crate::metal::texture::note_target(&t);
             r.note_texback(record.resource);
-            let full_clear = rects.is_empty()
-                || (rects.len() == 1
-                    && rects[0].left <= 0
-                    && rects[0].top <= 0
-                    && rects[0].right >= size.0 as i32
-                    && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
+            if let Some(parts) = &parts
+                && format::shader_writable(view_format)
+                && t.usage & 2 != 0
+            {
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
@@ -2811,40 +2858,35 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
                     };
-                    let type_off = match view_format {
-                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
-                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
-                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
-                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
-                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
-                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
-                        _ => 0,
-                    };
+                    let type_off = channel_kind(view_format);
                     let vals = clear_words(view_format, type_off, colour);
                     let z_param = if kind == crate::metal::texture::kind::THREE {
                         u64::from(slice_count) | (u64::from(first) << 32)
                     } else {
                         u64::from(slice_count)
                     };
-                    for rc in rects {
-                        let x0 = rc.left.max(0) as u32;
-                        let y0 = rc.top.max(0) as u32;
-                        let x1 = (rc.right.max(0) as u32).min(size.0);
-                        let y1 = (rc.bottom.max(0) as u32).min(size.1);
-                        if x1 > x0 && y1 > y0 {
-                            r.current.stream.clear_uav(
-                                base + type_off,
-                                v.handle,
-                                u64::from(x0) | (u64::from(y0) << 32),
-                                u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
-                                z_param,
-                                vals,
-                            );
-                        }
+                    for &[x, y, w, h] in parts {
+                        r.current.stream.clear_uav(
+                            base + type_off,
+                            v.handle,
+                            u64::from(x) | (u64::from(y) << 32),
+                            u64::from(w) | (u64::from(h) << 32),
+                            z_param,
+                            vals,
+                        );
                     }
                     r.current.keep.push(t);
                     return;
                 }
+            }
+            // sRGB views, several samples, targets without shader write: drawn.
+            if let Some(parts) = &parts
+                && crate::mac_switches::rect_clears()
+            {
+                let kind = channel_kind(view_format);
+                let words = clear_words(view_format, kind, colour);
+                r.clear_rects(t, a, slice_count, RectClear::Color { kind, words }, parts);
+                return;
             }
             if r.open_pass_uses_handle(t.handle) {
                 r.end_pass();
@@ -2886,16 +2928,26 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
+            let parts = partial_rects(rects, size);
+            let stencil_flag = if format::has_stencil(t.format) { 2 } else { 0 };
+            let nothing = parts.as_ref().is_some_and(|p| p.is_empty() || flags & (1 | stencil_flag) == 0);
+            if nothing && crate::mac_switches::rect_clears() {
+                return;
+            }
             t.written.store(crate::frame::current(), Ordering::Relaxed);
             crate::metal::texture::note_target(&t);
             r.note_texback(record.resource);
-            if !rects.is_empty()
-                && !(rects.len() == 1
-                    && rects[0].left <= 0
-                    && rects[0].top <= 0
-                    && rects[0].right >= size.0 as i32
-                    && rects[0].bottom >= size.1 as i32)
-            {
+            if let Some(parts) = &parts {
+                if crate::mac_switches::rect_clears() {
+                    r.end_pass();
+                    r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
+                    let what = RectClear::Depth {
+                        depth: (flags & 1 != 0).then_some(depth),
+                        stencil: (flags & stencil_flag != 0).then_some(stencil),
+                    };
+                    r.clear_rects(t, a, slice_count, what, parts);
+                    return;
+                }
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
             }
@@ -5359,6 +5411,373 @@ mod tests {
         list.run(m);
         let tex = crate::metal::texture::texture(colour).expect("colour target");
         assert_eq!(tex.samples, 4);
+    }
+
+    /// The rectangles a clear covers: cut to the level, empty ones left
+    /// out, and all of it for none or one around everything.
+    #[test]
+    fn the_rectangles_of_a_clear_are_cut_to_the_level() {
+        let rects = |r: &[[i32; 4]]| {
+            let r: Vec<_> = r.iter().map(|&[left, top, right, bottom]| super::super::Rect { left, top, right, bottom }).collect();
+            partial_rects(&r, (64, 32))
+        };
+        assert_eq!(rects(&[]), None);
+        assert_eq!(rects(&[[0, 0, 64, 32]]), None);
+        assert_eq!(rects(&[[1, 1, 2, 2], [-5, -5, 99, 99]]), None);
+        assert_eq!(rects(&[[3, 4, 10, 9], [-8, 30, 2, 40]]), Some(vec![[3, 4, 7, 5], [0, 30, 2, 2]]));
+        // Empty, inverted and outside on each side: nothing.
+        let nothing = [[5, 5, 5, 9], [9, 9, 3, 12], [64, 0, 70, 9], [0, 32, 9, 40], [-9, 0, 0, 9], [0, i32::MIN, 9, 0]];
+        assert_eq!(rects(&nothing), Some(vec![]));
+        assert_eq!(rects(&[nothing[0], [0, 0, 1, 1]]), Some(vec![[0, 0, 1, 1]]));
+    }
+
+    /// Several rectangles for the clears below, two of them past the edges
+    /// of a 48x32 target and three that hold no texel of it.
+    const PARTS: [[i32; 4]; 7] =
+        [[2, 3, 10, 9], [20, 1, 31, 30], [40, 20, 100, 200], [-5, -5, 1, 1], [5, 5, 5, 9], [30, 9, 3, 12], [48, 0, 60, 9]];
+
+    fn in_parts(rects: &[[i32; 4]], x: usize, y: usize) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        rects.iter().any(|r| (r[0]..r[2]).contains(&x) && (r[1]..r[3]).contains(&y))
+    }
+
+    fn clear_parts(list: This, rtv: u64, color: [f32; 4], rects: &[[i32; 4]]) {
+        clear_rtv(list, rtv, &color, rects.len() as u32, rects.as_ptr().cast());
+    }
+
+    fn clear_depth_parts(list: This, dsv: u64, flags: u32, depth: f32, stencil: u8, rects: &[[i32; 4]]) {
+        clear_dsv(list, dsv, flags, depth, stencil, rects.len() as u32, rects.as_ptr().cast());
+    }
+
+    /// The first texel of `tex`'s level and slice that is not what `want`
+    /// gives for its place, as (x, y, texel). The stencil plane with `stencil`.
+    fn first_wrong<const N: usize>(
+        m: &crate::metal::Metal,
+        tex: &MetalTexture,
+        (level, slice, stencil): (u32, u32, bool),
+        want: impl Fn(usize, usize) -> [u8; N],
+    ) -> Option<(usize, usize, [u8; N])> {
+        const ROW: usize = 512;
+        let [w, h] = [tex.width, tex.height].map(|side| (side >> level).max(1));
+        let out = m.new_buffer(1 << 16).expect("buffer");
+        let mut s = Stream::default();
+        s.download(tex.handle, level, slice, [0; 3], [w, h, 1], out.handle, 0, ROW as u64, (ROW * h as usize) as u64);
+        if stencil {
+            s.stencil_plane();
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        // SAFETY: the GPU is done; the buffer holds the rows.
+        let bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, ROW * h as usize) }.to_vec();
+        m.release(out.handle);
+        (0..(w * h) as usize).map(|i| (i % w as usize, i / w as usize)).find_map(|(x, y)| {
+            let got: [u8; N] = bytes[y * ROW + x * N..][..N].try_into().unwrap();
+            (got != want(x, y)).then_some((x, y, got))
+        })
+    }
+
+    /// The commands a list recorded so far, by kind.
+    fn kinds(r: &Recording) -> Vec<u64> {
+        let words = r.current.stream.words();
+        let (mut out, mut i) = (Vec::new(), 0);
+        while i < words.len() {
+            out.push(words[i] & 0xffff);
+            i += (words[i] >> 16 & 0xffff).max(1) as usize;
+        }
+        out
+    }
+
+    /// A clear of rectangles clears only them also in targets no compute
+    /// clear can write, which it cleared whole: an sRGB one, a 16-bit one,
+    /// one of 4 samples (every sample: read through a resolve); and the
+    /// same draw in integer targets. All the rectangles are one command.
+    #[test]
+    fn clears_of_rectangles_keep_the_rest_of_targets_shaders_cannot_write() {
+        use crate::metal::stream::Kind;
+        let name = "clears_of_rectangles_keep_the_rest_of_targets_shaders_cannot_write";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        let slot = [0u64; 16];
+        let rtv = slot.as_ptr() as u64;
+        let target = |format, samples| {
+            let res = crate::resource::test_texture_sampled(48, 32, format, 1, 1, 1, 1, samples);
+            crate::descriptor::create_rtv(null, res, null.cast(), rtv);
+            (res, crate::metal::texture::texture(res).expect("target"))
+        };
+        let recorded = |m, want: &[Kind]| {
+            with_state(list.list, |r| {
+                r.flush_pending_clears();
+                assert_eq!(kinds(r), want.iter().map(|&k| k as u64).collect::<Vec<_>>());
+            });
+            list.run(m);
+        };
+        let whole_then_parts = [Kind::Pass, Kind::EndPass, Kind::ClearRect];
+
+        // DXGI R8G8B8A8_UNORM_SRGB: 0.2158605 is stored as 128.
+        let (_, tex) = target(29, 1);
+        clear_rtv(list.list, rtv, &[0.0, 0.0, 1.0, 1.0], 0, null.cast());
+        clear_parts(list.list, rtv, [1.0, 0.215_860_5, 0.0, 0.2], &PARTS);
+        recorded(m, &whole_then_parts);
+        let want = |x, y| if in_parts(&PARTS, x, y) { [255, 128, 0, 51] } else { [0, 0, 255, 255] };
+        assert_eq!(first_wrong(m, &tex, (0, 0, false), want), None, "sRGB");
+
+        // DXGI B5G6R5_UNORM.
+        let (_, tex) = target(85, 1);
+        clear_rtv(list.list, rtv, &[0.0, 0.0, 1.0, 1.0], 0, null.cast());
+        clear_parts(list.list, rtv, [1.0, 0.0, 0.0, 1.0], &PARTS);
+        recorded(m, &whole_then_parts);
+        let want = |x, y| if in_parts(&PARTS, x, y) { 0xf800u16 } else { 0x001f }.to_le_bytes();
+        assert_eq!(first_wrong(m, &tex, (0, 0, false), want), None, "B5G6R5");
+
+        // 4 samples, R8G8B8A8_UNORM.
+        let (res, _) = target(28, 4);
+        clear_rtv(list.list, rtv, &[0.0, 0.0, 1.0, 1.0], 0, null.cast());
+        clear_parts(list.list, rtv, [1.0, 0.0, 0.0, 0.2], &PARTS);
+        recorded(m, &whole_then_parts);
+        let resolved = crate::resource::test_target(48, 32, 28, 1);
+        with_state(list.list, |r| assert!(r.resolve_subresource(resolved, 0, res, 0, 28)));
+        list.run(m);
+        let tex = crate::metal::texture::texture(resolved).expect("resolve target");
+        let want = |x, y| if in_parts(&PARTS, x, y) { [255, 0, 0, 51] } else { [0, 0, 255, 255] };
+        assert_eq!(first_wrong(m, &tex, (0, 0, false), want), None, "4 samples");
+
+        // Integers of 4 samples go the same way (Metal resolves none to
+        // read them back): the command runs without an error.
+        target(30, 4);
+        clear_parts(list.list, rtv, [300.0, 1.5, -1.0, 7.0], &PARTS);
+        with_state(list.list, |r| {
+            let words = r.current.stream.words();
+            assert_eq!((words[0] & 0xffff, words[1]), (Kind::ClearRect as u64, 1), "as unsigned integers");
+            assert_eq!(words[5..7], [255 | 2 << 32, 7 << 32], "the closest value in each channel");
+        });
+        list.run(m);
+
+        // DXGI R8G8B8A8_UINT, R16G16_SINT, R32_UINT and R10G10B10A2_UINT,
+        // drawn although a compute clear could write them.
+        let cases: [(u32, [f32; 4], [u8; 4]); 4] = [
+            (30, [300.0, 1.5, -1.0, 7.0], [255, 2, 0, 7]),
+            (38, [-2.0, 40000.0, 0.0, 0.0], [0xfe, 0xff, 0xff, 0x7f]),
+            (42, [f32::INFINITY, 0.0, 0.0, 0.0], [0xff; 4]),
+            (25, [2000.0, 5.0, 0.0, 2.0], (1023u32 | 5 << 10 | 2 << 30).to_le_bytes()),
+        ];
+        for (format, color, texel) in cases {
+            let (_, tex) = target(format, 1);
+            clear_rtv(list.list, rtv, &[0.0; 4], 0, null.cast());
+            with_state(list.list, |r| {
+                let kind = channel_kind(tex.format);
+                assert_ne!(kind, 0);
+                let a = Attachment { texture: tex.handle, ..Default::default() };
+                let what = RectClear::Color { kind, words: clear_words(tex.format, kind, color) };
+                r.clear_rects(tex.clone(), a, 1, what, &[[2, 3, 8, 6], [40, 20, 8, 12]]);
+            });
+            list.run(m);
+            let parts = [[2, 3, 10, 9], [40, 20, 48, 32]];
+            let want = |x, y| if in_parts(&parts, x, y) { texel } else { [0; 4] };
+            assert_eq!(first_wrong(m, &tex, (0, 0, false), want), None, "DXGI format {format}");
+        }
+    }
+
+    /// A clear of rectangles through a view of one level and some slices
+    /// leaves the other levels and slices alone, for colour and depth.
+    #[test]
+    fn clears_of_rectangles_reach_only_the_levels_and_slices_of_their_view() {
+        let name = "clears_of_rectangles_reach_only_the_levels_and_slices_of_their_view";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        let slot = [0u64; 16];
+        let view = slot.as_ptr() as u64;
+        // DXGI R8G8B8A8_UNORM_SRGB and D32_FLOAT_S8X24_UINT, three slices
+        // and levels.
+        for (format, depth) in [(29u32, false), (20, true)] {
+            let res = crate::resource::test_texture_flagged(64, 64, format, 1, 3, 3, if depth { 2 } else { 1 });
+            let tex = crate::metal::texture::texture(res).expect("target");
+            // A view of a 2D array's level, first slice and slices.
+            let look_at = |level: u32, first: u32, count: u32| {
+                if depth {
+                    crate::descriptor::create_dsv(null, res, &[format, 4, 0, level, first, count], view);
+                } else {
+                    crate::descriptor::create_rtv(null, res, &[format, 5, level, first, count, 0], view);
+                }
+            };
+            for level in 0..3 {
+                look_at(level, 0, 3);
+                if depth {
+                    clear_dsv(list.list, view, 3, 0.25, 1, 0, null.cast());
+                } else {
+                    clear_rtv(list.list, view, &[0.0, 0.0, 0.0, 1.0], 0, null.cast());
+                }
+            }
+            let parts = [[4, 5, 9, 11], [10, 0, 200, 3]];
+            for (level, first, count) in [(1, 1, 1), (0, 1, 2)] {
+                look_at(level, first, count);
+                if depth {
+                    clear_depth_parts(list.list, view, 3, 0.75, 2, &parts);
+                } else {
+                    clear_parts(list.list, view, [1.0, 0.0, 0.0, 1.0], &parts);
+                }
+            }
+            list.run(m);
+            let (old, new) = if depth {
+                (0.25f32.to_le_bytes(), 0.75f32.to_le_bytes())
+            } else {
+                ([0, 0, 0, 255], [255, 0, 0, 255])
+            };
+            for (level, slice) in (0..3).flat_map(|l| (0..3).map(move |s| (l, s))) {
+                let touched = [(1, 1), (0, 1), (0, 2)].contains(&(level, slice));
+                let cleared = |x, y| touched && in_parts(&parts, x, y);
+                let want = |x, y| if cleared(x, y) { new } else { old };
+                assert_eq!(first_wrong(m, &tex, (level, slice, false), want), None, "depth {depth}, level {level}, slice {slice}");
+                if depth {
+                    let want = |x, y| [if cleared(x, y) { 2 } else { 1 }];
+                    assert_eq!(first_wrong(m, &tex, (level, slice, true), want), None, "stencil, level {level}, slice {slice}");
+                }
+            }
+        }
+    }
+
+    /// A tile of a depth target (a shadow atlas's) is cleared alone: its
+    /// depth with the stencil kept, its stencil with the depth kept, or
+    /// both; also after a shader wrote the twin, whose values the rest then
+    /// keeps, and back into the twin.
+    #[test]
+    fn clears_of_depth_tiles_keep_the_rest_and_the_other_plane() {
+        use crate::metal::stream::Kind;
+        use crate::metal::texture::TWIN;
+        let name = "clears_of_depth_tiles_keep_the_rest_and_the_other_plane";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        let slot = [0u64; 16];
+        let dsv = slot.as_ptr() as u64;
+        let (tile, other, both) = ([[0, 0, 16, 16], [16, 16, 24, 32]], [[32, 0, 48, 16]], [[8, 24, 12, 99]]);
+
+        // DXGI D32_FLOAT_S8X24_UINT.
+        let res = crate::resource::test_target(48, 32, 20, 2);
+        let tex = crate::metal::texture::texture(res).expect("depth target");
+        crate::descriptor::create_dsv(null, res, null.cast(), dsv);
+        clear_dsv(list.list, dsv, 3, 0.25, 0x11, 0, null.cast());
+        clear_depth_parts(list.list, dsv, 1, 0.1, 0x99, &tile);
+        clear_depth_parts(list.list, dsv, 2, 0.9, 0x5a, &other);
+        clear_depth_parts(list.list, dsv, 3, 1.0, 0xff, &both);
+        with_state(list.list, |r| {
+            let want = [Kind::Pass, Kind::EndPass, Kind::ClearRect, Kind::ClearRect, Kind::ClearRect];
+            assert_eq!(kinds(r), want.map(|k| k as u64), "one command a clear");
+        });
+        list.run(m);
+        let depth = |x, y| match (in_parts(&tile, x, y), in_parts(&both, x, y)) {
+            (true, _) => 0.1f32,
+            (_, true) => 1.0,
+            _ => 0.25,
+        };
+        let stencil = |x, y| match (in_parts(&other, x, y), in_parts(&both, x, y)) {
+            (true, _) => 0x5a,
+            (_, true) => 0xff,
+            _ => 0x11,
+        };
+        assert_eq!(first_wrong(m, &tex, (0, 0, false), |x, y| depth(x, y).to_le_bytes()), None, "the depth");
+        assert_eq!(first_wrong(m, &tex, (0, 0, true), |x, y| [stencil(x, y)]), None, "the stencil");
+
+        // Through the twin and back.
+        let twin = tex.depth_twin().expect("depth twin");
+        let plane = &twin.planes[0];
+        let written = plane.view((plane.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("plane view").handle;
+        with_state(list.list, |r| {
+            r.use_depth_twin(&tex, TWIN, true);
+            r.current.stream.clear_uav(2, written, 0, 48 | (32 << 32), 1, [0.5f32.to_bits(), 0, 0, 0]);
+        });
+        clear_depth_parts(list.list, dsv, 1, 0.75, 0, &tile);
+        with_state(list.list, |r| r.use_depth_twin(&tex, TWIN, false));
+        list.run(m);
+        let want = |x, y| if in_parts(&tile, x, y) { 0.75f32 } else { 0.5 }.to_le_bytes();
+        assert_eq!(first_wrong(m, &tex, (0, 0, false), want), None, "the depth after the twin's write");
+        assert_eq!(first_wrong(m, plane, (0, 0, false), want), None, "the twin after the clear");
+
+        // DXGI D16_UNORM and D32_FLOAT: no stencil, so asking for a clear of
+        // it alone does nothing.
+        for format in [55, 40] {
+            let res = crate::resource::test_target(48, 32, format, 2);
+            let tex = crate::metal::texture::texture(res).expect("depth target");
+            crate::descriptor::create_dsv(null, res, null.cast(), dsv);
+            clear_dsv(list.list, dsv, 1, 1.0, 0, 0, null.cast());
+            clear_depth_parts(list.list, dsv, 3, 0.0, 7, &tile);
+            clear_depth_parts(list.list, dsv, 2, 0.5, 7, &other);
+            list.run(m);
+            let value = |x, y| if in_parts(&tile, x, y) { 0.0f32 } else { 1.0 };
+            let wrong = if tex.format == format::mtl::DEPTH16_UNORM {
+                first_wrong(m, &tex, (0, 0, false), |x, y| ((value(x, y) * 65535.0) as u16).to_le_bytes()).map(|w| (w.0, w.1))
+            } else {
+                first_wrong(m, &tex, (0, 0, false), |x, y| value(x, y).to_le_bytes()).map(|w| (w.0, w.1))
+            };
+            assert_eq!(wrong, None, "DXGI format {format}");
+        }
+    }
+
+    /// Clears of rectangles keep their place among other work: after a
+    /// whole clear still pending and before one that follows, ending an open
+    /// pass, which then opens again with what they left; and one with no
+    /// rectangle inside the target records nothing and keeps the pass.
+    #[test]
+    fn clears_of_rectangles_keep_their_order_with_whole_clears_and_passes() {
+        use crate::metal::stream::Kind;
+        let name = "clears_of_rectangles_keep_their_order_with_whole_clears_and_passes";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        let slots = [[0u64; 16]; 2];
+        let [rtv, dsv] = [0, 1].map(|i| slots[i].as_ptr() as u64);
+        let colour = crate::resource::test_target(48, 32, 29, 1);
+        let depth = crate::resource::test_target(48, 32, 20, 2);
+        crate::descriptor::create_rtv(null, colour, null.cast(), rtv);
+        crate::descriptor::create_dsv(null, depth, null.cast(), dsv);
+        let [ct, dt] = [colour, depth].map(|r| crate::metal::texture::texture(r).expect("target"));
+        let (red, blue) = ([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+        let parts = [[0, 0, 16, 16]];
+        let nothing = [[5, 5, 5, 9], [48, 0, 60, 9], [-9, -9, 0, 0]];
+
+        // The whole clears pending, then nothing, then a part.
+        clear_rtv(list.list, rtv, &red, 0, null.cast());
+        clear_dsv(list.list, dsv, 3, 0.25, 1, 0, null.cast());
+        clear_parts(list.list, rtv, blue, &nothing);
+        clear_depth_parts(list.list, dsv, 3, 0.75, 2, &nothing);
+        with_state(list.list, |r| {
+            assert_eq!(r.pending_clears.len(), 2, "both whole clears wait");
+            assert!(r.current.stream.is_empty(), "no rectangle, no work");
+        });
+        clear_parts(list.list, rtv, blue, &parts);
+        clear_depth_parts(list.list, dsv, 3, 0.75, 2, &parts);
+        with_state(list.list, |r| {
+            assert!(r.pending_clears.is_empty());
+            r.colors = vec![crate::descriptor::rtv_record(rtv)];
+            r.depth = crate::descriptor::dsv_record(dsv);
+            assert!(r.pass(), "a pass that loads what the clears left");
+        });
+        clear_parts(list.list, rtv, red, &nothing);
+        clear_depth_parts(list.list, dsv, 3, 0.0, 0, &nothing);
+        let part = [[40, 20, 48, 32]];
+        with_state(list.list, |r| assert!(r.pass.is_some(), "clears of nothing keep the pass"));
+        clear_parts(list.list, rtv, blue, &part);
+        with_state(list.list, |r| {
+            assert!(r.pass.is_none(), "a clear ends the pass");
+            assert!(r.pass(), "and it opens again");
+            let whole = [Kind::Pass, Kind::EndPass, Kind::ClearRect];
+            let want: Vec<u64> = [&whole[..], &whole, &whole, &whole[..1]].concat().into_iter().map(|k| k as u64).collect();
+            assert_eq!(kinds(r), want);
+        });
+        list.run(m);
+        let want = |x, y| if in_parts(&[parts[0], part[0]], x, y) { [0, 0, 255, 255] } else { [255, 0, 0, 255] };
+        assert_eq!(first_wrong(m, &ct, (0, 0, false), want), None, "colour");
+        let want = |x, y| if in_parts(&parts, x, y) { 0.75f32 } else { 0.25 }.to_le_bytes();
+        assert_eq!(first_wrong(m, &dt, (0, 0, false), want), None, "depth");
+        let want = |x, y| [if in_parts(&parts, x, y) { 2 } else { 1 }];
+        assert_eq!(first_wrong(m, &dt, (0, 0, true), want), None, "stencil");
+
+        // A whole clear after a part covers it.
+        clear_parts(list.list, rtv, blue, &part);
+        clear_rtv(list.list, rtv, &red, 0, null.cast());
+        clear_depth_parts(list.list, dsv, 3, 0.75, 2, &part);
+        clear_dsv(list.list, dsv, 3, 0.5, 9, 0, null.cast());
+        list.run(m);
+        assert_eq!(first_wrong(m, &ct, (0, 0, false), |_, _| [255, 0, 0, 255]), None, "colour cleared whole");
+        assert_eq!(first_wrong(m, &dt, (0, 0, false), |_, _| 0.5f32.to_le_bytes()), None, "depth cleared whole");
+        assert_eq!(first_wrong(m, &dt, (0, 0, true), |_, _| [9]), None, "stencil cleared whole");
     }
 
     /// D3D12 makes the pipeline `CreateCommandList` names current, as

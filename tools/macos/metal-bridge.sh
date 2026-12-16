@@ -81,7 +81,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 25
+#define ABI 26
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3880,6 +3880,9 @@ enum {
     K_TEMPORAL_UPSCALE = 28,
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
+    K_CLEAR_RECT = 32, // what (0 float, 1 unsigned, 2 signed colour; 4 | 1 depth | 2 stencil), target,
+                     // level | first slice << 16, slices, v0 | v1 << 32 (depth bits | stencil << 32),
+                     // v2 | v3 << 32, then per rectangle x | y << 32, width | height << 32
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects (a record) | records << 32, elems_len, elems...
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
@@ -4327,6 +4330,88 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
         }
     });
     return mode < 11 ? made[mode] : nil;
+}
+
+// K_CLEAR_RECT: a clear of part of a target that no compute clear can write
+// (an sRGB view, several samples, no shader write, depth or stencil). One
+// triangle over the whole pass, cut to each rectangle by the scissor, writes
+// the value: a colour as floats or as the integers the caller made of it, or
+// a depth, with the stencil by its reference value.
+static const char *CLEAR_RECT_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct Corner { float4 at [[position]]; };\n"
+    "struct Depth { float value [[depth(any)]]; };\n"
+    "vertex Corner whole_pass(uint i [[vertex_id]]) {\n"
+    "    return { float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0) };\n"
+    "}\n"
+    "fragment float4 fill_float(constant float4 &v [[buffer(0)]]) { return v; }\n"
+    "fragment uint4 fill_unsigned(constant uint4 &v [[buffer(0)]]) { return v; }\n"
+    "fragment int4 fill_signed(constant int4 &v [[buffer(0)]]) { return v; }\n"
+    "fragment Depth fill_depth(constant float4 &v [[buffer(0)]]) { return { v.x }; }\n";
+
+static int has_stencil_plane(MTLPixelFormat f)
+{
+    return f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatDepth24Unorm_Stencil8;
+}
+
+// The pipeline that writes `what` (K_CLEAR_RECT) into targets of `format`
+// and `samples`, made at its first use and kept; nil, said once, where Metal
+// makes none. Called under the submit lock.
+static id<MTLRenderPipelineState> clear_rect_pipeline(u64 what, MTLPixelFormat format, NSUInteger samples)
+{
+    static NSMutableDictionary<NSNumber *, id> *made;
+    static id<MTLLibrary> library;
+    if (!made) made = [NSMutableDictionary new];
+    u64 fill = what & 4 ? 3 : what;
+    NSNumber *key = @((u64)format | (u64)samples << 32 | fill << 48);
+    id state = made[key];
+    if (!state) {
+        NSError *e = nil;
+        if (!library) library = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_RECT_SOURCE] options:nil error:&e];
+        if (library) {
+            static NSString *const fills[4] = { @"fill_float", @"fill_unsigned", @"fill_signed", @"fill_depth" };
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = [library newFunctionWithName:@"whole_pass"];
+            d.fragmentFunction = [library newFunctionWithName:fills[fill]];
+            d.rasterSampleCount = samples;
+            if (fill == 3) {
+                d.depthAttachmentPixelFormat = format;
+                if (has_stencil_plane(format)) d.stencilAttachmentPixelFormat = format;
+            } else {
+                d.colorAttachments[0].pixelFormat = format;
+            }
+            state = compile_with_retry("rectangle clear", &e, ^id(NSError **err) {
+                return [device newRenderPipelineStateWithDescriptor:d error:err];
+            });
+        }
+        if (!state)
+            fprintf(stderr, "macbox_metal: no pipeline clears rectangles of format %lu, %lu samples: these clears are dropped: %s\n",
+                    (unsigned long)format, (unsigned long)samples, e.localizedDescription.UTF8String ?: "?");
+        made[key] = state ?: (id)[NSNull null];
+    }
+    return state == (id)[NSNull null] ? nil : state;
+}
+
+// The depth-stencil state of a rectangle clear: `planes` 1 writes the depth,
+// 2 replaces the stencil with the reference value. Under the submit lock.
+static id<MTLDepthStencilState> clear_rect_planes(u64 planes)
+{
+    static id<MTLDepthStencilState> made[4];
+    if (!made[planes & 3]) {
+        MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+        d.depthCompareFunction = MTLCompareFunctionAlways;
+        d.depthWriteEnabled = (planes & 1) != 0;
+        if (planes & 2) {
+            MTLStencilDescriptor *s = [MTLStencilDescriptor new];
+            s.stencilCompareFunction = MTLCompareFunctionAlways;
+            s.depthStencilPassOperation = MTLStencilOperationReplace;
+            d.frontFaceStencil = s;
+            d.backFaceStencil = s;
+        }
+        made[planes & 3] = [device newDepthStencilStateWithDescriptor:d];
+    }
+    return made[planes & 3];
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -5271,7 +5356,7 @@ static NTSTATUS submit(void *p)
                                    || sk == K_BLEND_COLOR || sk == K_STENCIL_REF || sk == K_ARGS
                                    || sk == K_DRAW || sk == K_DRAW_INDEXED || sk == K_VERTEX_BUFFERS
                                    || sk == K_DRAW_GEOMETRY || sk == K_DRAW_MESH
-                                   || sk == K_EXPAND_RECTS_INDIRECT
+                                   || sk == K_EXPAND_RECTS_INDIRECT || sk == K_CLEAR_RECT
                                    || (sk == K_BARRIER && (h & K_BARRIER_NO_IND) != 0)) {
                             // Barrier-free render pass or texture-only barrier: safe to hoist clamps across.
                         } else {
@@ -5316,7 +5401,7 @@ static NTSTATUS submit(void *p)
                                        || sk == K_BLEND_COLOR || sk == K_STENCIL_REF || sk == K_ARGS
                                        || sk == K_DRAW || sk == K_DRAW_INDEXED || sk == K_VERTEX_BUFFERS
                                        || sk == K_DRAW_GEOMETRY || sk == K_DRAW_MESH
-                                       || sk == K_EXPAND_RECTS_INDIRECT
+                                       || sk == K_EXPAND_RECTS_INDIRECT || sk == K_CLEAR_RECT
                                        || (sk == K_BARRIER && (h & K_BARRIER_NO_IND) != 0)) {
                                 // Keep scanning the same render-pass region.
                             } else {
@@ -6537,6 +6622,100 @@ static NTSTATUS submit(void *p)
                             attributeStride:(o[3] & 0xffffffffu)
                                     atIndex:6 + rslot];
                     rect_expanded_next = 1;
+                }
+                break;
+            }
+            case K_CLEAR_RECT: {
+                if (len < 9 || (len - 7) % 2 || !o[1] || o[0] > 7 || o[0] == 3 || o[0] == 4) { ok = 0; break; }
+                id<MTLTexture> t = OBJ(o[1]);
+                NSUInteger level = (NSUInteger)(o[2] & 0xffff), first = (NSUInteger)(o[2] >> 16 & 0xffff);
+                int three = t.textureType == MTLTextureType3D;
+                NSUInteger most = three ? MAX(t.depth >> level, 1) : t.arrayLength;
+                if (level >= t.mipmapLevelCount || first >= most) break;
+                NSUInteger count = MIN((NSUInteger)o[3], most - first);
+                const u64 *rects = o + 6;
+                u64 n_rects = (len - 7) / 2;
+                // The pass is as large as what it clears needs: it sweeps no
+                // tiles past the last rectangle.
+                NSUInteger w = 0, h = 0;
+                for (u64 i = 0; i < n_rects; i++) {
+                    const u64 *x = rects + 2 * i;
+                    w = MAX(w, (x[0] & 0xffffffff) + (x[1] & 0xffffffff));
+                    h = MAX(h, (x[0] >> 32) + (x[1] >> 32));
+                }
+                if (!w || !h || w > MAX(t.width >> level, 1) || h > MAX(t.height >> level, 1)) { ok = 0; break; }
+                id<MTLRenderPipelineState> fill = clear_rect_pipeline(o[0], t.pixelFormat, t.sampleCount);
+                if (!fill) break;
+                END_COMPUTE
+                END_BLIT
+                END_RENDER
+                // A pass a slice that loads it, so that what lies outside the
+                // rectangles stays, and draws them all.
+                for (NSUInteger slice = first; slice < first + count; slice++) {
+                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    if (o[0] & 4) {
+                        rpd.depthAttachment.texture = t;
+                        rpd.depthAttachment.level = level;
+                        rpd.depthAttachment.slice = slice;
+                        rpd.depthAttachment.loadAction = MTLLoadActionLoad;
+                        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+                        if (has_stencil_plane(t.pixelFormat)) {
+                            rpd.stencilAttachment.texture = t;
+                            rpd.stencilAttachment.level = level;
+                            rpd.stencilAttachment.slice = slice;
+                            rpd.stencilAttachment.loadAction = MTLLoadActionLoad;
+                            rpd.stencilAttachment.storeAction = MTLStoreActionStore;
+                        }
+                    } else {
+                        rpd.colorAttachments[0].texture = t;
+                        rpd.colorAttachments[0].level = level;
+                        if (three) rpd.colorAttachments[0].depthPlane = slice;
+                        else rpd.colorAttachments[0].slice = slice;
+                        rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    }
+                    rpd.renderTargetWidth = w;
+                    rpd.renderTargetHeight = h;
+                    rpd.defaultRasterSampleCount = t.sampleCount;
+                    if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
+                        rpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
+                        rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
+                        rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = (NSUInteger)(gprof_nsamp + 1);
+                        rpd.sampleBufferAttachments[0].startOfFragmentSampleIndex = (NSUInteger)(gprof_nsamp + 2);
+                        rpd.sampleBufferAttachments[0].endOfFragmentSampleIndex = (NSUInteger)(gprof_nsamp + 3);
+                        gprof_recs[gprof_rc++] = (struct gprof_rec){
+                            .kind = 1, .flags = (uint16_t)(o[0] >> 2 & 1),
+                            .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1),
+                            .s2 = (uint16_t)(gprof_nsamp + 2), .s3 = (uint16_t)(gprof_nsamp + 3),
+                            .rw = (uint16_t)w, .rh = (uint16_t)h,
+                        };
+                        gprof_nsamp += 4;
+                    } else if (gprof_sb) {
+                        atomic_fetch_add(&gprof_dropped, 1);
+                    }
+                    render = [commands renderCommandEncoderWithDescriptor:rpd];
+                    if (!render) { ok = 0; break; }
+                    if (__builtin_expect(err_info > 0, 0)) {
+                        render.label = [NSString stringWithFormat:@"clear-rects(%llux%llu)", (unsigned long long)w, (unsigned long long)h];
+                    }
+                    st_renc++;
+                    cb_encoded = 1;
+                    [render waitForFence:fence beforeStages:ALL_RENDER];
+                    // The vertex stage reads nothing, so it may overlap the
+                    // pass before; a barrier still pending stays so.
+                    if (rfence_armed) [render waitForFence:rfence beforeStages:MTLRenderStageFragment];
+                    [render setRenderPipelineState:fill];
+                    if (o[0] & 4) {
+                        [render setDepthStencilState:clear_rect_planes(o[0] & 3)];
+                        [render setStencilReferenceValue:(uint32_t)(o[4] >> 32) & 0xff];
+                    }
+                    [render setFragmentBytes:o + 4 length:16 atIndex:0];
+                    for (u64 i = 0; i < n_rects; i++) {
+                        const u64 *x = rects + 2 * i;
+                        [render setScissorRect:(MTLScissorRect){ x[0] & 0xffffffff, x[0] >> 32, x[1] & 0xffffffff, x[1] >> 32 }];
+                        [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    }
+                    END_RENDER
                 }
                 break;
             }

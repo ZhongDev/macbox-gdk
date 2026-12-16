@@ -1685,6 +1685,140 @@ fn an_indirect_draw_after_a_barrier_runs_in_the_reopened_pass() {
     m.release(pipeline.handle);
 }
 
+/// A clear of rectangles between two indirect draws into one target keeps
+/// its place: draw-test.hlsl's triangle blended additively before and after
+/// it gives twice the colour outside the rectangles, and the cleared value
+/// and once the colour inside. Both draws run, whichever pass their records
+/// are clamped before.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_clear_of_rectangles_runs_between_the_draws_around_it() {
+    use super::stream::RectClear;
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_clear_of_rectangles_runs_between_the_draws_around_it";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = format::mtl::RGBA8_UNORM;
+    targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    memory.words()[0..4].copy_from_slice(&[3, 1, 0, 0]);
+    // 51, 0 and 102 of 255.
+    let arguments: Vec<u8> = [0.2f32, 0.0, 0.4, 0.2].iter().flat_map(|c| c.to_le_bytes()).collect();
+    let target = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: format::mtl::RGBA8_UNORM,
+            width: 64,
+            height: 64,
+            usage: 1 | 4,
+            storage: 0,
+            ..Default::default()
+        })
+        .expect("target");
+    let mut s = Stream::default();
+    let draw = |s: &mut Stream, load: u8| {
+        let a = stream::Attachment { texture: target.handle, load, ..Default::default() };
+        s.pass(&[(a, [0.0; 4])], None, None, (64, 64), 1, 1);
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 64, 64]]);
+        s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+        s.indirect(stream::Indirect::Draw { primitive: 3 }, (w.handle, 0), 16, 1, None, 1 << 20);
+        s.end_pass();
+    };
+    draw(&mut s, 1);
+    let at = stream::Attachment { texture: target.handle, ..Default::default() };
+    let green = RectClear::Color { kind: 0, words: [0.0, 1.0, 0.0, 0.0].map(f32::to_bits) };
+    s.clear_rects(at, 1, green, &[[3, 5, 20, 9], [40, 33, 24, 31]]);
+    draw(&mut s, 0);
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let mut pixels = vec![0u8; 64 * 64 * 4];
+    m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+    for (i, p) in pixels.chunks(4).enumerate() {
+        let (x, y) = (i % 64, i / 64);
+        let cleared = ((3..23).contains(&x) && (5..14).contains(&y)) || (x >= 40 && y >= 33);
+        let want = if cleared { [51, 255, 102, 51] } else { [102, 0, 204, 102] };
+        assert_eq!(p, want, "pixel {x}, {y}");
+    }
+    for h in [target.handle, w.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
+/// A clear of rectangles of some depth planes of one level of a 3D texture
+/// leaves its other planes and its other level alone; planes past the last
+/// are left out.
+#[test]
+fn a_clear_of_rectangles_of_a_3d_texture_reaches_only_its_planes() {
+    use super::stream::RectClear;
+    let Some(m) = bridge("a_clear_of_rectangles_of_a_3d_texture_reaches_only_its_planes") else { return };
+    let texture = m
+        .texture(TextureArgs {
+            kind: texture::kind::THREE,
+            format: format::mtl::RGBA8_UNORM_SRGB,
+            width: 16,
+            height: 16,
+            depth: 8,
+            levels: 2,
+            usage: 1 | 4,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("texture");
+    let out = m.new_buffer(1 << 16).expect("buffer");
+    let mut s = Stream::default();
+    let fill = |red: f32| RectClear::Color { kind: 0, words: [red, 0.0, 0.0, 1.0].map(f32::to_bits) };
+    for level in 0..2u16 {
+        let side = 16 >> level;
+        let at = stream::Attachment { texture: texture.handle, level, ..Default::default() };
+        s.clear_rects(at, 8 >> level, fill(0.0), &[[0, 0, side, side]]);
+    }
+    // Level 1 has four planes: 2 and 3, not the third asked for.
+    let at = stream::Attachment { texture: texture.handle, level: 1, slice: 2, ..Default::default() };
+    s.clear_rects(at, 3, fill(1.0), &[[1, 2, 3, 4]]);
+    s.barrier();
+    for level in 0..2u32 {
+        let side = 16 >> level;
+        let image = u64::from(side) * 256;
+        let offset = u64::from(level) * 0x8000;
+        s.download(texture.handle, level, 0, [0; 3], [side, side, 8 >> level], out.handle, offset, 256, image);
+    }
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    // SAFETY: the GPU is done with the buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 1 << 16) };
+    for level in 0..2usize {
+        let side = 16 >> level;
+        for (z, y, x) in (0..8 >> level).flat_map(|z| (0..side * side).map(move |i| (z, i / side, i % side))) {
+            let cleared = level == 1 && z >= 2 && (1..4).contains(&x) && (2..6).contains(&y);
+            let at = level * 0x8000 + z * side * 256 + y * 256 + x * 4;
+            assert_eq!(bytes[at..at + 4], [if cleared { 255 } else { 0 }, 0, 0, 255], "level {level}, texel {x}, {y}, {z}");
+        }
+    }
+    m.release(texture.handle);
+    m.release(out.handle);
+}
+
 /// `MACBOX_METAL_ERROR_INFO`: the report of a failed command buffer, here
 /// of made-up encoders (one completed, one affected, then one faulted with
 /// 30 signposts), as the bridge prints and keeps it. At level 1 the faulted

@@ -327,6 +327,22 @@ pub(crate) fn clear_fold_any_size() -> bool {
     })
 }
 
+/// Whether a clear of part of a render target that no compute clear can
+/// write, or of part of a depth-stencil texture, clears only the given
+/// rectangles (`metal-bridge.sh::K_CLEAR_RECT`): by default.
+/// `MACBOX_METAL_RECT_CLEARS=0` clears the whole target, as before.
+#[cfg(windows)]
+pub(crate) fn rect_clears() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_METAL_RECT_CLEARS").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_METAL_RECT_CLEARS=0: clears of part of a depth target, or of a target shaders cannot write, clear all of it, as before");
+        }
+        on
+    })
+}
+
 /// Whether an indirect rectangle list of several records (or a count) is
 /// drawn, each record's rectangles expanded on the GPU;
 /// `MACBOX_METAL_RECT_INDIRECT_RECORDS=0` drops it and draws only those of

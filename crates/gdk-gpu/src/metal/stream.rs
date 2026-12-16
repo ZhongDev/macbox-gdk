@@ -73,6 +73,19 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// Rectangles of a render target or depth-stencil texture, by a draw
+    /// ([`Stream::clear_rects`]).
+    ClearRect = 32,
+}
+
+/// What [`Stream::clear_rects`] writes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RectClear {
+    /// A colour as the words of its channels: floats' bits (`kind` 0),
+    /// unsigned (1) or signed (2) integers.
+    Color { kind: u64, words: [u32; 4] },
+    /// The depth, the stencil or both; the plane not named is kept.
+    Depth { depth: Option<f32>, stencil: Option<u8> },
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -676,6 +689,27 @@ impl Stream {
         );
     }
 
+    /// Clears `rects` (x, y, width, height; not empty, inside the level) of
+    /// `slices` slices of `at`'s texture from `at.slice` on, with a pass of
+    /// its own for each slice, whatever the number of rectangles. Outside a
+    /// pass. The rest of the target is kept.
+    pub(crate) fn clear_rects(&mut self, at: Attachment, slices: u32, what: RectClear, rects: &[[u32; 4]]) {
+        let (what, words) = match what {
+            RectClear::Color { kind, words } => (kind, words),
+            RectClear::Depth { depth, stencil } => (
+                4 | u64::from(depth.is_some()) | u64::from(stencil.is_some()) << 1,
+                [depth.unwrap_or(0.0).to_bits(), u32::from(stencil.unwrap_or(0)), 0, 0],
+            ),
+        };
+        let two = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+        // A command's length has 16 bits.
+        for rects in rects.chunks(16384) {
+            let mut o = vec![what, at.texture, at.place(), u64::from(slices), two(words[0], words[1]), two(words[2], words[3])];
+            o.extend(rects.iter().flat_map(|r| [two(r[0], r[1]), two(r[2], r[3])]));
+            self.push(Kind::ClearRect, &o);
+        }
+    }
+
     /// Schedules GPU-side rectangle-list vertex expansion before the open pass
     /// for the immediately following indirect draw (indexed or non-indexed) of
     /// `records` records, at most `max_rects` rectangles each, and binds the
@@ -1001,6 +1035,32 @@ mod tests {
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);
+    }
+
+    /// The rectangles of a clear are one command, and more than its length
+    /// can say are several.
+    #[test]
+    fn rectangle_clears_are_framed_and_split_at_the_longest_command() {
+        let mut s = Stream::default();
+        let at = Attachment { texture: 9, level: 2, slice: 3, ..Default::default() };
+        s.clear_rects(at, 1, RectClear::Color { kind: 1, words: [1, 2, 3, 4] }, &[[5, 6, 7, 8], [9, 10, 11, 12]]);
+        let two = |a: u64, b: u64| a | b << 32;
+        assert_eq!(
+            s.words(),
+            &[32 | 11 << 16, 1, 9, 2 | 3 << 16, 1, two(1, 2), two(3, 4), two(5, 6), two(7, 8), two(9, 10), two(11, 12)]
+        );
+        for (depth, stencil, what) in [(Some(0.5), None, 5), (None, Some(7), 6), (Some(0.5), Some(7), 7)] {
+            let mut s = Stream::default();
+            s.clear_rects(at, 1, RectClear::Depth { depth, stencil }, &[[0, 0, 1, 1]]);
+            assert_eq!(s.words()[1], what);
+            let bits = depth.unwrap_or(0.0f32).to_bits();
+            assert_eq!(s.words()[5], two(u64::from(bits), u64::from(stencil.unwrap_or(0))));
+        }
+        let mut s = Stream::default();
+        s.clear_rects(at, 1, RectClear::Color { kind: 0, words: [0; 4] }, &vec![[0, 0, 1, 1]; 16385]);
+        assert_eq!(s.commands(), 2);
+        assert_eq!(s.words()[0] >> 16, 7 + 2 * 16384);
+        assert_eq!(s.words()[7 + 2 * 16384] >> 16, 9);
     }
 
     #[test]
