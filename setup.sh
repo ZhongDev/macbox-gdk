@@ -6,7 +6,8 @@
 # It installs the tools it needs with Homebrew, builds an x86_64 Wine from
 # CodeWeavers' CrossOver source, adds Apple's D3DMetal from the Game Porting
 # Toolkit in your Downloads folder, and builds MacBox. Run it again at any
-# time: finished steps are skipped. The first run takes about an hour.
+# time: finished steps are skipped, and a newer toolkit replaces the installed
+# one. The first run takes about an hour.
 set -eu
 ROOT="${0:A:h}"
 cd "$ROOT"
@@ -75,14 +76,40 @@ else
   DEPS="$ALIAS/target/deps-x86" tools/macos/build-crossover-wine.sh
 fi
 
-# 6. D3DMetal from Apple's Game Porting Toolkit.
-if [[ -d $WINE_DIR/lib/external/D3DMetal.framework ]]; then
-  say "D3DMetal already added"
+# 6. D3DMetal from Apple's Game Porting Toolkit: the newest .dmg in this folder
+# or Downloads, or the one GPTK_DMG names. An installed D3DMetal is replaced
+# by a newer one, or by whatever version GPTK_DMG has.
+framework="$WINE_DIR/lib/external/D3DMetal.framework"
+toolkit_version() { plutil -extract CFBundleVersion raw "$1/Resources/Info.plist" 2> /dev/null || true; }
+# Whether version $1 is newer than $2. 4.0b4 is beta 4 of 4.0, so a version
+# with no beta sorts after its betas.
+newer() {
+  local a="$1" b="$2"
+  [[ $a == *b* ]] || a+=z
+  [[ $b == *b* ]] || b+=z
+  [[ $a != $b && $(print -l -- "$a" "$b" | sort -V | tail -1) == $a ]]
+}
+installed="$(toolkit_version "$framework")"
+dmg="${GPTK_DMG:-}"
+if [[ -z $dmg ]]; then
+  # (N) keeps zsh quiet when nothing matches.
+  for f in "$ROOT"/Game_Porting_Toolkit*.dmg(N) "$HOME"/Downloads/Game_Porting_Toolkit*.dmg(N); do
+    if [[ -z $dmg || $f -nt $dmg ]]; then dmg="$f"; fi
+  done
+fi
+# The image looked at last, so that a run with nothing new does not open it
+# (GPTK_DMG's is always opened).
+seen="$WINE_DIR/.macbox-d3dmetal"
+image=
+if [[ -f $dmg ]]; then
+  image="$installed $(stat -f '%z %m' "$dmg") ${dmg:t}"
+elif [[ -n ${GPTK_DMG:-} ]]; then
+  die "GPTK_DMG names $dmg, which is not there"
+fi
+if [[ -n $installed && -z ${GPTK_DMG:-} && ( -z $image || "$(cat "$seen" 2> /dev/null)" == "$image" ) ]]; then
+  say "D3DMetal $installed already added"
 else
-  # (N) keeps zsh quiet when nothing matches, (om) puts the newest first.
-  downloads=("$HOME"/Downloads/Game_Porting_Toolkit*.dmg(Nom))
-  dmg="${GPTK_DMG:-${downloads[1]:-}}"
-  if [[ -z $dmg || ! -f $dmg ]]; then
+  if [[ -z $image ]]; then
     print
     print -P "%F{yellow}One manual step is left.%f Apple only gives D3DMetal to people who sign in, so you have to download it yourself:"
     print "  1. Open https://developer.apple.com/download/all/?q=game%20porting%20toolkit"
@@ -90,30 +117,49 @@ else
     print "  3. Leave it in your Downloads folder and run ./setup.sh again"
     exit 1
   fi
-  say "adding D3DMetal from ${dmg:t}"
-  outer="$(mktemp -d)"; inner="$(mktemp -d)"
+  outer="$(mktemp -d)"; inner="$(mktemp -d)"; stage="$WINE_DIR/.d3dmetal-new"
   # Detach both images however this step ends, so a failed run does not leave
   # the toolkit mounted for the next one.
   unmount() {
     hdiutil detach -quiet "$inner" 2> /dev/null || true
     hdiutil detach -quiet "$outer" 2> /dev/null || true
     rmdir "$inner" "$outer" 2> /dev/null || true
+    rm -rf "$stage"
   }
   trap unmount EXIT
   hdiutil attach -quiet -nobrowse -readonly -mountpoint "$outer" "$dmg" \
-    || die "could not open ${dmg:t}. It may be an incomplete download: delete it, download it again and run ./setup.sh again"
+    || die "could not open ${dmg:t}. If it is open in the Finder, eject it. Otherwise it may be an incomplete download: delete it, download it again and run ./setup.sh again"
   eval_dmg=("$outer"/Evaluation*.dmg(N))
   (( ${#eval_dmg} )) || die "${dmg:t} has no Evaluation .dmg inside. Check that it is Apple's Game Porting Toolkit"
   hdiutil attach -quiet -nobrowse -readonly -mountpoint "$inner" "$eval_dmg[1]" \
     || die "could not open ${eval_dmg[1]:t} inside ${dmg:t}"
   [[ -d $inner/redist/lib/external/D3DMetal.framework ]] \
     || die "${dmg:t} has no D3DMetal.framework where setup expects it (redist/lib/external). Download the newest Game Porting Toolkit and run ./setup.sh again"
-  # A half-copied framework would make the next run skip this step, so remove
-  # it if the copy fails.
-  ditto "$inner/redist/lib/" "$WINE_DIR/lib/" || {
-    rm -rf "$WINE_DIR/lib/external/D3DMetal.framework"
-    die "copying D3DMetal into Wine failed. Check the free space on this disk and run ./setup.sh again"
-  }
+  found="$(toolkit_version "$inner/redist/lib/external/D3DMetal.framework")"
+  [[ -n $found ]] || die "the D3DMetal.framework in ${dmg:t} names no version. Download the newest Game Porting Toolkit and run ./setup.sh again"
+  if [[ $found == $installed ]] || { [[ -n $installed && -z ${GPTK_DMG:-} ]] && ! newer "$found" "$installed"; }; then
+    say "D3DMetal $installed already added (${dmg:t} has ${found})"
+  else
+    say "adding D3DMetal $found from ${dmg:t}${installed:+, in place of $installed}"
+    # A whole copy beside the installed one first: if it fails, what is
+    # installed still works. The parts for an arm64 Wine (4.0 beta 4 on) are
+    # of no use to this x86_64 one.
+    rm -rf "$stage"
+    ditto "$inner/redist/lib/" "$stage/" \
+      || die "copying D3DMetal into Wine failed. Check the free space on this disk and run ./setup.sh again"
+    rm -rf "$stage"/wine/aarch64-*(N) "$stage/external/CrossArchitecture.framework" "$framework"
+    # A half-copied framework would make the next run skip this step, so
+    # remove it if the copy fails.
+    ditto "$stage/" "$WINE_DIR/lib/" || {
+      rm -rf "$framework"
+      die "copying D3DMetal into Wine failed. Check the free space on this disk and run ./setup.sh again"
+    }
+    # Built against this toolkit's shader compiler: run.sh builds it again,
+    # and with it the shaders MacBox brings.
+    rm -f "$ROOT/target/dxc-d3dmetal"
+    installed="$(toolkit_version "$framework")"
+  fi
+  print -r -- "$installed $(stat -f '%z %m' "$dmg") ${dmg:t}" > "$seen"
   unmount
   trap - EXIT
 fi

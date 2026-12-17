@@ -14,7 +14,7 @@ Requires an Apple Silicon Mac on macOS 15+ with Rosetta 2 (`softwareupdate --ins
 GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ```
 
-Installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` / `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
+Installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` / `libmetalirconverter.dylib` (the newest toolkit in this folder or `~/Downloads` if `GPTK_DMG` is omitted; run it again after downloading a newer one), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
 
 ### 2. Run a title
 
