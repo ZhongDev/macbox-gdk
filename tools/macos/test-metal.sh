@@ -1,5 +1,7 @@
 #!/bin/sh
 # Run the complete synthetic Metal suite and require hardware cases to execute.
+# With cargo test arguments, run those instead, in the same setup (a single
+# test, or the benchmark of crates/gdk-gpu/src/bvh_bench.rs).
 set -eu
 cd "$(dirname "$0")/../.."
 root=$PWD
@@ -36,6 +38,8 @@ MACBOX_GPU=metal
 MACBOX_METAL_DLL="Z:$(printf '%s' "$stub" | tr / '\\\\')"
 WINEDLLPATH="$bridge${WINEDLLPATH:+:$WINEDLLPATH}"
 export WINE MACBOX_GPU MACBOX_MSC_LIB MACBOX_METAL_DLL MACBOX_HELPER_DXC WINEDLLPATH
+
+[ "$#" -eq 0 ] || exec tools/macos/test-wine.sh "$@"
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT

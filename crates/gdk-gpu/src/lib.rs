@@ -232,6 +232,10 @@ mod alias_verify;
 mod watch;
 #[cfg(windows)]
 mod widened;
+// mac: times a synthetic ray-tracing walk on the Metal backend (ignored by
+// default).
+#[cfg(all(windows, test))]
+mod bvh_bench;
 // Whether the host opens heaps over process memory (ignored by default).
 #[cfg(all(windows, test))]
 mod inplace_probe;

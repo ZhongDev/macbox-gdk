@@ -86,6 +86,13 @@ static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The GPU time of the command buffers done since the last call, in
+/// nanoseconds (`crate::bvh_bench`).
+#[cfg(test)]
+pub(crate) fn take_gpu_ns() -> u64 {
+    GPU_NS.swap(0, Ordering::Relaxed)
+}
 /// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
 
