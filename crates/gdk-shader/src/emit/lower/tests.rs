@@ -2545,6 +2545,23 @@ fn a_bvh_node_is_read_only_for_a_triangle_or_a_box() {
     assert!(guarded.shape.branches <= before.shape.branches + 1);
 }
 
+/// The shorter box test (the default) runs fewer instructions than the one
+/// before (`Mac::no_bvh_short_box`), but for a branch of its own that only
+/// rays with an inverse direction of 0 or NaN take, and loads the same; that
+/// both give the same words is `bvh_tests`'.
+#[test]
+fn the_shorter_box_test_has_one_branch_more_and_the_same_loads() {
+    let short = bvh_node_test(super::Mac::default());
+    let before = bvh_node_test(super::Mac {
+        no_bvh_short_box: true,
+        ..Default::default()
+    });
+    println!("BVH node test: DXIL instructions {} -> {}", before.shape.instructions, short.shape.instructions);
+    assert_eq!(short.shape.branches, before.shape.branches + 1);
+    let loads = |l: &super::Lowered| l.raw_loads.clone().map(|of| of.len());
+    assert_eq!(loads(&short), loads(&before));
+}
+
 /// A box32 node's last 48 bytes are read through its first 64 bytes'
 /// page-table lookup, and looked up again only in lanes whose node starts
 /// in the last 64 bytes of a page (`raw_load_past`): the head's lookup

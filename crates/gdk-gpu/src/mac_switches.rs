@@ -1107,6 +1107,21 @@ pub(crate) fn no_bvh_node_guard() -> bool {
     })
 }
 
+/// Whether the box test of a BVH node keeps its longer form, as before
+/// (`gdk_shader::emit::Options::no_bvh_short_box`): `MACBOX_BVH_SHORT_BOX=0`.
+/// By default it is the shorter one, with the same results.
+pub(crate) fn no_bvh_short_box() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let value = std::env::var("MACBOX_BVH_SHORT_BOX").ok();
+        let off = !setting(value.as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_BVH_SHORT_BOX=0: the box test of BVH nodes in its longer form, as before");
+        }
+        off
+    })
+}
+
 /// Whether the steps of the IEEE f32 division sequence refuse a program,
 /// as before (`gdk_shader::emit::Options::no_ieee_div`):
 /// `MACBOX_IEEE_DIV=0`. By default they are lowered.

@@ -436,6 +436,131 @@ impl Lower<'_> {
     /// The child pointers of a box node (`w`: its 28 dwords, past 16 zero
     /// unless box32), sorted by distance.
     fn bvh_box(&mut self, w: &[V], ty: V, ray: &Ray) -> [V; 4] {
+        if self.x.mac.no_bvh_short_box {
+            self.bvh_box_long(w, ty, ray)
+        } else {
+            self.bvh_box_short(w, ty, ray)
+        }
+    }
+
+    /// Box `i`'s planes, min xyz then max xyz, as f32 from either layout.
+    fn box_planes(&mut self, w: &[V], i: usize, is16: V) -> [V; 6] {
+        let c = self.cur;
+        std::array::from_fn(|j| {
+            let wide = self.as_float(w[4 + 6 * i + j]);
+            // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
+            let half = w[4 + 3 * i + j / 2];
+            let half = if j % 2 == 1 {
+                let k16 = self.s.m.i32(16);
+                self.s.m.bin(c, Bin::LShr, half, k16)
+            } else {
+                half
+            };
+            let half = self.f16_to_f32(c, half);
+            self.s.m.select(c, is16, half, wide)
+        })
+    }
+
+    /// [`Self::bvh_box`]: [`Self::bvh_box_long`]'s results in fewer
+    /// operations. The differences, each without effect:
+    /// * A ray in a plane (`0 * inf`, NaN) needs no repair: the ordered
+    ///   compares below are false for NaN, so the plane bounds nothing.
+    /// * A distance that is NaN for a plane off the origin misses the box.
+    ///   With an inverse direction that is a number other than 0 that is
+    ///   where the plane's difference is NaN, which is all the common path
+    ///   asks; the other inverses, which no sound ray has, take a branch
+    ///   first that asks it of every plane ([`Self::sound_children`]).
+    /// * The extent bounds every box's interval from the start.
+    /// * The sort runs on one unsigned key a child: the bits of its
+    ///   distance (never negative: ordered as the numbers are), all ones
+    ///   for no child. Equal distances stay in place, as before.
+    fn bvh_box_short(&mut self, w: &[V], ty: V, ray: &Ray) -> [V; 4] {
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let is16 = self.s.m.cmp(c, pred::EQ, ty, four);
+        let pointers = self.sound_children(w, is16, ray);
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let inf = self.s.m.f32(f32::INFINITY.to_bits());
+        let none = self.s.m.i32(INVALID);
+        let pos = ray.inv.map(|inv| self.s.m.cmp(c, pred::OGE, inv, zero));
+        // A NaN extent bounds nothing.
+        let bounded = self.s.m.cmp(c, pred::OLT, ray.extent, inf);
+        let extent = self.s.m.select(c, bounded, ray.extent, inf);
+        let mut child = [none; 4];
+        let mut key = [none; 4];
+        for i in 0..4 {
+            let b = self.box_planes(w, i, is16);
+            let mut out = self.s.m.bool(false);
+            let (mut near, mut far) = (zero, extent);
+            for a in 0..3 {
+                let d = [b[a], b[3 + a]].map(|p| self.s.m.bin(c, Bin::Sub, p, ray.origin[a]));
+                let t = d.map(|d| self.s.m.bin(c, Bin::Mul, d, ray.inv[a]));
+                let undefined = self.s.m.cmp(c, pred::UNO, d[0], d[1]);
+                out = self.s.m.bin(c, Bin::Or, out, undefined);
+                let n = self.s.m.select(c, pos[a], t[0], t[1]);
+                let x = self.s.m.select(c, pos[a], t[1], t[0]);
+                let more = self.s.m.cmp(c, pred::OGT, n, near);
+                near = self.s.m.select(c, more, n, near);
+                let less = self.s.m.cmp(c, pred::OLT, x, far);
+                far = self.s.m.select(c, less, x, far);
+            }
+            let within = self.s.m.cmp(c, pred::OLE, near, far);
+            let kept = self.s.m.select(c, within, pointers[i], none);
+            child[i] = self.s.m.select(c, out, none, kept);
+            // By the child, not the hit: a box hit whose pointer is all
+            // ones is no child either.
+            let is_none = self.s.m.cmp(c, pred::EQ, child[i], none);
+            let near = self.as_int(near);
+            key[i] = self.s.m.select(c, is_none, none, near);
+        }
+        // GPURT's network: a child moves before a farther one.
+        for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+            let swap = self.s.m.cmp(c, pred::IULT, key[b], key[a]);
+            for of in [&mut child, &mut key] {
+                let (x, y) = (of[a], of[b]);
+                of[a] = self.s.m.select(c, swap, y, x);
+                of[b] = self.s.m.select(c, swap, x, y);
+            }
+        }
+        child
+    }
+
+    /// A box node's child pointers, all ones for the boxes a ray with an
+    /// inverse direction of 0 or NaN (from an infinite or NaN direction)
+    /// misses for it: those with a plane off the origin whose distance is
+    /// NaN. In a branch only lanes with such a ray run; the pointers as they
+    /// are for the others. A walk must not hit what it missed before: a ray
+    /// of NaN that hits every box goes round until the title's own limit.
+    fn sound_children(&mut self, w: &[V], is16: V, ray: &Ray) -> [V; 4] {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        // Equal to 0 or NaN.
+        let [x, y, z] = ray.inv.map(|inv| self.s.m.cmp(c, pred::UEQ, inv, zero));
+        let xy = self.s.m.bin(c, Bin::Or, x, y);
+        let odd = self.s.m.bin(c, Bin::Or, xy, z);
+        let at = self.begin_guarded(Some(odd));
+        let c = self.cur;
+        let none = self.s.m.i32(INVALID);
+        let kept: [(V, V); 4] = std::array::from_fn(|i| {
+            let b = self.box_planes(w, i, is16);
+            let mut out = self.s.m.bool(false);
+            for (j, plane) in b.into_iter().enumerate() {
+                let d = self.s.m.bin(c, Bin::Sub, plane, ray.origin[j % 3]);
+                let t = self.s.m.bin(c, Bin::Mul, d, ray.inv[j % 3]);
+                let undefined = self.s.m.cmp(c, pred::UNO, t, t);
+                let off = self.s.m.cmp(c, pred::UNE, d, zero);
+                let both = self.s.m.bin(c, Bin::And, undefined, off);
+                out = self.s.m.bin(c, Bin::Or, out, both);
+            }
+            (self.s.m.select(c, out, none, w[i]), w[i])
+        });
+        let kept = self.end_guarded(at, &kept);
+        [kept[0], kept[1], kept[2], kept[3]]
+    }
+
+    /// [`Self::bvh_box`] as it was (`Mac::no_bvh_short_box`).
+    fn bvh_box_long(&mut self, w: &[V], ty: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let is16 = self.s.m.cmp(c, pred::EQ, ty, four);
@@ -448,21 +573,7 @@ impl Lower<'_> {
         let mut child = [none; 4];
         let mut key = [zero; 4];
         for i in 0..4 {
-            // min xyz, max xyz.
-            let mut b = [zero; 6];
-            for (j, x) in b.iter_mut().enumerate() {
-                let wide = self.as_float(w[4 + 6 * i + j]);
-                // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
-                let half = w[4 + 3 * i + j / 2];
-                let half = if j % 2 == 1 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, half, k16)
-                } else {
-                    half
-                };
-                let half = self.f16_to_f32(c, half);
-                *x = self.s.m.select(c, is16, half, wide);
-            }
+            let b = self.box_planes(w, i, is16);
             let mut nan = self.s.m.bool(false);
             let (mut near, mut far) = (zero, inf);
             for a in 0..3 {

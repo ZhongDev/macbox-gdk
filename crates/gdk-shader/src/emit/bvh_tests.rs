@@ -743,19 +743,51 @@ fn run_cases_with(wide: bool, batches: usize, memory: bool, miss: bool) {
 
 /// [`run_cases`] with the Mac line's settings `mac`.
 fn run_cases_mac(wide: bool, batches: usize, memory: bool, mac: lower::Mac) {
+    let mut rng = Rng(if wide { 77 } else { 7 });
+    let batches = batches_of(batches, || case(&mut rng));
+    run_batches(wide, &batches, memory, mac);
+}
+
+/// A node's dwords, its pointer type and the ray: one lane's work.
+type Case = (Vec<u32>, u32, Ray);
+
+fn batches_of(n: usize, mut case: impl FnMut() -> Case) -> Vec<Vec<Case>> {
+    (0..n).map(|_| (0..LANES).map(|_| case()).collect()).collect()
+}
+
+/// `batches` through the lowering with the settings `mac` on each host GPU,
+/// against the reference.
+fn run_batches(wide: bool, batches: &[Vec<Case>], memory: bool, mac: lower::Mac) {
     let miss = mac.bvh_miss;
+    for (label, out) in results(wide, batches, memory, mac) {
+        let (mut hits, mut tris) = (0, 0);
+        for (cases, out) in batches.iter().zip(&out) {
+            for (n, (w, ty, ray)) in cases.iter().enumerate() {
+                let want = if miss { missed(*ty) } else { intersect(w, *ty, ray) };
+                let got = &out[4 * n..4 * n + 4];
+                assert_eq!(got, want, "{label}: type {ty}, {ray:?}, node {w:08x?}");
+                match ty {
+                    0..=3 => tris += usize::from(f32::from_bits(want[0]).is_finite()),
+                    4 | 5 => hits += want.iter().filter(|&&c| c != INVALID).count(),
+                    _ => {}
+                }
+            }
+        }
+        eprintln!("{label}: equal ({hits} boxes and {tris} triangles hit)");
+    }
+}
+
+/// What each host GPU (at least one) gives for `batches`: four dwords a
+/// lane, a batch at a time.
+fn results(wide: bool, batches: &[Vec<Case>], memory: bool, mac: lower::Mac) -> Vec<(&'static str, Vec<Vec<u32>>)> {
     let shader = build_with(wide, memory, mac);
     // A program with the BVH instruction reads its root SRV as title
     // memory too.
     assert!(shader.memory);
-    let mut rng = Rng(if wide { 77 } else { 7 });
-    let batches: Vec<Vec<(Vec<u32>, u32, Ray)>> = (0..batches)
-        .map(|_| (0..LANES).map(|_| case(&mut rng)).collect())
-        .collect();
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut ran = 0;
+    let mut ran = Vec::new();
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {label} device; skipped");
@@ -773,8 +805,7 @@ fn run_cases_mac(wide: bool, batches: usize, memory: bool, mac: lower::Mac) {
                 _ => panic!("{u:?}"),
             };
         }
-        let (mut hits, mut tris) = (0, 0);
-        for cases in &batches {
+        let run = |cases: &Vec<Case>| {
             // Rays, then the nodes, 128 bytes each.
             let nodes = (LANES * 64) as u32;
             let mut data = vec![0u32; LANES * 16 + LANES * 32];
@@ -803,33 +834,48 @@ fn run_cases_mac(wide: bool, batches: usize, memory: bool, mac: lower::Mac) {
                 View::NullPair,
                 View::Pair,
             ];
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots,
-                        views: &views,
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
+            let work = Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] };
+            let mut out = host
+                .dispatch(&root, &pso, &work)
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            for (n, (w, ty, ray)) in cases.iter().enumerate() {
-                let want = if miss { missed(*ty) } else { intersect(w, *ty, ray) };
-                let got = &out[0][4 * n..4 * n + 4];
-                assert_eq!(got, want, "{label}: type {ty}, {ray:?}, node {w:08x?}");
-                match ty {
-                    0..=3 => tris += usize::from(f32::from_bits(want[0]).is_finite()),
-                    4 | 5 => hits += want.iter().filter(|&&c| c != INVALID).count(),
-                    _ => {}
-                }
-            }
-        }
-        eprintln!("{label}: equal ({hits} boxes and {tris} triangles hit)");
-        ran += 1;
+            out.swap_remove(0)
+        };
+        ran.push((label, batches.iter().map(run).collect()));
     }
-    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+    assert!(!ran.is_empty(), "neither hardware nor WARP SM 6.6 device available");
+    ran
+}
+
+/// A box node under an extreme ray: directions and inverses that are NaN,
+/// infinite or 0, an extent that is NaN, negative or 0, origins on planes,
+/// and children whose pointer is all ones though their box is hit.
+fn extreme_case(rng: &mut Rng) -> Case {
+    let (mut w, ty, mut ray) = std::iter::repeat_with(|| case(rng)).find(|c| c.1 == 4 || c.1 == 5).expect("a box node");
+    const ODD: [f32; 5] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0];
+    for k in 0..3 {
+        if rng.below(3) == 0 {
+            ray.dir[k] = ODD[rng.below(5) as usize];
+            ray.inv[k] = 1.0 / ray.dir[k];
+        }
+        if rng.below(8) == 0 {
+            // An inverse the program did not divide for.
+            ray.inv[k] = ODD[rng.below(5) as usize];
+        }
+        if rng.below(4) == 0 {
+            // A plane on the origin, in the first box.
+            let x = if ty == 4 { half(w[4 + k / 2] >> (16 * (k % 2))) } else { f32::from_bits(w[4 + k]) };
+            ray.origin[k] = if x.is_finite() { x } else { ODD[rng.below(5) as usize] };
+        }
+    }
+    if rng.below(4) == 0 {
+        ray.extent = [f32::NAN, -1.0, 0.0, -0.0, f32::NEG_INFINITY][rng.below(5) as usize];
+    }
+    for child in &mut w[..4] {
+        if rng.below(4) == 0 {
+            *child = INVALID;
+        }
+    }
+    (w, ty, ray)
 }
 
 /// What `lower::Mac::bvh_miss` gives for a node behind a pointer of type
@@ -867,6 +913,74 @@ fn intersections_reading_every_node_on_the_gpu_equal_the_reference() {
     let mac = lower::Mac { no_bvh_node_guard: true, ..Default::default() };
     run_cases_mac(false, 4, false, mac);
     run_cases_mac(true, 4, true, mac);
+}
+
+/// Box nodes under extreme rays ([`extreme_case`]) give the reference's
+/// children, in the shorter box test (the default) and the longer one
+/// (`Mac::no_bvh_short_box`, `MACBOX_BVH_SHORT_BOX=0`).
+#[test]
+fn boxes_under_extreme_rays_on_the_gpu_equal_the_reference() {
+    let mut rng = Rng(0xE7);
+    let batches = batches_of(16, || extreme_case(&mut rng));
+    let hit = |(w, ty, ray): &Case| intersect(w, *ty, ray) != [INVALID; 4];
+    let hits = batches.iter().flatten().filter(|c| hit(c)).count();
+    let undefined = |r: &Ray| r.inv.iter().any(|x| x.is_nan());
+    let odd = batches.iter().flatten().filter(|c| undefined(&c.2)).count();
+    assert!(hits > 400 && odd > 400, "{hits} nodes hit, {odd} NaN inverses");
+    for no_bvh_short_box in [false, true] {
+        run_batches(false, &batches, false, lower::Mac { no_bvh_short_box, ..Default::default() });
+    }
+    // Also from title memory behind 64-bit pointers, and in the test every
+    // lane reads its node for.
+    run_batches(true, &batches, true, Default::default());
+    run_batches(false, &batches, false, lower::Mac { no_bvh_node_guard: true, ..Default::default() });
+}
+
+/// The shorter box test and the longer one give the same words for planes,
+/// origins, inverses, extents and pointers of any bits at all, numbers the
+/// host may flush to 0 among them (why no reference is asked).
+#[test]
+fn the_two_box_tests_agree_on_any_bits_on_the_gpu() {
+    let mut rng = Rng(0xB1);
+    // Any bits, or near each other: one exponent, or tiny.
+    let mut word = move |like: u32| match rng.below(8) {
+        0 => rng.next(),
+        1 => rng.next() & 0x807F_FFFF,
+        2 => [0x7FC0_0000, 0x7F80_0000, 0xFF80_0000, 0, 0x8000_0000, INVALID][rng.below(6) as usize],
+        _ => like & 0xFF80_0000 | rng.next() & 0x807F_FFFF,
+    };
+    let batches = batches_of(64, || {
+        let like = [0x3F80_0000, 0x4000_0000, 0x0080_0000, 0x7E80_0000][(word(0) & 3) as usize];
+        let mut w: Vec<u32> = (0..28).map(|_| word(like)).collect();
+        let ty = 4 + (word(0) & 1);
+        if word(0) & 3 != 0 {
+            // In order, so that some are hit.
+            for i in 0..4 {
+                for a in 0..3 {
+                    let (lo, hi) = (4 + 6 * i + a, 7 + 6 * i + a);
+                    if f32::from_bits(w[lo]) > f32::from_bits(w[hi]) {
+                        w.swap(lo, hi);
+                    }
+                }
+            }
+        }
+        let mut three = || std::array::from_fn(|_| f32::from_bits(word(like)));
+        let (origin, dir, inv) = (three(), three(), three());
+        (w, ty, Ray { extent: f32::from_bits(word(0x7F00_0000)), origin, dir, inv })
+    });
+    let of = |no_bvh_short_box| results(false, &batches, false, lower::Mac { no_bvh_short_box, ..Default::default() });
+    let (short, long) = (of(false), of(true));
+    for ((label, short), (_, long)) in short.iter().zip(&long) {
+        let hits = long.iter().flatten().filter(|&&w| w != INVALID).count();
+        assert!(hits > 1000, "{label}: {hits} children hit");
+        for (b, cases) in batches.iter().enumerate() {
+            for (n, (w, ty, ray)) in cases.iter().enumerate() {
+                let at = 4 * n..4 * n + 4;
+                assert_eq!(short[b][at.clone()], long[b][at], "{label}: type {ty}, {ray:?}, node {w:08x?}");
+            }
+        }
+        eprintln!("{label}: equal ({hits} children hit)");
+    }
 }
 
 /// The title address of the rays and nodes in the title-memory runs.

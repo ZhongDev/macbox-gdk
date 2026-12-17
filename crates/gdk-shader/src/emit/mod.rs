@@ -981,6 +981,15 @@ pub struct Options {
     /// its own; the results are the same (`lower::bvh`; after the
     /// srt54558 fork's 3bbaf35). The shader cache keys on it. Mac.
     pub no_bvh_node_guard: bool,
+    /// The box test of a BVH node picks each plane's distance apart to
+    /// repair `0 * inf`, and sorts children on their distance and their
+    /// validity apart, as before (`MACBOX_BVH_SHORT_BOX=0`). Without it
+    /// (the default) ordered compares pass such a plane by, only rays with
+    /// an inverse direction of 0 or NaN look for NaN distances (in a branch
+    /// of their own) and the sort runs on one integer key a child: fewer
+    /// operations, the same results for every node and ray (`lower::bvh`).
+    /// The shader cache keys on it. Mac.
+    pub no_bvh_short_box: bool,
     /// UNORM and SNORM codes of typed buffer and vertex loads
     /// (`tbuffer_load_format_*`) convert in integers with a division by a
     /// constant, as before (`MACBOX_FLOAT_NORM=0`). Without it (the
@@ -1829,6 +1838,7 @@ fn emit_form_with(
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             no_bvh_node_guard: options.no_bvh_node_guard,
+            no_bvh_short_box: options.no_bvh_short_box,
             no_float_norm: options.no_float_norm,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,

@@ -483,6 +483,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And the longer box test of BVH nodes, as before
+    // (`MACBOX_BVH_SHORT_BOX=0`); the shorter one (the default), nothing.
+    let key = if options.no_bvh_short_box {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no bvh short box");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And normalized codes converted in integers, as before
     // (`MACBOX_FLOAT_NORM=0`); the float form (the default), nothing.
     let key = if options.no_float_norm {
@@ -874,6 +884,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         no_bvh_node_guard: crate::mac_switches::no_bvh_node_guard(),
+        no_bvh_short_box: crate::mac_switches::no_bvh_short_box(),
         no_float_norm: crate::mac_switches::no_float_norm(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
@@ -1840,6 +1851,17 @@ mod tests {
         let before = gdk_shader::emit::Options { no_bvh_node_guard: true, ..guard };
         assert_ne!(translation_build(guard), translation_build(before));
         assert_eq!(translation_build(guard), translation_build(gdk_shader::emit::Options { no_bvh_node_guard: false, ..guard }));
+    }
+
+    /// The longer box test of BVH nodes (`Options::no_bvh_short_box`)
+    /// changes translations, so the cache keys on it; the default keeps the
+    /// key without it.
+    #[test]
+    fn the_cache_keys_on_no_bvh_short_box() {
+        let short = gdk_shader::emit::Options::default();
+        let before = gdk_shader::emit::Options { no_bvh_short_box: true, ..short };
+        assert_ne!(translation_build(short), translation_build(before));
+        assert_eq!(translation_build(short), translation_build(gdk_shader::emit::Options { no_bvh_short_box: false, ..short }));
     }
 
     /// Title-memory loads a dword a call (`Options::no_wide_memory`) change
