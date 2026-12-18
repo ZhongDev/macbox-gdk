@@ -940,13 +940,14 @@ pub struct Options {
     /// the same one call as any other lane, from the copy's first bytes
     /// (offset 0, or `offset & 3`), and selects move them into place, the
     /// dwords before the copy's start 0, instead of a branch to a call a
-    /// dword for those lanes (`MACBOX_BVH_WIDE_SHIFT=1`;
+    /// dword for those lanes (`MACBOX_BVH_WIDE_SHIFT`;
     /// `lower::Lower::wide_memory_dwords`). The same dwords where the
     /// converter checks a raw view's bounds (the default's dwords before
     /// the copy's start lie past the view's end there, and read 0); without
     /// those checks the default's reads there are undefined, and these
-    /// read 0. Loads of more than four dwords keep the branch. Off by
-    /// default. The shader cache keys on it. Mac.
+    /// read 0. Loads of more than four dwords keep the branch. Off in
+    /// `Options::default`; the Mac runtime turns it on unless
+    /// `MACBOX_BVH_WIDE_SHIFT=0`. The shader cache keys on it. Mac.
     pub bvh_wide_shift: bool,
     /// 16-bit float results are the host's conversion
     /// (`dx.op.legacyF32ToF16`, toward zero by a step back where the
@@ -1013,8 +1014,9 @@ pub struct Options {
     /// lookup's 64 KiB page, at the same offset from the same copy's start:
     /// the same view and offset, so the same dwords. The other lanes look
     /// their page up as before, in a branch of their own
-    /// (`MACBOX_BVH_RECORD_LOOKUP=1`; `lower::record`). Off by default. The
-    /// shader cache keys on it. Mac.
+    /// (`lower::record`). Off in `Options::default`; the Mac runtime turns
+    /// it on unless `MACBOX_BVH_RECORD_LOOKUP=0`. The shader cache keys on
+    /// it. Mac.
     pub bvh_record_lookup: bool,
     /// UNORM and SNORM codes of typed buffer and vertex loads
     /// (`tbuffer_load_format_*`) convert in integers with a division by a

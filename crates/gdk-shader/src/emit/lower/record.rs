@@ -1,7 +1,7 @@
 //! Mac: one page-table lookup shared by the reads of a record whose
 //! addresses differ in ways the page keys cannot see (`Mac::bvh_record_lookup`,
-//! `emit::Options::bvh_record_lookup`, `MACBOX_BVH_RECORD_LOOKUP=1`; off by
-//! default).
+//! `emit::Options::bvh_record_lookup`, on in the Mac
+//! runtime unless `MACBOX_BVH_RECORD_LOOKUP=0`).
 //!
 //! Kept lookups (`lower::mem_cache`) serve a later read only where its
 //! address has the same page key: the same base with an offset that keeps

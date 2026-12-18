@@ -200,7 +200,7 @@ pub(crate) struct Mac {
     /// from 0 or less than 4 where its offset would wrap past 32 bits, and
     /// moves them into place with selects, instead of a branch around a
     /// call a dword (`Lower::wide_memory_dwords`,
-    /// `emit::Options::bvh_wide_shift`, `MACBOX_BVH_WIDE_SHIFT=1`).
+    /// `emit::Options::bvh_wide_shift`, `MACBOX_BVH_WIDE_SHIFT=0` turns it off).
     pub bvh_wide_shift: bool,
     /// 16-bit float results through the host's conversion, and the fused
     /// `v_fma_f16` as an f32 multiply-add ([`super::host16`],
@@ -239,7 +239,7 @@ pub(crate) struct Mac {
     /// A title-memory read of more than a dword whose lookup no kept one
     /// gives tries the first lookup made afresh in its IR block where it
     /// lies in that lookup's 64 KiB page (`lower::record`,
-    /// `emit::Options::bvh_record_lookup`, `MACBOX_BVH_RECORD_LOOKUP=1`).
+    /// `emit::Options::bvh_record_lookup`, `MACBOX_BVH_RECORD_LOOKUP=0` turns it off).
     pub bvh_record_lookup: bool,
     /// Normalized codes of typed buffer loads convert in integers, as
     /// before (`Lower::norm_quotient`, `emit::Options::no_float_norm`,

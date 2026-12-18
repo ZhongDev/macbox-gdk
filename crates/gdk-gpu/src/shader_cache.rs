@@ -425,8 +425,8 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         key
     };
     // And wide title-memory loads that wrap read in one call and moved
-    // into place (`MACBOX_BVH_WIDE_SHIFT=1`), only where such loads are
-    // made; off, nothing.
+    // into place (on unless `MACBOX_BVH_WIDE_SHIFT=0`), only where such
+    // loads are made; off, nothing.
     let key = if options.wide_loads && !options.no_wide_memory && options.bvh_wide_shift {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -504,8 +504,8 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
-    // And reads through the last fresh lookup of their page
-    // (`MACBOX_BVH_RECORD_LOOKUP=1`); without (the default), nothing.
+    // And reads through the first fresh lookup of their page (on unless
+    // `MACBOX_BVH_RECORD_LOOKUP=0`); without, nothing.
     let key = if options.bvh_record_lookup {
         let mut h = blake3::Hasher::new();
         h.update(&key);

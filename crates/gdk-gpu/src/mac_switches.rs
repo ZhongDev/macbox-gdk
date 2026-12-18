@@ -1094,16 +1094,16 @@ pub(crate) fn no_wide_memory() -> bool {
 /// four dwords whose offset would wrap past 32 bits (an access before its
 /// copy's start) reads them with the same one call as any other lane, and
 /// selects move them into place, instead of a branch to a call a dword
-/// (`gdk_shader::emit::Options::bvh_wide_shift`): only with
-/// `MACBOX_BVH_WIDE_SHIFT=1`. The same dwords where the converter checks a
+/// (`gdk_shader::emit::Options::bvh_wide_shift`): by default; not with
+/// `MACBOX_BVH_WIDE_SHIFT=0`. The same dwords where the converter checks a
 /// raw view's bounds.
 pub(crate) fn bvh_wide_shift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let value = std::env::var("MACBOX_BVH_WIDE_SHIFT").ok();
-        let on = setting(value.as_deref().map(str::trim), false);
-        if on {
-            tracing::info!("MACBOX_BVH_WIDE_SHIFT=1: wide title-memory loads that wrap are one call and selects");
+        let on = setting(value.as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_BVH_WIDE_SHIFT=0: wide title-memory loads that wrap read a dword a call, as before");
         }
         on
     })
@@ -1142,16 +1142,17 @@ pub(crate) fn no_bvh_short_box() -> bool {
 }
 
 /// Whether a title-memory read of more than a dword whose page no kept
-/// lookup names reads through the last lookup made afresh where it lies in
-/// that lookup's page (`gdk_shader::emit::Options::bvh_record_lookup`):
-/// `MACBOX_BVH_RECORD_LOOKUP=1`. Off by default; the results are the same.
+/// lookup names reads through the first lookup made afresh in its block
+/// where it lies in that lookup's page
+/// (`gdk_shader::emit::Options::bvh_record_lookup`): by default; not with
+/// `MACBOX_BVH_RECORD_LOOKUP=0`. The results are the same.
 pub(crate) fn bvh_record_lookup() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let value = std::env::var("MACBOX_BVH_RECORD_LOOKUP").ok();
-        let on = setting(value.as_deref().map(str::trim), false);
-        if on {
-            tracing::info!("MACBOX_BVH_RECORD_LOOKUP=1: title-memory reads in a looked-up page reuse that lookup");
+        let on = setting(value.as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_BVH_RECORD_LOOKUP=0: every title-memory read looks up its page, as before");
         }
         on
     })
