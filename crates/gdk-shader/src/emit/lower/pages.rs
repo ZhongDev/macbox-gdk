@@ -103,6 +103,24 @@ impl Lower<'_> {
         r
     }
 
+    /// What [`Lower::raw_buffer_load`] reads for dword `k` of the access
+    /// through `h` whose offset [`Lower::memory`] gave as `at`, in place of
+    /// the load's own dword: in the lanes that cross a page (the first
+    /// value), that dword through its own page's copy (the second, f32).
+    /// `None` where the load's own dword stands (dword 0, or no split).
+    pub(super) fn crossing_tail(&self, h: V, at: V, k: usize) -> Option<(V, V)> {
+        let read = self.pages.reads.get(&h)?;
+        let first = self.dword_from(read.split, at)?;
+        let n = first + k;
+        if n == 0 {
+            return None;
+        }
+        read.words.get(n - 1).map(|&w| (read.split.crosses, w))
+    }
+
+    /// `dx.op.rawBufferLoad.f32` of `args`, as [`Lower::raw_buffer_load`]
+    /// without its page split: the dwords at the offset given, through
+    /// the handle's own view.
     pub(super) fn raw_op(&mut self, block: usize, args: &[V]) -> V {
         self.s.op(
             block,

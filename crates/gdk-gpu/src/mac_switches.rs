@@ -1090,6 +1090,25 @@ pub(crate) fn no_wide_memory() -> bool {
     })
 }
 
+/// Whether, with title-memory loads four dwords a call, a load of two to
+/// four dwords whose offset would wrap past 32 bits (an access before its
+/// copy's start) reads them with the same one call as any other lane, and
+/// selects move them into place, instead of a branch to a call a dword
+/// (`gdk_shader::emit::Options::bvh_wide_shift`): only with
+/// `MACBOX_BVH_WIDE_SHIFT=1`. The same dwords where the converter checks a
+/// raw view's bounds.
+pub(crate) fn bvh_wide_shift() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MACBOX_BVH_WIDE_SHIFT").ok();
+        let on = setting(value.as_deref().map(str::trim), false);
+        if on {
+            tracing::info!("MACBOX_BVH_WIDE_SHIFT=1: wide title-memory loads that wrap are one call and selects");
+        }
+        on
+    })
+}
+
 /// Whether a BVH node test reads the node in every lane and runs the box
 /// and triangle tests each under a guard, as before
 /// (`gdk_shader::emit::Options::no_bvh_node_guard`): `MACBOX_BVH_NODE_GUARD=0`.

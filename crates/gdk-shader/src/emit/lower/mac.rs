@@ -195,6 +195,13 @@ pub(crate) struct Mac {
     /// run time are read a dword a call, as before (`Lower::wide_memory_dwords`,
     /// `emit::Options::no_wide_memory`, `MACBOX_WIDE_MEMORY=0`).
     pub no_wide_memory: bool,
+    /// With [`Mac::wide_loads`] and title-memory loads four dwords a call:
+    /// a load of two to four dwords reads them in one call in every lane,
+    /// from 0 or less than 4 where its offset would wrap past 32 bits, and
+    /// moves them into place with selects, instead of a branch around a
+    /// call a dword (`Lower::wide_memory_dwords`,
+    /// `emit::Options::bvh_wide_shift`, `MACBOX_BVH_WIDE_SHIFT=1`).
+    pub bvh_wide_shift: bool,
     /// 16-bit float results through the host's conversion, and the fused
     /// `v_fma_f16` as an f32 multiply-add ([`super::host16`],
     /// `emit::Options::f16_host`; from staged-copy): the exact forms' results

@@ -933,6 +933,21 @@ pub struct Options {
     /// (`lower::Lower::wide_memory_dwords`; after the fork's d2d0cc5).
     /// The shader cache keys on it. Mac.
     pub no_wide_memory: bool,
+    /// With [`Options::wide_loads`] and title-memory loads four dwords a
+    /// call (not [`Options::no_wide_memory`]): a load of two to four dwords
+    /// whose offset would wrap past 32 bits (an access that starts before
+    /// its copy's start, on the page that copy took) reads its dwords with
+    /// the same one call as any other lane, from the copy's first bytes
+    /// (offset 0, or `offset & 3`), and selects move them into place, the
+    /// dwords before the copy's start 0, instead of a branch to a call a
+    /// dword for those lanes (`MACBOX_BVH_WIDE_SHIFT=1`;
+    /// `lower::Lower::wide_memory_dwords`). The same dwords where the
+    /// converter checks a raw view's bounds (the default's dwords before
+    /// the copy's start lie past the view's end there, and read 0); without
+    /// those checks the default's reads there are undefined, and these
+    /// read 0. Loads of more than four dwords keep the branch. Off by
+    /// default. The shader cache keys on it. Mac.
+    pub bvh_wide_shift: bool,
     /// 16-bit float results are the host's conversion
     /// (`dx.op.legacyF32ToF16`, toward zero by a step back where the
     /// program's MODE asks for that) instead of rounded in integer code,
@@ -1843,6 +1858,7 @@ fn emit_form_with(
             across: options.halves_across,
             wide_loads: options.wide_loads,
             no_wide_memory: options.no_wide_memory,
+            bvh_wide_shift: options.bvh_wide_shift,
             f16_host: options.f16_host,
             no_f16_fused_odd: options.no_f16_fused_odd,
             no_ieee_div: options.no_ieee_div,

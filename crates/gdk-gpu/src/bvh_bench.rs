@@ -793,6 +793,9 @@ fn walks_of_a_synthetic_city() {
     let base = settings();
     let long = Options { no_bvh_short_box: true, ..base };
     let record = Options { bvh_record_lookup: true, ..base };
+    let shift = Options { bvh_wide_shift: true, ..base };
+    // Every kept change together.
+    let both = Options { bvh_record_lookup: true, ..shift };
     let held = title_memory(32 * 512);
     header[8] = address(held) as u32;
     header[9] = (address(held) >> 32) as u32;
@@ -808,8 +811,13 @@ fn walks_of_a_synthetic_city() {
             ("bounds checks: MACBOX_BVH_NODE_GUARD=0", make(Options { no_bvh_node_guard: true, ..base }, true), true),
             ("bounds checks: MACBOX_MEM_CACHE=0", make(Options { no_mem_cache: true, ..base }, true), true),
             ("bounds checks: MACBOX_BVH_RECORD_LOOKUP=1", make(record, true), true),
+            ("bounds checks: MACBOX_BVH_WIDE_SHIFT=1", make(shift, true), true),
+            ("bounds checks: MACBOX_BVH_WIDE_SHIFT=1 MACBOX_BVH_NODE_GUARD=0", make(Options { no_bvh_node_guard: true, ..shift }, true), true),
+            ("bounds checks: MACBOX_BVH_RECORD_LOOKUP=1 MACBOX_BVH_WIDE_SHIFT=1", make(both, true), true),
             ("no bounds checks: MACBOX_BVH_SHORT_BOX=0", make(long, false), false),
             ("no bounds checks: MACBOX_BVH_RECORD_LOOKUP=1", make(record, false), false),
+            ("no bounds checks: MACBOX_BVH_WIDE_SHIFT=1", make(shift, false), false),
+            ("no bounds checks: MACBOX_BVH_RECORD_LOOKUP=1 MACBOX_BVH_WIDE_SHIFT=1", make(both, false), false),
             ("bounds checks against none", make(base, true), false),
         ];
         (live, checked, unchecked, programs)

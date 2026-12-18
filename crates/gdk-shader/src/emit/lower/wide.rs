@@ -74,7 +74,12 @@ impl Lower<'_> {
     /// own. Dwords on the next 64 KiB page still come through that page's
     /// copy ([`Lower::raw_buffer_load`], `lower::pages`): each call's offset
     /// is the access's plus a constant. Not with `Mac::no_wide_memory`.
+    /// With `Mac::bvh_wide_shift`, a load of two to four dwords has no
+    /// such block ([`Self::wide_memory_shifted`]).
     pub(super) fn wide_memory_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        if self.x.mac.bvh_wide_shift && (2..=4).contains(&count) {
+            return self.wide_memory_shifted(h, addr, count);
+        }
         let head = self.cur;
         let limit = self.s.m.i32(0u32.wrapping_sub(4 * count));
         let fits = self.s.m.cmp(head, pred::IULE, addr, limit);
@@ -120,5 +125,68 @@ impl Lower<'_> {
                 phi
             })
             .collect()
+    }
+
+    /// [`Self::wide_memory_dwords`] for `count` of two to four dwords with
+    /// no branch (`Mac::bvh_wide_shift`, `MACBOX_BVH_WIDE_SHIFT=1`). Where
+    /// the access's offset fits (`addr + 4 * count` at most 2^32), one call
+    /// at `addr`, as there. Where it would wrap, the call a dword reads
+    /// dword `k` at `addr + 4k` mod 2^32: for the first `w = ceil((2^32 -
+    /// addr) / 4)` of them that is at least `2^32 - 4 * count + 1`, past
+    /// the end of any view under 4 GiB, so 0 (where the converter checks
+    /// bounds; undefined without, and 0 here); from dword `w` on it is
+    /// `(addr & 3) + 4 (k - w)`, below `4 * count`, dword `k - w` of one
+    /// call at `addr & 3` (0 for an aligned access), whose dwords the
+    /// host checks one by one too. So every lane makes the one call, at
+    /// `addr` or at `addr & 3`, and dword `k` is its dword `k`, or where
+    /// the offset wraps its dword `k - w` and 0 for `k < w`, picked by
+    /// selects. A dword the split reads through the next page's copy in
+    /// lanes that cross (`pages`) replaces it there, as for either call.
+    fn wide_memory_shifted(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        let (zero, three, two) = (k(self, 0), k(self, 3), k(self, 2));
+        let limit = k(self, 0u32.wrapping_sub(4 * count));
+        let fits = self.s.m.cmp(c, pred::IULE, addr, limit);
+        // Where it does not fit, 2^32 - addr is 1 to 4 * count - 1: no
+        // wrap in the sum, and w is 1 to `count`.
+        let before = self.s.m.bin(c, Bin::Sub, zero, addr);
+        let up = self.s.m.bin(c, Bin::Add, before, three);
+        let w = self.s.m.bin(c, Bin::LShr, up, two);
+        let low = self.s.m.bin(c, Bin::And, addr, three);
+        let at = self.s.m.select(c, fits, addr, low);
+        let (u, al) = (self.s.m.undef(self.s.t.i32), k(self, 4));
+        let mask = self.s.m.i8((1u8 << count) - 1);
+        // Not through `raw_buffer_load`: its split dwords are taken by the
+        // access's dword below, not the call's.
+        let r = self.raw_op(c, &[h, at, u, mask, al]);
+        let got: Vec<V> = (0..count)
+            .map(|j| {
+                let x = self.s.m.extract(c, r, j);
+                self.as_int(x)
+            })
+            .collect();
+        let shifts: Vec<V> = (1..count)
+            .map(|j| {
+                let j = k(self, j);
+                self.s.m.cmp(c, pred::EQ, w, j)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(count as usize);
+        for n in 0..count as usize {
+            // Where it does not fit: dword n - w, for w from n down to 1
+            // (one compare holds at most), else 0.
+            let mut x = zero;
+            for j in (1..=n).rev() {
+                x = self.s.m.select(c, shifts[j - 1], got[n - j], x);
+            }
+            x = self.s.m.select(c, fits, got[n], x);
+            if let Some((crosses, y)) = self.crossing_tail(h, addr, n) {
+                let y = self.as_int(y);
+                x = self.s.m.select(c, crosses, y, x);
+            }
+            out.push(x);
+        }
+        out
     }
 }

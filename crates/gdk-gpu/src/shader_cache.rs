@@ -424,6 +424,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And wide title-memory loads that wrap read in one call and moved
+    // into place (`MACBOX_BVH_WIDE_SHIFT=1`), only where such loads are
+    // made; off, nothing.
+    let key = if options.wide_loads && !options.no_wide_memory && options.bvh_wide_shift {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"bvh wide shift");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And f16 results through the host's conversion (`MACBOX_F16_HOST=1`);
     // off, nothing.
     let key = if options.f16_host {
@@ -888,6 +899,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         no_wide_memory: crate::mac_switches::no_wide_memory(),
+        bvh_wide_shift: crate::mac_switches::bvh_wide_shift(),
         f16_host: crate::mac_switches::f16_host(),
         no_f16_fused_odd: crate::mac_switches::no_f16_fused_odd(),
         no_ieee_div: crate::mac_switches::no_ieee_div(),
@@ -1896,6 +1908,22 @@ mod tests {
         assert_ne!(translation_build(wide), translation_build(narrow));
         let off = gdk_shader::emit::Options::default();
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { no_wide_memory: true, ..off }));
+    }
+
+    /// Wrapping wide title-memory loads in one call
+    /// (`Options::bvh_wide_shift`) change translations only where title
+    /// memory is read four dwords a call, so the cache keys on it there;
+    /// off, the key is the one without.
+    #[test]
+    fn the_cache_keys_on_bvh_wide_shift() {
+        let wide = gdk_shader::emit::Options { wide_loads: true, ..Default::default() };
+        let shift = gdk_shader::emit::Options { bvh_wide_shift: true, ..wide };
+        assert_ne!(translation_build(wide), translation_build(shift));
+        assert_eq!(translation_build(wide), translation_build(gdk_shader::emit::Options { bvh_wide_shift: false, ..wide }));
+        let off = gdk_shader::emit::Options::default();
+        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { bvh_wide_shift: true, ..off }));
+        let narrow = gdk_shader::emit::Options { no_wide_memory: true, ..wide };
+        assert_eq!(translation_build(narrow), translation_build(gdk_shader::emit::Options { bvh_wide_shift: true, ..narrow }));
     }
 
     /// Minimums and maximums as before (`Options::no_fast_min_max`) change

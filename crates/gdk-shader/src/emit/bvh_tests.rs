@@ -1042,6 +1042,49 @@ fn the_record_lookup_gives_the_same_words_on_the_gpu() {
     }
 }
 
+/// With title-memory loads four dwords a call (`Mac::wide_loads`), the
+/// rays' loads with selects instead of a branch for offsets that would wrap
+/// (`Mac::bvh_wide_shift`, `MACBOX_BVH_WIDE_SHIFT=1`) give the reference's
+/// words and the default's, bit for bit: random nodes of every type mixed
+/// in a wave and extreme rays (NaN, infinite and zero directions and
+/// inverses, origins on planes, odd extents, children all ones), behind
+/// 32- and 64-bit pointers, from a root view and at a pointer in root
+/// constants, with the node guard and without, in either box test. (The
+/// node reads themselves do not change: `bvh::raw_dwords`.)
+#[test]
+fn intersections_with_the_wide_shift_on_the_gpu_equal_the_default() {
+    let mut rng = Rng(0x5F);
+    let mut batches = batches_of(4, || case(&mut rng));
+    batches.extend(batches_of(4, || extreme_case(&mut rng)));
+    let mut compared = 0;
+    for wide in [false, true] {
+        for memory in [false, true] {
+            for (no_bvh_node_guard, no_bvh_short_box) in [(false, false), (true, false), (false, true)] {
+                let mac = |bvh_wide_shift| lower::Mac {
+                    wide_loads: true,
+                    bvh_wide_shift,
+                    no_bvh_node_guard,
+                    no_bvh_short_box,
+                    ..Default::default()
+                };
+                let label = format!("64-bit {wide}, at a pointer {memory}, unguarded {no_bvh_node_guard}, long box {no_bvh_short_box}");
+                run_batches(wide, &batches, memory, mac(true));
+                let (plain, shift) = (results(wide, &batches, memory, mac(false)), results(wide, &batches, memory, mac(true)));
+                for ((device, plain), (_, shift)) in plain.iter().zip(&shift) {
+                    for (b, cases) in batches.iter().enumerate() {
+                        for (n, (w, ty, ray)) in cases.iter().enumerate() {
+                            let at = 4 * n..4 * n + 4;
+                            assert_eq!(shift[b][at.clone()], plain[b][at], "{label}, {device}: type {ty}, {ray:?}, node {w:08x?}");
+                        }
+                    }
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert!(compared >= 12, "{compared} runs compared");
+}
+
 /// The title address of the rays and nodes in the title-memory runs.
 const TITLE: u64 = 0x12_3450_0000;
 

@@ -27,6 +27,8 @@ mod valu_lanes;
 mod float_exact;
 #[cfg(macbox_dxc_metal)]
 mod float_atomics;
+// Wide title-memory loads that wrap (`Options::bvh_wide_shift`).
+mod wide_wrap;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
@@ -1320,7 +1322,7 @@ fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
 
     // SAFETY: the section's slice `k`, 64 KiB of our shared buffer.
     let slice = |k: usize| unsafe { std::slice::from_raw_parts_mut(slices.add(k * END), END) };
-    let run = |no_page_split: bool, wide_loads: bool| -> Vec<u32> {
+    let run_with = |no_page_split: bool, wide_loads: bool, bvh_record_lookup: bool| -> Vec<u32> {
         for (k, w) in src.words().iter_mut().enumerate() {
             *w = 0x5000_0000 + k as u32;
         }
@@ -1330,7 +1332,7 @@ fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
             *w = 0x3333_0000 + k as u32;
         }
         slice(7).fill(0x7777_7777);
-        let options = Options { no_page_split, wide_loads, ..Default::default() };
+        let options = Options { no_page_split, wide_loads, bvh_record_lookup, ..Default::default() };
         let sh = emit::emit_with(&container, &native, &ir, &st, &io, &res, options).expect("emit");
         let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
         let program = with_root_signature(&sh.dxil, &built.root.serialize()).expect("container");
@@ -1366,12 +1368,20 @@ fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
         m.release(pipeline.handle);
         out.words()[..20].to_vec()
     };
+    let run = |no_page_split: bool, wide_loads: bool| run_with(no_page_split, wide_loads, false);
 
     let want: Vec<u32> = (END - 6..END + 10).chain(END - 2..END + 2).map(|k| 0x5000_0000 + k as u32).collect();
     let loaded = run(false, false);
     assert_eq!(loaded, want, "split: the loads read each view's own page");
     // Four dwords a call (`Options::wide_loads`): the same dwords.
     assert_eq!(run(false, true), want, "split, wide: the loads read each view's own page");
+    // Mac (`Options::bvh_record_lookup`, `lower::record`): the vector load
+    // lies in the scalar load's page, the record's, with its last bytes on
+    // the next page, a view mapped apart: they come through the split, not
+    // past the record's view (where the section's slice 3 lies).
+    for wide in [false, true] {
+        assert_eq!(run_with(false, wide, true), want, "split, wide {wide}, record lookup: the loads read each view's own page");
+    }
     let stored = &dst.words()[END - 2..END + 2];
     assert_eq!(stored, [0xC0DE_0001, 0xC0DE_0002, 0xC0DE_0003, 0xC0DE_0004], "split: the store");
     assert!(dst.words()[END + 2..].iter().all(|&w| w == 0), "split: the next view past the store");
@@ -1417,6 +1427,9 @@ fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
 /// another buffer; in a page no copy holds; at the end of a page; in the
 /// page before. The scalar pairs: in one page; at a page's last 32 bytes;
 /// across into the next page; a carry into the high dword; the next page.
+/// The table, read first, is the lookup the later reads try: in a buffer
+/// of its own, in page 0, or in page 2's copy, where those pairs' reads
+/// take it. With `Options::bvh_wide_shift` as well, the same words.
 #[test]
 fn title_memory_reads_through_the_last_lookup_of_their_page_read_the_same() {
     use gdk_shader::emit::root::{Visibility, with_root_signature};
@@ -1493,7 +1506,7 @@ fn title_memory_reads_through_the_last_lookup_of_their_page_read_the_same() {
     let bitmap = pages::bitmap().expect("the written-pages bitmap");
 
     let (t, far) = (table.at as u64, 0x7F_0000_0000u64);
-    let cases: [(u64, u64); 14] = [
+    let cases: [(u64, u64); 17] = [
         (b + 0x100, b + 0x1F0),
         (b + 0x800, b + 0x400),
         (b + 0x10, b + PAGE - 8),
@@ -1508,7 +1521,15 @@ fn title_memory_reads_through_the_last_lookup_of_their_page_read_the_same() {
         (b + 3 * PAGE + 0xFFE0, b + 3 * PAGE + 0xFFF0),
         (b + PAGE + 0x10, b + 0x10),
         (b + 0x1004, b + 0x2008),
+        // Partly before the copy's start (checked only), partly past its end.
+        (w2 + 0x10, w2 - 8),
+        (w2 + 0x10, w2 - 4),
+        (w2 + 0x10, w2 + 0x8000 - 4),
     ];
+    // The table the program reads first, whose lookup every later read
+    // then tries (`lower::record`): in a buffer of its own, in page 0 (the
+    // first addresses' page), in page 2's copy.
+    let placements = [("its own buffer", t), ("page 0", b + 0x8000), ("page 2's copy", w2 + 0x6000)];
     let scalars = [(b + 0x200, 0x40), (b + PAGE - 0x40, 0x20), (b + PAGE - 0x40, 0x30), (w2 + 0x10, 0xFFFF_FFE0), (b + 0x200, 0x1_0000)];
     let program = |options: Options, bounds: bool| {
         let sh = emit::emit_with(&container, &native, &ir, &st, &io, &res, options).expect("emit");
@@ -1517,67 +1538,76 @@ fn title_memory_reads_through_the_last_lookup_of_their_page_read_the_same() {
         (sh, built, m.compute_pipeline(&dxil, bounds).expect("pipeline"))
     };
     let mut ran = 0;
-    for bounds in [true, false] {
-        // Unchecked, no lane reads before its copy's start.
-        let lanes: Vec<(u64, u64)> = (0..LANES).map(|n| if !bounds && n % cases.len() == 5 { cases[0] } else { cases[n % cases.len()] }).collect();
-        for (n, &(x, y)) in lanes.iter().enumerate() {
-            table.words()[4 * n..4 * n + 4].copy_from_slice(&[x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32]);
-        }
-        for (wide_loads, drop_read_miss_marks) in [(false, false), (true, true), (true, false), (false, true)] {
-            let base = Options { wide_loads, drop_read_miss_marks, ..Default::default() };
-            let both = [base, Options { bvh_record_lookup: true, ..base }].map(|o| program(o, bounds));
-            assert!(both[0].0.dxil != both[1].0.dxil, "the switch changes the translation");
-            for &(at, plus) in &scalars {
-                let got = both.each_ref().map(|(sh, built, pipeline)| {
-                    let values = [t as u32, (t >> 32) as u32, out.at as u32, (out.at as u64 >> 32) as u32, at as u32, (at >> 32) as u32, plus];
-                    let mut ud = vec![0u32; sh.user_data_dwords() as usize];
-                    for u in sh.user_data.iter().filter(|u| u.root == RootType::Constants) {
-                        ud[u.index as usize] = values[u.dword as usize];
-                    }
-                    let stage = &built.stages[0];
-                    let mut arguments = Vec::new();
-                    for i in 0..built.root.params.len() as u32 {
-                        if stage.user_data.is_some_and(|(p, _)| p == i) {
-                            arguments.extend(ud.iter().flat_map(|w| w.to_le_bytes()));
-                            continue;
-                        }
-                        let gpu = if stage.memory == Some(i) {
-                            page_table
-                        } else if stage.memory_dirty == Some(i) {
-                            bitmap
-                        } else {
-                            panic!("parameter {i} of {:?}", built.root.params);
-                        };
-                        arguments.resize(arguments.len().next_multiple_of(8), 0);
-                        arguments.extend(gpu.to_le_bytes());
-                    }
-                    out.words().fill(0xdead);
-                    let mut s = Stream::default();
-                    s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
-                    let serial = m.submit(&mut s).expect("submit");
-                    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
-                    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
-                    out.words()[..32 * LANES].to_vec()
-                });
-                let label = format!("bounds {bounds}, wide loads {wide_loads}, read misses dropped {drop_read_miss_marks}, scalar at {at:#x} + {plus:#x}");
-                let [off, on] = &got;
-                for (n, &(x, y)) in lanes.iter().enumerate() {
-                    let at = 32 * n..32 * n + 20;
-                    assert_eq!(on[at.clone()], off[at], "{label}: lane {n}, {x:#x} then {y:#x}");
-                }
-                // Lane 0 read its two addresses in the first copy, and the
-                // scalar reads read theirs.
-                let word = |a: u64| 0xA000_0000 + ((a - b) / 4) as u32;
-                let want: Vec<u32> = (0..4).map(|k| word(b + 0x100 + 4 * k)).chain((0..4).map(|k| word(b + 0x1F0 + 4 * k))).collect();
-                assert_eq!(off[..8], want[..], "{label}: lane 0");
-                if plus == 0x40 {
-                    let want: Vec<u32> = (0..4).map(|k| word(at + 4 * k)).chain((0..8).map(|k| word(at + 0x40 + 4 * k))).collect();
-                    assert_eq!(off[8..20], want[..], "{label}: scalar");
-                }
-                ran += 1;
+    for (place, tab) in placements {
+        for bounds in [true, false] {
+            // Unchecked, no lane reads before its copy's start.
+            let unchecked_skips = [5, 14, 15];
+            let lanes: Vec<(u64, u64)> =
+                (0..LANES).map(|n| if !bounds && unchecked_skips.contains(&(n % cases.len())) { cases[0] } else { cases[n % cases.len()] }).collect();
+            for (n, &(x, y)) in lanes.iter().enumerate() {
+                let words = if tab == t { &mut table.words()[4 * n..][..4] } else { &mut mem.words()[(tab - b) as usize / 4 + 4 * n..][..4] };
+                words.copy_from_slice(&[x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32]);
             }
-            for (_, _, pipeline) in both {
-                m.release(pipeline.handle);
+            for (wide_loads, drop_read_miss_marks) in [(false, false), (true, true), (true, false), (false, true)] {
+                let base = Options { wide_loads, drop_read_miss_marks, ..Default::default() };
+                // And both kept switches at once (`Options::bvh_wide_shift`
+                // too: the record's fallback reads its own way).
+                let record = Options { bvh_record_lookup: true, ..base };
+                let both = [base, record, Options { bvh_wide_shift: true, ..record }].map(|o| program(o, bounds));
+                assert!(both[0].0.dxil != both[1].0.dxil, "the switch changes the translation");
+                for &(at, plus) in &scalars {
+                    let got = both.each_ref().map(|(sh, built, pipeline)| {
+                        let values = [tab as u32, (tab >> 32) as u32, out.at as u32, (out.at as u64 >> 32) as u32, at as u32, (at >> 32) as u32, plus];
+                        let mut ud = vec![0u32; sh.user_data_dwords() as usize];
+                        for u in sh.user_data.iter().filter(|u| u.root == RootType::Constants) {
+                            ud[u.index as usize] = values[u.dword as usize];
+                        }
+                        let stage = &built.stages[0];
+                        let mut arguments = Vec::new();
+                        for i in 0..built.root.params.len() as u32 {
+                            if stage.user_data.is_some_and(|(p, _)| p == i) {
+                                arguments.extend(ud.iter().flat_map(|w| w.to_le_bytes()));
+                                continue;
+                            }
+                            let gpu = if stage.memory == Some(i) {
+                                page_table
+                            } else if stage.memory_dirty == Some(i) {
+                                bitmap
+                            } else {
+                                panic!("parameter {i} of {:?}", built.root.params);
+                            };
+                            arguments.resize(arguments.len().next_multiple_of(8), 0);
+                            arguments.extend(gpu.to_le_bytes());
+                        }
+                        out.words().fill(0xdead);
+                        let mut s = Stream::default();
+                        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+                        let serial = m.submit(&mut s).expect("submit");
+                        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+                        out.words()[..32 * LANES].to_vec()
+                    });
+                    let label = format!("table in {place}, bounds {bounds}, wide loads {wide_loads}, read misses dropped {drop_read_miss_marks}, scalar at {at:#x} + {plus:#x}");
+                    let [off, on, shifted] = &got;
+                    for (n, &(x, y)) in lanes.iter().enumerate() {
+                        let at = 32 * n..32 * n + 20;
+                        assert_eq!(on[at.clone()], off[at.clone()], "{label}: lane {n}, {x:#x} then {y:#x}");
+                        assert_eq!(shifted[at.clone()], off[at], "{label}, MACBOX_BVH_WIDE_SHIFT=1 too: lane {n}, {x:#x} then {y:#x}");
+                    }
+                    // Lane 0 read its two addresses in the first copy, and the
+                    // scalar reads read theirs.
+                    let word = |a: u64| 0xA000_0000 + ((a - b) / 4) as u32;
+                    let want: Vec<u32> = (0..4).map(|k| word(b + 0x100 + 4 * k)).chain((0..4).map(|k| word(b + 0x1F0 + 4 * k))).collect();
+                    assert_eq!(off[..8], want[..], "{label}: lane 0");
+                    if plus == 0x40 {
+                        let want: Vec<u32> = (0..4).map(|k| word(at + 4 * k)).chain((0..8).map(|k| word(at + 0x40 + 4 * k))).collect();
+                        assert_eq!(off[8..20], want[..], "{label}: scalar");
+                    }
+                    ran += 1;
+                }
+                for (_, _, pipeline) in both {
+                    m.release(pipeline.handle);
+                }
             }
         }
     }

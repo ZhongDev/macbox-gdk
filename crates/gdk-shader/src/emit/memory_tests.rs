@@ -2013,7 +2013,8 @@ fn runs_across_two_copies_read_both() {
 /// two. With four-dword loads (`Mac::wide_loads`) the same: a load whose
 /// offsets would wrap past 32 bits is read a dword a call
 /// (`Lower::wide_memory_dwords`); one call from 0xffff_fff8 would read
-/// past 2^32 instead.
+/// past 2^32 instead. With `Mac::bvh_wide_shift` (`MACBOX_BVH_WIDE_SHIFT=1`)
+/// one call from 0 and selects: the same.
 #[test]
 fn a_wide_load_from_before_its_copys_start_reads_as_a_dword_a_call() {
     let _one = super::valu_tests::ONE_AT_A_TIME
@@ -2025,14 +2026,16 @@ fn a_wide_load_from_before_its_copys_start_reads_as_a_dword_a_call() {
     table[entry + 1] = TITLE as u32 + 8;
     let want = [0, 0, copy[0], copy[1]];
     let mut ran = 0;
-    for (wide, no_wide_memory) in [(false, false), (true, true), (true, false)] {
+    let modes = [(false, false, false), (true, true, false), (true, false, false), (true, false, true)];
+    for (wide, no_wide_memory, bvh_wide_shift) in modes {
         let shader = four_dwords_at_a_pointer(lower::Mac {
             wide_loads: wide,
             no_wide_memory,
+            bvh_wide_shift,
             ..Default::default()
         });
         for (label, warp) in [("hardware", false), ("warp", true)] {
-            let label = format!("{label}, wide {wide}, a dword a call {no_wide_memory}");
+            let label = format!("{label}, wide {wide}, a dword a call {no_wide_memory}, shift {bvh_wide_shift}");
             let Ok(host) = Host::new(warp) else {
                 eprintln!("no SM 6.6 device ({label}); skipped");
                 continue;
@@ -2064,6 +2067,128 @@ fn a_wide_load_from_before_its_copys_start_reads_as_a_dword_a_call() {
             assert_eq!(out[0][4..], want, "{label}: the global load");
             ran += 1;
         }
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// A program that loads two, three and four dwords (`global_load_dwordx2`,
+/// `x3`, `x4`) and two and four (`s_load_dwordx2`, `x4`) at the pointer in
+/// user SGPRs 0-1 and stores them to dwords 0-14 of its UAV; lowered with
+/// `mac`.
+fn wide_loads_at_a_pointer(mac: lower::Mac) -> HostShader {
+    let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
+    w.extend(s_load(1, 12, 0, 0)); // s[12:13]: two dwords at the pointer
+    w.extend(s_load(2, 16, 0, 0)); // s[16:19]: four dwords at the pointer
+    w.push(v_mov_b32(1, ZERO));
+    w.extend(global(13, 2, 1, 0, 0, 0)); // global_load_dwordx2 v[2:3], v1, s[0:1]
+    w.extend(global(15, 4, 1, 0, 0, 0)); // global_load_dwordx3 v[4:6], v1, s[0:1]
+    w.extend(global(14, 7, 1, 0, 0, 0)); // global_load_dwordx4 v[7:10], v1, s[0:1]
+    w.push(S_WAITCNT_ALL);
+    for k in 0..9u8 {
+        w.extend(buffer_store_dword(2 + k, 8, 4 * u16::from(k)));
+    }
+    for (k, s) in [12u16, 13, 16, 17, 18, 19].into_iter().enumerate() {
+        w.push(v_mov_b32(11, s));
+        w.extend(buffer_store_dword(11, 8, 4 * (9 + k as u16)));
+    }
+    w.push(S_ENDPGM);
+    pointers_and_a_uav(&w, 12, mac)
+}
+
+/// Loads of two to four dwords ([`wide_loads_at_a_pointer`]) from 1 to 16
+/// bytes before the first byte of a host copy that starts 256 bytes into
+/// its page (offsets 2^32 - 1 to 2^32 - 16 in the copy, aligned or not),
+/// at and inside it and across its end, read the same dwords four a call
+/// (the default: a dword a call where the offsets would wrap) and four a
+/// call with selects (`Mac::bvh_wide_shift`, `MACBOX_BVH_WIDE_SHIFT=1`);
+/// from before the copy's start also a dword a call; aligned, a dword a
+/// call reads the copy's dwords and 0 outside it. (D3DMetal answers a call
+/// that reaches past the end of this small view otherwise than a dword a
+/// call, by default too: printed.)
+#[test]
+fn wide_loads_that_wrap_read_the_same_with_the_shift() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const START: u32 = 0x100;
+    let copy: Vec<u32> = (0..64).map(|k| 0x3000_0000 + k).collect();
+    let mut table = page_table(1, 3);
+    let entry = 4096 + 2 * (4096 + (TITLE as u32 >> 16 & 0xFFF) as usize);
+    table[entry + 1] = TITLE as u32 + START;
+    let modes = [(true, false), (false, false), (false, true)].map(|(no_wide_memory, bvh_wide_shift)| {
+        wide_loads_at_a_pointer(lower::Mac {
+            wide_loads: true,
+            no_wide_memory,
+            bvh_wide_shift,
+            ..Default::default()
+        })
+    });
+    let mut deltas: Vec<i64> = (1..=16).map(|d| -d).collect();
+    deltas.extend([-20, -0x100, 0, 1, 2, 3, 4, 6, 0x40]);
+    deltas.extend((1..=16).map(|d| 256 - d));
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 device ({label}); skipped");
+            continue;
+        };
+        let pipelines: Vec<_> = modes
+            .iter()
+            .map(|shader| host.compute_pipeline(shader).expect("pipeline"))
+            .collect();
+        let mut differ = Vec::new();
+        for &d in &deltas {
+            let p = (TITLE as i64 + i64::from(START) + d) as u64;
+            let got: Vec<Vec<u32>> = modes
+                .iter()
+                .zip(&pipelines)
+                .map(|(shader, (root, pso))| {
+                    let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+                    for u in &shader.user_data {
+                        if u.root == RootType::Constants {
+                            ud[u.index as usize] = [p as u32, (p >> 32) as u32, 0, 0][u.dword as usize];
+                        }
+                    }
+                    let out = host
+                        .dispatch(
+                            root,
+                            pso,
+                            &Dispatch {
+                                roots: vec![
+                                    (0, Root::Constants(ud)),
+                                    (1, Root::View { srv: true, data: table.clone() }),
+                                    (2, Root::Uav(2 * 4096 / 32)),
+                                ],
+                                views: &[View::RawUav(16), View::Memory(&copy), View::Pair, View::NullPair, View::Pair],
+                                samplers: &[],
+                                groups: [1, 1, 1],
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    out[0][..15].to_vec()
+                })
+                .collect();
+            assert_eq!(got[2], got[1], "{label}, {d:+}: with the shift against four a call");
+            if got[1] != got[0] {
+                // Not the switch's: one call that reaches past the view's
+                // end, by default too (D3DMetal).
+                assert!(d > 0, "{label}, {d:+}: four a call against a dword a call");
+                eprintln!("{label}, {d:+}: four a call {:08x?}, a dword a call {:08x?}", got[1], got[0]);
+                differ.push(d);
+            }
+            if d % 4 == 0 {
+                let at = |b: i64| usize::try_from(b / 4).ok().and_then(|k| copy.get(k)).copied().unwrap_or(0);
+                let want: Vec<u32> = [2, 3, 4, 2, 4]
+                    .into_iter()
+                    .flat_map(|n| (0..n).map(move |k| d + 4 * k))
+                    .map(|b| if b < 0 { 0 } else { at(b) })
+                    .collect();
+                assert_eq!(got[0], want, "{label}, {d:+}: a dword a call");
+            }
+        }
+        eprintln!("{label}: {} offsets the same with the shift; four a call and a dword a call differ at {differ:?}", deltas.len());
+        ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }

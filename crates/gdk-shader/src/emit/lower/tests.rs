@@ -2958,6 +2958,44 @@ fn title_memory_loads_at_pointers_are_read_four_dwords_a_call() {
     }
 }
 
+/// Mac (`Mac::bvh_wide_shift`, `MACBOX_BVH_WIDE_SHIFT=1`): a load of 2 to 4
+/// dwords from title memory at a pointer is one call in every lane, with
+/// no block for lanes whose offsets would wrap and no call a dword there;
+/// a load of 8 or 16 keeps them. Off (the default) the DXIL is the same
+/// byte for byte as without the field; that both forms read the same
+/// dwords is the GPU's to show (`memory_tests`, the Metal tests).
+#[test]
+fn wrapping_title_memory_loads_of_up_to_four_dwords_need_no_branch_with_the_shift() {
+    for (count, scalar) in [(2, false), (3, false), (4, false), (2, true), (4, true), (8, true), (16, true)] {
+        for whole in [false, true] {
+            let label = format!("{count} dwords, scalar {scalar}, page split {}", !whole);
+            let mac = |bvh_wide_shift| super::Mac {
+                wide_loads: true,
+                bvh_wide_shift,
+                ..page_split(whole)
+            };
+            let (plain, shift) = (title_memory_load(count, scalar, mac(false)), title_memory_load(count, scalar, mac(true)));
+            let off = title_memory_load(count, scalar, super::Mac { wide_loads: true, ..page_split(whole) });
+            assert_eq!(plain.dxil, off.dxil, "{label}: off, the same DXIL");
+            let ones = |l: &Lowered| l.raw_load_args.iter().filter(|a| a.1 == Some(1)).count();
+            if count > 4 {
+                assert_eq!(shift.dxil, plain.dxil, "{label}: as before");
+                continue;
+            }
+            // No call a dword for wrapping lanes, and no branch around them.
+            assert_eq!(ones(&shift), ones(&plain) - usize::from(count), "{label}");
+            assert_eq!(shift.shape.branches, plain.shape.branches - 1, "{label}");
+            let mask = (1u32 << count) - 1;
+            let calls = |l: &Lowered| l.raw_load_args.iter().filter(|a| a.1 == Some(mask)).count();
+            assert_eq!(calls(&shift), calls(&plain), "{label}");
+            println!(
+                "{label}: DXIL instructions {} -> {}, blocks {} -> {}",
+                plain.shape.instructions, shift.shape.instructions, plain.shape.blocks, shift.shape.blocks
+            );
+        }
+    }
+}
+
 /// Mac (`pages`): a store of 2 to 4 dwords into title memory that may cross
 /// a 64 KiB page is the one store it was (mask `(1 << n) - 1`) in lanes
 /// whose store does not cross, and a one-dword store each (mask 1) in a
