@@ -4,6 +4,107 @@ Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and 
 
 User-supplied, unencrypted executables only. This repository contains no game files, keys, screenshots, title-specific patches, or DRM bypasses.
 
+## What this fork adds
+
+This is a fork of [0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox-gdk). It adds more than 300 commits on top of upstream `main` (5558f45). Each change was either built here or taken from another project (credited in parentheses and listed under Sources below). Most changes that can alter the picture or the timing have a `MACBOX_*` switch to go back to the old behaviour; every switch is listed in [docs/macos.md](docs/macos.md). The Wine patches below take effect once `setup.sh` rebuilds Wine, which it does when they change.
+
+### Stability and title memory
+
+- Freed or remapped title memory is handled whole on the GPU side, so reused addresses no longer show stale buffers, holes or zeros (from victory-bogdy, larp, MiniXS).
+- Memory is reused only after the GPU has really finished with it. Completions, queue fences and unmaps are handled in order, which closes several use-after-free races (from srt54558, larp, vodka, MiniXS, VIctory-xmem).
+- Async calls, task queues, audio streams and DirectStorage files keep what they use until their work ends, so cancelling or closing early no longer frees memory under running work (from larp, larp-amd, vodka, MiniXS).
+- Streaming races are closed: a slot's wait key is stored before it waits, typed views wait on the page they miss, late descriptors are taken before their uploads, and page-table entries are written in one store (from srt54558, upstream; `MACBOX_LATE_FIRST`).
+- Buffer views of title memory no longer read zeros where they miss committed memory, and descriptor slots whose view was cut short are mirrored again (built here; from upstream PR #71).
+- Typed buffer views and idle spans are released when nothing uses them, and placed view records are kept in canonical form, which bounds memory and object growth over long sessions (from srt54558, larp, VIctory-xmem, upstream PR #87).
+- Fewer crashes and stalls under Rosetta: masked-store patching touches only real instructions, `rdpid` is emulated instead of ending the title, and `clwb` write-back loops are made no-ops on any build and in title DLLs, not only at one build's loop count (from srt54558, upstream PR #77, larp, victory-bogdy, vodka; the leaf-function case built here).
+- Wine patches fix a wait-on-address race that could leave threads asleep, and a dbghelp crash that stopped a title's crash handler from writing its minidump (from VIctory-xmem, srt54558).
+
+### Saves and files
+
+- Saves and title data live in `~/Library/Application Support/macbox-gdk/data`, so they survive cache cleaning and prefix resets. Existing data is copied there once (from srt54558).
+- Quitting from the macOS menu or the Dock, or logging out, suspends the title first so it can save (from srt54558, vodka; `MACBOX_QUIT_SUSPENDS`).
+- A torn save is skipped instead of replacing the last good one, and converting an old save never deletes data it did not move (from MiniXS, vodka, VIctory-xmem).
+- `..` can no longer climb out of a virtual drive into host folders, a title id written with `0x` no longer falls to id 0 and a shared save folder, and a space prompt grants only what can be written now (from larp).
+
+### Picture fixes
+
+- Full screen works, including on a secondary display: the picture follows the window and screen, and it is drawn above winemac's cover layer (built here; `MACBOX_METAL_UNCOVER`).
+- Traced lighting (indoor bounce light, probes) is no longer black and depth of field is no longer blocky; on M1-M4 GPUs (Apple 7-9) NaNs no longer spread through blurs and HDR passes (from upstream PRs #53, #69 and #110, srt54558).
+- Sampler LOD biases and mip ranges follow the console (titles that render below output size use the bias to sharpen), min/max samplers for depth pyramids and comparison samplers for shadows work, and 16-bit depth bias is scaled for the 32-bit stand-in (from larp-amd, vodka, victory-bogdy, srt54558).
+- Dithered level-of-detail crossfades draw only the kept pixels (from VIctory-xmem, larp, MiniXS; `MACBOX_QUAD_MASK`).
+- Draws and clears that used to go wrong are fixed: indirect draws after a barrier, some mesh draws, rectangle-list and batched quad draws and stencil copies are drawn, a cleared rectangle (one shadow-atlas tile, say) clears only itself, clears reach every slice, and a barrier inside a render pass also holds for the next pass (from srt54558, sahib453/WinMac, upstream PRs #103 and #104; the pass barrier built here; `MACBOX_METAL_RECT_CLEARS`).
+- Format mismatches are handled: an RGB10A2 pipeline drawn into an RG11B10 or RGBA8 target, B8G8R8X8 alpha read as one, and multisampled pass sample counts (from upstream PR #113 via srt54558, sahib453/WinMac).
+- Title-memory accesses that cross a 64 KiB page are split in two, so their tail reads the right page (from larp, MiniXS).
+- GPU-written textures stay correct: they are kept while the cache has room, copies reach other views of the same memory, and packed 16-bit formats are backed by RGBA8 (from srt54558, VIctory-xmem; RGBA8 backing built here).
+- Small lights no longer flicker: the copies behind typed buffer views that Metal cannot express are kept in step with title memory, at about 0.3 ms a frame (built here; `MACBOX_METAL_SHADOW_REFRESH`).
+- Copying GPU-written textures back to title memory, for textures the CPU reads (a height map used for water buoyancy, say), is on by default in `run.sh` (`MACBOX_TEXTURE_BACK`), and now covers the render-target layouts such data uses (built here; from upstream PR #97, victory-bogdy, VIctory-xmem).
+- Wave64 programs run correctly on 32-lane Apple GPUs in more cases: branches, shared-memory ordering and lane-uniform values follow the console (from VIctory-xmem, MiniXS, larp, larp-amd, srt54558, upstream PR #80).
+- More shaders translate instead of having their draws dropped: precise division, half-precision dot products, float atomics, clamped and offset samples, and several scalar instructions (from larp, VIctory-xmem, victory-bogdy, MiniXS, sahib453/WinMac).
+- MetalFX frame generation (`MACBOX_METALFX_FG`, opt-in) reads only the rendered part under dynamic resolution, keeps the title's frame when a drawable is missing, and says why it is idle (from sahib453/WinMac).
+- Optional HDR10 output on HDR displays, tone-mapped to SDR otherwise (from VIctory-xmem, larp, MiniXS; `MACBOX_HDR`, off by default, not yet tried in a title).
+
+### Faster GPU work and translation
+
+Numbers below were measured on an M5 Max.
+
+- A shorter box test for software ray-tracing walks: 12-15% less walk time in the benchmark, 15-17% at a title's start spot (built here; `MACBOX_BVH_SHORT_BOX`).
+- Reads in a page just looked up reuse that lookup, and two- to four-dword reads lose their wrap branch: 7-9% less walk time in the benchmark (13% with many live values) and a further 15% at a title's start spot, with identical results (built here; `MACBOX_BVH_RECORD_LOOKUP`, `MACBOX_BVH_WIDE_SHIFT`).
+- Title-memory access in every translated shader is cheaper: page-table lookups are reused within a page, repeated write marks and page checks are dropped, read misses are left unmarked on Metal, and loads read four dwords a call (from srt54558).
+- The ray-tracing node test runs only the test a node needs; float min/max/med3 take fewer instructions and UNORM/SNORM conversion needs no division (from upstream PRs #79 and #81, srt54558, larp-amd).
+- Indirect compute dispatches overlap up to the title's own barrier (from upstream PR #83).
+- Cache trimming and object release run on their own thread, which removed periodic 8-17 ms hitches in a title (built here; `MACBOX_METAL_REAP_THREAD`).
+- Fewer cold-cache stalls: compute pipelines start building when the title creates them, the pipeline cache no longer breaks on a refused save, the shader cache follows the converter version, and runs of clears share one pass (from srt54558, sahib453/WinMac).
+- Shader translation is faster on a cold cache, and a panic over one shader costs only that shader (from larp, srt54558).
+- Converter bounds checks can be turned on for chosen compute shaders, and the converter's flags can be set whole (from upstream PRs #106 and #110 via srt54558; `MACBOX_METAL_BOUNDS_SHADERS`, `MACBOX_METAL_IR_FLAGS`).
+- Optional lower internal render scale for upscaled titles (from srt54558; `MACBOX_RENDER_SCALE`, off by default).
+
+### Audio
+
+- Opus decode-and-convert and PCM convert connections play instead of staying silent (from larp, VIctory-xmem; `MACBOX_APU_CONVERT`).
+- XMA audio no longer inserts silence or garbage blocks, a voice that ran dry resumes, and decoding, reverb and rate conversion are cheaper or cleaner (from larp, VIctory-xmem, vodka, MiniXS, srt54558).
+- A stream the title reopens after the Mac's output changes also follows the new output, and the title's volume and mute act on its own samples instead of the Mac's output (from srt54558; Wine patches).
+- Releasing a spatial audio stream stops its thread, fixing a thread pile-up over long sessions (from srt54558; Wine patch).
+- Opt-in audio switches for more APU workers, asynchronous DSP, XMA first frames and spatial waits (from upstream PR #85, larp, sahib453/WinMac).
+
+### Input
+
+- Start screens that ask which user owns the controller can proceed (from upstream PR #76, srt54558).
+- Rumble keeps running while the title holds it, and quick taps are not missed (from larp, larp-amd, vodka, MiniXS, VIctory-xmem, sahib453/WinMac).
+- AZERTY and QWERTZ keyboards get the same controls as US ones (from larp-amd, VIctory-xmem).
+- The mouse arrow is hidden over the picture, controller input keeps the Mac awake, and titles are told the player's language (from larp, MiniXS, larp-amd).
+
+### Streaming (DirectStorage) and APIs
+
+- BCPack BC7 textures decompress with the right texels (from larp, VIctory-xmem).
+- Missing DirectStorage methods are implemented, real-time queues get top priority, and a bad request fails cleanly instead of hanging its queue (from larp, vodka).
+- Status entries complete in order, and closing a queue waits for its pending work (built here).
+- More of the console API: XMem alignment and allocation hooks, XG texture queries, APU heap state, and screenshots taken by the title saved on Metal (from larp; `MACBOX_PHOTO`).
+
+### Crash diagnostics
+
+- Crash reports show the faulting bytes and the memory the registers point at, and they reach the log even when the reporter itself hits trouble (from larp, larp-amd, srt54558, upstream PR #60).
+- A stall watch dumps every thread's stack when frames stop, so hangs can be told apart from crashes (from larp, vodka; `MACBOX_STALL_S`).
+- Opt-in memory trace, free quarantine, minidumps, frame and per-pass snapshots, and labelled GPU errors (from srt54558, larp).
+
+### Setup and tools
+
+- `setup.sh` installs a newer Game Porting Toolkit over the installed one, keeping the old one if the copy fails, and the dependency build fetches FreeType from SourceForge before savannah (built here).
+- `tools/macos/test-run.sh` runs unattended A/B tests, the Metal frame summary carries frame-time percentiles, and a software ray-tracing benchmark runs without a title (built here; auto-advance from larp, VIctory-xmem and MiniXS; keep-awake from vodka and larp; percentiles from upstream PR #37 via srt54558).
+
+### Sources
+
+All of these projects are GPL-3.0-or-later. Six upstream pull requests (#53, #69, #71, #79, #83, #97) were applied by hand with their authors kept. Everything else was rewritten by hand from the idea; nothing from the other projects was merged.
+
+- Upstream pull requests ([0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox-gdk)): pull requests not merged into upstream `main`.
+- [srt54558/macbox-gdk](https://github.com/srt54558/macbox-gdk): a fork of upstream used as a community integration branch.
+- [sahib453/WinMac](https://github.com/sahib453/WinMac): a renamed fork of this project.
+- VIctory-xmem (lobomfz): a separate GDK runtime, no shared history.
+- victory-bogdy (ByBogdy): a separate GDK runtime, no shared history.
+- larp (larpcity, hosted on its own Gitea): a separate GDK runtime, no shared history.
+- larp-amd (iceboerg00): a separate GDK runtime, no shared history.
+- vodka (skuza-oss): a separate GDK runtime, no shared history.
+- MiniXS (Androtim): a separate GDK runtime, no shared history.
+
 ## Quick Start (macOS Apple Silicon)
 
 Requires an Apple Silicon Mac on macOS 15+ with Rosetta 2 (`softwareupdate --install-rosetta`), Xcode Command Line Tools, Homebrew, and Apple's [Game Porting Toolkit](https://developer.apple.com/download/all/?q=game%20porting%20toolkit) (provides `D3DMetal.framework` and `libmetalirconverter.dylib`).
