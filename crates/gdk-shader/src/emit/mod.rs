@@ -990,6 +990,17 @@ pub struct Options {
     /// operations, the same results for every node and ray (`lower::bvh`).
     /// The shader cache keys on it. Mac.
     pub no_bvh_short_box: bool,
+    /// A title-memory read of more than a dword (`global_load_dwordx2` to
+    /// `x4`, `s_load_dwordx2` to `x16`, a BVH node from title memory) whose
+    /// page no kept lookup names (`lower::mem_cache`) reads through the
+    /// first lookup made afresh in its IR block (outside guarded code, or in
+    /// the same guarded region), in lanes where its bytes lie in that
+    /// lookup's 64 KiB page, at the same offset from the same copy's start:
+    /// the same view and offset, so the same dwords. The other lanes look
+    /// their page up as before, in a branch of their own
+    /// (`MACBOX_BVH_RECORD_LOOKUP=1`; `lower::record`). Off by default. The
+    /// shader cache keys on it. Mac.
+    pub bvh_record_lookup: bool,
     /// UNORM and SNORM codes of typed buffer and vertex loads
     /// (`tbuffer_load_format_*`) convert in integers with a division by a
     /// constant, as before (`MACBOX_FLOAT_NORM=0`). Without it (the
@@ -1839,6 +1850,7 @@ fn emit_form_with(
             bvh_miss: options.bvh_miss,
             no_bvh_node_guard: options.no_bvh_node_guard,
             no_bvh_short_box: options.no_bvh_short_box,
+            bvh_record_lookup: options.bvh_record_lookup,
             no_float_norm: options.no_float_norm,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,

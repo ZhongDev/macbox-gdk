@@ -6,7 +6,8 @@
 //! `lower::bvh`). Each setting is translated, checked to give every ray the
 //! same hit and step count bit for bit, and timed against the default, once
 //! with the converter's bounds checks (`MACBOX_METAL_BOUNDS_SHADERS=*`) and
-//! once without (as `tools/macos/run.sh` starts a title).
+//! once without (as `tools/macos/run.sh` starts a title); each also with
+//! many values live through the walk, as in a title's larger walks.
 //!
 //! `tools/macos/test-metal.sh --release -p gdk-gpu --lib bvh_bench -- --ignored --nocapture`
 //!
@@ -38,10 +39,11 @@ const STACK: u32 = 64;
 
 /// The walk, for closest hits: wave32, 32 threads, `STACK` LDS dwords a lane.
 /// s[0:1]: a header of the top tree's address / 8, the rays' and the results'
-/// addresses (two dwords each) and the top tree's root pointer; s2: the
-/// group; v0: the lane. A ray is origin, farthest t, direction, 0; a result
-/// t, the triangle's pointer, the instance's pointer, the steps. Assembled
-/// with `llvm-mc -mcpu=gfx1030`.
+/// addresses (two dwords each), the top tree's root pointer, a dword unused
+/// and the address of [`LIVE`]'s memory; s2: the group; v0: the lane. A ray
+/// is origin, farthest t, direction, 0; a result t, the triangle's pointer,
+/// the instance's pointer, the steps. Assembled with `llvm-mc -mcpu=gfx1030`,
+/// in three parts: up to the loop, the loop, after it ([`walk`]).
 #[rustfmt::skip]
 const WALK: &[u32] = &[
     0xF40C0200, 0xFA000000, // s_load_dwordx8 s[8:15], s[0:1], 0x0
@@ -72,6 +74,10 @@ const WALK: &[u32] = &[
     0x7E4A02C1, // v_mov_b32_e32 v37, -1
     0x7E4C0280, // v_mov_b32_e32 v38, 0
     0xBEA8037E, // s_mov_b32 s40, exec_lo
+];
+
+#[rustfmt::skip]
+const WALK_LOOP: &[u32] = &[
     // loop:
     0x7E22550E, // v_rcp_f32_e32 v17, v14
     0x7E24550F, // v_rcp_f32_e32 v18, v15
@@ -200,6 +206,10 @@ const WALK: &[u32] = &[
     0x877E6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
     0xBF89FF71, // s_cbranch_execnz loop
     0xBEFE0328, // s_mov_b32 exec_lo, s40
+];
+
+#[rustfmt::skip]
+const WALK_END: &[u32] = &[
     0x34040284, // v_lshlrev_b32_e32 v2, 4, v1
     0x7E0E0323, // v_mov_b32_e32 v7, v35
     0x7E100324, // v_mov_b32_e32 v8, v36
@@ -207,6 +217,48 @@ const WALK: &[u32] = &[
     0xDC788000, 0x000C0602, // global_store_dwordx4 v2, v[6:9], s[12:13]
     0xBF810000, // s_endpgm
 ];
+
+/// Dwords [`walk`] holds through the loop with many live values, as the
+/// larger walks of a title do (over 100 at their peak).
+const LIVE: u32 = 96;
+
+/// Before the loop, the walk with many live values loads [`LIVE`] dwords
+/// (zeros) from the header's address (64 KiB aligned) at 512 bytes a lane
+/// into v[66:161]; after it, it adds and xors them into the steps, one by
+/// one, which no reordering can do before the loop: they stay in registers
+/// throughout, and every ray's result is the plain walk's. The address's
+/// alignment is spelled out, so the loads share one page lookup and cost
+/// little before the loop.
+///
+/// ```text
+/// s_load_dwordx2 s[16:17], s[0:1], 0x20
+/// s_waitcnt lgkmcnt(0)
+/// s_and_b32 s16, s16, 0xffff0000
+/// v_lshlrev_b32_e32 v162, 9, v0
+/// global_load_dwordx4 v[66+4k:69+4k], v162, s[16:17] offset:16k  ; k < 24
+/// s_waitcnt vmcnt(0) lgkmcnt(0)
+/// loop ...
+/// v_add_nc_u32_e32 v38, v38, v[66+2k]
+/// v_xor_b32_e32 v38, v38, v[67+2k]                               ; k < 48
+/// ```
+fn walk(live: bool) -> Vec<u32> {
+    let mut code = WALK.to_vec();
+    if live {
+        code.extend([0xF4040400, 0xFA000020, 0xBF8CC07F, 0x8710FF10, 0xFFFF0000, 0x35440089]);
+        for k in 0..LIVE / 4 {
+            code.extend([0xDC388000 | 16 * k, 0x001000A2 | (66 + 4 * k) << 24]);
+        }
+        code.push(0xBF8C0070);
+    }
+    code.extend(WALK_LOOP);
+    if live {
+        for k in 0..LIVE / 2 {
+            code.extend([0x4A4C0126 | (66 + 2 * k) << 9, 0x3A4C0126 | (67 + 2 * k) << 9]);
+        }
+    }
+    code.extend(WALK_END);
+    code
+}
 
 // ---- the scene ----
 
@@ -397,18 +449,27 @@ impl Tree {
             }
         }
         for i in 0..4 {
-            let (b, child) = children.get(i).copied().unwrap_or((Bounds([[f32::NAN; 3]; 2]), NONE));
+            // A free slot repeats the first child with a NaN plane (min x),
+            // which no ray hits.
+            let (b, child, nan) = match children.get(i) {
+                Some(&(b, child)) => (b, child, false),
+                None => (children[0].0, children[0].1, true),
+            };
             self.words[at + i] = child;
-            if small && child == NONE {
-                self.words[at + 4 + 3 * i..][..3].fill(0x7E00_7E00);
-            } else if small {
-                let h: [u32; 6] = std::array::from_fn(|j| half(b.0[j / 3][j % 3], j >= 3));
+            if small {
+                let mut h: [u32; 6] = std::array::from_fn(|j| half(b.0[j / 3][j % 3], j >= 3));
+                if nan {
+                    h[0] = 0x7E00;
+                }
                 for k in 0..3 {
                     self.words[at + 4 + 3 * i + k] = h[2 * k] | h[2 * k + 1] << 16;
                 }
             } else {
                 for j in 0..6 {
                     self.words[at + 4 + 6 * i + j] = b.0[j / 3][j % 3].to_bits();
+                }
+                if nan {
+                    self.words[at + 4 + 6 * i] = f32::NAN.to_bits();
                 }
             }
         }
@@ -583,16 +644,17 @@ fn settings() -> Options {
     }
 }
 
-fn program(m: &Metal, options: Options, bounds: bool, header: u64, table: u64) -> Program {
+/// [`walk`] translated with `options`, `bounds` the converter's checks.
+fn program(m: &Metal, options: Options, bounds: bool, live: bool, header: u64, table: u64) -> Program {
     let rsrc2 = 2 << 1 | 1 << 7 | (STACK * 4 * 32 / 512) << 15;
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 68,
+        vgprs: if live { 164 } else { 68 },
         layout: vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }],
         used: Vec::new(),
         io: StageIo::Cs(ComputeIo { rsrc2, threads: [32, 1, 1] }),
-        code: WALK.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        code: walk(live).iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let mut empty = b"DXBC".to_vec();
     empty.extend([0; 16]);
@@ -660,7 +722,14 @@ fn camera(rays: &mut [u32]) {
         let x = group % (w / 8) * 8 + lane % 8;
         let y = group / (w / 8) * 4 + lane / 8;
         let d = unit([(x as f32 + 0.5) / w as f32 - 0.5, 0.45 - 0.6 * (y as f32 + 0.5) / h as f32, 0.6]);
-        ray(r, [1.3, 1.7, -410.0], 2000.0, d);
+        if n % 512 == 300 {
+            // One in 512 lies in the plane y = 0 of the walls' and trunks'
+            // feet (0 * inf there), as zeros of either sign.
+            let zero = if n % 1024 < 512 { 0.0 } else { -0.0 };
+            ray(r, [1.3, zero, -410.0], 2000.0, [d[0], zero, d[2]]);
+        } else {
+            ray(r, [1.3, 1.7, -410.0], 2000.0, d);
+        }
     }
 }
 
@@ -723,17 +792,29 @@ fn walks_of_a_synthetic_city() {
 
     let base = settings();
     let long = Options { no_bvh_short_box: true, ..base };
-    let make = |options, bounds| program(m, options, bounds, address(header), table);
-    let (checked, unchecked) = (make(base, true), make(base, false));
-    // (What B changes, B, the default it is timed against: A.)
-    let programs = [
-        ("bounds checks: nothing (the default against itself)", make(base, true), &checked),
-        ("bounds checks: MACBOX_BVH_SHORT_BOX=0", make(long, true), &checked),
-        ("bounds checks: MACBOX_BVH_NODE_GUARD=0", make(Options { no_bvh_node_guard: true, ..base }, true), &checked),
-        ("bounds checks: MACBOX_MEM_CACHE=0", make(Options { no_mem_cache: true, ..base }, true), &checked),
-        ("no bounds checks: MACBOX_BVH_SHORT_BOX=0", make(long, false), &unchecked),
-        ("bounds checks against none", make(base, true), &unchecked),
-    ];
+    let record = Options { bvh_record_lookup: true, ..base };
+    let held = title_memory(32 * 512);
+    header[8] = address(held) as u32;
+    header[9] = (address(held) >> 32) as u32;
+    // Each setting with the plain walk, then with many live values.
+    let walks = [false, true].map(|live| {
+        let make = |options, bounds| program(m, options, bounds, live, address(header), table);
+        let (checked, unchecked) = (make(base, true), make(base, false));
+        // (What B changes, B, the default it is timed against: true for
+        // the checked one.)
+        let programs = vec![
+            ("bounds checks: nothing (the default against itself)", make(base, true), true),
+            ("bounds checks: MACBOX_BVH_SHORT_BOX=0", make(long, true), true),
+            ("bounds checks: MACBOX_BVH_NODE_GUARD=0", make(Options { no_bvh_node_guard: true, ..base }, true), true),
+            ("bounds checks: MACBOX_MEM_CACHE=0", make(Options { no_mem_cache: true, ..base }, true), true),
+            ("bounds checks: MACBOX_BVH_RECORD_LOOKUP=1", make(record, true), true),
+            ("no bounds checks: MACBOX_BVH_SHORT_BOX=0", make(long, false), false),
+            ("no bounds checks: MACBOX_BVH_RECORD_LOOKUP=1", make(record, false), false),
+            ("bounds checks against none", make(base, true), false),
+        ];
+        (live, checked, unchecked, programs)
+    });
+    let checked = &walks[0].1;
     let rounds = std::env::var("MACBOX_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
 
     for copies in [1, 8] {
@@ -746,55 +827,65 @@ fn walks_of_a_synthetic_city() {
         camera(rays);
         for set in ["camera rays", "bounced rays"] {
             if set == "bounced rays" {
-                run(m, heap.handle(), &checked);
+                run(m, heap.handle(), checked);
                 bounced(rays, out);
             }
             out.fill(0);
-            run(m, heap.handle(), &checked);
+            run(m, heap.handle(), checked);
             let want = out.to_vec();
             let steps: u64 = want.chunks_exact(4).map(|o| u64::from(o[3])).sum();
             let most = want.chunks_exact(4).map(|o| o[3]).max().unwrap_or(0);
             let hits = want.chunks_exact(4).filter(|o| o[1] != NONE).count();
             assert!(hits > RAYS / 4, "{hits} of {RAYS} rays hit");
-            for (what, p, _) in &programs {
-                out.fill(0);
-                run(m, heap.handle(), p);
-                let same = out.chunks_exact(4).zip(want.chunks_exact(4)).filter(|(a, b)| a == b).count();
-                assert_eq!(same, out.len() / 4, "{set}, {what}: rays with the same hit and steps");
+            // Every setting of either walk gives the plain default's results.
+            for (live, _, _, programs) in &walks {
+                for (what, p, _) in programs {
+                    out.fill(0);
+                    run(m, heap.handle(), p);
+                    let same = out.chunks_exact(4).zip(want.chunks_exact(4)).filter(|(a, b)| a == b).count();
+                    let many = if *live { ", many live values" } else { "" };
+                    assert_eq!(same, out.len() / 4, "{set}, {what}{many}: rays with the same hit and steps");
+                }
             }
             if rounds == 0 {
-                println!("{set}: {hits} of {RAYS} rays hit, the same in every setting");
+                println!("{set}: {hits} of {RAYS} rays hit, the same in every setting and walk");
                 continue;
             }
             // Two seconds of work bring the clocks up.
             let since = Instant::now();
             while since.elapsed() < Duration::from_secs(2) {
-                run(m, heap.handle(), &checked);
+                run(m, heap.handle(), checked);
             }
             println!(
                 "{set}: {RAYS} rays, {}% hit, {:.1} steps a ray (at most {most})",
                 100 * hits / RAYS,
                 steps as f64 / RAYS as f64
             );
-            for (what, b, a) in &programs {
-                let mut ratios = Vec::new();
-                let (mut of_a, mut of_b) = (Vec::new(), Vec::new());
-                for _ in 0..rounds {
-                    let t = [*a, b, b, *a].map(|p| run(m, heap.handle(), p));
-                    ratios.push(((t[1] + t[2]) / (t[0] + t[3])).ln());
-                    of_a.push((t[0] + t[3]) / 2.0);
-                    of_b.push((t[1] + t[2]) / 2.0);
+            for (live, checked, unchecked, programs) in &walks {
+                if *live {
+                    println!(" with {LIVE} more live values:");
                 }
-                let percent = median(&ratios).map(|r| 100.0 * (r.exp() - 1.0));
-                let (of_a, of_b) = (median(&of_a)[0], median(&of_b)[0]);
-                println!(
-                    "  {:+6.2}% [{:+.2}, {:+.2}]  {of_a:.2} -> {of_b:.2} ms, {:.3} -> {:.3} ns a step  {what}",
-                    percent[0],
-                    percent[1],
-                    percent[2],
-                    of_a * 1e6 / steps as f64,
-                    of_b * 1e6 / steps as f64
-                );
+                for (what, b, against_checked) in programs {
+                    let a = if *against_checked { checked } else { unchecked };
+                    let mut ratios = Vec::new();
+                    let (mut of_a, mut of_b) = (Vec::new(), Vec::new());
+                    for _ in 0..rounds {
+                        let t = [a, b, b, a].map(|p| run(m, heap.handle(), p));
+                        ratios.push(((t[1] + t[2]) / (t[0] + t[3])).ln());
+                        of_a.push((t[0] + t[3]) / 2.0);
+                        of_b.push((t[1] + t[2]) / 2.0);
+                    }
+                    let percent = median(&ratios).map(|r| 100.0 * (r.exp() - 1.0));
+                    let (of_a, of_b) = (median(&of_a)[0], median(&of_b)[0]);
+                    println!(
+                        "  {:+6.2}% [{:+.2}, {:+.2}]  {of_a:.2} -> {of_b:.2} ms, {:.3} -> {:.3} ns a step  {what}",
+                        percent[0],
+                        percent[1],
+                        percent[2],
+                        of_a * 1e6 / steps as f64,
+                        of_b * 1e6 / steps as f64
+                    );
+                }
             }
         }
     }

@@ -3190,3 +3190,174 @@ fn wave64_halves_hoist_exec_ballots_out_of_divergent_branches() {
         );
     }
 }
+
+/// Two `global_load_dwordx4` of title memory, at the pointer in s[0:1] and
+/// at it plus v0 (an offset the page keys cannot follow), in one IR block,
+/// or with `apart` the second after a branch, in a block of its own; their
+/// dwords stored. Lowered with `mac`.
+fn two_reads(apart: bool, mac: super::Mac) -> Lowered {
+    let mut w = vec![0x7E04_0280]; // v_mov_b32 v2, 0
+    w.extend(global(14, 4, 2, 0, 0)); // global_load_dwordx4 v[4:7], v2, s[0:1]
+    if apart {
+        w.extend([
+            0xBF06_8002, // s_cmp_eq_u32 s2, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBF80_0000, // s_nop
+        ]);
+    }
+    w.extend(global(14, 8, 0, 0, 0)); // global_load_dwordx4 v[8:11], v0, s[0:1]
+    w.push(0xBF8C_0000); // s_waitcnt
+    for k in 0..8u32 {
+        // buffer_store_dword v(4+k), off, s[8:11], 0 offset:4k
+        w.extend([0xE070_0000 | (4 * k), 0x8002_0000 | ((4 + k) << 8)]);
+    }
+    lower_memory_mac(&w, mac)
+}
+
+/// The Mac settings of a title, as far as reads go, with
+/// `Mac::bvh_record_lookup` = `on`.
+fn record_lookup(on: bool, wide_loads: bool, drop_read_miss_marks: bool) -> super::Mac {
+    super::Mac {
+        bvh_record_lookup: on,
+        wide_loads,
+        drop_read_miss_marks,
+        ..Default::default()
+    }
+}
+
+/// Mac (`Mac::bvh_record_lookup`, `lower::record`): a read whose key no
+/// kept lookup has, after a read in its IR block, reads through that
+/// read's lookup in the lanes where it lies in its page (one load more, the
+/// same masks), and looks its page up as before only in a branch of its
+/// own (the same page-table loads, one branch more); the merged lookup's
+/// values are read only where they are defined (`mem_cache_sound`, checked
+/// by every lowering here). Read misses marked or not, four dwords a call
+/// or one.
+#[test]
+fn a_read_in_a_looked_up_page_takes_that_lookup() {
+    for wide in [false, true] {
+        for drop in [false, true] {
+            let label = format!("wide {wide}, read misses dropped {drop}");
+            let off = two_reads(false, record_lookup(false, wide, drop));
+            let on = two_reads(false, record_lookup(true, wide, drop));
+            let [loads, table] = &on.raw_loads;
+            let [off_loads, off_table] = &off.raw_loads;
+            assert_eq!(table.len(), off_table.len(), "{label}: {table:?} {off_table:?}");
+            let reads = if wide { 1 } else { 4 };
+            assert_eq!(loads.len(), off_loads.len() + reads, "{label}: {loads:?} {off_loads:?}");
+            // The second lookup: in a block only lanes outside the first's
+            // page run, apart from the first's.
+            let (first, second) = (table[1], table[table.len() - 1]);
+            assert_eq!(table[table.len() - 2], second, "{label}: {table:?}");
+            assert_ne!(first, second, "{label}: {table:?}");
+            assert!(!loads.iter().filter(|&&b| b != 0).take(2).any(|&b| b == second), "{label}: {loads:?}");
+            assert_eq!(on.shape.branches, off.shape.branches + 1, "{label}");
+            let masks = |l: &Lowered| {
+                let mut m: Vec<Option<u32>> = l.raw_load_args.iter().map(|a| a.1).collect();
+                m.sort_unstable();
+                m.dedup();
+                m
+            };
+            assert_eq!(masks(&on), masks(&off), "{label}");
+            println!(
+                "{label}: DXIL instructions {} -> {}, loads {} -> {}",
+                off.shape.instructions,
+                on.shape.instructions,
+                off_loads.len(),
+                loads.len()
+            );
+        }
+    }
+}
+
+/// Without a read to share a lookup with (one read; the second read in
+/// another IR block, whose code starts without a record), the switch
+/// changes nothing: the same DXIL.
+#[test]
+fn the_record_lookup_changes_nothing_without_a_read_in_its_block() {
+    for wide in [false, true] {
+        for drop in [false, true] {
+            let (off, on) = (record_lookup(false, wide, drop), record_lookup(true, wide, drop));
+            assert!(two_reads(true, on).dxil == two_reads(true, off).dxil, "wide {wide}, drop {drop}: apart");
+            for (count, scalar) in [(2, false), (3, false), (4, false), (2, true), (8, true), (16, true)] {
+                let (a, b) = (title_memory_load(count, scalar, on), title_memory_load(count, scalar, off));
+                assert!(a.dxil == b.dxil, "wide {wide}, drop {drop}: {count} dwords, scalar {scalar}");
+            }
+            assert!(bvh_node_test(on).dxil == bvh_node_test(off).dxil, "wide {wide}, drop {drop}: a BVH node");
+        }
+    }
+}
+
+/// A guarded region's record is not reused past it (the one before it is
+/// again), and an IR block starts without one (`MemCache::push`, `pop`,
+/// `enter_block`).
+#[test]
+fn a_record_is_not_reused_past_its_region_or_block() {
+    use crate::emit::bitcode::V;
+    let record = |k: u32| super::mem_cache::Record {
+        lo: V::Inst(k),
+        hi: V::Inst(k + 1),
+        coherent: false,
+        active: None,
+        view: V::Inst(k + 2),
+        start: V::Inst(k + 3),
+        entry: V::Inst(k + 4),
+        block: V::Inst(k + 5),
+        l1: V::Inst(k + 6),
+        miss: V::Inst(k + 7),
+        handle: V::Inst(k + 8),
+    };
+    let lo = |m: &super::mem_cache::MemCache| m.record.map(|r| r.lo);
+    let mut m = super::mem_cache::MemCache::new(true, true, false);
+    m.record = Some(record(10));
+    m.push();
+    assert_eq!(lo(&m), Some(V::Inst(10)), "the outside's, in the region");
+    m.record = Some(record(20));
+    m.push();
+    m.record = Some(record(30));
+    m.pop();
+    assert_eq!(lo(&m), Some(V::Inst(20)), "the outer region's");
+    m.pop();
+    assert_eq!(lo(&m), Some(V::Inst(10)), "the outside's again");
+    m.enter_block();
+    assert_eq!(lo(&m), None, "a new IR block");
+}
+
+/// A BVH node from title memory after a read of the same root in its IR
+/// block: its head may take that read's lookup, and a box32 node's tail
+/// then goes through the lookup the head leaves (a handle of its merged
+/// view where it is read): translated, every reused value defined where
+/// it is read, in the guarded node test and the one before.
+#[test]
+fn a_bvh_node_after_a_read_of_its_page_takes_that_lookup() {
+    let mut w = vec![0x7E04_0280]; // v_mov_b32 v2, 0
+    w.extend(global(14, 24, 2, 0, 0)); // global_load_dwordx4 v[24:27], v2, s[0:1]
+    w.extend([
+        0x908C_8800, // s_lshr_b64 s[12:13], s[0:1], 8
+        0x880D_FF0D, // s_or_b32 s13, s13, 0x80000000
+        0x8000_0000,
+        0xBE8E_03C1, // s_mov_b32 s14, -1
+        0xBE8F_03FF, // s_mov_b32 s15: type 8, barycentrics, no bound
+        8 << 28 | 1 << 24 | 1 << 27 | 0x3FF,
+    ]);
+    w.extend((0..11u32).map(|k| 0x7E00_0200 | (2 + k) << 17 | (2 + k % 2)));
+    w.push(0xBF8C_0000); // s_waitcnt
+    w.extend([0xF198_9F01, 20 << 8 | (12 >> 2) << 16 | 2]);
+    w.extend([0xE078_0000, 0x8002_1400]); // buffer_store_dwordx4 v[20:23]
+    w.extend([0xE078_0010, 0x8002_1800]); // buffer_store_dwordx4 v[24:27] offset:16
+    for no_bvh_node_guard in [false, true] {
+        let mac = |on| super::Mac { no_bvh_node_guard, ..record_lookup(on, true, false) };
+        let (off, on) = (lower_memory_mac(&w, mac(false)), lower_memory_mac(&w, mac(true)));
+        // The node's lookup in a branch of its own; one load more (the
+        // node's head through the read's lookup, four calls).
+        let [loads, table] = &on.raw_loads;
+        let [off_loads, off_table] = &off.raw_loads;
+        assert_eq!(table.len(), off_table.len(), "{table:?} {off_table:?}");
+        assert_eq!(loads.len(), off_loads.len() + 4, "{loads:?} {off_loads:?}");
+        assert!(on.shape.branches > off.shape.branches);
+        println!(
+            "node guard {}: DXIL instructions {} -> {}",
+            !no_bvh_node_guard, off.shape.instructions, on.shape.instructions
+        );
+    }
+}

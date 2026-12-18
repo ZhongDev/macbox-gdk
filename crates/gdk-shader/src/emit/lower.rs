@@ -59,6 +59,7 @@ mod paired;
 mod phis;
 mod quad_mask;
 mod quad_swap;
+mod record;
 mod scalar;
 mod smem;
 mod thread_counts;

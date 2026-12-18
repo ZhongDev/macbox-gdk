@@ -493,9 +493,39 @@ impl<'a> Lower<'a> {
             (lo, hi) = self.add64(lo, hi, x, negative);
         }
         let coherent = cache.glc || self.device_sync;
+        let wide = count > 1 && self.x.mac.wide_loads && !self.x.mac.no_wide_memory;
+        // Mac (`Mac::bvh_record_lookup`): the last lookup of its page
+        // (`lower::record`); its dwords as below.
+        if count > 1 && self.x.mac.bvh_record_lookup {
+            let per_call = if wide { 4 } else { 1 };
+            let t = record::TitleRead {
+                lo,
+                hi,
+                n: count,
+                coherent,
+                active: None,
+                per_call,
+            };
+            let (words, _) = self.title_read(t, |l, h, off| {
+                if wide {
+                    return l.wide_memory_dwords(h, off, count);
+                }
+                (0..count)
+                    .map(|k| {
+                        let four = l.s.m.i32(4 * k);
+                        let at = l.s.m.bin(l.cur, Bin::Add, off, four);
+                        l.raw_dword(h, at)
+                    })
+                    .collect()
+            });
+            for (k, x) in words.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         let (h, off) = self.memory(lo, hi, 4 * count, false, coherent, None);
         // Mac (`Mac::wide_loads`): four dwords a call.
-        if count > 1 && self.x.mac.wide_loads && !self.x.mac.no_wide_memory {
+        if wide {
             for (k, x) in self.wide_memory_dwords(h, off, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }

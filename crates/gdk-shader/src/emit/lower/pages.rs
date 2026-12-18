@@ -103,7 +103,7 @@ impl Lower<'_> {
         r
     }
 
-    fn raw_op(&mut self, block: usize, args: &[V]) -> V {
+    pub(super) fn raw_op(&mut self, block: usize, args: &[V]) -> V {
         self.s.op(
             block,
             "rawBufferLoad.f32",

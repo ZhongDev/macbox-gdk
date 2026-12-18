@@ -516,11 +516,7 @@ fn program(wide: bool) -> Vec<u32> {
     w
 }
 
-fn build(wide: bool, memory: bool) -> HostShader {
-    build_with(wide, memory, Default::default())
-}
-
-/// [`build`] with the Mac line's settings `mac`.
+/// The program, lowered with the Mac line's settings `mac`.
 fn build_with(wide: bool, memory: bool, mac: lower::Mac) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
@@ -941,7 +937,26 @@ fn boxes_under_extreme_rays_on_the_gpu_equal_the_reference() {
 /// host may flush to 0 among them (why no reference is asked).
 #[test]
 fn the_two_box_tests_agree_on_any_bits_on_the_gpu() {
-    let mut rng = Rng(0xB1);
+    let batches = any_bits(0xB1, 64);
+    let of = |no_bvh_short_box| results(false, &batches, false, lower::Mac { no_bvh_short_box, ..Default::default() });
+    let (short, long) = (of(false), of(true));
+    for ((label, short), (_, long)) in short.iter().zip(&long) {
+        let hits = long.iter().flatten().filter(|&&w| w != INVALID).count();
+        assert!(hits > 1000, "{label}: {hits} children hit");
+        for (b, cases) in batches.iter().enumerate() {
+            for (n, (w, ty, ray)) in cases.iter().enumerate() {
+                let at = 4 * n..4 * n + 4;
+                assert_eq!(short[b][at.clone()], long[b][at], "{label}: type {ty}, {ray:?}, node {w:08x?}");
+            }
+        }
+        eprintln!("{label}: equal ({hits} children hit)");
+    }
+}
+
+/// `n` batches of box nodes and rays of any bits at all
+/// ([`the_two_box_tests_agree_on_any_bits_on_the_gpu`]).
+fn any_bits(seed: u64, n: usize) -> Vec<Vec<Case>> {
+    let mut rng = Rng(seed);
     // Any bits, or near each other: one exponent, or tiny.
     let mut word = move |like: u32| match rng.below(8) {
         0 => rng.next(),
@@ -949,7 +964,7 @@ fn the_two_box_tests_agree_on_any_bits_on_the_gpu() {
         2 => [0x7FC0_0000, 0x7F80_0000, 0xFF80_0000, 0, 0x8000_0000, INVALID][rng.below(6) as usize],
         _ => like & 0xFF80_0000 | rng.next() & 0x807F_FFFF,
     };
-    let batches = batches_of(64, || {
+    batches_of(n, || {
         let like = [0x3F80_0000, 0x4000_0000, 0x0080_0000, 0x7E80_0000][(word(0) & 3) as usize];
         let mut w: Vec<u32> = (0..28).map(|_| word(like)).collect();
         let ty = 4 + (word(0) & 1);
@@ -967,19 +982,63 @@ fn the_two_box_tests_agree_on_any_bits_on_the_gpu() {
         let mut three = || std::array::from_fn(|_| f32::from_bits(word(like)));
         let (origin, dir, inv) = (three(), three(), three());
         (w, ty, Ray { extent: f32::from_bits(word(0x7F00_0000)), origin, dir, inv })
+    })
+}
+
+/// Mac (`Mac::bvh_record_lookup`, `lower::record`): reads of a ray's
+/// three parts and of its node through the lookup of the page last looked
+/// up give the words they give without, on the GPU: random nodes of every
+/// type in one wave (and pointers of all ones, a node no copy holds),
+/// box nodes under extreme rays (NaN, infinite and zero directions and
+/// inverses, extents NaN, negative or 0, origins on planes, children of
+/// all ones whose box is hit) and box nodes and rays of any bits (NaN
+/// planes beside valid children, denormals); 32- and 64-bit pointers, a
+/// root SRV's address or a pointer in root constants, the node guarded or
+/// not, read misses marked or not, four dwords a call or one.
+#[test]
+fn the_record_lookup_gives_the_same_words_on_the_gpu() {
+    let mut rng = Rng(0x2EC0);
+    let mut batches = batches_of(6, || {
+        let (w, ty, ray) = case(&mut rng);
+        // Now and then a pointer of all ones (type 7: no node read but
+        // where every lane reads, and then in no copy).
+        let ty = if rng.below(16) == 0 { u32::MAX } else { ty };
+        (w, ty, ray)
     });
-    let of = |no_bvh_short_box| results(false, &batches, false, lower::Mac { no_bvh_short_box, ..Default::default() });
-    let (short, long) = (of(false), of(true));
-    for ((label, short), (_, long)) in short.iter().zip(&long) {
-        let hits = long.iter().flatten().filter(|&&w| w != INVALID).count();
-        assert!(hits > 1000, "{label}: {hits} children hit");
-        for (b, cases) in batches.iter().enumerate() {
-            for (n, (w, ty, ray)) in cases.iter().enumerate() {
-                let at = 4 * n..4 * n + 4;
-                assert_eq!(short[b][at.clone()], long[b][at], "{label}: type {ty}, {ray:?}, node {w:08x?}");
+    batches.extend(batches_of(6, || extreme_case(&mut rng)));
+    batches.extend(any_bits(0x2EC1, 6));
+    let title = lower::Mac { wide_loads: true, drop_read_miss_marks: true, ..Default::default() };
+    let macs = [
+        lower::Mac::default(),
+        title,
+        lower::Mac { no_bvh_node_guard: true, ..title },
+        lower::Mac { no_bvh_node_guard: true, ..Default::default() },
+    ];
+    for (wide, memory) in [(false, true), (true, true), (false, false), (true, false)] {
+        for mac in macs {
+            let label = format!(
+                "64-bit {wide}, pointer in constants {memory}, node guard {}, wide loads {}",
+                !mac.no_bvh_node_guard, mac.wide_loads
+            );
+            let with = lower::Mac { bvh_record_lookup: true, ..mac };
+            // Rays read from title memory: the second and third parts and
+            // the node take the first part's lookup. A root SRV's rays are
+            // read through its view, the node alone from title memory.
+            let changed = build_with(wide, memory, with).dxil != build_with(wide, memory, mac).dxil;
+            assert_eq!(changed, memory, "{label}: the translation changes");
+            let off = results(wide, &batches, memory, mac);
+            let on = results(wide, &batches, memory, with);
+            for ((host, off), (_, on)) in off.iter().zip(&on) {
+                for (b, cases) in batches.iter().enumerate() {
+                    for (n, (w, ty, ray)) in cases.iter().enumerate() {
+                        let at = 4 * n..4 * n + 4;
+                        assert_eq!(on[b][at.clone()], off[b][at], "{label}, {host}: type {ty}, {ray:?}, node {w:08x?}");
+                    }
+                }
+                let hits = on.iter().flatten().filter(|&&w| w != INVALID).count();
+                eprintln!("{label}, {host}: equal ({hits} words not 0xffffffff)");
             }
         }
-        eprintln!("{label}: equal ({hits} children hit)");
     }
 }
 
@@ -1015,7 +1074,28 @@ fn intersections_on_nodes_in_title_memory_equal_the_reference() {
 /// through their node's first lookup; both equal the reference.
 #[test]
 fn box32_nodes_across_a_page_boundary_equal_the_reference() {
-    let shader = build(false, true);
+    box32_across_a_page_boundary(Default::default());
+}
+
+/// [`box32_nodes_across_a_page_boundary_equal_the_reference`] with
+/// `Mac::bvh_record_lookup` (`lower::record`): the rays' reads and the
+/// nodes' heads take the page lookup of the first ray read, in the page
+/// both lie in; the tail through the lookup the head leaves, or in lanes
+/// whose node crosses, its own; with read misses marked and dropped.
+#[test]
+fn box32_nodes_across_a_page_boundary_with_the_record_lookup_equal_the_reference() {
+    for drop_read_miss_marks in [false, true] {
+        box32_across_a_page_boundary(lower::Mac {
+            bvh_record_lookup: true,
+            wide_loads: true,
+            drop_read_miss_marks,
+            ..Default::default()
+        });
+    }
+}
+
+fn box32_across_a_page_boundary(mac: lower::Mac) {
+    let shader = build_with(false, true, mac);
     let mut rng = Rng(17);
     let cases: Vec<(Vec<u32>, u32, Ray)> = std::iter::repeat_with(|| case(&mut rng))
         .filter(|c| c.1 == 5)

@@ -60,6 +60,41 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let bytes = sub.map_or(4 * n, |(width, _)| width / 8);
+        // Mac (`Mac::bvh_record_lookup`): a read of more than a dword may
+        // take the last lookup of its page (`lower::record`); its dwords as
+        // below, four a call or one.
+        if a.param == MEMORY && sub.is_none() && n > 1 && self.x.mac.bvh_record_lookup {
+            let (lo, hi) = self.global_address(inst)?;
+            let (wide, memory) = (self.x.mac.wide_loads, !self.x.mac.no_wide_memory);
+            let per_call = if wide && memory { 4 } else { 1 };
+            let t = record::TitleRead {
+                lo,
+                hi,
+                n,
+                coherent,
+                active: guard,
+                per_call,
+            };
+            let (words, _) = self.title_read(t, |l, h, off| match (wide, memory) {
+                (true, true) => l.wide_memory_dwords(h, off, n),
+                (true, false) => l.wide_dwords(h, off, n),
+                _ => (0..n)
+                    .map(|k| {
+                        let c = l.cur;
+                        let four = l.s.m.i32(4 * k);
+                        let at = l.s.m.bin(c, Bin::Add, off, four);
+                        let (u, mask, al) = (l.s.m.undef(l.s.t.i32), l.s.m.i8(1), l.s.m.i32(4));
+                        let r = l.raw_buffer_load(c, &[h, at, u, mask, al]);
+                        let x = l.s.m.extract(c, r, 0);
+                        l.as_int(x)
+                    })
+                    .collect(),
+            });
+            for (k, x) in words.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         let (h, off) = if a.param == MEMORY {
             let (lo, hi) = self.global_address(inst)?;
             let (h, off) = self.memory(lo, hi, bytes, false, coherent, guard);

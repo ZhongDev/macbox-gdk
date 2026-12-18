@@ -66,10 +66,13 @@ enum Nodes {
 }
 
 /// A title-memory lookup of a node's byte: the raw buffer, the byte's
-/// offset in it, its address's low dword.
+/// offset in it, its address's low dword. The buffer is a handle, or
+/// where a read took the last lookup of its page in some lanes
+/// (`lower::record`) the view of the lookup it leaves in every lane, a
+/// handle of which is made where one is read.
 #[derive(Clone, Copy)]
 struct Lookup {
-    h: V,
+    h: Result<V, V>,
     at: V,
     lo: V,
 }
@@ -350,7 +353,7 @@ impl Lower<'_> {
         let (h, at) = match (nodes, head) {
             (&Nodes::Buffer(h, at), _) => (h, at),
             (&Nodes::Raw(address), None) => {
-                let (out, lookup) = self.raw_load(address, 4 * from, n);
+                let (out, lookup) = self.raw_load(address, 4 * from, n, true);
                 return Ok((out, Some(lookup)));
             }
             (&Nodes::Raw(address), Some(head)) => {
@@ -376,8 +379,10 @@ impl Lower<'_> {
 
     /// `dwords` dwords at byte `offset` past `address`, a 64-bit GPU address
     /// (`i64`), from title memory ([`Lower::memory`]), and the lookup they
-    /// were read through.
-    fn raw_load(&mut self, address: V, offset: u32, dwords: u32) -> (Vec<V>, Lookup) {
+    /// were read through. With `Mac::bvh_record_lookup` and `record`, the
+    /// last lookup of the node's page may serve it (`lower::record`): then
+    /// the lookup is the one that read leaves, its page's in every lane.
+    fn raw_load(&mut self, address: V, offset: u32, dwords: u32, record: bool) -> (Vec<V>, Lookup) {
         let c = self.cur;
         let i64t = self.s.m.int(64);
         let off = self.s.m.int_const(i64t, i64::from(offset));
@@ -391,9 +396,36 @@ impl Lower<'_> {
         let hi = self.s.m.bin(c, Bin::And, hi, mask);
         // A node (64 bytes, 64-byte aligned) lies in one 64 KiB page.
         self.pages.one_page = true;
+        if record && self.x.mac.bvh_record_lookup {
+            let t = super::record::TitleRead {
+                lo,
+                hi,
+                n: dwords,
+                coherent: false,
+                active: None,
+                per_call: 4,
+            };
+            let (words, made) = self.title_read(t, |l, h, at| {
+                l.pages.one_page = false;
+                l.raw_dwords(&Lookup { h: Ok(h), at, lo }, 0, dwords)
+            });
+            self.pages.one_page = false;
+            let lookup = match made {
+                super::record::Served::One(h, at) => Lookup { h: Ok(h), at, lo },
+                super::record::Served::Merged(view, start) => {
+                    let at = self.s.m.bin(self.cur, Bin::Sub, lo, start);
+                    Lookup {
+                        h: Err(view),
+                        at,
+                        lo,
+                    }
+                }
+            };
+            return (words, lookup);
+        }
         let (h, at) = self.memory(lo, hi, 4 * dwords, false, false, None);
         self.pages.one_page = false;
-        let lookup = Lookup { h, at, lo };
+        let lookup = Lookup { h: Ok(h), at, lo };
         (self.raw_dwords(&lookup, 0, dwords), lookup)
     }
 
@@ -407,15 +439,29 @@ impl Lower<'_> {
         let (page, last) = (self.s.m.i32(0xFFFF), self.s.m.i32(0x1_0000 - offset));
         let x = self.s.m.bin(c, Bin::And, head.lo, page);
         let crosses = self.s.m.cmp(c, pred::IUGE, x, last);
+        let head = match head.h {
+            Ok(_) => head,
+            // A merged lookup's view (`lower::record`): a handle here.
+            Err(view) => {
+                let (index, props) = self.memory_view(view, false, false);
+                let h = self.s.heap_handle(c, index, false, true, props);
+                self.s.view_index.remove(&h);
+                self.mem_cache.used(view, c);
+                Lookup { h: Ok(h), ..head }
+            }
+        };
         let reused = self.raw_dwords(&head, offset, dwords);
         let at = self.begin_guarded(Some(crosses));
-        let (own, _) = self.raw_load(address, offset, dwords);
+        let (own, _) = self.raw_load(address, offset, dwords, false);
         let pairs: Vec<(V, V)> = own.into_iter().zip(reused).collect();
         self.end_guarded(at, &pairs)
     }
 
     /// `dwords` dwords at byte `offset` past a lookup's byte.
     fn raw_dwords(&mut self, lookup: &Lookup, offset: u32, dwords: u32) -> Vec<V> {
+        let Ok(h) = lookup.h else {
+            unreachable!("a handle made for a merged lookup first")
+        };
         let c = self.cur;
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::new();
@@ -424,7 +470,7 @@ impl Lower<'_> {
             let o = self.s.m.i32(offset + 4 * k);
             let o = self.s.m.bin(c, Bin::Add, lookup.at, o);
             let mask = self.s.m.i8((1u8 << m) - 1);
-            let r = self.raw_buffer_load(c, &[lookup.h, o, u, mask, align]);
+            let r = self.raw_buffer_load(c, &[h, o, u, mask, align]);
             for j in 0..m {
                 let x = self.s.m.extract(c, r, j);
                 out.push(self.as_int(x));

@@ -493,6 +493,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And reads through the last fresh lookup of their page
+    // (`MACBOX_BVH_RECORD_LOOKUP=1`); without (the default), nothing.
+    let key = if options.bvh_record_lookup {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"bvh record lookup");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And normalized codes converted in integers, as before
     // (`MACBOX_FLOAT_NORM=0`); the float form (the default), nothing.
     let key = if options.no_float_norm {
@@ -885,6 +895,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         bvh_miss: crate::mac_switches::bvh_miss(),
         no_bvh_node_guard: crate::mac_switches::no_bvh_node_guard(),
         no_bvh_short_box: crate::mac_switches::no_bvh_short_box(),
+        bvh_record_lookup: crate::mac_switches::bvh_record_lookup(),
         no_float_norm: crate::mac_switches::no_float_norm(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
@@ -1862,6 +1873,17 @@ mod tests {
         let before = gdk_shader::emit::Options { no_bvh_short_box: true, ..short };
         assert_ne!(translation_build(short), translation_build(before));
         assert_eq!(translation_build(short), translation_build(gdk_shader::emit::Options { no_bvh_short_box: false, ..short }));
+    }
+
+    /// Reads through the last fresh lookup of their page
+    /// (`Options::bvh_record_lookup`) change translations, so the cache
+    /// keys on it; the default keeps the key without it.
+    #[test]
+    fn the_cache_keys_on_bvh_record_lookup() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { bvh_record_lookup: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { bvh_record_lookup: false, ..off }));
     }
 
     /// Title-memory loads a dword a call (`Options::no_wide_memory`) change

@@ -1400,6 +1400,200 @@ fn title_memory_accesses_across_views_mapped_apart_reach_each_page() {
     drop(section);
 }
 
+/// Mac (`Options::bvh_record_lookup`, `MACBOX_BVH_RECORD_LOOKUP=1`;
+/// `gdk_shader`'s `lower::record`): title-memory reads that take the lookup
+/// of the page last looked up in their block read the words they read
+/// without it, bounds-checked or not, four dwords a call or one, read
+/// misses marked or not. A translated program reads a table of address
+/// pairs (one lane each), then `s_load_dwordx4` at s[4:5] and
+/// `s_load_dwordx8` at it plus s6, then `global_load_dwordx4` at each
+/// lane's first address and at its second, and stores what it read. The
+/// pairs, lanes of each kind in one wave: the second in the first's page
+/// after it or before it, or at the same address; reaching the next page
+/// (another copy); the first in a page's last 16 bytes and the second in
+/// the next page; the same low dword with the high dword one more (no copy
+/// there); before its copy's start, in a page whose copy starts 16 KiB in
+/// (checked only: those offsets pass 4 GiB); past its copy's end; in
+/// another buffer; in a page no copy holds; at the end of a page; in the
+/// page before. The scalar pairs: in one page; at a page's last 32 bytes;
+/// across into the next page; a carry into the high dword; the next page.
+#[test]
+fn title_memory_reads_through_the_last_lookup_of_their_page_read_the_same() {
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, RootParam, RootType};
+    const PAGE: u64 = 1 << 16;
+    const LANES: usize = 32;
+    let name = "title_memory_reads_through_the_last_lookup_of_their_page_read_the_same";
+    let Some(m) = bridge(name) else { return };
+
+    // Assembled with `llvm-mc -mcpu=gfx1030`.
+    #[rustfmt::skip]
+    let words: &[u32] = &[
+        0x34020084, // v_lshlrev_b32_e32 v1, 4, v0
+        0xDC388000, 0x02000001, // global_load_dwordx4 v[2:5], v1, s[0:1]
+        0xF4080402, 0xFA000000, // s_load_dwordx4 s[16:19], s[4:5], 0x0
+        0xF40C0502, 0x0C000000, // s_load_dwordx8 s[20:27], s[4:5], s6
+        0xBF8C0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0xDC388000, 0x067D0002, // global_load_dwordx4 v[6:9], v[2:3], off
+        0xDC388000, 0x0A7D0004, // global_load_dwordx4 v[10:13], v[4:5], off
+        0xBF8C3F70, // s_waitcnt vmcnt(0)
+        0x341C0087, // v_lshlrev_b32_e32 v14, 7, v0
+        0xDC788000, 0x0002060E, // global_store_dwordx4 v14, v[6:9], s[2:3]
+        0xDC788010, 0x00020A0E, // global_store_dwordx4 v14, v[10:13], s[2:3] offset:16
+        0x7E0C0210, 0x7E0E0211, 0x7E100212, 0x7E120213, // v_mov_b32_e32 v[6:9], s[16:19]
+        0xDC788020, 0x0002060E, // global_store_dwordx4 v14, v[6:9], s[2:3] offset:32
+        0x7E0C0214, 0x7E0E0215, 0x7E100216, 0x7E120217, // v_mov_b32_e32 v[6:9], s[20:23]
+        0xDC788030, 0x0002060E, // global_store_dwordx4 v14, v[6:9], s[2:3] offset:48
+        0x7E0C0218, 0x7E0E0219, 0x7E10021A, 0x7E12021B, // v_mov_b32_e32 v[6:9], s[24:27]
+        0xDC788040, 0x0002060E, // global_store_dwordx4 v14, v[6:9], s[2:3] offset:64
+        0xBF810000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 7, base_register: 0, user_data: 0, slot: 0 }],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [LANES as u32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    for w in [1u32, 32, 0] {
+        empty.extend(w.to_le_bytes());
+    }
+    let container = Container::parse(&empty).expect("an empty container");
+    let ir = gdk_shader::ir::build(&native.code, false, native.vgprs).expect("ir");
+    let st = gdk_shader::structure::structure(&ir).expect("structure");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("resources");
+    let io = gdk_shader::io::raise(&ir, &native).expect("io");
+
+    // Pages 0 and 1 copies of their own; page 2's copy 32 KiB from 16 KiB
+    // in (the rest of that page held by none); page 3 a copy of its own.
+    let mem = Memory::new(4 * PAGE as usize);
+    for (k, w) in mem.words().iter_mut().enumerate() {
+        *w = 0xA000_0000 + k as u32;
+    }
+    let b = mem.at as u64;
+    let w2 = b + 2 * PAGE + 0x4000;
+    let wraps = [(b, PAGE), (b + PAGE, PAGE), (w2, 0x8000), (b + 3 * PAGE, PAGE)];
+    pages::name_buffer(b, 4 * PAGE);
+    for (at, len) in wraps {
+        memory::wrap(at as usize, len as usize);
+    }
+    let (table, out) = (Memory::new(PAGE as usize), Memory::new(PAGE as usize));
+    for t in [&table, &out] {
+        memory::wrap(t.at as usize, t.len);
+        pages::name_buffer(t.at as u64, t.len as u64);
+    }
+    let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap twin");
+    let (page_table, _) = heap.memory().expect("the twin's page table");
+    let bitmap = pages::bitmap().expect("the written-pages bitmap");
+
+    let (t, far) = (table.at as u64, 0x7F_0000_0000u64);
+    let cases: [(u64, u64); 14] = [
+        (b + 0x100, b + 0x1F0),
+        (b + 0x800, b + 0x400),
+        (b + 0x10, b + PAGE - 8),
+        (b + PAGE - 16, b + PAGE + 0x20),
+        (b + 0x40, b + 0x40 + (1 << 32)),
+        (w2 + 0x10, w2 - 0x10),
+        (w2 + 0x100, w2 + 0x8000 - 8),
+        (b + 0x40, t + 0x40),
+        (b + 0x300, b + 0x300),
+        (far + 0x100, far + 0x120),
+        (b + 3 * PAGE + 0x20, b + 3 * PAGE + 0x7FF0),
+        (b + 3 * PAGE + 0xFFE0, b + 3 * PAGE + 0xFFF0),
+        (b + PAGE + 0x10, b + 0x10),
+        (b + 0x1004, b + 0x2008),
+    ];
+    let scalars = [(b + 0x200, 0x40), (b + PAGE - 0x40, 0x20), (b + PAGE - 0x40, 0x30), (w2 + 0x10, 0xFFFF_FFE0), (b + 0x200, 0x1_0000)];
+    let program = |options: Options, bounds: bool| {
+        let sh = emit::emit_with(&container, &native, &ir, &st, &io, &res, options).expect("emit");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let dxil = with_root_signature(&sh.dxil, &built.root.serialize()).expect("container");
+        (sh, built, m.compute_pipeline(&dxil, bounds).expect("pipeline"))
+    };
+    let mut ran = 0;
+    for bounds in [true, false] {
+        // Unchecked, no lane reads before its copy's start.
+        let lanes: Vec<(u64, u64)> = (0..LANES).map(|n| if !bounds && n % cases.len() == 5 { cases[0] } else { cases[n % cases.len()] }).collect();
+        for (n, &(x, y)) in lanes.iter().enumerate() {
+            table.words()[4 * n..4 * n + 4].copy_from_slice(&[x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32]);
+        }
+        for (wide_loads, drop_read_miss_marks) in [(false, false), (true, true), (true, false), (false, true)] {
+            let base = Options { wide_loads, drop_read_miss_marks, ..Default::default() };
+            let both = [base, Options { bvh_record_lookup: true, ..base }].map(|o| program(o, bounds));
+            assert!(both[0].0.dxil != both[1].0.dxil, "the switch changes the translation");
+            for &(at, plus) in &scalars {
+                let got = both.each_ref().map(|(sh, built, pipeline)| {
+                    let values = [t as u32, (t >> 32) as u32, out.at as u32, (out.at as u64 >> 32) as u32, at as u32, (at >> 32) as u32, plus];
+                    let mut ud = vec![0u32; sh.user_data_dwords() as usize];
+                    for u in sh.user_data.iter().filter(|u| u.root == RootType::Constants) {
+                        ud[u.index as usize] = values[u.dword as usize];
+                    }
+                    let stage = &built.stages[0];
+                    let mut arguments = Vec::new();
+                    for i in 0..built.root.params.len() as u32 {
+                        if stage.user_data.is_some_and(|(p, _)| p == i) {
+                            arguments.extend(ud.iter().flat_map(|w| w.to_le_bytes()));
+                            continue;
+                        }
+                        let gpu = if stage.memory == Some(i) {
+                            page_table
+                        } else if stage.memory_dirty == Some(i) {
+                            bitmap
+                        } else {
+                            panic!("parameter {i} of {:?}", built.root.params);
+                        };
+                        arguments.resize(arguments.len().next_multiple_of(8), 0);
+                        arguments.extend(gpu.to_le_bytes());
+                    }
+                    out.words().fill(0xdead);
+                    let mut s = Stream::default();
+                    s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+                    let serial = m.submit(&mut s).expect("submit");
+                    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+                    out.words()[..32 * LANES].to_vec()
+                });
+                let label = format!("bounds {bounds}, wide loads {wide_loads}, read misses dropped {drop_read_miss_marks}, scalar at {at:#x} + {plus:#x}");
+                let [off, on] = &got;
+                for (n, &(x, y)) in lanes.iter().enumerate() {
+                    let at = 32 * n..32 * n + 20;
+                    assert_eq!(on[at.clone()], off[at], "{label}: lane {n}, {x:#x} then {y:#x}");
+                }
+                // Lane 0 read its two addresses in the first copy, and the
+                // scalar reads read theirs.
+                let word = |a: u64| 0xA000_0000 + ((a - b) / 4) as u32;
+                let want: Vec<u32> = (0..4).map(|k| word(b + 0x100 + 4 * k)).chain((0..4).map(|k| word(b + 0x1F0 + 4 * k))).collect();
+                assert_eq!(off[..8], want[..], "{label}: lane 0");
+                if plus == 0x40 {
+                    let want: Vec<u32> = (0..4).map(|k| word(at + 4 * k)).chain((0..8).map(|k| word(at + 0x40 + 4 * k))).collect();
+                    assert_eq!(off[8..20], want[..], "{label}: scalar");
+                }
+                ran += 1;
+            }
+            for (_, _, pipeline) in both {
+                m.release(pipeline.handle);
+            }
+        }
+    }
+    println!("{name}: {ran} dispatches, each the same with and without");
+
+    for (at, _) in wraps {
+        memory::unwrap(at as usize, 0);
+    }
+    pages::buffer_released(b, 4 * PAGE);
+    for t in [&table, &out] {
+        memory::unwrap(t.at as usize, 0);
+        pages::buffer_released(t.at as u64, t.len as u64);
+    }
+    drop(heap);
+}
+
 #[cfg(macbox_dxc_metal)]
 const COUNT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-count.dxil"));
 

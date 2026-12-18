@@ -1122,6 +1122,22 @@ pub(crate) fn no_bvh_short_box() -> bool {
     })
 }
 
+/// Whether a title-memory read of more than a dword whose page no kept
+/// lookup names reads through the last lookup made afresh where it lies in
+/// that lookup's page (`gdk_shader::emit::Options::bvh_record_lookup`):
+/// `MACBOX_BVH_RECORD_LOOKUP=1`. Off by default; the results are the same.
+pub(crate) fn bvh_record_lookup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MACBOX_BVH_RECORD_LOOKUP").ok();
+        let on = setting(value.as_deref().map(str::trim), false);
+        if on {
+            tracing::info!("MACBOX_BVH_RECORD_LOOKUP=1: title-memory reads in a looked-up page reuse that lookup");
+        }
+        on
+    })
+}
+
 /// Whether the steps of the IEEE f32 division sequence refuse a program,
 /// as before (`gdk_shader::emit::Options::no_ieee_div`):
 /// `MACBOX_IEEE_DIV=0`. By default they are lowered.

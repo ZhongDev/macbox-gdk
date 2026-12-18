@@ -58,9 +58,28 @@ struct Cached {
     write_marked: Option<Option<V>>,
 }
 
+/// A lookup made afresh for a read, which reads of the same page under
+/// other keys may take (`Mac::bvh_record_lookup`, `lower::record`): the
+/// address it was made for, the kind of handle and the lanes whose miss it
+/// marked, the values [`Cached`] keeps, and the handle it made.
+#[derive(Clone, Copy)]
+pub(super) struct Record {
+    pub(super) lo: V,
+    pub(super) hi: V,
+    pub(super) coherent: bool,
+    pub(super) active: Option<V>,
+    pub(super) view: V,
+    pub(super) start: V,
+    pub(super) entry: V,
+    pub(super) block: V,
+    pub(super) l1: V,
+    pub(super) miss: V,
+    pub(super) handle: V,
+}
+
 /// Whether marks made in lanes `made` (as [`Cached::miss_marked`]) cover
 /// an access in lanes `active`: all of them, or the same lane condition.
-fn covers(made: Option<Option<V>>, active: Option<V>) -> bool {
+pub(super) fn covers(made: Option<Option<V>>, active: Option<V>) -> bool {
     match made {
         Some(None) => true,
         Some(Some(g)) => active == Some(g),
@@ -88,6 +107,16 @@ pub(super) struct MemCache {
     uses: Vec<(V, usize)>,
     /// Guarded regions did not nest within IR blocks.
     unbalanced: bool,
+    /// Mac (`Mac::bvh_record_lookup`): the first read's lookup made afresh
+    /// in this IR block (later ones do not replace it), outside guarded code or in the innermost region
+    /// open (`lower::record`); and the one of each region's outside, as it
+    /// was when the region began (what was made in it is not reused past
+    /// it).
+    pub(super) record: Option<Record>,
+    records: Vec<Option<Record>>,
+    /// The lookup [`Lower::memory_lookup`] made afresh last (`None`: it
+    /// reused a kept one).
+    pub(super) made: Option<Record>,
 }
 
 impl MemCache {
@@ -129,12 +158,16 @@ impl MemCache {
             self.unbalanced = true;
             self.frames.clear();
         }
+        self.record = None;
+        self.records.clear();
     }
 
     /// A guarded region begins.
     pub(super) fn push(&mut self) {
         if self.on {
             self.frames.push(Vec::new());
+            // Made outside, defined before the region: readable in it.
+            self.records.push(self.record);
         }
     }
 
@@ -143,6 +176,63 @@ impl MemCache {
         if self.on && self.frames.pop().is_none() {
             self.unbalanced = true;
         }
+        if self.on {
+            self.record = self.records.pop().flatten();
+        }
+    }
+
+    /// The kept lookup a read of key `key` in IR block `cur_ir` would
+    /// take ([`Lower::memory_lookup`]): innermost guarded region first, then
+    /// outward, then the lookups of the blocks that dominate this one
+    /// (latest first); with its region (`None`: none) and place there.
+    fn find(&self, key: PageKey, cur_ir: usize) -> Option<(Option<usize>, usize, Cached)> {
+        let depth = self.frames.len();
+        let in_frame = (0..depth).rev().find_map(|f| {
+            let at = self.frames[f].iter().rposition(|(k, _)| *k == key)?;
+            Some((f, at))
+        });
+        match in_frame {
+            Some((f, at)) => Some((Some(f), at, self.frames[f][at].1)),
+            None => self.entries.get(&key).and_then(|list| {
+                let at = list.iter().rposition(|e| self.dominates(e.ir, cur_ir))?;
+                Some((None, at, list[at]))
+            }),
+        }
+    }
+
+    /// Whether a read of key `key` in IR block `cur_ir` takes a kept lookup.
+    pub(super) fn kept(&self, key: PageKey, cur_ir: usize) -> bool {
+        self.on && self.find(key, cur_ir).is_some()
+    }
+
+    /// Keeps a lookup of key `key` (`lower::record`'s merged one: its view,
+    /// copy start, entry, block, level-1 index and miss, defined here), its
+    /// miss marked in `active`'s lanes, no handle made: as a lookup made
+    /// afresh here is kept.
+    pub(super) fn keep(&mut self, key: PageKey, cur_ir: usize, active: Option<V>, values: [V; 6]) {
+        let [view, start, entry, block, l1, miss] = values;
+        let kept = Cached {
+            ir: cur_ir,
+            view,
+            start,
+            entry,
+            block,
+            l1,
+            miss,
+            handles: [None; 3],
+            miss_marked: Some(active),
+            write_marked: None,
+        };
+        match self.frames.last_mut() {
+            Some(f) => f.push((key, kept)),
+            None => self.entries.entry(key).or_default().push(kept),
+        }
+    }
+
+    /// Value `v`, reused, is read in DXIL block `block` (checked at the end,
+    /// [`Lower::mem_cache_sound`]).
+    pub(super) fn used(&mut self, v: V, block: usize) {
+        self.uses.push((v, block));
     }
 }
 
@@ -167,28 +257,25 @@ impl Lower<'_> {
         fresh: bool,
     ) -> (MemoryEntry, bool) {
         let key = self.s.m.memory_page_key(lo, hi);
-        let depth = self.mem_cache.frames.len();
         let cur_ir = self.cur_ir;
-        // Innermost guarded region first, then outward, then the lookups
-        // of the blocks that dominate this one (latest first).
-        let in_frame = (0..depth).rev().find_map(|f| {
-            let at = self.mem_cache.frames[f]
-                .iter()
-                .rposition(|(k, _)| *k == key)?;
-            Some((f, at))
-        });
-        let found = match in_frame {
-            Some((f, at)) => Some((Some(f), at, self.mem_cache.frames[f][at].1)),
-            None => self.mem_cache.entries.get(&key).and_then(|list| {
-                let at = list
-                    .iter()
-                    .rposition(|e| self.mem_cache.dominates(e.ir, cur_ir))?;
-                Some((None, at, list[at]))
-            }),
-        };
+        let found = self.mem_cache.find(key, cur_ir);
         let k = slot(write, coherent);
+        self.mem_cache.made = None;
         let Some((frame, at, mut e)) = found else {
             let (me, view, start) = self.memory_walk(lo, hi, write, coherent);
+            self.mem_cache.made = Some(Record {
+                lo,
+                hi,
+                coherent,
+                active,
+                view,
+                start,
+                entry: me.entry,
+                block: me.block,
+                l1: me.l1,
+                miss: me.miss,
+                handle: me.handle,
+            });
             let mut handles = [None; 3];
             if !fresh {
                 handles[k] = Some((me.view, me.handle, cur_ir));

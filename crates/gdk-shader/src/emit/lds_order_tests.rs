@@ -36,6 +36,7 @@ const ORDER: Mac = Mac {
     bvh_miss: false,
     no_bvh_node_guard: false,
     no_bvh_short_box: false,
+    bvh_record_lookup: false,
     no_float_norm: false,
     lds_rounds: false,
     descriptor_as_data: false,

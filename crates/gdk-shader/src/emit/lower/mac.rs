@@ -229,6 +229,11 @@ pub(crate) struct Mac {
     /// The box test in its longer form, as before (`lower::bvh`,
     /// `emit::Options::no_bvh_short_box`, `MACBOX_BVH_SHORT_BOX=0`).
     pub no_bvh_short_box: bool,
+    /// A title-memory read of more than a dword whose lookup no kept one
+    /// gives tries the first lookup made afresh in its IR block where it
+    /// lies in that lookup's 64 KiB page (`lower::record`,
+    /// `emit::Options::bvh_record_lookup`, `MACBOX_BVH_RECORD_LOOKUP=1`).
+    pub bvh_record_lookup: bool,
     /// Normalized codes of typed buffer loads convert in integers, as
     /// before (`Lower::norm_quotient`, `emit::Options::no_float_norm`,
     /// `MACBOX_FLOAT_NORM=0`).
