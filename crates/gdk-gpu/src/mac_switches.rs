@@ -40,6 +40,21 @@ pub(crate) fn copied_levels() -> bool {
     })
 }
 
+/// Whether a Metal texture keeps the texels it uploaded from pages the
+/// title has unmapped since (`crate::metal::texture`), until they are
+/// mapped again: by default. `MACBOX_KEEP_UNMAPPED_TEXELS=0`: zeros are
+/// uploaded over them, as before. Not a translation switch.
+pub(crate) fn keep_unmapped_texels() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_KEEP_UNMAPPED_TEXELS").ok().as_deref(), true);
+        if !on {
+            tracing::info!("MACBOX_KEEP_UNMAPPED_TEXELS=0: zeros are uploaded over the texels of pages a title unmaps");
+        }
+        on
+    })
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`gdk_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default

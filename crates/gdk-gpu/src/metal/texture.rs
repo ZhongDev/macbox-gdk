@@ -102,8 +102,9 @@ pub(crate) struct MetalTexture {
     layout: Option<gdk_formats::texture::Layout>,
     /// Per-subresource byte spans `(start, end)` in tiled memory (`slice * mips + mip`).
     spans: Vec<(usize, usize)>,
-    /// Per-subresource content hash last uploaded (0: never, 1: all zeros) and
-    /// 64 KiB page numbers known unmapped from `take_split`.
+    /// Per-subresource content hash last uploaded (0: never, 1: all zeros, 2:
+    /// in part, [`STALE_LEVEL`]) and 64 KiB page numbers known unmapped from
+    /// `take_split`.
     state: Mutex<RefreshState>,
     /// Frame of the last change check, and the checksum of the memory last
     /// uploaded (0: not yet).
@@ -144,11 +145,21 @@ pub(crate) struct MetalTexture {
     evicted: AtomicBool,
 }
 
+/// Page hash of a page unmapped since its texels were uploaded: they stay
+/// (`MACBOX_KEEP_UNMAPPED_TEXELS`). No hash of mapped bytes, zeros' included
+/// ([`hash_bytes`]), so the page is uploaded once it is mapped again: the
+/// runtime marks what it maps or commits changed (`crate::watch`).
+const UNMAPPED_PAGE: u64 = 2;
+/// Subresource hash of a level finer than any viewed whose memory was written
+/// since it was uploaded: uploaded whole once viewed.
+const STALE_LEVEL: u64 = 3;
+
 #[derive(Default)]
 struct RefreshState {
     hashes: Vec<u64>,
     /// Per-64 KiB page content hash within `[memory, memory + len)` (0: unknown,
-    /// 1: all zeros / unmapped, >= 4: non-zero `hash_bytes`).
+    /// 1: all zeros / never mapped, [`UNMAPPED_PAGE`], >= 4: non-zero
+    /// `hash_bytes`).
     page_hashes: Vec<u64>,
     unmapped: BTreeSet<usize>,
 }
@@ -671,9 +682,9 @@ pub(crate) fn debug_stats() -> String {
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M gpu_written={uw_cnt}({}M) evicted={} remade={}) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade} copied_levels={part_copied}(uploads={})",
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M gpu_written={uw_cnt}({}M) evicted={} remade={}) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade} copied_levels={part_copied}(uploads={}) unmapped_pages_kept={}",
         t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, uw_b >> 20, WRITTEN_EVICTED.load(Ordering::Relaxed), WRITTEN_REMADE.load(Ordering::Relaxed), un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20,
-        COPIED_LEVEL_UPLOADS.load(Ordering::Relaxed)
+        COPIED_LEVEL_UPLOADS.load(Ordering::Relaxed), UNMAPPED_PAGES_KEPT.load(Ordering::Relaxed)
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -696,6 +707,9 @@ static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 /// subresources of ([`MetalTexture::gpu_wrote_sub`]): levels the
 /// whole-texture rule (`MACBOX_COPIED_LEVELS=0`) leaves as they were.
 static COPIED_LEVEL_UPLOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Pages found unmapped whose uploaded texels were kept ([`UNMAPPED_PAGE`]).
+static UNMAPPED_PAGES_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether newly bound CPU-fed textures are waiting for their first upload.
 pub(crate) fn has_untried() -> bool {
@@ -2156,7 +2170,7 @@ fn set_copied(words: &[AtomicU64], count: usize, bit: usize) -> bool {
 }
 
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `hash | 4` (never 0, 1 or 2, which mark other states).
+/// else `hash | 4` (never 0 to 3, which mark other states).
 ///
 /// Eight words at a time, each into a lane of its own: a lane's multiply
 /// waits for the one before it, so more lanes keep the multiplier busy.
@@ -2699,6 +2713,15 @@ impl MetalTexture {
             let v = self.min_viewed_mip.load(Ordering::Acquire);
             if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
         };
+        let keep_unmapped = crate::mac_switches::keep_unmapped_texels();
+        let note_unmapped = |hash: &mut u64| {
+            if *hash > UNMAPPED_PAGE {
+                *hash = UNMAPPED_PAGE;
+                if keep_unmapped {
+                    UNMAPPED_PAGES_KEPT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        };
         let mut pre_dirty_pis: Vec<usize> = Vec::new();
         if is_tracked {
             for &(f, e) in copy {
@@ -2709,16 +2732,27 @@ impl MetalTexture {
             for &(f, e) in zero {
                 for p in f / page..e.div_ceil(page) {
                     st.unmapped.insert(p);
+                    // Here too for pages of levels no view has shown, which
+                    // are not looked at below.
+                    if let Some(hash) = p.checked_sub(first_page).and_then(|pi| st.page_hashes.get_mut(pi)) {
+                        note_unmapped(hash);
+                    }
                 }
             }
-            if !tried && copy.is_empty() {
-                st.hashes.fill(1);
-                st.page_hashes.fill(1);
-                self.tried.store(true, Ordering::Relaxed);
-                self.uploading.store(false, Ordering::Release);
-                return;
-            }
             if tried {
+                // The writes taken here to levels finer than any viewed are not
+                // seen again: one uploaded before (the whole texture is while
+                // nothing views it) is uploaded anew once viewed. One never
+                // uploaded (0) is then anyway.
+                for sub in (0..sub_count).filter(|&sub| (sub as u32 % mips) < min_mip && !self.copied(sub)) {
+                    if st.hashes[sub] == 0 {
+                        continue;
+                    }
+                    let (a, b) = span(sub);
+                    if copy.iter().any(|&(f, e)| f < memory + b && memory + a < e) {
+                        st.hashes[sub] = STALE_LEVEL;
+                    }
+                }
                 // Clamp dirty-page hashing to the byte range of viewed mips (`min_mip..mips`)
                 // before acquiring `with_metal_physical_read` / `WRAPS.read()` so writes
                 // touching only unviewed fine mips return immediately with zero locks.
@@ -2727,7 +2761,7 @@ impl MetalTexture {
                 for sub in 0..sub_count {
                     // A copied subresource is the GPU's: never hashed, never uploaded.
                     if (sub as u32 % mips) >= min_mip && !self.copied(sub) {
-                        if st.hashes[sub] == 0 {
+                        if matches!(st.hashes[sub], 0 | STALE_LEVEL) {
                             need_unhashed = true;
                         }
                         let (a, b) = span(sub);
@@ -2788,6 +2822,12 @@ impl MetalTexture {
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
+        // Nothing is uploaded for a page found unmapped: the zeros it reads as
+        // left black bands over good texels. Texels that are zeros already (1)
+        // or were never uploaded (0) stay so marked.
+        // shortcut: bands are whole rows, so a change of another page in the
+        // same rows still uploads zeros over the unmapped one's texels, until
+        // that is mapped again.
         if is_tracked {
             // On re-uploads, hash each touched 64 KiB page slice directly (for
             // direct reservations) or via L1-hot `PAGE_SCRATCH` first so
@@ -2800,7 +2840,8 @@ impl MetalTexture {
                         if off_lo >= off_hi {
                             continue;
                         }
-                        let new_hash = if st.unmapped.contains(&p) || span_unwrapped(memory + off_lo, memory + off_hi) {
+                        let mut unmapped = st.unmapped.contains(&p);
+                        let new_hash = if unmapped {
                             1
                         } else {
                             // SAFETY: `with_metal_physical_read` holds a shared lock over
@@ -2810,6 +2851,15 @@ impl MetalTexture {
                             };
                             hash_bytes(slice)
                         };
+                        // Unmapped pages read as zeros here. A page with bytes
+                        // is mapped, its wrap only being made again (a part of
+                        // its view was unmapped); one of zeros is marked changed
+                        // once it is (`crate::watch::retake_textures`).
+                        unmapped |= new_hash == 1 && span_unwrapped(memory + off_lo, memory + off_hi);
+                        if unmapped && keep_unmapped {
+                            note_unmapped(&mut st.page_hashes[pi]);
+                            continue;
+                        }
                         if st.page_hashes[pi] == new_hash {
                             continue;
                         }
@@ -2827,7 +2877,12 @@ impl MetalTexture {
                             if off_lo >= off_hi {
                                 continue;
                             }
-                            let new_hash = if st.unmapped.contains(&p) {
+                            let unmapped = st.unmapped.contains(&p);
+                            if unmapped && keep_unmapped {
+                                note_unmapped(&mut st.page_hashes[pi]);
+                                continue;
+                            }
+                            let new_hash = if unmapped {
                                 1
                             } else {
                                 let n = off_hi - off_lo;
@@ -2866,19 +2921,28 @@ impl MetalTexture {
                     continue;
                 }
                 let (a, b) = span(sub);
+                // A page found with bytes above is mapped, wrapped or not.
                 let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b)
-                    || span_unwrapped(memory + a, memory + b);
-                if !tried || st.hashes[sub] == 0 {
-                    if unmapped_all {
+                    || span_unwrapped(memory + a, memory + b)
+                        && !changed_pages.iter().any(|&(_, lo, hi, h)| h != 1 && lo < b && a < hi);
+                if !tried || matches!(st.hashes[sub], 0 | STALE_LEVEL) {
+                    // A level never uploaded holds zeros already. A stale one
+                    // keeps its last upload, and stays stale until some of it
+                    // is mapped.
+                    let stale = st.hashes[sub] == STALE_LEVEL;
+                    if unmapped_all && stale && keep_unmapped {
+                        continue;
+                    }
+                    if unmapped_all && !stale {
                         st.hashes[sub] = 1;
                         let p0 = (memory + a) / page;
                         let p1 = (memory + b).div_ceil(page);
                         for p in p0..p1 {
                             if p >= first_page && p - first_page < num_pages {
                                 let (olo, ohi) = page_range(p - first_page);
-                                if olo >= a && ohi <= b {
-                                    st.page_hashes[p - first_page] = 1;
-                                }
+                                // Unknown where another level shares the page:
+                                // its hash is of what that one uploaded.
+                                st.page_hashes[p - first_page] = u64::from(olo >= a && ohi <= b);
                             }
                         }
                         continue;
@@ -3176,7 +3240,7 @@ mod tests {
             let step = (len / 200).max(1) | 1;
             for at in (0..len).step_by(step).chain([len - 1]) {
                 bytes[at] = 0x80;
-                assert!(hash_bytes(&bytes) > 2, "byte {at} of {len} alone");
+                assert!(hash_bytes(&bytes) > 3, "byte {at} of {len} alone");
                 bytes[at] = 0;
             }
             for (i, b) in bytes.iter_mut().enumerate() {
@@ -3565,5 +3629,407 @@ mod tests {
         drop((written, plain, again, remade, reused));
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    const PAGE: usize = crate::watch::PAGE;
+
+    /// A 256x256 RGBA8 texture of two levels over write-watched memory of
+    /// five pages: level 1 is page 0, level 0 pages 1 to 4, its quarters.
+    /// With `direct`, the memory is as a direct Metal reservation, where an
+    /// unmapped page is zeros no Metal wrap covers.
+    struct Paged {
+        m: &'static super::super::Metal,
+        mem: usize,
+        tex: Arc<MetalTexture>,
+        frame: std::cell::Cell<u64>,
+        direct: bool,
+    }
+
+    impl Paged {
+        const LEN: usize = 5 * PAGE;
+
+        /// `mapped`: page `i` holds `0x10 + i`; else no page is mapped.
+        fn new(m: &'static super::super::Metal, mapped: bool, direct: bool) -> Self {
+            const MEM_WRITE_WATCH: u32 = 0x20_0000;
+            const SW_64KB_S: u32 = 0x109;
+            let (_, desc) =
+                crate::resource::texture_memory(crate::resource::test_texture_mips(256, 256, 28, SW_64KB_S, 2)).expect("desc");
+            // SAFETY: a fresh write-watched reservation of ours.
+            let mem = unsafe { VirtualAlloc(std::ptr::null(), Self::LEN, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+            assert_ne!(mem, 0);
+            if direct {
+                // SAFETY: inside it.
+                assert!(!unsafe { VirtualAlloc(mem as *const _, Self::LEN, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+                crate::watch::metal_physical_reserved(mem, Self::LEN);
+            }
+            let tex = Arc::new(make(mem, &desc, 0).expect("Metal texture"));
+            assert_eq!(tex.spans, [(PAGE, 5 * PAGE), (0, PAGE)]);
+            let p = Self { m, mem, tex, frame: std::cell::Cell::new(1), direct };
+            if mapped {
+                (0..5).for_each(|i| p.map(i, 0x10 + i as u8));
+            }
+            p
+        }
+
+        fn write(&self, page: usize, value: u8) {
+            let at = self.mem + page * PAGE;
+            let _writing = crate::watch::writing(at, PAGE);
+            // SAFETY: a committed page of ours, unguarded while `_writing` lives.
+            unsafe { std::slice::from_raw_parts_mut(at as *mut u8, PAGE) }.fill(value);
+        }
+
+        /// The title's own write, through a guard if there is one.
+        fn store(&self, page: usize, value: u8) {
+            let at = (self.mem + page * PAGE) as *mut u64;
+            // SAFETY: a committed page of ours; the handler opens a guard.
+            (0..PAGE / 8).for_each(|i| unsafe { at.add(i).write_volatile(u64::from_ne_bytes([value; 8])) });
+        }
+
+        /// Maps zeros and reports them as the runtime does: a commit, or a
+        /// physical page wrapped and then said to be remapped.
+        fn commit(&self, page: usize) {
+            let at = self.mem + page * PAGE;
+            if self.direct {
+                super::super::memory::wrap(at, PAGE);
+                crate::watch::title_memory_remapped(at, PAGE);
+            } else {
+                // SAFETY: inside the reservation.
+                assert!(!unsafe { VirtualAlloc(at as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+                crate::title_memory_committed(at, PAGE);
+            }
+        }
+
+        fn map(&self, page: usize, value: u8) {
+            self.commit(page);
+            self.write(page, value);
+        }
+
+        /// As the runtime does: the title's decommit, or a physical page gone.
+        fn unmap(&self, page: usize) {
+            let at = self.mem + page * PAGE;
+            if self.direct {
+                super::super::memory::unwrap(at, PAGE);
+                self.write(page, 0);
+            } else {
+                assert_eq!(crate::title_memory_freed(at, PAGE), Some((at, PAGE)));
+                // SAFETY: ours; nothing reads it unguarded.
+                assert_ne!(unsafe { VirtualFree(at as *mut _, PAGE, windows_sys::Win32::System::Memory::MEM_DECOMMIT) }, 0);
+            }
+            crate::watch::title_memory_remapped(at, PAGE);
+        }
+
+        /// A view of level `level` and the smaller ones appears.
+        fn view(&self, level: u32) {
+            note_viewed_mip(&self.tex, level);
+            self.unqueue();
+        }
+
+        fn unqueue(&self) {
+            UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !Arc::ptr_eq(t, &self.tex));
+        }
+
+        /// The next frame's check of the texture: whether it uploads.
+        fn refresh(&self) -> bool {
+            let mut stream = Stream::default();
+            self.frame.set(self.frame.get() + 1);
+            let staging = self.tex.refresh(self.frame.get(), &mut stream);
+            assert_eq!(self.tex.tracked_state.load(Ordering::Relaxed), 1, "write-watched memory is tracked");
+            if staging.is_some() {
+                let serial = self.m.submit(&mut stream).expect("submit");
+                assert!(self.m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            }
+            staging.is_some()
+        }
+
+        /// The texels of `level`, by quarter (each of one value).
+        fn texels(&self, level: u32) -> [u8; 4] {
+            let side = 256usize >> level;
+            let len = (side * side * 4).next_multiple_of(PAGE);
+            // SAFETY: a fresh allocation of ours.
+            let out = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!out.is_null());
+            let w = self.m.wrap(out, len).expect("wrap");
+            let mut stream = Stream::default();
+            let row = side as u64 * 4;
+            stream.download(self.tex.handle, level, 0, [0; 3], [side as u32, side as u32, 1], w.handle, 0, row, row * side as u64);
+            let serial = self.m.submit(&mut stream).expect("submit");
+            assert!(self.m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            // SAFETY: the GPU is done with it.
+            let bytes = unsafe { std::slice::from_raw_parts(out, side * side * 4) }.to_vec();
+            self.m.release(w.handle);
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE) };
+            let quarter = |i: usize| (i / (side * 4) / (side / 2)) * 2 + i % (side * 4) / (side * 2);
+            let mut found = [None; 4];
+            for (i, &b) in bytes.iter().enumerate() {
+                assert_eq!(*found[quarter(i)].get_or_insert(b), b, "level {level}, byte {i}");
+            }
+            found.map(Option::unwrap)
+        }
+    }
+
+    impl Drop for Paged {
+        fn drop(&mut self) {
+            self.unqueue();
+            drop(self.tex.take_tracked());
+            super::super::memory::unwrap(self.mem, Self::LEN);
+            if self.direct {
+                crate::watch::metal_physical_released(self.mem);
+            }
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(self.mem as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// A page the title unmaps after its upload leaves the texels as they
+    /// were, and whatever is mapped there next is uploaded: zeros, the same
+    /// bytes or others.
+    #[test]
+    fn a_page_unmapped_after_its_upload_keeps_its_texels_until_it_is_mapped_again() {
+        let name = "a_page_unmapped_after_its_upload_keeps_its_texels_until_it_is_mapped_again";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        if !crate::mac_switches::keep_unmapped_texels() {
+            println!("SKIPPED {name}: MACBOX_KEEP_UNMAPPED_TEXELS=0");
+            return;
+        }
+        for direct in [false, true] {
+            let p = Paged::new(m, true, direct);
+            p.view(0);
+            assert!(p.refresh());
+            assert_eq!((p.texels(0), p.texels(1)), ([0x11, 0x12, 0x13, 0x14], [0x10; 4]));
+
+            p.unmap(1);
+            assert!(!p.refresh(), "an unmapped page uploads nothing (direct: {direct})");
+            assert_eq!(p.texels(0), [0x11, 0x12, 0x13, 0x14], "direct: {direct}");
+            p.unmap(0);
+            assert!(!p.refresh(), "nor does a whole unmapped level (direct: {direct})");
+            assert_eq!(p.texels(1), [0x10; 4], "direct: {direct}");
+
+            p.map(0, 0);
+            p.map(1, 0);
+            assert!(p.refresh());
+            assert_eq!((p.texels(0), p.texels(1)), ([0, 0x12, 0x13, 0x14], [0; 4]), "zeros mapped there show (direct: {direct})");
+            p.unmap(1);
+            assert!(!p.refresh());
+            p.map(1, 0);
+            assert!(!p.refresh(), "the texels are zeros already (direct: {direct})");
+
+            p.write(1, 0x21);
+            assert!(p.refresh());
+            p.unmap(1);
+            assert!(!p.refresh());
+            p.map(1, 0x21);
+            p.refresh();
+            assert_eq!(p.texels(0), [0x21, 0x12, 0x13, 0x14], "the same bytes mapped again (direct: {direct})");
+
+            // Between two checks, never seen unmapped.
+            p.unmap(1);
+            p.map(1, 0x31);
+            assert!(p.refresh());
+            assert_eq!(p.texels(0), [0x31, 0x12, 0x13, 0x14], "direct: {direct}");
+
+            // A change beside an unmapped page uploads whole rows, zeros over
+            // its texels: the bytes it had, mapped again, must show.
+            p.unmap(1);
+            p.write(2, 0x32);
+            assert!(p.refresh());
+            assert_eq!(p.texels(0)[1..], [0x32, 0x13, 0x14], "direct: {direct}");
+            p.map(1, 0x31);
+            assert!(p.refresh());
+            assert_eq!(p.texels(0), [0x31, 0x32, 0x13, 0x14], "direct: {direct}");
+
+            if direct {
+                // A wrap away for a moment (a neighbour in its view was
+                // unmapped) hides no write.
+                crate::metal::memory::unwrap(p.mem + PAGE, PAGE);
+                p.write(1, 0x41);
+                assert!(p.refresh());
+                assert_eq!(p.texels(0), [0x41, 0x32, 0x13, 0x14]);
+            }
+        }
+        assert_eq!(m.errors(), 0);
+    }
+
+    /// Memory decommitted and committed again at the same address shows what
+    /// it then holds, be it the commit's zeros that nothing writes, and
+    /// whether or not a check found the page unmapped in between.
+    #[test]
+    fn memory_committed_again_shows_what_it_holds() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED memory_committed_again_shows_what_it_holds: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        for seen in [true, false] {
+            for value in [None, Some(0), Some(0x55)] {
+                let p = Paged::new(m, true, false);
+                p.view(0);
+                assert!(p.refresh());
+                p.unmap(1);
+                if seen {
+                    p.refresh();
+                }
+                p.commit(1);
+                // The title's own stores, which nothing reports but a guard.
+                let store = |value: u8| {
+                    let at = (p.mem + PAGE) as *mut u64;
+                    // SAFETY: a committed page of ours; the handler opens a guard.
+                    (0..PAGE / 8).for_each(|i| unsafe { at.add(i).write_volatile(u64::from_ne_bytes([value; 8])) });
+                };
+                value.into_iter().for_each(store);
+                p.refresh();
+                assert_eq!(p.texels(0), [value.unwrap_or(0), 0x12, 0x13, 0x14], "seen: {seen}");
+                store(0x66);
+                assert!(p.refresh(), "the page is guarded again");
+                assert_eq!(p.texels(0), [0x66, 0x12, 0x13, 0x14], "seen: {seen}, {value:?}");
+            }
+        }
+        assert_eq!(m.errors(), 0);
+    }
+
+    /// A commit over memory already committed makes guarded pages writable
+    /// without a fault: writes after it are still seen.
+    #[test]
+    fn writes_after_a_commit_over_committed_memory_are_uploaded() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED writes_after_a_commit_over_committed_memory_are_uploaded: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let p = Paged::new(m, true, false);
+        p.view(0);
+        assert!(p.refresh());
+        p.commit(1);
+        assert!(!p.refresh(), "the same bytes");
+        p.store(1, 0x66);
+        assert!(p.refresh());
+        assert_eq!(p.texels(0), [0x66, 0x12, 0x13, 0x14]);
+    }
+
+    /// A page of a level no view has shown is unmapped, zeros go over its
+    /// texels with a later change in the same rows, and the same bytes are
+    /// mapped there again: they are uploaded.
+    #[test]
+    fn a_page_unmapped_while_its_level_is_not_viewed_is_uploaded_once_mapped_again() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED a_page_unmapped_while_its_level_is_not_viewed_is_uploaded_once_mapped_again: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        for direct in [false, true] {
+            let p = Paged::new(m, true, direct);
+            assert!(p.refresh());
+            p.view(1);
+            p.unmap(1);
+            assert!(!p.refresh(), "direct: {direct}");
+            p.view(0);
+            p.refresh();
+            p.write(2, 0x32);
+            assert!(p.refresh(), "direct: {direct}");
+            p.map(1, 0x11);
+            p.refresh();
+            assert_eq!(p.texels(0), [0x11, 0x32, 0x13, 0x14], "direct: {direct}");
+        }
+    }
+
+    /// What is left of a direct Metal view has no wrap for a moment when a
+    /// part of the view is unmapped. A texture checked just then uploads what
+    /// was written there at its next check: zeros, which such a page was
+    /// taken for unmapped with, and a level viewed just then.
+    #[test]
+    fn a_wrap_away_for_a_moment_loses_no_write() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED a_wrap_away_for_a_moment_loses_no_write: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        for value in [0, 0x41] {
+            for viewed in [true, false] {
+                let p = Paged::new(m, true, true);
+                if viewed {
+                    p.view(0);
+                }
+                assert!(p.refresh());
+                if !viewed {
+                    p.view(1);
+                }
+                let w = m.wrap(p.mem as *const u8, Paged::LEN).expect("wrap");
+                (1..5).for_each(|i| p.write(i, value));
+                if !viewed {
+                    assert!(!p.refresh(), "level 0 is not viewed");
+                }
+                super::super::memory::unwrap(p.mem + PAGE, 4 * PAGE);
+                p.view(0);
+                p.refresh();
+                // As `xmem` does for what is left of the view.
+                crate::physical_remnant_metal(p.mem + PAGE, 4 * PAGE, w.handle, PAGE, w.gpu + PAGE as u64, 0, 1);
+                p.refresh();
+                assert_eq!((p.texels(0), p.texels(1)), ([value; 4], [0x10; 4]), "viewed: {viewed}");
+                drop(p);
+                m.release(w.handle);
+            }
+        }
+        // The only mapped page of a level, zeros so far.
+        let p = Paged::new(m, false, true);
+        p.view(0);
+        p.map(1, 0);
+        assert!(!p.refresh(), "zeros");
+        let w = m.wrap(p.mem as *const u8, Paged::LEN).expect("wrap");
+        super::super::memory::unwrap(p.mem + PAGE, PAGE);
+        p.write(1, 0x22);
+        p.refresh();
+        crate::physical_remnant_metal(p.mem + PAGE, PAGE, w.handle, PAGE, w.gpu + PAGE as u64, 0, 1);
+        p.refresh();
+        assert_eq!(p.texels(0), [0x22, 0, 0, 0]);
+        drop(p);
+        m.release(w.handle);
+        assert_eq!(m.errors(), 0);
+    }
+
+    /// Writes to a level finer than any viewed are uploaded once a view
+    /// shows it: after a first check that found nothing mapped, and after an
+    /// upload of the whole texture while nothing viewed it.
+    #[test]
+    fn a_level_written_before_it_is_viewed_is_uploaded_when_it_is() {
+        let name = "a_level_written_before_it_is_viewed_is_uploaded_when_it_is";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let p = Paged::new(m, false, false);
+        p.view(1);
+        assert!(!p.refresh(), "nothing is mapped");
+        (0..5).for_each(|i| p.map(i, 0x10 + i as u8));
+        assert!(p.refresh());
+        assert_eq!(p.texels(1), [0x10; 4]);
+        p.view(0);
+        assert!(p.refresh(), "level 0 is viewed");
+        assert_eq!(p.texels(0), [0x11, 0x12, 0x13, 0x14]);
+        drop(p);
+
+        let p = Paged::new(m, true, false);
+        assert!(p.refresh(), "not viewed yet: all of it");
+        p.view(1);
+        p.write(2, 0x22);
+        assert!(!p.refresh(), "level 0 is not viewed");
+        p.view(0);
+        assert!(p.refresh(), "level 0 is viewed");
+        assert_eq!((p.texels(0), p.texels(1)), ([0x11, 0x22, 0x13, 0x14], [0x10; 4]));
+        drop(p);
+
+        // Written, then all unmapped, before the view: zeros mapped there
+        // afterwards replace the first upload's texels.
+        let p = Paged::new(m, true, false);
+        assert!(p.refresh());
+        p.view(1);
+        p.write(2, 0x22);
+        assert!(!p.refresh());
+        (1..5).for_each(|i| p.unmap(i));
+        p.view(0);
+        let keep = crate::mac_switches::keep_unmapped_texels();
+        assert_eq!(p.refresh(), !keep, "nothing of level 0 is mapped");
+        (1..5).for_each(|i| p.map(i, 0));
+        assert_eq!(p.refresh(), keep);
+        assert_eq!(p.texels(0), [0; 4]);
+        assert_eq!(m.errors(), 0);
     }
 }

@@ -3581,6 +3581,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     if crate::nmt_copies::locks() && !touches(&guards_read()) {
         return;
     }
+    let_takes_finish(first, last);
     let (need_open_mask, orphan_free) = {
         let mut g = guards();
         if !touches(&g) {
@@ -3640,6 +3641,40 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
     if !orphan_free.is_empty() {
         open_free_pages_by_stripe(&orphan_free);
+    }
+}
+
+/// The runtime committed title memory `[at, at + len)`: every tracker sees
+/// its pages changed, one that took them as unmapped with it. A commit over
+/// memory committed before keeps the contents, but makes it all writable,
+/// guarded pages too: their guards are taken off here, or the next take
+/// would count them as guarded and miss every later write.
+pub(crate) fn title_memory_committed(at: usize, len: usize) {
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    // One stripe's pages at a time, as in `writable_while`.
+    let mut from = first;
+    while from < last {
+        let to = (((from >> PAGE_STRIPE_SHIFT) + 1) << PAGE_STRIPE_SHIFT).min(last);
+        open_ranges_by_stripe(&[(from, to)], false, false);
+        from = to;
+    }
+    let_takes_finish(first, last);
+    notify_written(at, len);
+}
+
+/// Waits for the takes guarding pages of `[first, last)` now. One may have
+/// found a page unmapped just before the caller mapped it, and clears the
+/// page's mark only after that: the caller's mark must come later still. A
+/// take that starts from now on finds the page mapped.
+fn let_takes_finish(first: usize, last: usize) {
+    for (wi, mut word) in stripe_mask_for_ranges(&[(first, last)]).into_iter().enumerate() {
+        while word != 0 {
+            let s = wi * 64 + word.trailing_zeros() as usize;
+            word &= word - 1;
+            if PROTECTING_STRIPES[s].load(Ordering::SeqCst) != 0 {
+                drop(page_lock(s));
+            }
+        }
     }
 }
 
@@ -3705,6 +3740,28 @@ fn mark_copies(g: &Guards, first: usize, last: usize) {
             set_dirty(c.2, true);
             set.insert(page);
         }
+    }
+}
+
+/// No Metal wrap covered `[at, at + len)` for a moment, its memory the same
+/// all along: a texture checked meanwhile may have taken its pages for
+/// unmapped, and looks at them again. Their guards stay, and buffer copies
+/// and descriptor heaps, which do not ask that of a wrap, are left alone.
+pub(crate) fn retake_textures(at: usize, len: usize) {
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let mut marked = false;
+    // Marks only the trackers' own sets, under their own locks.
+    let g = guards_read();
+    for (&page, holders) in g.holders.range(first..last) {
+        for c in holders.iter().filter(|c| c.5 == crate::nmt_pages::Kind::Texture) {
+            let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
+            set_dirty(c.2, true);
+            set.insert(page);
+            marked = true;
+        }
+    }
+    if marked {
+        TEXTURE_MARKS.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -5108,6 +5165,32 @@ pub(crate) mod tests {
         // SAFETY: committed; the guard's fault opens it.
         unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(1) };
         assert_eq!(t.take(p, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)], "its write is seen");
+        drop(t);
+        free(p);
+    }
+
+    /// Memory committed or mapped while a take is guarding pages there is
+    /// marked after the take: one that found the page unmapped just before
+    /// clears the mark it had then, and cleared the new one too.
+    #[test]
+    fn what_is_mapped_during_a_take_is_marked_after_it() {
+        let p = pool(1);
+        let t = track(p, PAGE, true).expect("tracked");
+        let s = page_stripe(p / PAGE);
+        for report in [title_memory_committed, title_memory_remapped] {
+            t.take(p, p + PAGE);
+            // A take under way, as `protect_and_clear_by_stripe` starts it.
+            let lock = page_lock(s);
+            let protecting = ProtectingStripe::enter(s);
+            std::thread::scope(|scope| {
+                let told = scope.spawn(|| report(p, PAGE));
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                assert!(!t.changed(p / PAGE) && !told.is_finished(), "the take comes first");
+                drop(protecting);
+                drop(lock);
+            });
+            assert!(t.changed(p / PAGE));
+        }
         drop(t);
         free(p);
     }

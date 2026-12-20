@@ -279,14 +279,17 @@ pub fn metal_physical_released(base: usize) {
 pub use host::{MeshSupport, host_mesh_support, on_failure, on_window_close};
 #[cfg(windows)]
 pub use physical_runs::{
-    mapped as physical_mapped, mapped_metal as physical_mapped_metal, unmapped as physical_unmapped,
+    mapped as physical_mapped, mapped_metal as physical_mapped_metal, remnant_metal as physical_remnant_metal,
+    unmapped as physical_unmapped,
 };
 
-/// Wraps committed title memory `[at, at + len)` for Metal (`MACBOX_GPU=metal`).
+/// Wraps committed title memory `[at, at + len)` for Metal (`MACBOX_GPU=metal`),
+/// and has the write watch take its pages as changed.
 #[cfg(windows)]
 pub fn title_memory_committed(at: usize, len: usize) {
     if metal::on() && at != 0 {
         metal::memory::wrap(at, len);
+        watch::title_memory_committed(at, len);
     }
 }
 

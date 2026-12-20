@@ -80,6 +80,22 @@ pub fn mapped_metal(
     }
 }
 
+/// [`mapped_metal`] for what is left of a Metal view once `xmem` unmapped a
+/// part of it: the wrap went with the whole view, the memory stayed.
+#[cfg(windows)]
+pub fn remnant_metal(
+    at: usize,
+    len: usize,
+    handle: u64,
+    base_offset: usize,
+    gpu: u64,
+    section: usize,
+    index: usize,
+) {
+    mapped_metal(at, len, handle, base_offset, gpu, section, index);
+    crate::watch::retake_textures(at, len);
+}
+
 /// `xmem` unmapped the view at `at`.
 pub fn unmapped(at: usize) {
     if counting() {

@@ -2600,7 +2600,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             if at < lo {
                 let left_len = lo - at;
                 let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-                gdk_gpu::physical_mapped_metal(
+                gdk_gpu::physical_remnant_metal(
                     at,
                     left_len,
                     handle,
@@ -2615,7 +2615,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
                 let right_len = at + size - hi;
                 let right_index = slice.index + (hi - at) / PAGE;
                 let (handle, offset, gpu) = metal.slice(right_index * PAGE);
-                gdk_gpu::physical_mapped_metal(
+                gdk_gpu::physical_remnant_metal(
                     hi,
                     right_len,
                     handle,
