@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1280,10 +1280,22 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 }
 
 static void mfx_fg_init(void);
+static uint64_t ir_compat_flags(void);
+
+// Whether samplers can and must carry their own LOD bias: from Apple 10 on
+// the converter's LOD bias flag, 8, is off, so converted shaders do not read
+// the bias in a sampler's table entry. Not where MACBOX_METAL_IR_FLAGS sets
+// the flag: the bias would count twice.
+static int native_lod_bias(void)
+{
+    if (gpu_family < 1010 || (ir_compat_flags() & 8)) return 0;
+    if (@available(macOS 26.0, *)) return [MTLSamplerDescriptor instancesRespondToSelector:@selector(setLodBias:)];
+    return 0;
+}
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, native_lod_bias; char cache[1024]; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1327,6 +1339,7 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        a->native_lod_bias = (u64)native_lod_bias();
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -3113,8 +3126,9 @@ static uint64_t compat_flags_for(int family, int fast, const char *whole)
     uint64_t mask;
     if (whole_mask(whole, &mask)) return mask;
     // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
-    // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
-    // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 8 only), and 0x600.
+    // (below Apple 10; from there on see `native_lod_bias`), position
+    // invariance 16, sample NaN to zero 32 (below Apple 10), D3DMetal's 0x80
+    // and 0x100 (below Apple 8 only), and 0x600.
     // Bit 0x100 is omitted on Apple 8/9 GPUs where it causes flat-colour panels
     // and zeroed deferred lighting/sky HDR outputs. Level 1 drops only the
     // bounds checks, keeping bit 32 where the mask sets it: D3D12 gives 0
@@ -7403,8 +7417,8 @@ static NTSTATUS make_texture(void *p)
 }
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
-// function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id, reduction; };
+// function are MTLSampler* values; LOD clamps and bias are float bits.
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id, reduction, lod_bias; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -7432,6 +7446,13 @@ static NTSTATUS make_sampler(void *p)
         // linear min, mag and mip filters only.
         if (a->reduction) {
             if (@available(macOS 26.0, *)) d.reductionMode = (MTLSamplerReductionMode)a->reduction;
+        }
+        // Only where `init` said the sampler carries it (`native_lod_bias`).
+        if (a->lod_bias) {
+            bits = (uint32_t)a->lod_bias;
+            float lod_bias;
+            memcpy(&lod_bias, &bits, 4);
+            if (@available(macOS 26.0, *)) d.lodBias = lod_bias;
         }
         id<MTLSamplerState> s = [device newSamplerStateWithDescriptor:d];
         if (!s) return 0;

@@ -326,6 +326,21 @@ pub(crate) fn d16_bias_scale() -> bool {
     })
 }
 
+/// Whether Metal samplers carry their LOD bias where converted shaders do
+/// not apply it (Apple 10 and later, `crate::metal::Metal::native_lod_bias`):
+/// by default. `MACBOX_METAL_LOD_BIAS=0`: it is lost there, as before.
+#[cfg(windows)]
+pub(crate) fn metal_lod_bias() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on_unless_zero(std::env::var("MACBOX_METAL_LOD_BIAS").ok().as_deref());
+        if !on {
+            tracing::info!("MACBOX_METAL_LOD_BIAS=0: sampler LOD biases are not given to Metal samplers");
+        }
+        on
+    })
+}
+
 /// Whether a pending clear becomes the load action of a pass smaller than
 /// its target, which clears only part of it, as before:
 /// `MACBOX_METAL_CLEAR_FOLD_ANY_SIZE=1`. By default such a clear gets a

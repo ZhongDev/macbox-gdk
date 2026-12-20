@@ -3237,15 +3237,34 @@ fn console_sampler_words(words: &[u32; 27]) -> [u32; 13] {
     ]
 }
 
+/// A LOD bias (float bits) in the steps Metal keeps, signed 4.6 fixed point,
+/// so that biases it takes as one share a sampler. Not a number: 0.
+fn native_bias(bits: u32) -> u32 {
+    let bias = f32::from_bits(bits);
+    let steps = if bias.is_nan() { 0.0 } else { (bias * 64.0).round().clamp(-1024.0, 1023.0) };
+    // No negative zero: it would be a sampler of its own.
+    if steps == 0.0 { 0 } else { (steps / 64.0).to_bits() }
+}
+
 /// Metal sampler states by D3D12 description, made once each.
 static SAMPLERS: RwLock<Option<HashMap<[u32; 13], (Handle, u64)>>> = RwLock::new(None);
 
 /// A sampler entry for a D3D12 sampler description (as 13 words: filter,
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
-/// max): the Metal sampler's id, and its LOD bias in the metadata.
-fn sampler_entry(words: [u32; 13]) -> Entry {
+/// max): the Metal sampler's id, and its LOD bias in the metadata, which
+/// shaders converted with the LOD bias flag read. Where they are not
+/// (`Metal::native_lod_bias`) the Metal sampler has the bias and the metadata
+/// none, so that it counts once.
+fn sampler_entry(mut words: [u32; 13]) -> Entry {
+    let native = crate::metal::metal().is_some_and(|m| m.native_lod_bias());
+    let metadata = if native {
+        words[4] = native_bias(words[4]);
+        0
+    } else {
+        u64::from(words[4])
+    };
     if let Some(&(_, id)) = SAMPLERS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&words)) {
-        return Entry { gpu: id, view: 0, metadata: u64::from(words[4]) };
+        return Entry { gpu: id, view: 0, metadata };
     }
     let mut map = SAMPLERS.write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
@@ -3253,12 +3272,14 @@ fn sampler_entry(words: [u32; 13]) -> Entry {
         Some(&(_, id)) => id,
         None => {
             let Some(m) = crate::metal::metal() else { return Entry::default() };
-            let Some(s) = m.sampler(sampler_args(&words)) else { return Entry::default() };
+            let lod_bias = if native { u64::from(words[4]) } else { 0 };
+            let args = SamplerArgs { lod_bias, ..sampler_args(&words) };
+            let Some(s) = m.sampler(args) else { return Entry::default() };
             map.insert(words, (s.handle, s.resource_id));
             s.resource_id
         }
     };
-    Entry { gpu: id, view: 0, metadata: u64::from(words[4]) }
+    Entry { gpu: id, view: 0, metadata }
 }
 
 /// The table Apple's converter adds after a root signature's parameters
@@ -4556,6 +4577,220 @@ mod tests {
         let Some(v) = sample_through_heap(name, 8, &levels, &samplers, [0.0, 3.0, 0.0, 0.0]) else { return };
         assert_eq!([v[0][0], v[0][1]], [0.0, 0.0], "no mip filter, at LOD 0 and 3");
         assert_eq!([v[1][0], v[1][1]], [2.0, 3.0], "point mips, at LOD 0 and 3");
+    }
+
+    /// Metal keeps a LOD bias in steps of 1/64 from -16 to just under 16:
+    /// biases it takes as one become one, and what is not a number is 0.
+    #[test]
+    fn native_lod_biases_are_in_metals_steps() {
+        let native = |bias: f32| f32::from_bits(super::native_bias(bias.to_bits()));
+        for (bias, kept) in [
+            (1.5, 1.5),
+            (-1.585, -101.0 / 64.0),
+            (-1.58, -101.0 / 64.0),
+            (-16.0, -16.0),
+            (-20.0, -16.0),
+            (15.99, 1023.0 / 64.0),
+            (f32::INFINITY, 1023.0 / 64.0),
+            (f32::NEG_INFINITY, -16.0),
+        ] {
+            assert_eq!(native(bias), kept, "{bias}");
+        }
+        for none in [0.0, -0.0, 0.004, -0.004, f32::NAN] {
+            assert_eq!(super::native_bias(none.to_bits()), 0, "{none}: one sampler without a bias");
+        }
+    }
+
+    /// Draws lod-bias-test.hlsl's reads of a 64x64 texture whose level n
+    /// holds n: LOD 2 by the pixels' derivatives, that with 1 added, LOD 2
+    /// by gradients, and level 2 given. For each D3D12 sampler description
+    /// (with a transparent border), the levels read through it in the
+    /// sampler heap, then as a static sampler. `None` without the bridge.
+    #[cfg(macbox_dxc_metal)]
+    fn biased_reads(name: &str, samplers: &[[u32; 13]]) -> Option<Vec<[[f32; 4]; 2]>> {
+        use crate::metal::{Program, RenderTargets, Stream, TextureArgs, blend_word, format, stream};
+        use gdk_shader::emit::root::{Param, ParamKind, RootLayout, RootSampler, Visibility, with_root_signature};
+        const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-vs.dxil"));
+        const HEAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-lod-bias-heap.dxil"));
+        const STATIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-lod-bias-static.dxil"));
+        const RGBA32_FLOAT: u64 = 125;
+        const SIZE: u32 = 64;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return None;
+        };
+        let texture = m
+            .texture(TextureArgs { kind: 2, format: format::mtl::R32_FLOAT, width: 64, height: 64, levels: 7, usage: 1, ..Default::default() })
+            .expect("texture");
+        for level in 0..7 {
+            let side = SIZE >> level;
+            let mut texels = vec![level as f32; (side * side) as usize];
+            m.texture_level_region(texture.handle, level, true, (side, side), texels.as_mut_ptr().cast(), side as usize * 4);
+        }
+        let target = m
+            .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 64, height: 64, usage: 1 | 4, ..Default::default() })
+            .expect("target");
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (views, sampler_heap) = (alloc(), alloc());
+        // SAFETY: the heaps' first entries.
+        unsafe {
+            (views as *mut Entry).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
+            for (i, words) in samplers.iter().enumerate() {
+                (sampler_heap as *mut Entry).add(i).write(sampler_entry(*words));
+            }
+        }
+        let (view_wrap, sampler_wrap) = (
+            m.wrap(views as *const u8, 1 << 16).expect("wrap the view heap"),
+            m.wrap(sampler_heap as *const u8, 1 << 16).expect("wrap the sampler heap"),
+        );
+        let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+        targets.colors[0] = RGBA32_FLOAT;
+        targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+        let read = |slot: usize, fixed: Option<RootSampler>| {
+            let layout = RootLayout {
+                params: vec![Param { kind: ParamKind::Constants { dwords: 8 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+                samplers: fixed.into_iter().collect(),
+                flags: RootLayout::flags_for(true),
+            };
+            let program = if layout.samplers.is_empty() { HEAP } else { STATIC };
+            let container = |dxil, stage| with_root_signature(dxil, &layout.for_stage(stage).serialize()).expect("container");
+            let (vertex, pixel) = (container(VS, Visibility::Vertex), container(program, Visibility::Pixel));
+            let pipeline = match m.render_pipeline(Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+                Ok(p) => p,
+                Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                    println!("SKIPPED {name}: {e}");
+                    return None;
+                }
+                Err(e) => panic!("pipeline: {e}"),
+            };
+            // Four texels a pixel.
+            let step = 4.0 / SIZE as f32;
+            let mut words = vec![0, slot as u32, 0, 0, step.to_bits(), 1.0f32.to_bits(), step.to_bits(), 2.0f32.to_bits()];
+            if let Some(table) = static_sampler_table(&layout.samplers) {
+                words.extend([table as u32, (table >> 32) as u32]);
+            }
+            let arguments: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (SIZE, SIZE), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            s.args(stream::RenderStage::Fragment, (view_wrap.handle, sampler_wrap.handle), &arguments);
+            s.draw(3, 0, 3, 1, 0);
+            s.end_pass();
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(10)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![[0.0f32; 4]; 64 * 64];
+            m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr().cast(), 1024);
+            assert!(pixels.iter().all(|p| *p == pixels[0]), "every pixel reads the same levels");
+            m.release(pipeline.handle);
+            Some(pixels[0])
+        };
+        let out = samplers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let sampler = gdk_shader::emit::StaticSampler {
+                    filter: w[0],
+                    address: [w[1], w[2], w[3]],
+                    mip_lod_bias: f32::from_bits(w[4]),
+                    max_anisotropy: w[5],
+                    comparison: w[6],
+                    border: 0,
+                    min_lod: f32::from_bits(w[11]),
+                    max_lod: f32::from_bits(w[12]),
+                };
+                let fixed = RootSampler { sampler, filter: w[0], register: 0, space: 0, visibility: Visibility::Pixel };
+                Some([read(i, None)?, read(i, Some(fixed))?])
+            })
+            .collect();
+        for h in [view_wrap.handle, sampler_wrap.handle, texture.handle, target.handle] {
+            m.release(h);
+        }
+        for at in [views, sampler_heap] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+        out
+    }
+
+    /// A sampler's LOD bias moves the level read once, whoever adds it: the
+    /// Metal sampler from Apple 10 on, shaders converted with the LOD bias
+    /// flag before that or where `MACBOX_METAL_IR_FLAGS` sets it, and nobody
+    /// with `MACBOX_METAL_LOD_BIAS=0` on Apple 10 (run it with each). It is
+    /// added before the sampler's LOD range clamps. The converter's shaders
+    /// leave it out of reads with gradients, which is printed, not checked.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn a_sampler_lod_bias_moves_the_level_read_once() {
+        let name = "a_sampler_lod_bias_moves_the_level_read_once";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let flags = m.ir_flags(0, 0, None);
+        let converted = flags.live & 8 != 0;
+        let native = m.native_lod_bias();
+        assert_eq!(native, flags.device_family >= 1010 && !converted && crate::mac_switches::metal_lod_bias(), "flags {:#x}", flags.live);
+        let sampler = |filter: u32, address: u32, bias: f32, lods: [f32; 2]| {
+            let mut w = d3d12_sampler(filter);
+            w[1..4].fill(address);
+            (w[4], w[5]) = (bias.to_bits(), if filter & 0x40 != 0 { 8 } else { 1 });
+            (w[11], w[12]) = (lods[0].to_bits(), lods[1].to_bits());
+            w
+        };
+        const ALL: [f32; 2] = [0.0, f32::MAX];
+        // The console's two biases, -0.25 and -1, linear mips.
+        let mut console = console_sampler(2, 0.0);
+        console[11..13].copy_from_slice(&[(-0.25f32).to_bits(), (-1.0f32).to_bits()]);
+        let samplers = [
+            sampler(0x15, 1, 0.0, ALL),
+            sampler(0x15, 1, 1.5, ALL),
+            sampler(0x15, 3, -1.5, ALL),
+            sampler(0x15, 1, -1.5, [1.0, 3.0]),
+            sampler(0x15, 1, 1.5, [1.0, 3.0]),
+            sampler(0x55, 1, -1.5, ALL),
+            sampler(0x14, 1, 0.75, ALL),
+            console_sampler_words(&console),
+        ];
+        let Some(read) = biased_reads(name, &samplers) else { return };
+        for (w, levels) in samplers.iter().zip(read) {
+            let bias = f32::from_bits(w[4]);
+            let level = |lod: f32, biased: bool| {
+                let lod = if biased { lod + bias } else { lod };
+                let lod = lod.clamp(f32::from_bits(w[11]), f32::from_bits(w[12]));
+                if w[0] & 1 == 0 { lod.round() } else { lod }
+            };
+            let used = native || converted;
+            for (kind, [implicit, biased, gradients, given]) in ["heap", "static"].into_iter().zip(levels) {
+                let what = format!("{kind} sampler, filter {:#x}, bias {bias}", w[0]);
+                assert_eq!([implicit, biased, given], [level(2.0, used), level(3.0, used), level(2.0, used)], "{what}");
+                if converted {
+                    println!("{name}: {what}: gradients of LOD 2 read level {gradients}");
+                } else {
+                    assert_eq!(gradients, level(2.0, used), "{what}, by gradients");
+                }
+            }
+        }
+        // Where the Metal sampler has the bias, the table entry has none;
+        // biases Metal takes as one share a sampler.
+        let [a, b] = [1.5f32, 1.501].map(|bias| sampler_entry(sampler(0x15, 1, bias, ALL)));
+        if native {
+            assert_eq!((a.metadata, b.metadata), (0, 0));
+            assert_eq!(a.gpu, b.gpu, "one Metal sampler");
+        } else {
+            assert_eq!((a.metadata, b.metadata), (u64::from(1.5f32.to_bits()), u64::from(1.501f32.to_bits())));
+        }
+        // A compute program's reads at a level.
+        let levels: Vec<Vec<f32>> = (0..4u32).map(|n| vec![n as f32; (64 >> (2 * n)) as usize]).collect();
+        let levels: Vec<&[f32]> = levels.iter().map(Vec::as_slice).collect();
+        let Some(v) = sample_through_heap(name, 8, &levels, &samplers[..3], [0.0, 1.0, 2.0, 3.0]) else { return };
+        let moved = if native || converted { [[0.0, 1.0, 2.0, 3.0], [1.5, 2.5, 3.0, 3.0], [0.0, 0.0, 0.5, 1.5]] } else { [[0.0, 1.0, 2.0, 3.0]; 3] };
+        assert_eq!(v, moved, "by a compute program");
     }
 
     #[test]

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 27;
+pub(crate) const ABI: u64 = 28;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +125,10 @@ pub(crate) struct InitArgs {
     pub(crate) working_set: u64,
     pub(crate) unified: u64,
     pub(crate) max_samplers: u64,
+    /// Whether converted shaders leave a sampler's LOD bias to the sampler
+    /// (from Apple 10 on, unless the converter's LOD bias flag is set by
+    /// hand), which then has to be made with it.
+    pub(crate) native_lod_bias: u64,
     /// The pipeline cache folder (`MACBOX_METAL_CACHE`, else
     /// `MACBOX_CACHE_DIR`; a POSIX or Wine `Z:` path), NUL-ended; empty: none.
     pub(crate) cache: [u8; 1024],
@@ -365,8 +369,8 @@ pub(crate) struct TextureArgs {
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
-/// `MTLCompareFunction` and `MTLSamplerBorderColor` values; LOD clamps as
-/// float bits.
+/// `MTLCompareFunction` and `MTLSamplerBorderColor` values; LOD clamps and
+/// bias as float bits.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct SamplerArgs {
@@ -387,6 +391,9 @@ pub(crate) struct SamplerArgs {
     pub(crate) resource_id: u64,
     /// `MTLSamplerReductionMode`: weighted average 0, minimum 1, maximum 2.
     pub(crate) reduction: u64,
+    /// Within -16 to 15.999 (macOS 26 and later); 0 unless
+    /// [`super::Metal::native_lod_bias`].
+    pub(crate) lod_bias: u64,
 }
 
 /// The pipeline archive's counters (`archive_stats`); `flush` first waits

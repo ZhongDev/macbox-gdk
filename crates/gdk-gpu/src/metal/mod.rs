@@ -57,6 +57,7 @@ pub(crate) fn plane_flags(base_pq: bool, overlay_pq: bool) -> u64 {
 pub(crate) struct Metal {
     bridge: Bridge,
     presenting: Mutex<Presenting>,
+    native_lod_bias: bool,
 }
 
 static METAL: OnceLock<Option<Metal>> = OnceLock::new();
@@ -123,6 +124,7 @@ fn make() -> Result<Metal, String> {
         working_set: 0,
         unified: 0,
         max_samplers: 0,
+        native_lod_bias: 0,
         cache,
         name: [0; 64],
         err: [0; 128],
@@ -133,6 +135,7 @@ fn make() -> Result<Metal, String> {
         return Err(bridge::text(&init.err));
     }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
+    let native_lod_bias = init.native_lod_bias != 0 && crate::mac_switches::metal_lod_bias();
     crate::nmt_tex::init();
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
@@ -148,13 +151,14 @@ fn make() -> Result<Metal, String> {
         working_set_gib = init.working_set as f64 / f64::from(1u32 << 30),
         unified = init.unified != 0,
         argument_buffer_samplers = init.max_samplers,
+        native_lod_bias,
         call_ns,
         "Metal device ready through the bridge"
     );
     crate::pipeline::note_skips();
     crate::pipeline::no_depth_write::note();
     crate::texback::announce();
-    Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
+    Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()), native_lod_bias })
 }
 
 /// A compute pipeline: its handle and thread-group size.
@@ -409,6 +413,12 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::View, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+    }
+
+    /// Whether a sampler's LOD bias goes into the Metal sampler; else into
+    /// its table entry, which converted shaders read below Apple 10.
+    pub(crate) fn native_lod_bias(&self) -> bool {
+        self.native_lod_bias
     }
 
     /// A sampler that heaps can hold.
