@@ -1359,10 +1359,13 @@ mod tests {
         );
         let signal = slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, signal_slot(q));
         assert_eq!(signal(q, fence, 7), S_OK);
-        assert_eq!(
-            slot::<extern "system" fn(This) -> u64>(fence, 0x40)(fence),
-            7
-        );
+        // On Metal a worker thread sets it, microseconds later.
+        let completed = slot::<extern "system" fn(This) -> u64>(fence, 0x40);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while completed(fence) != 7 && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(completed(fence), 7);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 

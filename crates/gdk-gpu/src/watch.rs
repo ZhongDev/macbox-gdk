@@ -1222,6 +1222,23 @@ pub(crate) fn metal_physical_reservation_end(at: usize) -> Option<usize> {
     map.range(..=at).next_back().and_then(|(_, &end)| (at < end).then_some(end))
 }
 
+/// [`metal_physical_reservation_end`] for a caller that may hold a watch
+/// lock: `None` when `reservations` cannot be read at once. A thread holding
+/// them shared may wait for the wraps' lock, and a wrap under that one for a
+/// watch lock ([`writable_while`]); with a writer waiting, a read here would
+/// wait for them all.
+fn reservation_end_unwaited(
+    reservations: &std::sync::RwLock<BTreeMap<usize, usize>>,
+    at: usize,
+) -> Option<Option<usize>> {
+    let map = match reservations.try_read() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(map.range(..=at).next_back().and_then(|(_, &end)| (at < end).then_some(end)))
+}
+
 /// Checks whether `[at, at + len)` lies wholly inside a live direct-mapped
 /// Metal physical-page reservation in `map`.
 #[inline]
@@ -3199,7 +3216,8 @@ impl RuntimeRegions {
         {
             return yes.then_some(b);
         }
-        if let Some(res_end) = metal_physical_reservation_end(page * PAGE) {
+        // Not told at once: left unguarded, and so changed, until the next take.
+        if let Some(res_end) = reservation_end_unwaited(&METAL_PHYSICAL_RESERVATIONS, page * PAGE)? {
             let b = (res_end / PAGE).max(page + 1);
             self.last = Some((page, b, true));
             return Some(b);
@@ -3370,6 +3388,86 @@ pub fn writing(at: usize, len: usize) -> Writing {
     // `on_write` or `take` `VirtualProtect` completes before kernel I/O writes.
     open_ranges_by_stripe(&[(first, last)], true, false);
     Writing { first, last }
+}
+
+/// mac: runs `f` with the committed memory of `[at, at + len)` writable, for
+/// the Metal backend's wraps of title memory (`crate::metal::memory`): a page
+/// read-only when Metal wraps it is read-only for the GPU, whose stores there
+/// are dropped without an error.
+///
+/// Guards are opened under the locks they change under, as a write fault
+/// opens them, and their pages marked changed: a write while they are open
+/// does not fault. The range counts as busy until `f` is done, so no take
+/// guards a page of it meanwhile. The next take guards the opened pages
+/// again; they are not given their protection back here, as they were
+/// before: a page whose guard a fault or a dropped tracker had taken off
+/// meanwhile became read-only with no guard, and the title's next write
+/// there was a fault no handler took.
+///
+/// With the guards open and none to come, a page that is still not writable
+/// is so for another reason, and gets its protection back. Ranges may overlap
+/// (two spans made at once), so one call at a time: else one would find such
+/// a page opened by the other, and closed again under its `f`.
+///
+/// The caller holds no watch lock, and `f` runs with none held.
+pub(crate) fn writable_while<R>(at: usize, len: usize, f: impl FnOnce() -> R) -> R {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    /// Ends the wrap, also when `f` panics: gives back the protection of
+    /// the pages opened, then takes the range out of the busy ones.
+    struct Wrapping {
+        busy: (usize, usize),
+        opened: Vec<(usize, usize, u32)>,
+    }
+    impl Drop for Wrapping {
+        fn drop(&mut self) {
+            for &(from, bytes, old) in &self.opened {
+                let mut was = 0;
+                // SAFETY: committed title memory this call opened.
+                unsafe { VirtualProtect(from as *const _, bytes, old, &mut was) };
+            }
+            let mut g = guards();
+            if let Some(i) = g.busy.iter().position(|&r| r == self.busy) {
+                g.busy.swap_remove(i);
+            }
+        }
+    }
+    debug_assert_eq!(HOLDING_DEPTH.with(|d| d.get()), 0, "a watch lock held around a wrap");
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at.saturating_add(len);
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    guards().busy.push((first, last));
+    let mut wrapping = Wrapping { busy: (first, last), opened: Vec::new() };
+    // Every stripe, guarded pages or not: a fault or a take under way there
+    // changes protection under its lock alone. One stripe's pages at a time:
+    // asked for the whole range, each stripe looks at all its guarded pages.
+    let mut from = first;
+    while from < last {
+        let to = (((from >> PAGE_STRIPE_SHIFT) + 1) << PAGE_STRIPE_SHIFT).min(last);
+        open_ranges_by_stripe(&[(from, to)], true, false);
+        from = to;
+    }
+    let mut here = at;
+    while here < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        if unsafe { VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0 {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
+        if info.State == MEM_COMMIT && info.Protect != PAGE_READWRITE && info.Protect != PAGE_EXECUTE_READWRITE {
+            let mut old = 0;
+            // SAFETY: committed title memory, given its protection back below.
+            if unsafe { VirtualProtect(here as *const _, region_end - here, PAGE_READWRITE, &mut old) } != 0 {
+                wrapping.opened.push((here, region_end - here, old));
+            }
+        }
+        here = region_end.max(here + 1);
+    }
+    f()
 }
 
 /// mac (`MACBOX_LANDER=verify`'s detail lines, `crate::host::lander`): what
@@ -5500,6 +5598,227 @@ pub(crate) mod tests {
         // SAFETY: a page of our pool, guarded: the handler opens it.
         unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(1) };
         assert!(copy.changed(p / PAGE + 1) && texture.changed(p / PAGE + 1), "a title write marks both");
+    }
+
+    /// The protection of the page at `at`.
+    fn protection(at: usize) -> u32 {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) }, 0);
+        info.Protect
+    }
+
+    /// Gives the page at `at`, one of a test's own, the protection `to`.
+    fn set_protection(at: usize, to: u32) {
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+        let mut old = 0;
+        // SAFETY: the caller's page.
+        assert_ne!(unsafe { VirtualProtect(at as *const _, PAGE, to, &mut old) }, 0);
+    }
+
+    /// Of the pages `[p, p + pages)`, whether none is read-only without a
+    /// guard noted: a title write there would be a fault no handler takes.
+    fn none_read_only_unguarded(p: usize, pages: usize) -> bool {
+        (0..pages).map(|i| p + i * PAGE).all(|at| {
+            let _stripe = page_lock(page_stripe(at / PAGE));
+            let guarded = guards().protected.contains(&(at / PAGE));
+            guarded || !read_only(at)
+        })
+    }
+
+    /// A guard that goes while a wrap is made (its last tracker dropped)
+    /// leaves the page writable: given back the protection found before, it
+    /// was read-only with no guard, and the title's next write was not taken.
+    #[test]
+    fn a_tracker_dropped_during_a_wrap_leaves_no_page_read_only() {
+        let p = pool(2);
+        let t = track(p, PAGE, true).expect("pool memory is tracked");
+        let u = track(p + PAGE, PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + PAGE), [(p, p + PAGE)]);
+        assert_eq!(u.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(read_only(p) && read_only(p + PAGE));
+        let made = writable_while(p, 2 * PAGE, || {
+            assert!(writable(p) && writable(p + PAGE));
+            drop(t);
+            // SAFETY: the second page, open for now: no fault tells of this.
+            unsafe { ((p + PAGE + 8) as *mut u32).write_volatile(5) };
+            7
+        });
+        assert_eq!(made, 7);
+        assert!(writable(p), "the page nobody tracks any more");
+        // The page still tracked: the write counts, and it is guarded again.
+        assert_eq!(u.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(read_only(p + PAGE));
+        // SAFETY: guarded: the handler opens it.
+        unsafe { ((p + PAGE + 8) as *mut u32).write_volatile(6) };
+        assert_eq!(u.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)], "seen again");
+        drop(u);
+        free(p);
+    }
+
+    /// A write fault taken before a wrap opened its page, and handled only
+    /// while the wrap is made, takes the guard off: the page stays writable.
+    #[test]
+    fn a_fault_handled_during_a_wrap_leaves_no_page_read_only() {
+        use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+        use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
+        let p = pool(1);
+        let t = track(p, PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + PAGE), [(p, p + PAGE)]);
+        writable_while(p, PAGE, || {
+            let late = [1, p + 16];
+            // SAFETY: the fault of a write at `p + 16`, as the handler gets it.
+            unsafe { RaiseException(EXCEPTION_ACCESS_VIOLATION as u32, 0, 2, late.as_ptr()) };
+        });
+        assert!(writable(p));
+        assert!(none_read_only_unguarded(p, 1));
+        assert_eq!(t.take(p, p + PAGE), [(p, p + PAGE)], "the write counts");
+        drop(t);
+        free(p);
+    }
+
+    /// An armed page opened for a wrap keeps the bytes it had when taken, as
+    /// one a write fault opens does.
+    #[test]
+    fn an_armed_page_opened_for_a_wrap_keeps_its_taken_bytes() {
+        let p = pool(1);
+        // SAFETY: the test's own page.
+        unsafe { (p as *mut u8).write_volatile(77) };
+        let t = track(p, PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + PAGE), [(p, p + PAGE)]);
+        t.arm(p, p + PAGE);
+        // SAFETY: as above, open for now: no fault tells of this write.
+        writable_while(p, PAGE, || unsafe { (p as *mut u8).write_volatile(78) });
+        let saved = t.take_marked(p / PAGE).expect("armed").expect("changed since");
+        assert_eq!(saved[0], 77);
+        drop(t);
+        free(p);
+    }
+
+    /// A take while a wrap is made guards no page of it: Metal would map the
+    /// page read-only and drop the GPU's stores there. The pages stay changed
+    /// for the next take, which guards them.
+    #[test]
+    fn a_take_during_a_wrap_guards_no_page_of_it() {
+        let p = pool(3);
+        let t = track(p, 3 * PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + PAGE), [(p, p + PAGE)]);
+        assert!(read_only(p) && writable(p + PAGE));
+        writable_while(p, 2 * PAGE, || {
+            assert_eq!(t.take(p + PAGE, p + 3 * PAGE), [(p + PAGE, p + 3 * PAGE)]);
+            let _ = Tracked::take_many(&[(&t, p, p + 3 * PAGE)]);
+            assert!(writable(p) && writable(p + PAGE), "what Metal would map");
+            assert!(read_only(p + 2 * PAGE), "past the wrap");
+        });
+        assert_eq!(t.take(p, p + 3 * PAGE), [(p, p + 2 * PAGE)], "the page past the wrap was taken");
+        assert!((0..3).all(|i| read_only(p + i * PAGE)));
+        assert!(t.take(p, p + 3 * PAGE).is_empty());
+        drop(t);
+        free(p);
+    }
+
+    /// A wrap marks only the pages it had to open changed, and gives a page
+    /// that is not writable for another reason its protection back.
+    #[test]
+    fn a_wrap_marks_only_guarded_pages_and_keeps_other_protection() {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY};
+        let p = pool(4);
+        let t = track(p, 2 * PAGE, true).expect("pool memory is tracked");
+        set_protection(p + 2 * PAGE, PAGE_READONLY);
+        set_protection(p + 3 * PAGE, PAGE_NOACCESS);
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        writable_while(p + PAGE, 3 * PAGE, || assert!((1..4).all(|i| writable(p + i * PAGE))));
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)], "the first page is not in the wrap");
+        assert_eq!((protection(p + 2 * PAGE), protection(p + 3 * PAGE)), (PAGE_READONLY, PAGE_NOACCESS));
+        // Nothing to open: nothing is marked, or left busy.
+        writable_while(p + 2 * PAGE, 2 * PAGE, || ());
+        assert!(t.take(p, p + 2 * PAGE).is_empty());
+        assert!(!page_state(p / PAGE + 2).1);
+        drop(t);
+        free(p);
+    }
+
+    /// Wraps of overlapping ranges against takes, drops and writes: every
+    /// page a wrap covers is writable while it is made, no page is left
+    /// read-only without a guard, and the last writes are seen.
+    #[test]
+    fn wraps_race_takes_drops_and_writes() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        const PAGES: usize = 6;
+        /// The pages `t` holds; the others' only tracker comes and goes.
+        const HELD: usize = 4;
+        let p = pool(PAGES + 1);
+        // Read-only, and not the guards'.
+        set_protection(p + PAGES * PAGE, PAGE_READONLY);
+        let t = track(p, HELD * PAGE, true).expect("pool memory is tracked");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let wraps = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for first in [0, 2] {
+                let (stop, wraps) = (&stop, &wraps);
+                s.spawn(move || {
+                    let mut bad = 0;
+                    while std::time::Instant::now() < until {
+                        writable_while(p + first * PAGE, (PAGES + 1 - first) * PAGE, || {
+                            std::thread::yield_now();
+                            bad += (first..=PAGES).filter(|i| !writable(p + i * PAGE)).count();
+                        });
+                        wraps.fetch_add(1, Ordering::Relaxed);
+                    }
+                    stop.store(true, Ordering::Release);
+                    assert_eq!(bad, 0, "pages not writable while wrapped");
+                });
+            }
+            s.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let _ = Tracked::take_many(&[(&t, p, p + HELD * PAGE)]);
+                    let _ = t.take(p, p + HELD * PAGE);
+                }
+            });
+            s.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let u = track(p + 3 * PAGE, 3 * PAGE, true).expect("pool memory is tracked");
+                    let _ = u.take(p + 3 * PAGE, p + PAGES * PAGE);
+                }
+            });
+            s.spawn(|| {
+                let mut v = 0u32;
+                while !stop.load(Ordering::Acquire) {
+                    for i in 0..PAGES {
+                        // SAFETY: a page of our pool: a guard's fault is the handler's.
+                        unsafe { ((p + i * PAGE + 64) as *mut u32).write_volatile(v) };
+                    }
+                    v = v.wrapping_add(1);
+                }
+            });
+        });
+        assert!(wraps.load(Ordering::Relaxed) > 10);
+        assert!(none_read_only_unguarded(p, PAGES));
+        assert_eq!(protection(p + PAGES * PAGE), PAGE_READONLY);
+        let _ = t.take(p, p + HELD * PAGE);
+        assert!((0..HELD).all(|i| read_only(p + i * PAGE)), "guarded once the wraps are done");
+        for i in 0..PAGES {
+            // SAFETY: as above.
+            unsafe { ((p + i * PAGE) as *mut u32).write_volatile(9) };
+        }
+        assert_eq!(t.take(p, p + HELD * PAGE), [(p, p + HELD * PAGE)]);
+        drop(t);
+        assert!((0..PAGES).all(|i| writable(p + i * PAGE)));
+        free(p);
+    }
+
+    /// Asked under a watch lock, the reservations are not waited for.
+    #[test]
+    fn reservations_are_not_waited_for_under_a_watch_lock() {
+        let reservations = std::sync::RwLock::new(BTreeMap::from([(4 * PAGE, 8 * PAGE)]));
+        assert_eq!(reservation_end_unwaited(&reservations, 5 * PAGE), Some(Some(8 * PAGE)));
+        assert_eq!(reservation_end_unwaited(&reservations, 8 * PAGE), Some(None));
+        let held = reservations.write().unwrap();
+        assert_eq!(reservation_end_unwaited(&reservations, 5 * PAGE), None);
+        drop(held);
     }
 
     /// A write under way on another mapping of a page keeps the page open
