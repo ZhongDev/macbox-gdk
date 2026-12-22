@@ -2136,6 +2136,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
+        super::rays::unmapped(at as u64, len as u64);
         remove_in(&mut map, at, len)
     };
     if !removed.is_empty() {
@@ -2172,6 +2173,7 @@ pub(crate) fn unwrap_freed(at: usize, len: usize) {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let inner = map.range(at.saturating_add(1)..at.saturating_add(len)).count() as u64;
+        super::rays::unmapped(at as u64, len as u64);
         (remove_in(&mut map, at, len), inner)
     };
     if inner != 0 {
@@ -2221,6 +2223,7 @@ pub(crate) fn unwrap_stale(at: usize, len: usize) {
             }
             STALE_UNDER_RESERVE.fetch_add(stale, Ordering::Relaxed);
         }
+        super::rays::unmapped(at as u64, len as u64);
         remove_in(&mut map, at, len)
     };
     if !removed.is_empty() {
@@ -2290,6 +2293,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
+        super::rays::unmapped(at as u64, len as u64);
         remove_in(&mut map, at, len)
     };
     finish_deferred_removed(removed)
@@ -2314,6 +2318,9 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        for &(at, end) in &intervals {
+            super::rays::unmapped(at as u64, (end - at) as u64);
+        }
         remove_intervals_in(&mut map, &intervals)
     };
     finish_deferred_removed(removed)

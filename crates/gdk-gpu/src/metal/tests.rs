@@ -30,7 +30,7 @@ mod float_atomics;
 // Wide title-memory loads that wrap (`Options::bvh_wide_shift`).
 mod wide_wrap;
 
-fn bridge(test: &str) -> Option<&'static Metal> {
+pub(super) fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
     if m.is_none() {
         println!("SKIPPED {test}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
@@ -39,13 +39,13 @@ fn bridge(test: &str) -> Option<&'static Metal> {
 }
 
 /// Committed memory of our own, 64 KiB aligned as title memory is.
-struct Memory {
-    at: *mut u8,
-    len: usize,
+pub(super) struct Memory {
+    pub(super) at: *mut u8,
+    pub(super) len: usize,
 }
 
 impl Memory {
-    fn new(len: usize) -> Memory {
+    pub(super) fn new(len: usize) -> Memory {
         // SAFETY: a plain allocation of fresh pages.
         let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         assert!(!at.is_null());
@@ -59,7 +59,7 @@ impl Memory {
     }
 
     #[allow(clippy::mut_from_ref)]
-    fn words(&self) -> &mut [u32] {
+    pub(super) fn words(&self) -> &mut [u32] {
         // SAFETY: as `bytes`; the allocation is page-aligned.
         unsafe { std::slice::from_raw_parts_mut(self.at.cast(), self.len / 4) }
     }

@@ -1,0 +1,1093 @@
+//! Tests of the acceleration structures built from the title's trees: made-up
+//! trees in title memory go through the kernels and Metal's builder, rays of
+//! ours through the result, and each closest hit is what a walk of the nodes
+//! on the CPU finds: the same triangle pointer, instance and distance.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::*;
+use crate::metal::tests::{Memory, bridge};
+use crate::metal::{memory, pages};
+
+type V3 = [f64; 3];
+/// Rows of a matrix with the offset last.
+type M34 = [[f64; 4]; 3];
+const NONE: u32 = u32::MAX;
+const NO_ROOT: u32 = ROOT_POINTER;
+/// The vertices of each triangle type.
+const CORNERS: [[usize; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+    }
+
+    fn within(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * f64::from(self.next()) / 4_294_967_296.0
+    }
+
+    fn point(&mut self, r: f64) -> V3 {
+        std::array::from_fn(|_| self.within(-r, r))
+    }
+
+    fn one_in(&mut self, n: u32) -> bool {
+        self.next().is_multiple_of(n)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bounds([V3; 2]);
+
+impl Bounds {
+    const EMPTY: Bounds = Bounds([[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]]);
+
+    fn with(self, o: Bounds) -> Bounds {
+        Bounds([std::array::from_fn(|k| self.0[0][k].min(o.0[0][k])), std::array::from_fn(|k| self.0[1][k].max(o.0[1][k]))])
+    }
+
+    fn of(points: &[V3]) -> Bounds {
+        points.iter().fold(Bounds::EMPTY, |b, &p| b.with(Bounds([p, p])))
+    }
+}
+
+fn half_value(h: u32) -> f64 {
+    let (e, m) = ((h >> 10 & 31) as i32, f64::from(h & 0x3FF));
+    let v = if e == 0 { m * 2f64.powi(-24) } else { (1024.0 + m) * 2f64.powi(e - 25) };
+    if h & 0x8000 != 0 { -v } else { v }
+}
+
+/// The half at or outside `x`.
+fn half(x: f64, up: bool) -> u32 {
+    let mut m = 0;
+    for bit in (0..15).rev() {
+        let next = m | 1 << bit;
+        if next < 0x7C00 && half_value(next) <= x.abs() {
+            m = next;
+        }
+    }
+    if half_value(m) < x.abs() && (x < 0.0) != up {
+        m += 1;
+    }
+    m | if x < 0.0 { 0x8000 } else { 0 }
+}
+
+/// Box nodes over `leaves` appended to `words`, the lowest box16 where
+/// `halves`; child pointers have flags above their 29 bits.
+fn over(words: &mut Vec<u32>, leaves: &mut [(Bounds, u32)], halves: bool, rng: &mut Rng) -> (Bounds, u32) {
+    let lowest = leaves.len() <= 4;
+    let small = lowest && halves;
+    let at = words.len();
+    words.resize(at + if small { 16 } else { 32 }, 0);
+    let mut children = Vec::new();
+    if lowest {
+        children.extend_from_slice(leaves);
+    } else {
+        let all = leaves.iter().fold(Bounds::EMPTY, |b, l| b.with(l.0));
+        let k = (0..3).max_by(|&a, &b| (all.0[1][a] - all.0[0][a]).total_cmp(&(all.0[1][b] - all.0[0][b]))).unwrap();
+        leaves.sort_unstable_by(|a, b| (a.0.0[0][k] + a.0.0[1][k]).total_cmp(&(b.0.0[0][k] + b.0.0[1][k])));
+        let each = leaves.len().div_ceil(4);
+        for part in leaves.chunks_mut(each) {
+            children.push(if part.len() == 1 { part[0] } else { over(words, part, halves, rng) });
+        }
+    }
+    let first = rng.next() as usize;
+    for i in 0..4 {
+        let slot = (first + i) % 4;
+        let Some(&(b, child)) = children.get(i) else {
+            words[at + slot] = NONE;
+            continue;
+        };
+        // All flags set and the rest too would be an empty slot.
+        words[at + slot] = child | rng.next() << 29;
+        let planes: [f64; 6] = std::array::from_fn(|j| b.0[j / 3][j % 3]);
+        if small {
+            let h: [u32; 6] = std::array::from_fn(|j| half(planes[j], j >= 3));
+            for k in 0..3 {
+                words[at + 4 + 3 * slot + k] = h[2 * k] | h[2 * k + 1] << 16;
+            }
+        } else {
+            for (j, p) in planes.iter().enumerate() {
+                let p = *p as f32;
+                words[at + 4 + 6 * slot + j] = (if j < 3 { p.next_down() } else { p.next_up() }).to_bits();
+            }
+        }
+    }
+    let bounds = children.iter().fold(Bounds::EMPTY, |b, c| b.with(c.0));
+    (bounds, (at as u32 * 4) >> 3 | if small { 4 } else { 5 })
+}
+
+/// A bottom level as its words from its address on.
+#[derive(Clone)]
+struct Model {
+    words: Vec<u32>,
+    root: u32,
+    bounds: Bounds,
+    triangles: u32,
+}
+
+/// `nodes` triangle nodes: some of two triangles with one pointer to the
+/// first, some of one, of every type; `soup`: how large they are.
+fn model(rng: &mut Rng, nodes: usize, halves: bool) -> Model {
+    let mut words = vec![0; 32];
+    let mut leaves = Vec::new();
+    let mut triangles = 0;
+    for _ in 0..nodes {
+        let at = words.len();
+        let (c, size) = (rng.point(2.0), rng.within(0.3, 1.0));
+        let v: [V3; 5] = std::array::from_fn(|_| {
+            let p = rng.point(size);
+            std::array::from_fn(|k| f64::from((c[k] + p[k]) as f32))
+        });
+        words.extend(v.iter().flatten().map(|&x| (x as f32).to_bits()));
+        words.push(0x0909);
+        let pair = rng.one_in(2);
+        let ty = if pair { 0 } else { rng.next() as usize % 4 };
+        if ty < 2 {
+            // The dword the fifth vertex would start in: flags, of which bit
+            // 7 says there are two triangles; a pointer to the second alone
+            // is one whatever it says.
+            words[at + 12] = rng.next() & !0x80 | if pair || ty == 1 { 0x80 } else { 0 };
+        }
+        let corners: Vec<V3> = if pair { v[..4].to_vec() } else { CORNERS[ty].map(|k| v[k]).to_vec() };
+        leaves.push((Bounds::of(&corners), (at as u32 * 4) >> 3 | ty as u32));
+        triangles += if pair { 2 } else { 1 };
+    }
+    let (bounds, root) = if nodes == 1 { leaves[0] } else { over(&mut words, &mut leaves, halves, rng) };
+    words[12] = root | (rng.next() & 3) << 29;
+    Model { words, root, bounds, triangles }
+}
+
+/// Title memory with a page table and entries that name it, as a view heap
+/// twin has them.
+struct World {
+    m: &'static Metal,
+    memory: Memory,
+    used: usize,
+    table: Arc<pages::Table>,
+    entries: pages::Ours,
+}
+
+impl World {
+    fn new(m: &'static Metal, bytes: usize) -> World {
+        let memory = Memory::new(bytes.next_multiple_of(1 << 16));
+        // Several wraps: a node can lie across two.
+        let mut at = 0;
+        while at < memory.len {
+            let len = (memory.len - at).min(if at == 0 { 1 << 16 } else { 4 << 20 });
+            memory::wrap(memory.at as usize + at, len);
+            pages::name_buffer(memory.at as u64 + at as u64, len as u64);
+            at += len;
+        }
+        let bytes = pages::PAIR_ENTRIES as usize * size_of::<Entry>();
+        let entries = pages::Ours::new(bytes.next_multiple_of(1 << 16)).expect("entries");
+        let table = pages::table(entries.at.cast(), 0).expect("a page table");
+        World { m, memory, used: 0, table, entries }
+    }
+
+    /// Room for `words` more words, at an address a structure may have.
+    fn room(&mut self, words: usize) -> u64 {
+        let at = self.used;
+        self.used = (at + words * 4).next_multiple_of(256);
+        assert!(self.used <= self.memory.len);
+        self.memory.at as u64 + at as u64
+    }
+
+    fn write(&self, at: u64, words: &[u32]) {
+        let first = (at - self.memory.at as u64) as usize / 4;
+        self.memory.words()[first..first + words.len()].copy_from_slice(words);
+    }
+
+    fn put(&mut self, words: &[u32]) -> u64 {
+        let at = self.room(words.len());
+        self.write(at, words);
+        at
+    }
+
+    fn node(&self, base: u64, p: u32) -> &[u32] {
+        let first = ((base - self.memory.at as u64) as usize + (p as usize >> 3) * 64) / 4;
+        &self.memory.words()[first..]
+    }
+
+    fn tables(&self) -> (u64, u64) {
+        (self.table.gpu(), self.entries.gpu)
+    }
+
+    fn list(&self, r: &Rays, asks: &[Ask]) -> (Stream, Vec<Arc<Lease>>) {
+        let (mut s, mut keep) = (Stream::default(), Vec::new());
+        r.record(&mut s, &mut keep, self.tables(), asks);
+        (s, keep)
+    }
+
+    fn run(&self, s: &mut Stream) {
+        let serial = self.m.submit(s).expect("submit");
+        assert!(self.m.wait(serial, Duration::from_secs(10)) >= serial, "the GPU did not finish");
+        assert_eq!(self.m.errors(), 0, "a command buffer ended in an error");
+    }
+
+    fn build(&self, r: &Rays, asks: &[Ask]) {
+        let (mut s, _keep) = self.list(r, asks);
+        self.run(&mut s);
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        memory::unwrap(self.memory.at as usize, self.memory.len);
+        pages::forget(&self.table);
+    }
+}
+
+/// One node of a top level.
+#[derive(Clone)]
+struct Instance {
+    base: u64,
+    root: u32,
+    bounds: Bounds,
+    /// From the bottom level's space to the world.
+    to_world: M34,
+    /// What +0 has is this times that: a tree whose vertices are scaled.
+    scaled: f64,
+    identity: bool,
+    mask: u32,
+    index: u32,
+}
+
+fn times(m: &M34, p: V3, w: f64) -> V3 {
+    std::array::from_fn(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3] * w)
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn inverse(m: &M34) -> M34 {
+    let r: [V3; 3] = std::array::from_fn(|i| [m[i][0], m[i][1], m[i][2]]);
+    let c = [cross(r[1], r[2]), cross(r[2], r[0]), cross(r[0], r[1])];
+    let det = dot(r[0], c[0]);
+    std::array::from_fn(|i| {
+        let row: V3 = std::array::from_fn(|k| c[k][i] / det);
+        [row[0], row[1], row[2], -dot(row, [m[0][3], m[1][3], m[2][3]])]
+    })
+}
+
+const IDENTITY: M34 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+
+/// Turned any way, scaled along its axes (mirrored at times), moved.
+fn placed(rng: &mut Rng, spread: f64) -> M34 {
+    let q: [f64; 4] = std::array::from_fn(|_| rng.within(-1.0, 1.0));
+    let n = q.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-3);
+    let [w, x, y, z] = q.map(|v| v / n);
+    let turn = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+        [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+    ];
+    let mut scale: V3 = std::array::from_fn(|_| rng.within(0.5, 2.0));
+    if rng.one_in(4) {
+        scale[0] = -scale[0];
+    }
+    let at = rng.point(spread);
+    std::array::from_fn(|i| [turn[i][0] * scale[0], turn[i][1] * scale[1], turn[i][2] * scale[2], at[i]])
+}
+
+impl Instance {
+    fn of(m: &Model, base: u64, to_world: M34, index: u32) -> Instance {
+        let identity = (0..3).all(|i| to_world[i][..3] == IDENTITY[i][..3]);
+        Instance { base, root: m.root, bounds: m.bounds, to_world, scaled: 1.0, identity, mask: 0xFF, index }
+    }
+
+    fn words(&self, rng: &mut Rng) -> [u32; 32] {
+        let mut w = [0; 32];
+        let bits = |x: f64| (x as f32).to_bits();
+        let to_local = inverse(&self.to_world);
+        for i in 0..3 {
+            for k in 0..3 {
+                w[4 * i + k] = bits(self.to_world[i][k] * self.scaled);
+                // With the flag they are not read.
+                w[19 + 3 * i + k] = if self.identity { rng.next() } else { bits(to_local[i][k]) };
+            }
+            w[4 * i + 3] = bits(self.to_world[i][3]);
+            w[16 + i] = bits(to_local[i][3]);
+        }
+        w[12] = rng.next() & 0xFF_FFFF | self.mask << 24;
+        w[13] = rng.next();
+        w[14] = self.root | u32::from(self.identity) << 31 | (rng.next() & 1) << 30;
+        w[15] = (self.base >> 8) as u32;
+        w[28] = self.index | rng.next() << 16;
+        w
+    }
+
+    fn world_bounds(&self) -> Bounds {
+        let Bounds(b) = self.bounds;
+        let corners: Vec<V3> =
+            (0..8).map(|c| times(&self.to_world, std::array::from_fn(|k| b[c >> k & 1][k]), 1.0)).collect();
+        let Bounds([lo, hi]) = Bounds::of(&corners);
+        Bounds([lo.map(|x| x - 0.01), hi.map(|x| x + 0.01)])
+    }
+}
+
+/// A top level over `of` as its words.
+fn top(of: &[Instance], rng: &mut Rng) -> Vec<u32> {
+    let mut words = vec![0; 32];
+    let mut leaves = Vec::new();
+    for i in of {
+        leaves.push((i.world_bounds(), (words.len() as u32 * 4) >> 3 | 6));
+        words.extend(i.words(rng));
+    }
+    words[12] = over(&mut words, &mut leaves, false, rng).1;
+    words
+}
+
+#[derive(Clone, Copy)]
+struct Ray {
+    from: V3,
+    to: V3,
+    far: f64,
+    mask: u32,
+}
+
+fn rays(rng: &mut Rng, n: usize, spread: f64) -> Vec<Ray> {
+    let f = |p: V3| p.map(|x| f64::from(x as f32));
+    (0..n)
+        .map(|_| {
+            let (from, at) = (f(rng.point(spread * 1.5)), rng.point(spread));
+            let to = f(std::array::from_fn(|k| at[k] - from[k]));
+            let far = if rng.one_in(4) { f64::from(rng.within(0.2, 1.5) as f32) } else { 1000.0 };
+            Ray { from, to, far, mask: if rng.one_in(4) { 1 << (rng.next() % 8) } else { 0xFF } }
+        })
+        .collect()
+}
+
+/// A triangle met: its distance, leaf word and instance.
+type Hit = (f64, u32, u32);
+/// A ray's closest, if it has one.
+type Closest = Option<Hit>;
+
+/// What the title's walk meets, and whether a triangle is met too near an
+/// edge or an end to compare.
+struct Met {
+    hits: Vec<Hit>,
+    close: bool,
+}
+
+impl World {
+    fn visit(&self, base: u64, p: u32, from: V3, to: V3, ray: &Ray, index: u32, met: &mut Met) {
+        let p = p & LEAF_POINTER;
+        let w = self.node(base, p);
+        let f = |i: usize| f64::from(f32::from_bits(w[i]));
+        match p & 7 {
+            ty @ (4 | 5) => {
+                for i in 0..4 {
+                    if w[i] == NONE {
+                        continue;
+                    }
+                    let plane = |j: usize| match ty {
+                        5 => f(4 + 6 * i + j),
+                        _ => half_value(w[4 + 3 * i + j / 2] >> (j % 2 * 16) & 0xFFFF),
+                    };
+                    let (mut near, mut far) = (0f64, ray.far);
+                    for k in 0..3 {
+                        let (a, b) = ((plane(k) - from[k]) / to[k], (plane(k + 3) - from[k]) / to[k]);
+                        near = near.max(a.min(b) - 1e-6);
+                        far = far.min(a.max(b) + 1e-6);
+                    }
+                    if near <= far {
+                        self.visit(base, w[i], from, to, ray, index, met);
+                    }
+                }
+            }
+            6 => {
+                let root = w[14] & NO_ROOT;
+                if root == NO_ROOT || w[12] >> 24 & ray.mask == 0 {
+                    return;
+                }
+                let rows: M34 = std::array::from_fn(|i| {
+                    let own = w[14] >> 31 != 0;
+                    std::array::from_fn(|k| match k {
+                        3 => f(16 + i),
+                        _ if own => f64::from(u32::from(i == k)),
+                        _ => f(19 + 3 * i + k),
+                    })
+                });
+                let (from, to) = (times(&rows, from, 1.0), times(&rows, to, 0.0));
+                self.visit(u64::from(w[15]) << 8, root, from, to, ray, w[28] & 0xFFFF, met);
+            }
+            ty @ 0..4 => {
+                // The pointer to a node of two is followed by the second.
+                let pair = ty == 0 && w[12] & 0x80 != 0;
+                for ty in if pair { 0..2 } else { ty..ty + 1 } {
+                    let v = CORNERS[ty as usize].map(|k| -> V3 { std::array::from_fn(|c| f(3 * k + c) - from[c]) });
+                    let e = |a: V3, b: V3| dot(to, cross(a, b));
+                    let (a, b, c) = (e(v[1], v[2]), e(v[2], v[0]), e(v[0], v[1]));
+                    let sum = a + b + c;
+                    let (a, b, c) = (a / sum, b / sum, c / sum);
+                    let least = a.min(b).min(c);
+                    let t = (a * dot(v[0], to) + b * dot(v[1], to) + c * dot(v[2], to)) / dot(to, to);
+                    if !least.is_finite() || least < -1e-3 || t < -1e-3 || t > ray.far + 1e-3 {
+                        continue;
+                    }
+                    met.close |= least < 1e-3 || t < 1e-3 || t > ray.far - 1e-3;
+                    let word = p & !7 | ty | if pair { LEAF_PAIR } else { 0 };
+                    met.hits.push((t, word, index));
+                }
+            }
+            _ => panic!("a node of type 7"),
+        }
+    }
+
+    /// The closest hit; `None`: too close a call.
+    fn walk(&self, top: u64, ray: &Ray) -> Option<Closest> {
+        let mut met = Met { hits: Vec::new(), close: false };
+        self.visit(top, self.node(top, 0)[12], ray.from, ray.to, ray, 0, &mut met);
+        met.hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        met.hits.dedup();
+        let near = met.hits.windows(2).next().is_some_and(|h| h[1].0 - h[0].0 < 1e-4);
+        (!met.close && !near).then(|| met.hits.first().copied())
+    }
+
+    fn walks(&self, top: u64, of: &[Ray]) -> Vec<Option<Closest>> {
+        of.iter().map(|ray| self.walk(top, ray)).collect()
+    }
+
+    /// The same rays by Metal: distance, leaf word, instance node, triangles.
+    fn trace(&self, r: &Rays, top: u64, of: &[Ray], all: bool) -> Vec<[u32; 4]> {
+        let k = r.state().tops[&top].k;
+        let out_at = of.len() * 32;
+        let b = self.m.new_buffer((out_at + of.len() * 16 + 256).next_multiple_of(1 << 16)).expect("a buffer");
+        // SAFETY: a fresh shared buffer of ours, used by the GPU below only.
+        let words = unsafe { std::slice::from_raw_parts_mut(b.cpu as *mut u32, out_at / 4 + of.len() * 4 + 64) };
+        let args_at = out_at / 4 + of.len() * 4;
+        for (w, ray) in words.chunks_exact_mut(8).zip(of) {
+            let (f, t) = (ray.from.map(|x| (x as f32).to_bits()), ray.to.map(|x| (x as f32).to_bits()));
+            w.copy_from_slice(&[f[0], f[1], f[2], (ray.far as f32).to_bits(), t[0], t[1], t[2], ray.mask]);
+        }
+        let mut args = Vec::new();
+        for a in [b.gpu, b.gpu + out_at as u64, r.data.gpu, r.headers.gpu] {
+            args.extend([a as u32, (a >> 32) as u32]);
+        }
+        args.extend([k, u32::from(all), RAY_FIRST, 0]);
+        let args_at = args_at.next_multiple_of(4);
+        words[args_at..args_at + args.len()].copy_from_slice(&args);
+        let mut s = Stream::default();
+        s.ray_kernels((b.handle, args_at as u64 * 4), (0, 0), &[beside(Kernel::Trace, of.len() as u32)]);
+        self.run(&mut s);
+        let out = words[out_at / 4..].chunks_exact(4).take(of.len()).map(|w| [w[0], w[1], w[2], w[3]]).collect();
+        self.m.release(b.handle);
+        out
+    }
+
+    /// Every ray's closest hit through Metal is the walk's.
+    fn same(&self, r: &Rays, top: u64, of: &[Ray], want: &[Option<Closest>]) {
+        assert!(valid(r, top), "the top level is not valid: {:?}", r.counts());
+        for all in [false, true] {
+            let got = self.trace(r, top, of, all);
+            let (mut compared, mut hits) = (0, 0);
+            for ((g, w), ray) in got.iter().zip(want).zip(of) {
+                let Some(w) = w else { continue };
+                compared += 1;
+                let t = f64::from(f32::from_bits(g[0]));
+                match w {
+                    None => assert_eq!(g[1], NONE, "a hit the walk does not have at {t} (all {all}, {:?})", ray.from),
+                    Some((at, leaf, index)) => {
+                        hits += 1;
+                        assert_eq!(g[1], *leaf, "{:#x} at {t}, the walk {leaf:#x} at {at} (all {all})", g[1]);
+                        assert!((t - at).abs() < 1e-3 * at.max(1.0), "{t}, the walk {at}");
+                        assert_eq!(self.node(top, g[2])[28] & 0xFFFF, *index, "another instance");
+                    }
+                }
+            }
+            assert!(compared * 10 > of.len() * 7 && hits * 20 > of.len(), "{compared} compared, {hits} hits");
+        }
+    }
+}
+
+fn valid(r: &Rays, top: u64) -> bool {
+    r.state().tops.get(&top).is_some_and(|t| r.top_word(t.k, 8) != 0)
+}
+
+const SMALL: Limits = Limits { data: 8 << 20, budget: 1 << 30, retired: 1 << 30, cold: 600 };
+
+/// `n` models in title memory and what asks for them.
+fn models(w: &mut World, rng: &mut Rng, nodes: &[usize]) -> (Vec<(Model, u64)>, Vec<Ask>) {
+    let made: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            let m = model(rng, n, i % 2 == 0);
+            let at = w.put(&m.words);
+            (m, at)
+        })
+        .collect();
+    let asks = made.iter().map(|(m, dest)| Ask::Bottom { dest: *dest, triangles: m.triangles }).collect();
+    (made, asks)
+}
+
+/// `n` instances of `of`, a few as titles have them: the identity, a tree in
+/// parts, a tree scaled, nothing.
+fn instances(rng: &mut Rng, of: &[(Model, u64)], n: u32, spread: f64) -> Vec<Instance> {
+    let mut out = Vec::new();
+    for index in 0..n {
+        let (m, base) = &of[rng.next() as usize % of.len()];
+        let mut i = Instance::of(m, *base, placed(rng, spread), index);
+        match index % 8 {
+            1 => {
+                let at = rng.point(spread);
+                i.to_world = std::array::from_fn(|r| [IDENTITY[r][0], IDENTITY[r][1], IDENTITY[r][2], at[r]]);
+                i.identity = true;
+            }
+            2 => i.scaled = 1.25,
+            3 => i.mask = 1 << (rng.next() % 8),
+            // Nothing: neither its matrix nor its tree is looked at.
+            4 => (i.root, i.base) = (NO_ROOT, 0x100),
+            5 => (i.mask, i.base) = (0, 0x100),
+            6 if m.root & 6 == 4 => {
+                let w = &m.words[(m.root as usize >> 3) * 16..];
+                for child in (0..4).filter(|&k| w[k] != NONE) {
+                    out.push(Instance { root: w[child] & LEAF_POINTER, ..i.clone() });
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(i);
+    }
+    out
+}
+
+fn small(m: &'static Metal, limits: Limits) -> Rays {
+    Rays::new(m, limits).expect("the kernels and their memory")
+}
+
+#[test]
+fn rays_through_metals_structures_hit_what_the_titles_walk_does() {
+    let Some(m) = bridge("rays_through_metals_structures_hit_what_the_titles_walk_does") else { return };
+    let r = small(m, SMALL);
+    for seed in 1..=4u64 {
+        let mut rng = Rng(seed);
+        let mut w = World::new(m, 4 << 20);
+        // From one node, which is the root itself, to several levels.
+        let (of, mut asks) = models(&mut w, &mut rng, &[1, 1, 2, 4, 5, 17, 60, 300, 1000]);
+        let on = instances(&mut rng, &of, 60, 8.0);
+        let at = w.put(&top(&on, &mut rng));
+        asks.push(Ask::Top { dest: at, instances: on.len() as u32 });
+        let before = r.counts();
+        w.build(&r, &asks);
+        let now = r.counts();
+        assert_eq!((now.bottoms - before.bottoms, now.bottoms_invalid), (9, 0), "{now:?}");
+        assert_eq!((now.tops - before.tops, now.tops_invalid), (1, 0), "{now:?}");
+        assert_eq!(now.triangles - before.triangles, of.iter().map(|(m, _)| m.triangles).sum::<u32>());
+        assert!(now.inverted - before.inverted >= 5, "scaled trees need their matrix inverted: {now:?}");
+        let to = rays(&mut rng, 4000, 8.0);
+        w.same(&r, at, &to, &w.walks(at, &to));
+        assert_eq!(r.known(at), Some(Ask::Top { dest: at, instances: on.len() as u32 }));
+        assert_eq!(r.known(of[3].1), Some(asks[3]));
+        for a in &asks {
+            w.build(&r, &[Ask::Forget { dest: a.dest() }]);
+        }
+        assert_eq!(r.known(at), None);
+    }
+}
+
+/// The entry and rows are as `gdk_shader::rays` has them, and the view heap
+/// slot's structure header names the object and the zeros.
+#[test]
+fn the_ray_data_is_as_the_walks_read_it() {
+    let Some(m) = bridge("the_ray_data_is_as_the_walks_read_it") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(5);
+    let mut w = World::new(m, 1 << 20);
+    let (of, mut asks) = models(&mut w, &mut rng, &[1, 20]);
+    let on: Vec<_> = (0..4).map(|i| Instance::of(&of[i % 2].0, of[i % 2].1, placed(&mut rng, 4.0), 40 + i as u32)).collect();
+    let at = w.put(&top(&on, &mut rng));
+    asks.push(Ask::Top { dest: at, instances: 4 });
+    w.build(&r, &asks);
+    let data = |byte: u32| {
+        // SAFETY: inside the ray data; the GPU is done.
+        unsafe { *((r.data.cpu + byte as usize) as *const u32) }
+    };
+    let root = w.node(at, 0)[12] & LEAF_POINTER;
+    let node = |base: u64, p: u32| base + (u64::from(p) & !7) * 8;
+    let address = |byte: u32| u64::from(data(byte)) | u64::from(data(byte + 4)) << 32;
+    assert_eq!(data(AT_LIMIT), 1);
+    let entry = AT_TOPS;
+    assert_eq!(address(entry), node(at, root));
+    assert_eq!((data(entry + 8), data(entry + 16), data(entry + 20), data(entry + 28)), (root, 4, RAY_FIRST, 0));
+    assert_ne!(data(entry + 24), 0, "a build has a serial");
+    let rows = data(entry + 12);
+    assert!(rows >= AT_REST && rows.is_multiple_of(256));
+    let mut seen = Vec::new();
+    for row in (0..4).map(|i| rows + i * ROW_BYTES) {
+        let n = w.node(at, data(row));
+        assert_eq!(data(row) & 7, 6);
+        let which = &of[(n[28] & 0xFFFF) as usize % 2];
+        assert_eq!((data(row + 4), address(row + 8)), (which.0.root, node(which.1, which.0.root)));
+        assert_eq!((data(row + 20), data(row + 24), data(row + 28)), (0xFF, n[28] & 0xFFFF, 0));
+        let leaf = data(data(row + 16));
+        assert!(leaf & 7 < 4 && leaf & !LEAF_PAIR & !LEAF_POINTER == 0);
+        seen.push(data(row + 24));
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [40, 41, 42, 43]);
+    let entries = r.heap_entries();
+    assert_eq!((entries[0].gpu, entries[0].metadata), (r.data.gpu, u64::from(SMALL.data)));
+    assert_eq!(entries.len() as u32, RAY_STRUCTURES + 1);
+    assert_eq!((entries[1].gpu, entries[2].gpu), (r.headers.gpu, r.headers.gpu + 64));
+    assert_ne!(r.header(0)[0].load(Ordering::Relaxed), 0);
+    // SAFETY: the zeros are in the headers' buffer.
+    let zeros = unsafe { std::slice::from_raw_parts((r.headers.cpu + ZEROS_AT) as *const u32, MOST_INSTANCES as usize) };
+    assert_eq!(r.header(31)[1].load(Ordering::Relaxed), r.headers.gpu + ZEROS_AT as u64);
+    assert!(zeros.iter().all(|&z| z == 0));
+}
+
+/// Each reason a structure is not valid, then what makes it so again.
+#[test]
+fn a_top_level_with_any_part_wrong_is_not_valid_until_it_is_right() {
+    let Some(m) = bridge("a_top_level_with_any_part_wrong_is_not_valid_until_it_is_right") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(11);
+    let mut w = World::new(m, 2 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[40, 200, 9]);
+    let on: Vec<_> = (0..12).map(|i| Instance::of(&of[i % 3].0, of[i % 3].1, placed(&mut rng, 5.0), i as u32)).collect();
+    let good = top(&on, &mut rng);
+    let at = w.room(good.len() + 256);
+    w.write(at, &good);
+    let ask = Ask::Top { dest: at, instances: 12 };
+    let to = rays(&mut rng, 1500, 5.0);
+    let want = w.walks(at, &to);
+    // The top level built after `asks` is not valid for `why`, and is once
+    // everything is as it was.
+    let wrong = |w: &World, why: &str, asks_now: &[Ask]| {
+        let bit = WHY.iter().position(|x| *x == why).unwrap();
+        let before = r.counts();
+        w.build(&r, &[asks_now, &[ask]].concat());
+        let now = r.counts();
+        assert!(!valid(&r, at), "{why}: valid");
+        assert_eq!(now.tops_not[bit], before.tops_not[bit] + 1, "{why}: {now:?}");
+        assert_eq!((now.tops_invalid, now.tops), (before.tops_invalid + 1, before.tops), "{why}");
+        w.write(at, &good);
+        for (m, dest) in &of {
+            w.write(*dest, &m.words);
+        }
+        w.build(&r, &[&asks[..], &[ask]].concat());
+        w.same(&r, at, &to, &want);
+    };
+
+    // A bottom level never asked for.
+    wrong(&w, "unknown", &asks[..2]);
+    wrong(&w, "unknown", &[Ask::Forget { dest: of[0].1 }]);
+    // A tree changed since it was built.
+    let root = (of[1].0.root as usize >> 3) * 16;
+    let mut words = of[1].0.words.clone();
+    words[root + 31] ^= 1;
+    w.write(of[1].1, &words);
+    wrong(&w, "stale", &[]);
+    // More triangles than were asked for (and the slack for them), in a
+    // structure made for that.
+    w.build(&r, &[Ask::Forget { dest: of[1].1 }]);
+    wrong(&w, "overflow", &[Ask::Bottom { dest: of[1].1, triangles: 10 }]);
+    // Deeper than what is walked: a node that is its own child, and with four
+    // of them as many nodes as there is room for.
+    for (children, why) in [(1, "levels"), (4, "overflow")] {
+        let mut words = of[1].0.words.clone();
+        words[root..root + 4].fill(NONE);
+        words[root..root + children].fill(of[1].0.root);
+        w.write(of[1].1, &words);
+        wrong(&w, why, &asks);
+    }
+    // A child in memory no page table names, and one of no kind.
+    for (child, why) in [(0x1FFF_FF05, "unnamed page"), (0x1FFF_FF01, "unnamed page"), (0x17, "odd node"), (0x16, "odd node")] {
+        let mut words = of[1].0.words.clone();
+        words[root] = child;
+        w.write(of[1].1, &words);
+        wrong(&w, why, &asks);
+    }
+    // One instance in two nodes that lie apart.
+    let mut split = on.clone();
+    split.push(Instance { to_world: placed(&mut rng, 5.0), ..on[0].clone() });
+    w.write(at, &top(&split, &mut rng));
+    wrong(&w, "split mismatch", &[]);
+    // A matrix with no inverse, and none at all.
+    let first = 32;
+    for (rows, value) in [(19..22, 0f32), (19..20, f32::NAN), (16..17, f32::INFINITY)] {
+        let mut words = good.clone();
+        words[first..][rows].fill(value.to_bits());
+        w.write(at, &words);
+        wrong(&w, "matrix", &[]);
+    }
+    // More instances than there may be are not taken at all.
+    w.build(&r, &[Ask::Top { dest: at, instances: MOST_INSTANCES + 1 }]);
+    assert_eq!((r.counts().too_many, r.known(at)), (1, None));
+    // Nor an address no node can name.
+    w.build(&r, &[Ask::Top { dest: at + 64, instances: 1 }]);
+    assert_eq!((r.counts().odd_asks, r.known(at + 64)), (1, None));
+}
+
+#[test]
+fn a_build_in_the_same_place_reuses_what_it_fits_and_the_last_ask_wins() {
+    let Some(m) = bridge("a_build_in_the_same_place_reuses_what_it_fits_and_the_last_ask_wins") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(21);
+    let mut w = World::new(m, 1 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[100, 30]);
+    let mut on: Vec<_> = (0..8).map(|i| Instance::of(&of[i % 2].0, of[i % 2].1, placed(&mut rng, 4.0), i as u32)).collect();
+    let words = top(&on, &mut rng);
+    let at = w.room(words.len());
+    w.write(at, &words);
+    let ask = Ask::Top { dest: at, instances: 8 };
+    w.build(&r, &[&asks[..], &[ask]].concat());
+    let was = r.counts();
+    let to = rays(&mut rng, 1000, 4.0);
+    // Another tree of as many nodes, and other places.
+    let other = model(&mut rng, 100, true);
+    w.write(of[0].1, &other.words);
+    for i in on.iter_mut().filter(|i| i.base == of[0].1) {
+        (i.root, i.bounds, i.to_world) = (other.root, other.bounds, placed(&mut rng, 4.0));
+    }
+    w.write(at, &top(&on, &mut rng));
+    // Of the asks for one address only the last counts.
+    let bottom = Ask::Bottom { dest: of[0].1, triangles: other.triangles };
+    w.build(&r, &[ask, Ask::Forget { dest: of[0].1 }, bottom, Ask::Forget { dest: at }, ask]);
+    let now = r.counts();
+    assert_eq!((now.standing, now.bytes, now.retired_bytes, now.data_bytes), (was.standing, was.bytes, 0, was.data_bytes));
+    assert_eq!((now.bottoms, now.tops), (was.bottoms + 1, was.tops + 1));
+    // The log's lines count from the one before.
+    for _ in 0..LOG_FRAMES {
+        assert_eq!(r.state().logged, Counts::default());
+        r.frame();
+    }
+    assert_eq!(r.state().logged, now);
+    w.same(&r, at, &to, &w.walks(at, &to));
+}
+
+/// A tree that grows needs another structure; the top level of before keeps
+/// the old one until it is built again, and lists run in any order.
+#[test]
+fn a_structure_outgrown_stays_until_no_top_level_names_it() {
+    let Some(m) = bridge("a_structure_outgrown_stays_until_no_top_level_names_it") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(31);
+    let mut w = World::new(m, 1 << 20);
+    let old = model(&mut rng, 20, true);
+    let new = model(&mut rng, 400, false);
+    let base = w.room(new.words.len());
+    w.write(base, &old.words);
+    let on = |m: &Model, rng: &mut Rng| -> Vec<Instance> {
+        (0..6).map(|i| Instance::of(m, base, placed(rng, 4.0), i)).collect()
+    };
+    let words = top(&on(&old, &mut rng), &mut rng);
+    let at = w.room(words.len());
+    w.write(at, &words);
+    let ask = Ask::Top { dest: at, instances: 6 };
+    let to = rays(&mut rng, 1500, 4.0);
+    let want = w.walks(at, &to);
+
+    // Recorded together, run one after the other.
+    let (mut first, first_keep) = w.list(&r, &[Ask::Bottom { dest: base, triangles: old.triangles }, ask]);
+    let (mut second, second_keep) = w.list(&r, &[Ask::Bottom { dest: base, triangles: new.triangles }]);
+    w.run(&mut first);
+    w.same(&r, at, &to, &want);
+    r.frame();
+    drop(first_keep);
+    w.write(base, &new.words);
+    w.run(&mut second);
+    drop(second_keep);
+    for _ in 0..4 {
+        r.frame();
+    }
+    // The top level has not been built since: it has the old tree.
+    assert_ne!(r.counts().retired_bytes, 0, "the old structure is named");
+    let got = w.trace(&r, at, &to, false);
+    for (g, want) in got.iter().zip(&want) {
+        let Some(want) = want else { continue };
+        assert_eq!(g[1], want.map_or(NONE, |h| h.1));
+    }
+    let words = top(&on(&new, &mut rng), &mut rng);
+    w.write(at, &words);
+    w.build(&r, &[ask]);
+    w.same(&r, at, &to, &w.walks(at, &to));
+    for _ in 0..2 {
+        r.frame();
+    }
+    assert_eq!(r.counts().retired_bytes, 0, "nothing names the old structure");
+
+    // Run the other way round, the older list leaves a structure that was
+    // given up meanwhile: not one to name.
+    let (mut first, _a) = w.list(&r, &[Ask::Bottom { dest: base, triangles: 2 * new.triangles }]);
+    let (mut second, _b) = w.list(&r, &[Ask::Bottom { dest: base, triangles: 9 * new.triangles }]);
+    w.run(&mut second);
+    r.frame();
+    w.run(&mut first);
+    r.frame();
+    w.build(&r, &[ask]);
+    assert!(!valid(&r, at), "a structure on its way out was named");
+    w.build(&r, &[Ask::Bottom { dest: base, triangles: new.triangles }, ask]);
+    w.same(&r, at, &to, &w.walks(at, &to));
+}
+
+#[test]
+fn an_address_forgotten_or_unmapped_is_not_known_until_built_again() {
+    let Some(m) = bridge("an_address_forgotten_or_unmapped_is_not_known_until_built_again") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(41);
+    let mut w = World::new(m, 1 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[50, 70]);
+    let on: Vec<_> = (0..6).map(|i| Instance::of(&of[i % 2].0, of[i % 2].1, placed(&mut rng, 4.0), i as u32)).collect();
+    let at = w.put(&top(&on, &mut rng));
+    let all = [&asks[..], &[Ask::Top { dest: at, instances: 6 }]].concat();
+    let to = rays(&mut rng, 800, 4.0);
+    let want = w.walks(at, &to);
+    w.build(&r, &all);
+    w.same(&r, at, &to, &want);
+    // By the list that asks for it.
+    let k = r.state().tops[&at].k;
+    w.build(&r, &[Ask::Forget { dest: at }, Ask::Forget { dest: of[0].1 }]);
+    assert_eq!((r.top_word(k, 8), r.known(at), r.known(of[0].1)), (0, None, None));
+    assert_eq!(r.known(of[1].1), Some(asks[1]));
+    r.frame();
+    r.frame();
+    assert_eq!((r.counts().standing, r.counts().retired_bytes), (1, 0));
+    w.build(&r, &all);
+    w.same(&r, at, &to, &want);
+    // Its last node's page unmapped: with the next list recorded, whatever
+    // that asks for.
+    let k = r.state().tops[&at].k;
+    r.unmapped(of[1].1 + of[1].0.words.len() as u64 * 4 - 64, 64);
+    r.unmapped(at + 64, 64);
+    assert_eq!((r.known(of[1].1), r.known(at)), (None, None));
+    assert_eq!(r.known(of[0].1), Some(asks[0]));
+    w.build(&r, &[]);
+    assert_eq!(r.top_word(k, 8), 0);
+    w.build(&r, &all);
+    w.same(&r, at, &to, &want);
+    // A structure that starts inside an older one takes its place.
+    let inside = of[1].1 + 256;
+    w.build(&r, &[Ask::Bottom { dest: inside, triangles: 1 }]);
+    assert_eq!(r.known(of[1].1), None);
+}
+
+/// Past the budget bottom levels no top level has named for a while go, and
+/// one named again after that is said to be missing for it.
+#[test]
+fn memory_past_the_budget_is_given_up_oldest_first() {
+    let Some(m) = bridge("memory_past_the_budget_is_given_up_oldest_first") else { return };
+    let r = small(m, Limits { budget: 1, retired: 1, cold: 3, ..SMALL });
+    let mut rng = Rng(51);
+    let mut w = World::new(m, 1 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[50, 70]);
+    let top_of = |w: &mut World, rng: &mut Rng, i: usize| {
+        let on = [Instance::of(&of[i].0, of[i].1, placed(rng, 2.0), 0), Instance::of(&of[i].0, of[i].1, placed(rng, 2.0), 1)];
+        let words = top(&on, rng);
+        w.put(&words)
+    };
+    let (used, other) = (top_of(&mut w, &mut rng, 0), top_of(&mut w, &mut rng, 1));
+    let ask = |dest| Ask::Top { dest, instances: 2 };
+    w.build(&r, &asks);
+    for _ in 0..8 {
+        w.build(&r, &[ask(used)]);
+        assert!(valid(&r, used), "a tree in use went");
+        r.frame();
+    }
+    assert_eq!((r.counts().evicted, r.known(of[1].1)), (1, None));
+    assert_eq!(r.known(of[0].1), Some(asks[0]));
+    w.build(&r, &[ask(other)]);
+    assert!(!valid(&r, other));
+    assert_eq!(r.counts().tops_not[8], 1, "{:?}", r.counts());
+    w.build(&r, &[asks[1], ask(other)]);
+    assert!(valid(&r, other));
+    // Structures only standing top levels hold, past what may wait: the
+    // top level asked for longest ago goes first, then they do.
+    let (_, keep) = w.list(&r, &[Ask::Forget { dest: of[0].1 }]);
+    drop(keep);
+    w.build(&r, &[Ask::Bottom { dest: of[0].1, triangles: 2000 }]);
+    r.frame();
+    assert_ne!(r.counts().retired_bytes, 0);
+    assert_eq!((r.known(used), r.known(other)), (None, Some(ask(other))));
+    for _ in 0..3 {
+        w.build(&r, &[]);
+        r.frame();
+    }
+    let k = r.state().tops[&other].k;
+    assert_eq!(r.counts().retired_bytes, 0);
+    assert!(r.counts().standing_tops <= 1 && k < RAY_TOPS);
+}
+
+/// More top levels than there are entries: the one asked for longest ago
+/// makes way. A larger one takes a larger object, and its own slot.
+#[test]
+fn top_levels_share_entries_and_objects() {
+    let Some(m) = bridge("top_levels_share_entries_and_objects") else { return };
+    let r = small(m, Limits { data: 16 << 20, ..SMALL });
+    let mut rng = Rng(61);
+    let mut w = World::new(m, 4 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[50]);
+    let words: Vec<_> = (0..17)
+        .map(|i| {
+            let on: Vec<_> = (0..3 + i).map(|i| Instance::of(&of[0].0, of[0].1, placed(&mut rng, 3.0), i)).collect();
+            top(&on, &mut rng)
+        })
+        .collect();
+    let tops: Vec<u64> = words.iter().map(|t| w.put(t)).collect();
+    w.build(&r, &asks);
+    for (i, &dest) in tops.iter().enumerate() {
+        w.build(&r, &[Ask::Top { dest, instances: 3 + i as u32 }]);
+        r.frame();
+    }
+    assert_eq!(r.known(tops[0]), None);
+    let to = rays(&mut rng, 300, 3.0);
+    for &t in &tops[1..] {
+        w.same(&r, t, &to, &w.walks(t, &to));
+    }
+    let slots: BTreeMap<u32, u64> = tops[1..].iter().map(|t| (r.state().tops[t].object.slot, *t)).collect();
+    assert_eq!(slots.len(), 16, "two top levels in one object");
+    // All in one list, one more than there are entries.
+    let every: Vec<_> = tops.iter().enumerate().map(|(i, &dest)| Ask::Top { dest, instances: 3 + i as u32 }).collect();
+    w.build(&r, &every);
+    assert_eq!(tops.iter().filter(|t| valid(&r, **t)).count(), 16);
+    // Grown past its object.
+    let on: Vec<_> = (0..3000).map(|i| Instance::of(&of[0].0, of[0].1, placed(&mut rng, 30.0), i)).collect();
+    let at = w.put(&top(&on, &mut rng));
+    let few = Ask::Top { dest: at, instances: 5 };
+    w.build(&r, &[few]);
+    assert!(!valid(&r, at), "3000 instances in a structure for 1024");
+    let was = r.state().tops[&at].object.slot;
+    w.build(&r, &[Ask::Top { dest: at, instances: 3000 }]);
+    assert_ne!(r.state().tops[&at].object.slot, was);
+    let to = rays(&mut rng, 1000, 30.0);
+    assert!(valid(&r, at));
+    let got = w.trace(&r, at, &to, false);
+    for (g, want) in got.iter().zip(w.walks(at, &to)) {
+        let Some(want) = want else { continue };
+        assert_eq!(g[1], want.map_or(NONE, |h| h.1));
+    }
+}
+
+#[test]
+fn an_unmap_reaches_the_structures_of_the_run() {
+    let name = "an_unmap_reaches_the_structures_of_the_run";
+    let Some(m) = bridge(name) else { return };
+    assert!(turn_on_for_tests());
+    let mut rng = Rng(71);
+    let mut w = World::new(m, 1 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[50, 70]);
+    let (mut s, mut keep) = (Stream::default(), Vec::new());
+    record(&mut s, &mut keep, w.tables(), &asks);
+    w.run(&mut s);
+    assert_eq!((known(of[0].1), known(of[1].1)), (Some(asks[0]), Some(asks[1])));
+    assert!(heap_entries().is_some() && counts().standing >= 2);
+    drop(w);
+    assert_eq!((known(of[0].1), known(of[1].1)), (None, None));
+    frame();
+}
+
+/// With `MACBOX_HW_RAYS` unset there is nothing: no entries, no commands.
+#[test]
+fn nothing_is_made_or_recorded_with_the_switch_unset() {
+    if std::env::var_os("MACBOX_HW_RAYS").is_some() {
+        println!("MACBOX_HW_RAYS is set: nothing to see here");
+        return;
+    }
+    NOT_HERE.set(true);
+    assert!(!ready());
+    assert!(heap_entries().is_none());
+    let (mut s, mut keep) = (Stream::default(), Vec::new());
+    record(&mut s, &mut keep, (0, 0), &[Ask::Bottom { dest: 0x10000, triangles: 1 }, Ask::Top { dest: 0x20000, instances: 1 }]);
+    frame();
+    assert!(s.words().is_empty() && keep.is_empty());
+    assert_eq!((known(0x10000), counts()), (None, Counts::default()));
+    if !ON_FOR_TESTS.load(Ordering::Acquire) {
+        assert!(RAYS.get().is_none(), "memory was made");
+    }
+}
+
+#[test]
+fn ranges_of_the_ray_data_are_joined_again() {
+    let mut s = Space(BTreeMap::from([(4096, 4096)]));
+    let a = s.take(1).unwrap();
+    let b = s.take(257).unwrap();
+    let c = s.take(256).unwrap();
+    assert_eq!((a, b, c, s.left()), (4096, 4352, 4864, 4096 - 1024));
+    s.give(b, 257);
+    assert_eq!(s.take(512), Some(b), "the first that fits");
+    s.give(a, 1);
+    s.give(c, 256);
+    s.give(b, 512);
+    assert_eq!(s.0, BTreeMap::from([(4096, 4096)]));
+    assert_eq!(s.take(4097), None);
+}
+
+#[test]
+fn a_batch_has_so_many_triangles_and_each_tree_its_own_slots() {
+    let mut jobs: Vec<Job> = [BATCH / 2, BATCH / 2, 64, 2 * BATCH, 128].map(|most| Job { most, ..Default::default() }).into();
+    assert_eq!(batches(&mut jobs), [0..2, 2..3, 3..4, 4..5]);
+    assert_eq!(jobs.iter().map(|j| j.slot0).collect::<Vec<_>>(), [0, BATCH / 2, 0, 0, 0]);
+    assert!(batches(&mut []).is_empty());
+}
+
+/// 104 trees of 1,000 to 10,000 triangles and 8,000 instances of them, all
+/// built again: at most 3.5 ms of the GPU's time on an M5 Max.
+#[test]
+fn the_time_of_a_frames_worst() {
+    let Some(m) = bridge("the_time_of_a_frames_worst") else { return };
+    let r = small(m, Limits { data: 32 << 20, ..SMALL });
+    let mut rng = Rng(81);
+    let nodes: Vec<usize> = (0..100).map(|i| (670.0 * 10f64.powf(f64::from(i) / 99.0)) as usize).chain([1; 4]).collect();
+    let mut w = World::new(m, 64 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &nodes);
+    let on: Vec<_> = (0..8000)
+        .map(|i| {
+            let (m, base) = &of[rng.next() as usize % of.len()];
+            Instance::of(m, *base, placed(&mut rng, 300.0), i)
+        })
+        .collect();
+    let at = w.put(&top(&on, &mut rng));
+    let ask = Ask::Top { dest: at, instances: 8000 };
+    let (mut best, mut recorded) = ([f64::INFINITY; 3], f64::INFINITY);
+    // The clock rises with the load and the machine may be shared: the least
+    // of some rounds, more while that is over the goal.
+    let mut rounds = 0;
+    while rounds < 12 || (rounds < 60 && best[2] > 3.5) {
+        rounds += 1;
+        for (i, asks) in [&asks[..], &[ask], &[&asks[..], &[ask]].concat()].into_iter().enumerate() {
+            crate::metal::take_gpu_ns();
+            let start = std::time::Instant::now();
+            let (mut s, _keep) = w.list(&r, asks);
+            let took = start.elapsed().as_secs_f64() * 1e3;
+            if i == 2 {
+                recorded = recorded.min(took);
+            }
+            w.run(&mut s);
+            let ms = crate::metal::take_gpu_ns() as f64 / 1e6;
+            best[i] = best[i].min(ms);
+            if rounds == 1 {
+                println!("first of {i}: {ms:.2} ms");
+            }
+        }
+        r.frame();
+    }
+    let now = r.counts();
+    assert!(valid(&r, at), "{now:?}");
+    println!(
+        "{} triangles in {} trees {:.2} ms, 8000 instances {:.2} ms, both {:.2} ms (least of {rounds}), recorded in {recorded:.3} ms; structures {} MiB",
+        of.iter().map(|(m, _)| m.triangles).sum::<u32>(),
+        of.len(),
+        best[0],
+        best[1],
+        best[2],
+        now.bytes >> 20
+    );
+    // Twice the goal: the machine may be busy; validation has its own time.
+    if std::env::var_os("MTL_SHADER_VALIDATION").is_none() {
+        assert!(best[2] < 7.0, "{best:?}");
+    }
+}
