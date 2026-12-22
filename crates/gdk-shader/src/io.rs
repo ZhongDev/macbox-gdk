@@ -71,6 +71,9 @@ pub enum Input {
     MeshGroup,
     /// Mesh: s3, the wave's index in the group in bits 24-27.
     MergedWaveInfo,
+    /// Mac: not the console's. Whether the program's walks ask ray queries
+    /// (`ir::fork`, `emit::lower::rays`).
+    RayChoice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -533,7 +533,7 @@ pub(crate) fn exec_at_end(p: &Program, mut b: usize) -> Option<Value> {
 /// Names the values of `blocks` (linked, without phis) anew: the second
 /// half of [`build_bounded`], which this copies so that the build itself
 /// stays as it is (the test below holds the two together).
-fn rename(mut blocks: Vec<Block>, wave64: bool) -> Program {
+pub(super) fn rename(mut blocks: Vec<Block>, wave64: bool) -> Program {
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -595,6 +595,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool) -> Program {
         inputs,
         thread_counts: false,
         per_lane_branches: false,
+        forked: None,
     }
 }
 

@@ -108,7 +108,7 @@ fn which_programs_get_a_query() {
         has_query(&translate(&walk::compute(&code, 64, wave64), Options { hw_rays, ..o }).dxil)
     };
     let plain = Options::default();
-    for h in [HwRays::First, HwRays::All] {
+    for h in [HwRays::Auto, HwRays::First, HwRays::All] {
         assert!(with(h, plain, false), "{h:?}");
         assert!(!with(h, plain, true), "64 lanes");
         assert!(!with(h, Options { bvh_miss: true, ..plain }, false), "nodes all miss");
@@ -127,7 +127,7 @@ fn the_option_changes_walks_alone() {
     let twice = [NODE_TEST; 2].concat();
     for (code, wave64) in [(all(&NODE_TEST), false), (all(&looped(&twice)), false), (all(&looped(&NODE_TEST)), true)] {
         let off = of(&code, wave64, plain);
-        for hw_rays in [HwRays::First, HwRays::All] {
+        for hw_rays in [HwRays::Auto, HwRays::First, HwRays::All] {
             assert!(of(&code, wave64, Options { hw_rays, hw_rays_mask: true, ..plain }) == off, "{hw_rays:?}");
         }
     }
@@ -137,13 +137,26 @@ fn the_option_changes_walks_alone() {
     assert!(translate(&walk, Options { hw_rays: HwRays::First, ..plain }).dxil != off);
 }
 
+/// A program that chooses for itself has each walk twice, one as without the
+/// option: more than half of the plain program comes on top (it has loads
+/// and stores in common).
+#[test]
+fn a_program_that_chooses_has_its_walks_twice() {
+    for native in [walk::walk(1, false), walk::walk(2, false), walk::walk(1, true), walk::parted(6)] {
+        let of = |hw_rays| translate(&native, Options { hw_rays, ..Options::default() }).dxil;
+        let [off, first, auto] = [HwRays::Off, HwRays::First, HwRays::Auto].map(of);
+        let more = auto.len() - first.len();
+        assert!(2 * more > off.len(), "{} {} {}", off.len(), first.len(), auto.len());
+    }
+}
+
 /// The clean-up leaves a walk with a query doing what it did: the effects of
 /// both, step by step, and no value read where it is not defined.
 #[test]
 fn the_clean_up_keeps_what_a_query_does() {
     use bitcode::opt::check;
     for native in [walk::walk(1, false), walk::walk(2, false), walk::walk(1, true), walk::parted(6)] {
-        for (hw_rays, hw_rays_mask) in [(HwRays::First, false), (HwRays::First, true), (HwRays::All, false)] {
+        for (hw_rays, hw_rays_mask) in [(HwRays::First, false), (HwRays::First, true), (HwRays::All, false), (HwRays::Auto, false)] {
             check::arm(true);
             let sh = translate(&native, Options { hw_rays, hw_rays_mask, shader_clean: clean::ALL, ..Options::default() });
             let report = check::take(&sh.dxil).expect("the passes ran on the module written");

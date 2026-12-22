@@ -28,6 +28,9 @@
 //! | 24 | the instance's index (diagnosis) |
 //! | 28 | 0 |
 //!
+//! Between the entries and the rows ([`AT_SCORES`]) the programs keep their
+//! scores, the one thing here that they write.
+//!
 //! A leaf table is one dword per Metal primitive: the triangle's own node
 //! pointer ([`LEAF_POINTER`]), with [`LEAF_PAIR`].
 
@@ -57,6 +60,10 @@ pub const AT_LIMIT: u32 = 0;
 /// Byte offset of the entries.
 pub const AT_TOPS: u32 = 0x40;
 pub const TOP_BYTES: u32 = 32;
+/// Byte offset of the scores: [`SCORES`] dwords that programs keep for
+/// themselves ([`HwRays::Auto`]), 0 at first. The host leaves them alone.
+pub const AT_SCORES: u32 = 0x400;
+pub const SCORES: u32 = 256;
 /// Rows and leaf tables lie from here on, aligned to 256 bytes.
 pub const AT_REST: u32 = 0x1000;
 pub const ROW_BYTES: u32 = 32;
@@ -74,7 +81,8 @@ pub const ROOT_POINTER: u32 = 0x3FFF_FFFF;
 
 const _: () = {
     assert!(RAY_FIRST + RAY_STRUCTURES == NULL_BUFFER_VIEW - 1);
-    assert!(AT_TOPS + RAY_TOPS * TOP_BYTES <= AT_REST);
+    assert!(AT_TOPS + RAY_TOPS * TOP_BYTES <= AT_SCORES);
+    assert!(AT_SCORES + 4 * SCORES <= AT_REST);
 };
 
 /// How box tests of a walk are answered by a Metal ray query.
@@ -83,6 +91,10 @@ pub enum HwRays {
     /// Not at all: the nodes are read and tested.
     #[default]
     Off,
+    /// [`First`](Self::First) in a program that mostly takes what it is
+    /// given, and hardly at all in the others: each keeps a score of the
+    /// nearest triangles it refused.
+    Auto,
     /// The nearest triangle first; the others in turn once the program has
     /// refused it.
     First,

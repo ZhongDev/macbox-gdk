@@ -38,11 +38,37 @@
 //! ray with no sound direction, a node not handed out or a query of more
 //! than [`MOST_STEPS`] steps go there, with "ask me again" pointers still on
 //! the program's stack read as the roots they stand for (mode 3).
+//!
+//! # Where queries do not pay
+//!
+//! A program that refuses what a query finds (an alpha test, a mask) is
+//! slower with one: every further triangle is a step of a query and a turn
+//! of the program's loop, each about three times as long as a step of the
+//! plain walk, and most of them are refused too. No way of handing them out
+//! made up for that (several triangles an answer, the nearest few traced
+//! for again, software from the first refusal on: 0.7 to 0.95 of the plain
+//! walk's speed). So with [`HwRays::Auto`] a program finds out for itself:
+//!
+//! * it has each walk twice ([`fork`], [`crate::ir::fork`]), one as here and
+//!   one as without the option, and goes to the second at no more cost than
+//!   a compare. Within one loop the same choice costs 5 to 8 of 100, for
+//!   the state that is looked at in each step and the registers it is in;
+//! * it keeps a score in the ray data ([`crate::rays::AT_SCORES`]):
+//!   [`Choice`], [`REFUSED`]. Whole thread groups go one way, so the lanes
+//!   of a wave do not wait for each other, and 1 group in [`SAMPLED`] asks
+//!   queries whatever the score is, so that it can change again. Only those
+//!   write to it. A score is one of [`crate::rays::SCORES`], by the
+//!   program's code: two programs that share one choose alike, and lose
+//!   time at worst.
+//!
+//! What a walk finds is the same either way.
 
 use super::bvh::Ray;
 use super::*;
+use crate::emit::{EmitInput, HostShader, Options, emit_form};
 use crate::rays::{
-    AT_LIMIT, AT_TOPS, HwRays, LEAF_PAIR, LEAF_POINTER, RAY_DATA, RAY_TOPS, ROW_BYTES, TOP_BYTES,
+    AT_LIMIT, AT_SCORES, AT_TOPS, HwRays, LEAF_PAIR, LEAF_POINTER, RAY_DATA, RAY_TOPS, ROW_BYTES,
+    SCORES, TOP_BYTES,
 };
 
 /// No instance, primitive or node.
@@ -56,6 +82,18 @@ const MOST_STEPS: u32 = 4096;
 /// others. Where it comes later still, the program has the node twice: no
 /// other hit, but a second look (no ray of 2^20 in the tests).
 const SEEN: usize = 4;
+
+/// A program's score ([`HwRays::Auto`]): 1 for a walk that asks a query,
+/// and this much off where the program refuses the nearest triangle. So
+/// queries go on while fewer than 1 walk in 4 is refused. (With half of the
+/// hits refused the plain walk took 0.8 to 0.9 of the time of one with
+/// queries, with none 1.3 to 4 times as long:
+/// `emit::rays_tests::metal::speed`.)
+const REFUSED: i32 = 4;
+/// How far a score goes.
+const MOST_SCORE: u32 = 1 << 13;
+/// One thread group in so many asks queries whatever the score is.
+const SAMPLED: u32 = 32;
 
 const FORCE_OPAQUE: u32 = 1;
 const FORCE_NON_OPAQUE: u32 = 2;
@@ -79,6 +117,21 @@ pub(super) struct Rays {
     /// DXIL blocks of the edges into those.
     entries: Vec<usize>,
     made: Option<Made>,
+    choice: Option<Choice>,
+}
+
+/// Whether walks ask queries in this lane, made on entry ([`HwRays::Auto`]).
+#[derive(Clone, Copy)]
+struct Choice {
+    /// 1 or 0, as a number.
+    on: V,
+    /// Whether the lane's walks count for the score.
+    counts: V,
+    /// The score on entry.
+    score: V,
+    /// The ray data to write to, and the score's byte there.
+    data: V,
+    at: V,
 }
 
 /// The query and the lane state, made in the entry block.
@@ -96,7 +149,8 @@ struct Made {
     /// The instance handed out, or [`NONE`]; the extent at the last hand-out.
     hi: V,
     he: V,
-    /// The triangle handed out: its address over 8 with its type, low dword.
+    /// The triangle handed out, until the next box node: the low dword of its
+    /// address with its type, or [`NONE`].
     tk: V,
     /// The last nodes of two triangles handed out of that instance, or
     /// [`NONE`].
@@ -140,7 +194,9 @@ pub(super) struct Answer {
 /// The node tests of `p` that a query may answer, with their loop's header:
 /// those in one natural loop alone that holds no other, and from which no
 /// test is reached that is not one of them. `order` is its reverse
-/// postorder. None where a cycle has two ways in.
+/// postorder. None where a cycle has two ways in. The tests in a forked
+/// program's copies ([`crate::ir::fork`]) are none: no lane that a query
+/// served gets to them.
 pub(in crate::emit) fn plan(p: &Program, order: &[usize]) -> Vec<(Site, usize)> {
     let mut index = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {
@@ -149,7 +205,7 @@ pub(in crate::emit) fn plan(p: &Program, order: &[usize]) -> Vec<(Site, usize)> 
     let tests: Vec<Site> = order
         .iter()
         .flat_map(|&b| (0..p.blocks[b].insts.len()).map(move |i| (b, i)))
-        .filter(|&(b, i)| is_node_test(&p.blocks[b].insts[i]))
+        .filter(|&(b, i)| p.forked.is_none_or(|n| b < n) && is_node_test(&p.blocks[b].insts[i]))
         .collect();
     if tests.is_empty() {
         return Vec::new();
@@ -215,15 +271,44 @@ fn is_node_test(inst: &Inst) -> bool {
     )
 }
 
+/// The program of `input` with its walks there twice ([`crate::ir::fork`]),
+/// one with queries and one as without the option, translated; `None`
+/// where that is not asked for or cannot be.
+pub(in crate::emit) fn fork(
+    input: &EmitInput<'_>,
+    options: Options,
+) -> Option<HostShader> {
+    let (p, native) = (input.p, input.native);
+    if options.hw_rays != HwRays::Auto || p.forked.is_some() || !served(native, options.bvh_miss) {
+        return None;
+    }
+    let headers: Vec<usize> = plan(p, &crate::ir::reverse_postorder(&p.blocks)).into_iter().map(|s| s.1).collect();
+    if headers.is_empty() {
+        return None;
+    }
+    let f = crate::ir::fork::forked(p, &headers)?;
+    let st = crate::structure::structure(&f.p).ok()?;
+    let res = crate::resource::track(&f.p, &native.layout, native.stage, Some(&st)).ok()?;
+    let mut io = crate::io::raise(&f.p, native).ok()?;
+    let choice = f.p.inputs.iter().find(|i| i.0 == f.reg)?.1;
+    io.inputs.retain(|i| i.0 != choice);
+    io.inputs.push((choice, Input::RayChoice));
+    let form = EmitInput { p: &f.p, st: &st, io: &io, res: &res, ..*input };
+    emit_form(&form, options, None).ok()
+}
+
+/// Whether queries can answer walks of such a program at all.
+fn served(native: &NativeProgram, bvh_miss: bool) -> bool {
+    native.stage == HwStage::Cs && !native.wave64 && !bvh_miss
+}
+
 impl Lower<'_> {
     /// Finds the tests a query may answer ([`plan`]); none unless
     /// `Mac::hw_rays` asks.
     pub(super) fn plan_rays(&mut self) {
         let x = self.x;
         if x.mac.hw_rays == HwRays::Off
-            || x.mac.bvh_miss
-            || x.native.stage != HwStage::Cs
-            || x.native.wave64
+            || !served(x.native, x.mac.bvh_miss)
             || self.paired
             || self.halves
         {
@@ -252,11 +337,12 @@ impl Lower<'_> {
     /// once all blocks are lowered.
     pub(super) fn enter_rays(&mut self) {
         let Some(m) = self.rays.made else { return };
-        let afresh = self.s.m.i32(AFRESH);
+        let (afresh, none) = (self.s.m.i32(AFRESH), self.s.m.i32(NONE));
         for via in std::mem::take(&mut self.rays.entries) {
             let w = self.s.m.load(via, m.w);
             let w = self.s.m.bin(via, Bin::Or, w, afresh);
             self.s.m.store(via, m.w, w);
+            self.s.m.store(via, m.tk, none);
         }
     }
 
@@ -284,6 +370,8 @@ impl Lower<'_> {
         let ray = std::array::from_fn(|_| float());
         let afresh = self.s.m.i32(AFRESH);
         self.s.m.store(e, w, afresh);
+        let none = self.s.m.i32(NONE);
+        self.s.m.store(e, tk, none);
         let m = Made {
             q,
             data,
@@ -312,8 +400,22 @@ impl Lower<'_> {
             old,
             n,
         };
+        self.forget(&m, e);
         self.rays.made = Some(m);
         m
+    }
+
+    /// Clears what is not kept between tests, before the first and after
+    /// each: a value that seems to live round the loop takes a register, in
+    /// a walk in software too.
+    fn forget(&mut self, m: &Made, block: usize) {
+        let (zero, nil) = (self.k(0), self.fk(0.0));
+        for slot in [m.root, m.rows, m.go, m.trace, m.flags, m.old, m.n] {
+            self.s.m.store(block, slot, zero);
+        }
+        for slot in [m.tmin].into_iter().chain(m.ray) {
+            self.s.m.store(block, slot, nil);
+        }
     }
 
     fn k(&mut self, x: u32) -> V {
@@ -427,6 +529,81 @@ impl Lower<'_> {
         })
     }
 
+    /// Whether this lane's walks ask queries (1 or 0): not where the host has
+    /// nothing to ask, and by the program's score, all but one in
+    /// [`SAMPLED`] thread groups, which ask and count whatever it is. The
+    /// same in all lanes of a wave.
+    pub(super) fn ray_choice(&mut self) -> V {
+        self.choice().on
+    }
+
+    fn choice(&mut self) -> Choice {
+        if let Some(c) = self.rays.choice {
+            return c;
+        }
+        let m = self.rays_made();
+        let e = self.s.entry;
+        let back = std::mem::replace(&mut self.cur, e);
+        let slot = self.k(RAY_DATA);
+        let data = self.s.heap_handle(e, slot, false, false, (11 | 0x1000, 0));
+        self.s.view_index.remove(&data);
+        let code = &self.x.native.code;
+        let key = code.iter().fold(0x811C_9DC5u32, |k, &b| (k ^ u32::from(b)).wrapping_mul(0x0100_0193));
+        let (zero, at) = (self.k(0), self.k(AT_SCORES + 4 * ((key ^ key >> 16) % SCORES)));
+        let [limit] = self.ray_data(&m, zero, AT_LIMIT);
+        let [score] = self.ray_data(&m, at, 0);
+        // One value for the wave, whatever is added meanwhile.
+        self.s.flags |= flags::WAVE_OPS;
+        let t = self.s.t.i32;
+        let score = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, t, 118, &[score]);
+        // Other groups as the score moves.
+        let k = self.k(0x27D4_EB2F);
+        let mut x = self.b2(Bin::Mul, score, k);
+        for (d, k) in [0x9E37_79B1, 0x85EB_CA77, 0xC2B2_AE3D].into_iter().enumerate() {
+            let Val::I32(id) = self.compute_id("groupId.i32", 94, d as u8) else {
+                unreachable!("compute ids are numbers")
+            };
+            let k = self.k(k);
+            let id = self.b2(Bin::Mul, id, k);
+            x = self.b2(Bin::Xor, x, id);
+        }
+        // Mixed down, so that groups in a row are not sampled together.
+        let (by, k) = (self.k(15), self.k(0x2C1B_3C6D));
+        let y = self.b2(Bin::LShr, x, by);
+        let x = self.b2(Bin::Xor, x, y);
+        let x = self.b2(Bin::Mul, x, k);
+        let by = self.k(32 - SAMPLED.trailing_zeros());
+        let x = self.b2(Bin::LShr, x, by);
+        let counts = self.is(pred::EQ, x, zero);
+        let good = self.is(pred::SGE, score, zero);
+        let on = self.or2(good, counts);
+        let some = self.is(pred::NE, limit, zero);
+        let on = self.and2(on, some);
+        let on = self.s.m.cast(e, Cast::ZExt, on, t);
+        self.cur = back;
+        let c = Choice { on, counts, score, data, at };
+        self.rays.choice = Some(c);
+        c
+    }
+
+    /// Adds `x` to the program's score, if the lane counts and the score has
+    /// not come to its end on that side.
+    fn count_walk(&mut self, x: i32) {
+        if self.x.mac.hw_rays != HwRays::Auto {
+            return;
+        }
+        let c = self.choice();
+        let up = x > 0;
+        let end = self.k(if up { MOST_SCORE } else { MOST_SCORE.wrapping_neg() });
+        let within = self.is(if up { pred::SLT } else { pred::SGT }, c.score, end);
+        let add = self.and2(c.counts, within);
+        self.when(add, |l| {
+            let (sum, u, x) = (l.k(0), l.s.m.undef(l.s.t.i32), l.k(x as u32));
+            let b = l.cur;
+            l.atomic_bin_op(b, &[c.data, sum, c.at, u, u, x]);
+        });
+    }
+
     /// The byte an entry of the top levels starts at.
     fn entry_at(&mut self, k: V) -> V {
         let size = self.k(TOP_BYTES);
@@ -473,22 +650,10 @@ impl Lower<'_> {
     /// run along its edge and the exact test say otherwise.
     pub(super) fn ray_found(&mut self, address: V, ty: V) -> V {
         let m = self.rays_made();
-        let [lo, hi] = self.node_halves(address);
-        let tk = self.eighth(lo, hi);
-        let tk = self.or2(tk, ty);
-        let w = self.get_slot(m.w);
-        let given = self.bits_are(w, MODE | TAKEN | AFRESH, 1 | TAKEN);
-        let last = self.get_slot(m.tk);
-        let same = self.is(pred::EQ, tk, last);
-        self.and2(given, same)
-    }
-
-    /// The low dword of an address over 8.
-    fn eighth(&mut self, lo: V, hi: V) -> V {
-        let (three, up) = (self.k(3), self.k(29));
-        let lo = self.b2(Bin::LShr, lo, three);
-        let hi = self.b2(Bin::Shl, hi, up);
-        self.or2(lo, hi)
+        let lo = self.s.m.cast(self.cur, Cast::Trunc, address, self.s.t.i32);
+        let this = self.or2(lo, ty);
+        let given = self.get_slot(m.tk);
+        self.is(pred::EQ, this, given)
     }
 
     /// The box node of type `ty` at `address`, in the lanes `is_box`: from
@@ -500,7 +665,18 @@ impl Lower<'_> {
         self.set_k(m.a0, NONE);
         self.set_k(m.a1, NONE);
         let at = self.begin_guarded(Some(is_box));
-        self.ray_step(&m, address, ty, ray);
+        // Software from the start of the walk: no pointer it has is new.
+        let w = self.get_slot(m.w);
+        let plain = self.bits_are(w, MODE | AFRESH, 2);
+        self.when_else(
+            plain,
+            |l| l.set_k(m.soft, 1),
+            |l| {
+                l.ray_step(&m, address, ty, ray);
+                let c = l.cur;
+                l.forget(&m, c);
+            },
+        );
         self.end_guarded(at, &[]);
         Answer {
             soft: self.get_bit(m.soft),
@@ -511,6 +687,7 @@ impl Lower<'_> {
 
     fn ray_step(&mut self, m: &Made, address: V, ty: V, ray: &Ray) {
         let node = self.node_halves(address);
+        self.set_k(m.tk, NONE);
         let seven = self.k(7);
         let none = self.k(NONE);
         let no = self.s.m.bool(false);
@@ -543,16 +720,16 @@ impl Lower<'_> {
         let root_type = self.is(pred::EQ, t, ty);
         let r = self.end_guarded(
             row_at,
-            &[(in_root, no), (root_type, no), (root, zero), (lo, zero), (high, zero)],
+            &[(in_root, no), (root_type, no), (root, zero), (lo, zero)],
         );
         let pairs: Vec<(V, V)> = [at_top, top_type, r[0], r[1]]
             .into_iter()
             .map(|x| (x, no))
-            .chain([r[2], r[3], r[4]].map(|x| (x, zero)))
+            .chain([r[2], r[3]].map(|x| (x, zero)))
             .collect();
         let r = self.end_guarded(at, &pairs);
         let [at_top, top_type, in_root, root_type] = [r[0], r[1], r[2], r[3]];
-        let row_root = [r[4], r[5], r[6]];
+        let row_root = [r[4], r[5]];
 
         // A walk starts at a true root, and where the loop was entered
         // unless it goes on from an earlier one. (In that one's instance at
@@ -667,16 +844,22 @@ impl Lower<'_> {
         self.s.m.terminate(next, Term::Br(head));
 
         self.cur = found;
-        let sound = self.sound_ray(ray);
+        let mut sound = self.sound_ray(ray);
+        if self.x.mac.hw_rays == HwRays::Auto {
+            let on = self.ray_choice();
+            let on = self.is(pred::NE, on, zero);
+            sound = self.and2(sound, on);
+        }
         let begin = self.s.m.new_block();
         self.s
             .m
             .terminate(self.cur, Term::CondBr(sound, begin, missing));
         self.cur = begin;
-        let (phase, flags) = if self.x.mac.hw_rays == HwRays::First {
-            (NEAREST, FORCE_OPAQUE)
-        } else {
+        self.count_walk(1);
+        let (phase, flags) = if self.x.mac.hw_rays == HwRays::All {
             (IN_TURN, FORCE_NON_OPAQUE)
+        } else {
+            (NEAREST, FORCE_OPAQUE)
         };
         let shift = self.k(ENTRY_SHIFT);
         let state = self.b2(Bin::Shl, n, shift);
@@ -702,11 +885,12 @@ impl Lower<'_> {
 
         // 0 to 2 and 1 to 3.
         self.cur = missing;
+        self.count_walk(-1);
         let (two, keep) = (self.k(2), self.k(!AFRESH));
         let state = self.or2(w, two);
         let state = self.and2(state, keep);
         self.set_slot(m.w, state);
-        self.s.m.terminate(missing, Term::Br(join));
+        self.s.m.terminate(self.cur, Term::Br(join));
         self.cur = join;
     }
 
@@ -734,7 +918,7 @@ impl Lower<'_> {
     /// The program is back at a root it was given (the top level's, or that
     /// of the instance in `row_root`: pointer and address): what it made of
     /// the pending triangle, and whether another is to be looked for.
-    fn ray_next(&mut self, m: &Made, at_top: V, row_root: [V; 3], ray: &Ray) {
+    fn ray_next(&mut self, m: &Made, at_top: V, row_root: [V; 2], ray: &Ray) {
         let none = self.k(NONE);
         let w = self.get_slot(m.w);
         let ci = self.get_slot(m.ci);
@@ -790,7 +974,10 @@ impl Lower<'_> {
                     let refused = l.and2(nearest, not);
                     l.when_else(
                         refused,
-                        |l| l.ray_refused(m, skip, row_root[0], ct),
+                        |l| {
+                            l.count_walk(-REFUSED);
+                            l.ray_refused(m, skip, row_root[0], ct);
+                        },
                         |l| {
                             l.change_w(m, PHASE, NO_MORE);
                             l.set_k(m.ci, NONE);
@@ -1064,7 +1251,7 @@ impl Lower<'_> {
     /// At the root of the instance handed out (`row_root`: its pointer and
     /// address): the pending triangle if it is that instance's, and the
     /// root again behind it.
-    fn answer_inside(&mut self, m: &Made, [root, lo, high]: [V; 3], ray: &Ray) {
+    fn answer_inside(&mut self, m: &Made, [root, lo]: [V; 2], ray: &Ray) {
         let none = self.k(NONE);
         let (ci, hi) = (self.get_slot(m.ci), self.get_slot(m.hi));
         let pending = self.is(pred::NE, ci, none);
@@ -1095,12 +1282,15 @@ impl Lower<'_> {
                 }
                 l.set_slot(m.seen[0], node);
             });
-            // The triangle's address over 8: the root's, less how far the
-            // root is from the bottom level's base.
-            let base = l.eighth(lo, high);
+            // The triangle's address: the root's, and how far it is from
+            // that (the pointers count in 8 bytes).
             let from = l.and2(root, not7);
-            let base = l.b2(Bin::Sub, base, from);
-            let tk = l.b2(Bin::Add, base, p);
+            let past = l.b2(Bin::Sub, node, from);
+            let (three, seven) = (l.k(3), l.k(7));
+            let past = l.b2(Bin::Shl, past, three);
+            let at = l.b2(Bin::Add, lo, past);
+            let kind = l.and2(p, seven);
+            let tk = l.or2(at, kind);
             l.set_slot(m.tk, tk);
             l.set_slot(m.he, ray.extent);
             l.change_w(m, 0, TAKEN);

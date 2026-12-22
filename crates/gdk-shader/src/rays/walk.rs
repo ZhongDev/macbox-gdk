@@ -51,6 +51,31 @@ pub fn table_index(instance: u32, triangle: u32) -> usize {
     ((instance >> 4).wrapping_mul(977).wrapping_add(triangle.wrapping_mul(31)) & 0xFFFF) as usize
 }
 
+/// The entry in a table of its own of a hit's triangle in a program made
+/// [`by_mesh`]: 32 for each instance, one for the first four nodes, and so on.
+pub fn mesh_index(instance: u32, triangle: u32) -> usize {
+    ((instance >> 4).wrapping_mul(32).wrapping_add(triangle & 31) & 0xFFFF) as usize
+}
+
+/// `of` with hits looked up at [`mesh_index`]: no two of the first 2,048
+/// instances have an entry in common.
+pub fn by_mesh(of: &NativeProgram) -> NativeProgram {
+    // v_mul_u32_u24_e32 v46, 0x3d1, v46 and v_mul_u32_u24_e32 v44, 31, v30
+    let was = [0x165C_5CFFu32, 0x3D1, 0x1658_3C9F];
+    // v_mul_u32_u24_e32 v46, 32, v46 (32 a literal) and v_and_b32_e32 v44, 31, v30
+    let is = [0x165C_5CFFu32, 32, 0x3658_3C9F];
+    let mut words: Vec<u32> = of.code.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+    let mut found = 0;
+    for at in 0..words.len() - 2 {
+        if words[at..at + 3] == was {
+            words[at..at + 3].copy_from_slice(&is);
+            found += 1;
+        }
+    }
+    assert!(found > 0, "a walk");
+    NativeProgram { code: words.iter().flat_map(|w| w.to_le_bytes()).collect(), ..of.clone() }
+}
+
 /// The walk: `loops` of it one after the other (1 or 2), with [`LIVE`]
 /// dwords held through them if `live`. Groups of 32 threads.
 pub fn walk(loops: u32, live: bool) -> NativeProgram {

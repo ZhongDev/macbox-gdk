@@ -61,6 +61,9 @@ pub struct Program {
     /// EXEC then go their own way instead of the wave's. The translator
     /// sets it and structures the program again.
     pub per_lane_branches: bool,
+    /// The program was made by [`fork::forked`]: its blocks from this one on
+    /// are the copies of its loops and the choices before them.
+    pub forked: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,9 +342,11 @@ pub fn build_bounded(
         inputs,
         thread_counts: false,
         per_lane_branches: false,
+        forked: None,
     })
 }
 
+pub(crate) mod fork;
 pub(crate) mod walk;
 
 /// Placeholder before renaming.

@@ -16,6 +16,8 @@ use super::*;
 use crate::rays::scene::{Instance, Leaf, Part, Rng, Scene, V3, add, apply, meet, placed};
 use crate::rays::{AT_TOPS, LEAF_POINTER, RAY_DATA, RAY_FIRST, TOP_BYTES};
 
+mod speed;
+
 const NONE: u32 = u32::MAX;
 /// Title addresses: what the CPU writes, the results, the trees.
 const INPUT: u64 = 0x12_3450_0000;
@@ -105,6 +107,8 @@ struct Run<'a> {
     known: &'a [usize],
     data: Data,
     times: u32,
+    /// Hits are looked up in the second table ([`meshes`]).
+    by_mesh: bool,
 }
 
 /// The results of a run, 8 dwords a ray, and the GPU's milliseconds.
@@ -149,8 +153,40 @@ fn table(scene: &Scene) -> Vec<u32> {
     (0..65536).map(|k| values[first(&of, k)]).collect()
 }
 
+/// The bits of a [`meshes`] entry a hit must have, for: whole instances but
+/// the ground refused, 1 in 2 or 7 in 8 of them; the loose triangles alone,
+/// 7 in 8 of each instance's.
+const MESHES_HALF: u32 = 1;
+const MESHES_MOST: u32 = 7;
+const LEAVES_MOST: u32 = 7 << 3;
+
+/// The second table of hits, by instance (`walk::by_mesh`).
+fn meshes(scene: &Scene) -> Vec<u32> {
+    let mut rng = Rng(78);
+    let mut of = vec![0; 65536];
+    for (node, row) in scene.tops[0].nodes() {
+        let whole = if row.mask == 0xFF { 7 } else { rng.next() & 7 };
+        for k in 0..32 {
+            let each = if row.model >= LOOSE { rng.next() & 7 } else { 7 };
+            of[walk::mesh_index(node, k)] = whole | each << 3;
+        }
+    }
+    of
+}
+
 /// Runs `runs` with the programs (translated: native, options).
 fn run(name: &str, scene: &Scene, programs: &[(NativeProgram, Options)], runs: &[Run]) -> Vec<Ran> {
+    run_with(name, scene, programs, runs, |_, dxil| dxil)
+}
+
+/// [`run`] with program `n`'s container put through `instead`.
+fn run_with(
+    name: &str,
+    scene: &Scene,
+    programs: &[(NativeProgram, Options)],
+    runs: &[Run],
+    instead: impl Fn(usize, Vec<u8>) -> Vec<u8>,
+) -> Vec<Ran> {
     let dir = std::env::temp_dir().join(format!("macbox-rays-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a folder");
     let mut blob: Vec<u8> = Vec::new();
@@ -161,8 +197,9 @@ fn run(name: &str, scene: &Scene, programs: &[(NativeProgram, Options)], runs: &
         (at, w.len() * 4)
     };
     // What the CPU writes: the headers, the table of hits, zeros, the rays.
-    let mut input = vec![0u32; 0x4000 * 7];
-    let (hits, zeros) = (0x1_0000, 0x6_0000);
+    let mut input = vec![0u32; 0x4000 * 11];
+    let (hits, zeros, second) = (0x1_0000, 0x6_0000, 0x7_0000);
+    input[second / 4..second / 4 + 65536].copy_from_slice(&meshes(scene));
     input[hits / 4..hits / 4 + 65536].copy_from_slice(&table(scene));
     let most = runs.iter().map(|r| r.rays.len()).max().expect("a run");
     let mut sets: Vec<(*const Ray, u64)> = Vec::new();
@@ -189,7 +226,7 @@ fn run(name: &str, scene: &Scene, programs: &[(NativeProgram, Options)], runs: &
             [a.root, r.flags],
             two(b.base >> 3),
             [b.root, r.walks],
-            two(INPUT + hits as u64),
+            two(INPUT + if r.by_mesh { second } else { hits } as u64),
             two(INPUT + zeros as u64),
         ];
         input[16 * n..16 * n + 16].copy_from_slice(&h.concat());
@@ -241,6 +278,7 @@ fn run(name: &str, scene: &Scene, programs: &[(NativeProgram, Options)], runs: &
         };
         assert!(sh.memory && sh.memory_writes && !sh.view_marks && dwords.is_multiple_of(2));
         let dxil = root::with_root_signature(&sh.dxil, &layout.serialize()).expect("a container");
+        let dxil = instead(n, dxil);
         let path = dir.join(format!("{n}.dxil"));
         std::fs::write(&path, dxil).expect("a container's file");
         let bounds = if std::env::var_os("RAYS_BOUNDS").is_some() { " bounds" } else { "" };
@@ -348,6 +386,9 @@ enum Split {
     /// All, into two triangle nodes.
     Leaves,
 }
+
+/// The first model of a town whose triangles lie loose.
+const LOOSE: usize = 8;
 
 /// A town of every kind of tree and instance: top level 0, and 1 over about
 /// half of it.
@@ -692,7 +733,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
     println!("{name}: {} models, {rows:?} rows, {} KiB of nodes", s.models.len(), s.words.len() / 256);
     let mut programs = Vec::new();
     for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare, Kind::Parted, Kind::PartedLater] {
-        for (h, m) in [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true)] {
+        for (h, m) in [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true), (HwRays::Auto, false)] {
             let (native, mut options) = match kind {
                 Kind::Plain => (walk::walk(1, false), settings(h)),
                 Kind::Live => (walk::walk(1, true), settings(h)),
@@ -707,17 +748,17 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
     }
     let mut runs = Vec::new();
     for c in cases {
-        for p in 0..4 {
-            let program = p + 4 * c.program as usize;
-            runs.push(Run { program, rays: c.rays, tops: c.tops, flags: c.flags, walks: c.walks, known: c.known, data: c.data, times: 5 });
+        for p in 0..5 {
+            let program = p + 5 * c.program as usize;
+            runs.push(Run { program, rays: c.rays, tops: c.tops, flags: c.flags, walks: c.walks, known: c.known, data: c.data, times: 5, by_mesh: false });
         }
     }
     let ran = run(name, s, &programs, &runs);
     let mut wrong = Vec::new();
-    for (c, four) in cases.iter().zip(ran.chunks(4)) {
+    for (c, five) in cases.iter().zip(ran.chunks(5)) {
         println!("{}", c.name);
-        for (g, what) in four.iter().zip(["off", "first", "all", "masks"]) {
-            let d = compare(s, c, &four[0], g);
+        for (g, what) in five.iter().zip(["off", "first", "all", "masks", "auto"]) {
+            let d = compare(s, c, &five[0], g);
             let steps: u64 = g.out.iter().map(|o| u64::from(o[3])).sum();
             let ms = g.ms.iter().copied().fold(f64::INFINITY, f64::min);
             println!("  {what:<5} {ms:.3} ms, {:.1} steps, {d:?}", steps as f64 / c.rays.len() as f64);
@@ -725,12 +766,12 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
                 Same::Hits | Same::Near => true,
                 Same::Edges => d.lost * 100 <= c.rays.len(),
                 Same::Ways => {
-                    let both = four[0].out.iter().zip(&g.out).zip(c.rays);
+                    let both = five[0].out.iter().zip(&g.out).zip(c.rays);
                     let other = both.filter(|((a, b), ray)| a[4..6] != b[4..6] && !grazes(s, c.tops[0], ray)).count();
                     println!("        {other} rays with other hits on the way that no edge explains");
                     other == 0
                 }
-                Same::Bits => four[0].out.iter().zip(&g.out).all(|(a, b)| a == b),
+                Same::Bits => five[0].out.iter().zip(&g.out).all(|(a, b)| a == b),
             };
             if c.same == Same::Near && d.astray == 0 {
                 continue;
@@ -742,7 +783,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
     }
     assert!(wrong.is_empty(), "{name}: {wrong:#?}");
     let steps = |g: &Ran| g.out.iter().map(|o| f64::from(o[3])).sum::<f64>() / g.out.len() as f64;
-    cases.iter().zip(ran.chunks(4)).map(|(c, four)| (c.name, [0, 1, 2].map(|k| steps(&four[k])))).collect()
+    cases.iter().zip(ran.chunks(5)).map(|(c, five)| (c.name, [0, 1, 2].map(|k| steps(&five[k])))).collect()
 }
 
 /// How many rays: more of them for times that mean something (`RAYS=21`).
@@ -761,7 +802,7 @@ fn walks_with_queries_find_what_the_walk_finds() {
     let any_length = lengths(&r);
     // Rays that end at the distance of their nearest hit.
     let mut ends = r.clone();
-    let near = Run { program: 0, rays: &r, tops: [0, 0], flags: EVERY, walks: 1, known: &[], data: Data::Whole, times: 1 };
+    let near = Run { program: 0, rays: &r, tops: [0, 0], flags: EVERY, walks: 1, known: &[], data: Data::Whole, times: 1, by_mesh: false };
     let found = run("ends", &s, &[(walk::walk(1, false), settings(HwRays::Off))], &[near]);
     for (x, o) in ends.iter_mut().zip(&found[0].out).filter(|(_, o)| o[1] != NONE) {
         x.far = f32::from_bits(o[0]);
@@ -912,7 +953,7 @@ fn triangles_on_each_other_are_all_looked_at() {
     s.top(&list, Halves::None);
     let mut r = rays(count(), 8.0, 17);
     r.iter_mut().for_each(|x| x.far = 2000.0);
-    let near = Run { program: 0, rays: &r, tops: [0, 0], flags: EVERY, walks: 1, known: &[], data: Data::Whole, times: 1 };
+    let near = Run { program: 0, rays: &r, tops: [0, 0], flags: EVERY, walks: 1, known: &[], data: Data::Whole, times: 1, by_mesh: false };
     let found = run("near", &s, &[(walk::walk(1, false), settings(HwRays::Off))], &[near]);
     let mut ends = r.clone();
     for (x, o) in ends.iter_mut().zip(&found[0].out).filter(|(_, o)| o[1] != NONE) {
@@ -951,16 +992,52 @@ fn a_walk_of_a_bottom_level_starts_anew() {
         // Both walks in one loop, or two loops of them. Where the last is
         // the top level's, any hit will do.
         for loops in [1, 2] {
-            let programs = [HwRays::Off, HwRays::First, HwRays::All].map(|h| (walk::walk(loops, false), settings(h)));
-            let runs = [0, 1, 2].map(|program| Run { program, rays: &r, tops: [top, alone], flags, walks: 2, known: &known, data: Data::Whole, times: 1 });
+            let programs = [HwRays::Off, HwRays::First, HwRays::All, HwRays::Auto].map(|h| (walk::walk(loops, false), settings(h)));
+            let runs = [0, 1, 2, 3].map(|program| Run { program, rays: &r, tops: [top, alone], flags, walks: 2, known: &known, data: Data::Whole, times: 1, by_mesh: false });
             let ran = run("alone", &s, &programs, &runs);
-            for (g, what) in ran[1..].iter().zip(["first", "all"]) {
+            for (g, what) in ran[1..].iter().zip(["first", "all", "auto"]) {
                 let last = |n: usize, o: &[u32; 8]| ((n + loops as usize) % 2 == 1).then_some([o[0], o[1], o[2]]);
                 let wrong = (0..r.len()).filter(|&n| last(n, &ran[0].out[n]) != last(n, &g.out[n])).count();
                 assert_eq!(wrong, 0, "{what}, flags {flags:x}, {loops} loops");
             }
         }
     }
+}
+
+/// A program that chooses for itself ([`HwRays::Auto`]) asks queries while it
+/// takes what they find, stops where it refuses that, but for a few thread
+/// groups, and starts again.
+#[test]
+#[ignore = "this Mac's GPU"]
+fn queries_go_on_where_they_pay() {
+    let side = 60.0;
+    let s = town(side, 300, Split::None);
+    let r = rays(1 << 17, side, 23);
+    let programs = [HwRays::Off, HwRays::First, HwRays::Auto].map(|h| (walk::walk(1, false), settings(h)));
+    let refused = EVERY | refuse(7);
+    // The program's runs share its score, as they share the ray data. After
+    // each few, how many of 100 rays took the plain walk's steps, of those
+    // that take others with a query.
+    let runs: Vec<Run> = [(EVERY, 3), (refused, 8), (EVERY, 12), (refused, 8)]
+        .into_iter()
+        .flat_map(|(flags, times)| {
+            [0, 1, 2].map(|program| Run { program, rays: &r, tops: [0, 0], flags, walks: 1, known: &[0], data: Data::Whole, times, by_mesh: false })
+        })
+        .collect();
+    let steps = |x: &Ran, n: usize| x.out[n][3];
+    let got: Vec<f64> = run("chosen", &s, &programs, &runs)
+        .chunks(3)
+        .map(|x| {
+            let other: Vec<usize> = (0..r.len()).filter(|&n| steps(&x[0], n) != steps(&x[1], n)).collect();
+            let plain = other.iter().filter(|&&n| steps(&x[0], n) == steps(&x[2], n)).count();
+            100.0 * plain as f64 / other.len() as f64
+        })
+        .collect();
+    println!("{got:.1?}");
+    assert!(got[0] < 1.0, "every walk asks a query: {got:?}");
+    assert!((90.0..99.5).contains(&got[1]), "few do, and some: {got:?}");
+    assert!(got[2] < 1.0, "all again: {got:?}");
+    assert!((90.0..99.5).contains(&got[3]), "and few again: {got:?}");
 }
 
 /// Blades the rays run nearly along: a hit there has weights of little but

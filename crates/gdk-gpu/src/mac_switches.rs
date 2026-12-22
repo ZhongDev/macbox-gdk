@@ -1190,8 +1190,10 @@ pub(crate) fn bvh_record_lookup() -> bool {
 
 /// How box nodes of the title's ray-tracing walks are answered by Metal ray
 /// queries (`gdk_shader::emit::Options::hw_rays`, [`gdk_shader::rays`]):
-/// `MACBOX_HW_RAYS=1` (or `first`) and `all`; off by default, without the
-/// Metal backend and with `MACBOX_BVH_MISS=1`.
+/// `MACBOX_HW_RAYS=1`, in programs that mostly take what a query finds;
+/// `first`, in all of them; `all`, every triangle in turn. The last two are
+/// there to compare with. Off by default, without the Metal backend and with
+/// `MACBOX_BVH_MISS=1`.
 pub(crate) fn hw_rays() -> gdk_shader::rays::HwRays {
     use gdk_shader::rays::HwRays;
     static RAYS: OnceLock<HwRays> = OnceLock::new();
@@ -1218,9 +1220,26 @@ fn hw_rays_of(value: Option<&str>) -> Option<gdk_shader::rays::HwRays> {
     use gdk_shader::rays::HwRays;
     match value.unwrap_or_default().trim() {
         "" | "0" => Some(HwRays::Off),
-        "1" | "first" => Some(HwRays::First),
+        "1" => Some(HwRays::Auto),
+        "first" => Some(HwRays::First),
         "all" => Some(HwRays::All),
         _ => None,
+    }
+}
+
+#[test]
+fn the_values_of_hw_rays() {
+    use gdk_shader::rays::HwRays;
+    for (value, is) in [
+        (None, Some(HwRays::Off)),
+        (Some(""), Some(HwRays::Off)),
+        (Some("0"), Some(HwRays::Off)),
+        (Some(" 1 "), Some(HwRays::Auto)),
+        (Some("first"), Some(HwRays::First)),
+        (Some("all"), Some(HwRays::All)),
+        (Some("2"), None),
+    ] {
+        assert_eq!(hw_rays_of(value), is, "{value:?}");
     }
 }
 

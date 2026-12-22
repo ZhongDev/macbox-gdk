@@ -1760,6 +1760,11 @@ fn emit_pruned(
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
     let _clean = shader::CleanScope::new(options.shader_clean);
+    // Mac (`Options::hw_rays`): the walks a query may answer, and the same
+    // ones without, for the lanes to choose from.
+    if let Some(p) = lower::rays::fork(input, options) {
+        return Ok(p);
+    }
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
