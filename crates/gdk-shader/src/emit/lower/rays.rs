@@ -49,9 +49,9 @@
 //! # Where queries do not pay
 //!
 //! A program that refuses what a query finds (an alpha test, a mask) is
-//! slower with one: every further triangle is a step of a query and a turn
-//! of the program's loop, each about three times as long as a step of the
-//! plain walk, and most of them are refused too. No way of handing them out
+//! slower with one: every further triangle is a step of the query and a turn
+//! of the program's loop, which takes about as long as the whole search for
+//! a nearest one, and most of them are refused too. No way of handing them out
 //! made up for that (several triangles an answer, the nearest few traced
 //! for again, software from the first refusal on: 0.7 to 0.95 of the plain
 //! walk's speed). So with [`HwRays::Auto`] a program finds out for itself:

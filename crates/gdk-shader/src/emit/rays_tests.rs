@@ -153,6 +153,14 @@ fn a_program_that_chooses_has_its_walks_twice() {
         let [off, first, auto] = [HwRays::Off, HwRays::First, HwRays::Auto].map(of);
         let more = auto.len() - first.len();
         assert!(2 * more > off.len(), "{} {} {}", off.len(), first.len(), auto.len());
+        // Only the first of the two asks queries.
+        let p = ir::build(&native.code, false, native.vgprs).expect("ir");
+        let plan = |p: &ir::Program| lower::rays::plan(p, &ir::reverse_postorder(&p.blocks));
+        let walks = plan(&p);
+        let headers: Vec<usize> = walks.iter().map(|w| w.1).collect();
+        let twice = ir::fork::forked(&p, &headers).expect("a fork").p;
+        assert!(twice.blocks.len() > p.blocks.len());
+        assert_eq!(plan(&twice), walks);
     }
 }
 
@@ -226,6 +234,8 @@ fn which_masks_are_proven() {
     let not = |what: &str, test: &[u32]| assert_eq!(is(test), None, "{what}");
     let [_, low] = and(0x5800_0001);
     not("a bit below the mask", &[a, low, NOT_ZERO]);
+    // The GPU tests' program that refuses instances itself.
+    not("another", &[a, 2 << 24 | 1 << 23, NOT_ZERO]);
     not("the dword after it", &[0x3658_6EFF, b, NOT_ZERO]);
     not("refused where a bit is shared: v_cmp_eq_u32", &[a, b, 0x7D84_5880]);
     not("a refused instance ends the walk: v_cndmask_b32 v51, 1, v51", &[a, b, NOT_ZERO, 0x0266_6681]);

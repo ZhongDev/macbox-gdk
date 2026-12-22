@@ -701,14 +701,19 @@ enum Kind {
     /// One that goes on after a step in a loop with a mask of its own, 1 or
     /// a constant.
     OtherMask,
+    /// A ray's mask of 2, held with a bit more that no instance has: the
+    /// query is not given it, and the program refuses them itself.
+    NotProven,
 }
 
 /// The loop's mask test with a constant for the ray's mask:
-/// `v_and_b32 v44, 0x01000000, v54` and `v_cmp_ne_u32 vcc_lo, 0, v44`.
-const ONE: [u32; 8] = {
+/// `v_and_b32 v44, <by>, v54` and `v_cmp_ne_u32 vcc_lo, 0, v44`.
+const fn masked(by: u32) -> [u32; 8] {
     let [.., save, branch] = walk::MASK_TEST;
-    [0xBF80_0000, 0xBF80_0000, 0x3658_6CFF, 1 << 24, 0x7D8A_5880, 0xBF80_0000, save, branch]
-};
+    [0xBF80_0000, 0xBF80_0000, 0x3658_6CFF, by, 0x7D8A_5880, 0xBF80_0000, save, branch]
+}
+const ONE: [u32; 8] = masked(1 << 24);
+const UNPROVEN: [u32; 8] = masked(2 << 24 | 1 << 23);
 
 #[derive(Clone, Copy)]
 struct Case<'a> {
@@ -742,7 +747,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
     let rows: Vec<usize> = s.tops.iter().map(|t| t.rows.len()).collect();
     println!("{name}: {} models, {rows:?} rows, {} KiB of nodes", s.models.len(), s.words.len() / 256);
     let mut programs = Vec::new();
-    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare, Kind::Parted, Kind::PartedLater, Kind::OtherMask] {
+    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare, Kind::Parted, Kind::PartedLater, Kind::OtherMask, Kind::NotProven] {
         for (h, m) in [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true), (HwRays::Auto, false)] {
             let (native, mut options) = match kind {
                 Kind::Plain => (walk::walk(1, false), settings(h)),
@@ -752,6 +757,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
                 Kind::Parted => (walk::parted(6), settings(h)),
                 Kind::PartedLater => (walk::parted(9), settings(h)),
                 Kind::OtherMask => (walk::with(&walk::parted(1), 1, &walk::MASK_TEST, &ONE), settings(h)),
+                Kind::NotProven => (walk::with(&walk::walk(1, false), 0, &walk::MASK_TEST, &UNPROVEN), settings(h)),
             };
             options.hw_rays_mask = m;
             programs.push((native, options));
@@ -850,6 +856,9 @@ fn walks_with_queries_find_what_the_walk_finds() {
         Case { name: "half of the instances", flags: mask(1), ..base },
         Case { name: "the other half, 1 in 2 refused", flags: mask(2) | refuse(1), ..base },
         Case { name: "the ground alone", flags: mask(4), ..base },
+        Case { name: "the mask's top bit", flags: mask(0x80), ..base },
+        Case { name: "a mask not proven", program: Kind::NotProven, flags: mask(2), ..base },
+        Case { name: "a mask not proven, 1 in 2 refused", program: Kind::NotProven, flags: mask(2) | refuse(1), ..base },
         Case { name: "no back faces", flags: EVERY | NO_BACK, ..base },
         Case { name: "no front faces, 1 in 2 refused", flags: EVERY | NO_FRONT | refuse(1), ..base },
         Case { name: "values held", program: Kind::Live, ..base },
@@ -925,6 +934,7 @@ fn each_triangle_comes_once_where_the_extent_stays() {
         Case { name: "all counted", flags: EVERY | EXTENT_STAYS, ..base },
         Case { name: "half of them", flags: EVERY | EXTENT_STAYS | refuse(1), ..base },
         Case { name: "half of the instances", flags: mask(1) | EXTENT_STAYS, ..base },
+        Case { name: "the others, by a mask not proven", program: Kind::NotProven, flags: mask(2) | EXTENT_STAYS, ..base },
     ]);
 }
 
@@ -944,6 +954,7 @@ fn a_long_query_goes_on_in_software() {
         Case { name: "1 in 4096 taken", flags: EVERY | refuse(0xFFF), ..base },
         Case { name: "1 in 65536 taken", flags: EVERY | refuse(0xFFFF), ..base },
         Case { name: "the last alone", flags: mask(2), ..base },
+        Case { name: "the last alone, by a mask not proven", program: Kind::NotProven, flags: mask(2), ..base },
     ]);
 }
 
