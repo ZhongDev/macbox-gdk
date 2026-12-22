@@ -46,6 +46,13 @@ const NONE: u32 = u32::MAX;
 /// Candidates one node test asks a query for at most.
 const MOST_STEPS: u32 = 4096;
 
+/// Nodes of two triangles that are remembered, so that one is given once:
+/// the program visits both, and Metal finds the second now and then after
+/// others. Where it comes later still, the program has the node twice: no
+/// other hit, but a second look (4 rays of 131,072 in the tests; 182 with one
+/// node remembered).
+const SEEN: usize = 4;
+
 const FORCE_OPAQUE: u32 = 1;
 const FORCE_NON_OPAQUE: u32 = 2;
 
@@ -84,10 +91,11 @@ struct Made {
     /// The instance handed out, or [`NONE`]; the extent at the last hand-out.
     hi: V,
     he: V,
-    /// The triangle handed out: its address over 8 with its type, low dword,
-    /// and its node in the bottom level.
+    /// The triangle handed out: its address over 8 with its type, low dword.
     tk: V,
-    ln: V,
+    /// The last nodes of two triangles handed out of that instance, or
+    /// [`NONE`].
+    seen: [V; SEEN],
     /// The nearest hit the program refused: instance, and primitive
     /// ([`NONE`]: all of the instance).
     ri: V,
@@ -248,9 +256,10 @@ impl Lower<'_> {
         let slot = self.s.m.i32(RAY_DATA);
         let data = self.s.heap_handle(e, slot, false, false, (11, 0));
         let mut int = || self.s.m.alloca(e, i32t);
-        let [w, ci, cp, hi, tk, ln, ri, rp, im] = std::array::from_fn(|_| int());
+        let [w, ci, cp, hi, tk, ri, rp, im] = std::array::from_fn(|_| int());
         let [a0, a1, ty, root, rows, flags, old, n] = std::array::from_fn(|_| int());
         let [soft, go, trace] = std::array::from_fn(|_| int());
+        let seen = std::array::from_fn(|_| int());
         let mut float = || self.s.m.alloca(e, f32t);
         let [ct, he, tmin] = std::array::from_fn(|_| float());
         let ray = std::array::from_fn(|_| float());
@@ -265,7 +274,7 @@ impl Lower<'_> {
             hi,
             he,
             tk,
-            ln,
+            seen,
             ri,
             rp,
             im,
@@ -886,7 +895,8 @@ impl Lower<'_> {
         let zero = self.k(0);
         let ri = self.get_slot(m.ri);
         let rp = self.get_slot(m.rp);
-        let (hi, ln, old) = (self.get_slot(m.hi), self.get_slot(m.ln), self.get_slot(m.old));
+        let (hi, old) = (self.get_slot(m.hi), self.get_slot(m.old));
+        let given = m.seen.map(|x| self.get_slot(x));
         let rows = self.get_slot(m.rows);
         let (rel, abs) = (self.fk(1.0 + 1e-4), self.fk(1e-4));
         let far = self.b2(Bin::Mul, ray.extent, rel);
@@ -928,8 +938,8 @@ impl Lower<'_> {
         let drop = self.or2(drop, skipped);
         self.s.m.terminate(some, Term::CondBr(drop, head, look));
 
-        // Then those its leaf tells: the second triangle of the node just
-        // handed out, whose two the program visits; a triangle the program
+        // Then those its leaf tells: the other triangle of a node handed
+        // out, whose two the program visits; a triangle the program
         // cannot reach, as the instance's root is another one.
         self.cur = look;
         let row = self.row_at(rows, i);
@@ -937,7 +947,11 @@ impl Lower<'_> {
         let leaf = self.leaf(m, leaves, p);
         let pair = self.bits_are(leaf, LEAF_PAIR, LEAF_PAIR);
         let visiting = self.is(pred::EQ, i, hi);
-        let node = self.same_leaf(leaf, ln);
+        let mut node = self.s.m.bool(false);
+        for n in given {
+            let same = self.same_leaf(leaf, n);
+            node = self.or2(node, same);
+        }
         let seen = self.and2(pair, visiting);
         let seen = self.and2(seen, node);
         let (seven, four) = (self.k(7), self.k(4));
@@ -997,6 +1011,9 @@ impl Lower<'_> {
         self.set_slot(m.hi, ci);
         self.set_slot(m.he, ray.extent);
         self.change_w(m, ENTERED | TAKEN, 0);
+        for slot in m.seen {
+            self.set_slot(slot, none);
+        }
         let pending = self.is(pred::NE, ci, none);
         self.when(pending, |l| {
             let rows = l.get_slot(m.rows);
@@ -1036,7 +1053,13 @@ impl Lower<'_> {
             let one = l.k(1);
             let again = l.b2(Bin::Xor, root, one);
             l.set_slot(m.a1, again);
-            l.set_slot(m.ln, node);
+            l.when(pair, |l| {
+                for k in (1..SEEN).rev() {
+                    let x = l.get_slot(m.seen[k - 1]);
+                    l.set_slot(m.seen[k], x);
+                }
+                l.set_slot(m.seen[0], node);
+            });
             // The triangle's address over 8: the root's, less how far the
             // root is from the bottom level's base.
             let base = l.eighth(lo, high);
