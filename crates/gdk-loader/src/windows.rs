@@ -188,6 +188,10 @@ fn map_dll(
 pub struct WithTitleDlls<'a> {
     pub inner: &'a dyn ImportResolver,
     pub dlls: &'a [(String, LoadedImage)],
+    /// Asked for every export found in `dlls`, with the DLL's name, the
+    /// symbol (`#n`: by ordinal) and the export's address: what is bound
+    /// instead (that address, to leave it).
+    pub tap: Option<fn(&str, &str, usize) -> usize>,
 }
 
 impl ImportResolver for WithTitleDlls<'_> {
@@ -200,6 +204,10 @@ impl ImportResolver for WithTitleDlls<'_> {
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(dll))
             .and_then(|(_, image)| image.export_symbol(symbol))
+            .map(|address| match self.tap {
+                Some(tap) => tap(dll, &symbol.to_string(), address),
+                None => address,
+            })
             .map_or(Resolution::Missing, |address| Resolution::Found {
                 address,
                 provenance: Provenance::Title,

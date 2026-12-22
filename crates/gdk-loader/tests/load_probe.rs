@@ -150,6 +150,7 @@ fn loads_binds_and_calls_probe() {
     let resolver = WithTitleDlls {
         inner: &TestResolver,
         dlls: &dlls,
+        tap: None,
     };
     for (_, dll) in &dlls {
         dll.bind_imports(&resolver, UnimplementedPolicy::ReturnZero)
@@ -268,4 +269,40 @@ fn maps_a_title_dll_the_title_loads_itself() {
     assert!(dlls[0].1.export("GetFileVersionInfoW").is_some());
     assert!(load("absent.dll", &|_| true).is_empty());
     assert!(load("late.dll", &|_| false).is_empty());
+}
+
+/// A tap is asked for each export found in the title's DLLs, and only those,
+/// and what it gives is bound: the title's call then reaches it. One that
+/// gives the address back changes nothing.
+#[test]
+fn a_tap_stands_in_for_exports_of_title_dlls() {
+    static ASKED: std::sync::Mutex<Vec<(String, String, usize)>> = std::sync::Mutex::new(Vec::new());
+    extern "system" fn ours(_path: *const u16, _handle: *mut u32) -> u32 {
+        0x5151
+    }
+    fn stand_in(dll: &str, symbol: &str, address: usize) -> usize {
+        ASKED.lock().unwrap().push((dll.to_ascii_lowercase(), symbol.to_owned(), address));
+        ours as *const () as usize
+    }
+    fn same(_: &str, _: &str, address: usize) -> usize {
+        address
+    }
+    let (title_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::copy(host_dll(), title_dir.path().join("macbox-probe-title.dll")).unwrap();
+    let dlls = gdk_loader::load_title_dll("macbox-probe-title.dll", title_dir.path(), cache.path(), &|_| true).unwrap();
+    let resolve = |tap: Option<fn(&str, &str, usize) -> usize>, dll: &str, name: &str| {
+        let resolver = WithTitleDlls { inner: &TestResolver, dlls: &dlls, tap };
+        resolver.resolve(dll, &ImportSymbol::Name { name: name.into(), hint: 0 })
+    };
+    let export = "GetFileVersionInfoSizeW";
+    let found = |address| Resolution::Found { address, provenance: Provenance::Title };
+    let own = dlls[0].1.export(export).unwrap();
+    assert_eq!(resolve(None, "macbox-probe-title.dll", export), found(own));
+    assert_eq!(resolve(Some(same), "macbox-probe-title.dll", export), found(own));
+    assert_eq!(resolve(Some(stand_in), "MacBox-Probe-Title.dll", export), found(ours as *const () as usize));
+    // Neither what the inner resolver finds nor what no DLL has.
+    assert!(matches!(resolve(Some(stand_in), "kernel32.dll", "GetTickCount"), Resolution::Found { provenance: Provenance::Hle, .. }));
+    assert_eq!(resolve(Some(stand_in), "macbox-probe-title.dll", "NoSuchExport"), Resolution::Missing);
+    let want = ("macbox-probe-title.dll".to_owned(), export.to_owned(), own);
+    assert_eq!(*ASKED.lock().unwrap(), [want]);
 }

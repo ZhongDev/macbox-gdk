@@ -162,7 +162,9 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        return host_override(module, name).unwrap_or_else(|| {
+            tapped(module, name, host::get_proc_address(module, name), title_tap)
+        });
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -184,6 +186,40 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+/// What is bound for an export of a title DLL at import binding
+/// (`gdk_loader::WithTitleDlls::tap`).
+#[cfg(windows)]
+use gdk_gpu::rays::tap as title_tap;
+#[cfg(not(windows))]
+fn title_tap(_dll: &str, _symbol: &str, address: usize) -> usize {
+    address
+}
+
+/// `address`, found for `name` (or an ordinal) in `module`; for an export of
+/// a title DLL, what `tap` gives for it: a title that looks a function up
+/// gets the one its imports have.
+fn tapped(
+    module: *mut c_void,
+    name: *const u8,
+    address: *mut c_void,
+    tap: impl Fn(&str, &str, usize) -> usize,
+) -> *mut c_void {
+    let Some(path) = runtime::image_path(module as usize).filter(|_| !address.is_null()) else {
+        return address;
+    };
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    tap(&file, &symbol(name), address as usize) as *mut c_void
+}
+
+/// An export's name, or `#n` for ordinal n.
+fn symbol(name: *const u8) -> String {
+    if (name as usize) < 0x1_0000 {
+        format!("#{}", name as usize)
+    } else {
+        narrow(name)
+    }
+}
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
@@ -191,11 +227,7 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     if module.is_null() || runtime::image_path(module as usize).is_some() {
         return None;
     }
-    let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
-    } else {
-        narrow(name)
-    };
+    let symbol = symbol(name);
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
@@ -795,6 +827,28 @@ mod tests {
             GetProcAddress(ws2, 4 as *const u8) as usize,
             crate::registry::lookup("ws2_32.dll", "connect").unwrap()
         );
+    }
+
+    /// An export looked up in a title DLL gets what its imports would have:
+    /// the tap is asked with the DLL's file name and the symbol. Host
+    /// modules, and exports not found, are left alone.
+    #[test]
+    fn exports_looked_up_in_title_dlls_are_tapped() {
+        let base = 0x7300_0000_0000usize as *mut c_void;
+        runtime::set_image_path(base as usize, &std::path::Path::new("title").join("Tapped.dll"));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let tap = |dll: &str, symbol: &str, address: usize| {
+            asked.borrow_mut().push((dll.to_owned(), symbol.to_owned(), address));
+            address + 1
+        };
+        let at = |a: usize| a as *mut c_void;
+        let name = c"?Export@Tapped@@".as_ptr().cast();
+        assert_eq!(tapped(base, name, at(0x100), tap), at(0x101));
+        assert_eq!(tapped(base, 7 as *const u8, at(0x200), tap), at(0x201));
+        assert_eq!(tapped(base, name, at(0), tap), at(0), "no such export");
+        assert_eq!(tapped(at(0x7400_0000_0000), name, at(0x300), tap), at(0x300), "a host module");
+        let want = [("?Export@Tapped@@", 0x100), ("#7", 0x200)].map(|(s, a)| ("Tapped.dll".to_owned(), s.to_owned(), a));
+        assert_eq!(*asked.borrow(), want);
     }
 
     #[test]

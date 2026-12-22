@@ -226,6 +226,7 @@ pub fn run(
     let with_dlls = WithTitleDlls {
         inner: &resolver,
         dlls: &dlls,
+        tap: Some(gdk_gpu::rays::tap),
     };
     let show = |name: &str, report: BindReport| {
         println!(
@@ -483,10 +484,12 @@ impl LateDlls {
                 let old = gdk_loader::WithTitleDlls {
                     inner: &hle,
                     dlls: &mapped,
+                    tap: Some(gdk_gpu::rays::tap),
                 };
                 let resolver = gdk_loader::WithTitleDlls {
                     inner: &old,
                     dlls: &new,
+                    tap: Some(gdk_gpu::rays::tap),
                 };
                 for (name, dll) in &new {
                     println!(
