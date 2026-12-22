@@ -219,6 +219,12 @@ pub(crate) fn note(did: Did, pipeline: This) {
     TALLY.set(Some(t));
 }
 
+/// Whether an export of the builder is recording on this thread: never
+/// without the switch.
+pub(crate) fn in_export() -> bool {
+    TALLY.get().is_some()
+}
+
 fn tallied<R>(call: impl FnOnce() -> R) -> (R, Tally) {
     let outer = TALLY.replace(Some(Tally::default()));
     let result = call();
@@ -400,8 +406,22 @@ static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The builder's dispatches inside those, and outside.
 static INSIDE: AtomicU64 = AtomicU64::new(0);
 static OUTSIDE: AtomicU64 = AtomicU64::new(0);
+/// Structures recorded, and those at memory that a second buffer of Metal's
+/// covers too (`crate::metal::memory::doubled`): if the builder writes
+/// through that one, our kernels read what was there before, and the
+/// structure is not valid or out of date.
+static PLACES: AtomicU64 = AtomicU64::new(0);
+static DOUBLED: AtomicU64 = AtomicU64::new(0);
+
+/// A structure at `dest` is recorded.
+pub(crate) fn note_place(dest: u64) {
+    PLACES.fetch_add(1, Ordering::Relaxed);
+    DOUBLED.fetch_add(crate::metal::memory::doubled(dest).into(), Ordering::Relaxed);
+}
+
 /// Dispatches of programs with a ray query, and those recorded while a valid
-/// top level stood (as the CPU sees it, some frames behind the GPU).
+/// top level stood (as the CPU sees it, some frames behind the GPU): any top
+/// level, not the one the walk starts from.
 static WALKS: AtomicU64 = AtomicU64::new(0);
 static WALKS_WITH_TOP: AtomicU64 = AtomicU64::new(0);
 
@@ -522,11 +542,14 @@ pub(crate) fn line() -> Option<String> {
     };
     let (walks, with_top) = (get(&WALKS), get(&WALKS_WITH_TOP));
     Some(format!(
-        "programs: {programs}, pipelines refused with a query {}; walks: {walks} dispatches, {with_top} with a valid top level; \
-         builder: {builder}, its dispatches {} in its exports, {} outside; structures: {structures}",
+        "programs: {programs}, pipelines refused with a query {}; walks: {walks} dispatches, {with_top} while some top level was valid; \
+         builder: {builder}, its dispatches {} in its exports, {} outside; \
+         structures recorded: {}, {} of them at memory with a second Metal buffer; {structures}",
         crate::pipeline::queries_refused(),
         get(&INSIDE),
         get(&OUTSIDE),
+        get(&PLACES),
+        get(&DOUBLED),
     ))
 }
 
@@ -847,7 +870,7 @@ mod tests {
         let _seam = Put::new(Seam::default());
         let _builder = builder(|_| 0);
         let line = line().expect("a line");
-        for part in ["programs: ", "pipelines refused with a query ", "walks: ", " with a valid top level", "calls built ", " outside; ", "structures: "] {
+        for part in ["programs: ", "pipelines refused with a query ", "walks: ", " while some top level was valid", "calls built ", " outside; ", "structures recorded: ", " with a second Metal buffer; "] {
             assert!(line.contains(part), "{part:?}: {line}");
         }
         let counts = crate::metal::rays::Counts { tops: 7, tops_invalid: 3, ..Default::default() };

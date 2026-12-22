@@ -448,6 +448,12 @@ unsafe impl Send for MetalHeap {}
 // SAFETY: as above.
 unsafe impl Sync for MetalHeap {}
 
+/// Tests: descriptors of a view heap whose pairs just reach the slot of the
+/// ray data, which none is written to then (it is their null pair's), and
+/// are all below the null views, so that every wrap can be found.
+#[cfg(test)]
+pub(crate) const TOO_LARGE_FOR_RAYS: u32 = gdk_shader::rays::RAY_DATA + 1 - pages::PAIR_ENTRIES;
+
 impl MetalHeap {
     /// A twin of `count` slots, all null. Returned in `Arc` so its address is
     /// fixed in memory before any slot registers itself in [`USES`].

@@ -14,7 +14,7 @@ use gdk_shader::emit::Options;
 use gdk_shader::native::compute_container;
 use gdk_shader::rays::cases::{self, *};
 use gdk_shader::rays::scene::{Halves, Instance, Leaf, Part, Rng, Scene, add, placed};
-use gdk_shader::rays::{HwRays, RAY_DATA, walk};
+use gdk_shader::rays::{HwRays, walk};
 
 use super::tests::{World, valid};
 use super::turn_on_for_tests;
@@ -76,6 +76,16 @@ struct Start {
     walks: u32,
 }
 
+/// How a title dispatches a program.
+#[derive(Clone, Copy, Debug)]
+enum How {
+    Groups,
+    /// Counted in threads, which another form of the program runs.
+    Threads,
+    /// By a record in memory.
+    Record,
+}
+
 struct Title {
     w: World,
     allocator: This,
@@ -86,6 +96,9 @@ struct Title {
     script: Rc<RefCell<Script>>,
     programs: HashMap<(Kind, usize), This>,
     ours: Vec<This>,
+    /// A dispatch's record, and its memory.
+    record: (This, *mut u8),
+    signature: This,
     hits: u64,
     zeros: u64,
     outs: Vec<u64>,
@@ -112,14 +125,18 @@ fn made(p: This) -> &'static crate::pipeline::metal::MetalPipeline {
         .expect("a pipeline")
 }
 
+/// Where a list has a method, by its place in the older table.
+fn method(list: This, at: usize) -> usize {
+    8 * if crate::list::has_newer_table(list) { crate::list::newer_slot(at) } else { at }
+}
+
 impl Title {
     /// `trees`: room for what is walked.
     fn new(name: &str, trees: usize, kinds: &[Kind]) -> Option<Title> {
         let m = bridge(name)?;
         assert!(turn_on_for_tests());
-        // In one wrap: a copy over two reaches later dispatches of the list
-        // through another buffer, too late, with queries or without.
-        let mut w = World::whole(m, (trees + (MOST_WALKS + 6) * MOST_RAYS * 32 + (2 << 20)).next_multiple_of(1 << 20));
+        // In several wraps, over which trees and rays lie.
+        let mut w = World::new(m, (trees + (MOST_WALKS + 6) * MOST_RAYS * 32 + (2 << 20)).next_multiple_of(1 << 20));
         let runs = {
             let code = crate::pipeline::texel_per_thread_container();
             crate::pipeline::compute_with(&code, crate::runtime_options())
@@ -143,14 +160,25 @@ impl Title {
         made(runs);
         for ((kind, v), p) in &programs {
             assert_eq!(made(*p).ray_query, *v != OFF, "{kind:?} {v}");
+            // The form for dispatches in threads is made at the first.
+            if *kind == Kind::Plain {
+                let counted = (0..6000).find_map(|_| {
+                    let made = crate::pipeline::metal_counted(*p);
+                    if made.is_none() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    made
+                });
+                let (form, group) = counted.expect("a form for threads");
+                assert_eq!((form.ray_query, group), (*v != OFF, [32, 1, 1]), "{v}");
+            }
         }
         let (mut allocator, mut list) = (NULL, NULL);
         assert_eq!(crate::list::create_allocator(NULL, 0, &crate::list::ALLOCATOR_IIDS[0], &mut allocator), S_OK);
         assert_eq!(crate::list::create_list(NULL, 0, 0, allocator, NULL, &crate::list::LIST_IIDS[1], &mut list), S_OK);
         assert!(lists::is_list(list));
         let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
-        // Pairs of descriptors that reach the slots of the ray data.
-        let views = [4, RAY_DATA].map(|count| {
+        let views = [4, crate::descriptor::metal::TOO_LARGE_FOR_RAYS].map(|count| {
             let desc: [u32; 8] = [0, count, 1, 0, 0, 0, 0, 0];
             let mut heap = NULL;
             assert_eq!(crate::descriptor::create_heap(NULL, desc.as_ptr().cast(), &iid, &mut heap), S_OK);
@@ -166,10 +194,8 @@ impl Title {
                     slot::<extern "system" fn(This, This)>(list, 25 * 8)(list, runs);
                     slot::<extern "system" fn(This, u32, u32, u32)>(list, 14 * 8)(list, 1, 1, 1);
                 }
-                // Newer lists have two methods more before it.
-                let copy = if crate::list::has_newer_table(list) { 62 } else { 60 };
                 for &(to, from, bytes) in &script.copies {
-                    slot::<extern "system" fn(This, u64, u64, u64, u32)>(list, copy * 8)(list, to, from, bytes, 0);
+                    slot::<extern "system" fn(This, u64, u64, u64, u32)>(list, method(list, 60))(list, to, from, bytes, 0);
                 }
                 0
             }
@@ -179,7 +205,12 @@ impl Title {
         let outs = (0..MOST_WALKS).map(|_| w.block(MOST_RAYS * 32)).collect();
         let mut ours: Vec<This> = programs.values().copied().collect();
         ours.extend([runs, list, allocator, views[0], views[1]]);
-        let t = Title { w, allocator, list, views, builder, script, programs, ours, hits, zeros, outs, recorded: Vec::new() };
+        let buffer = crate::resource::test_buffer(1 << 16);
+        let (memory, len) = crate::resource::buffer_bytes(buffer).expect("buffer memory");
+        crate::metal::memory::wrap(memory as usize, len as usize);
+        ours.push(buffer);
+        let (record, signature) = ((buffer, memory), crate::signature::test_signature(12, 2));
+        let t = Title { w, allocator, list, views, builder, script, programs, ours, record, signature, hits, zeros, outs, recorded: Vec::new() };
         t.heap(0);
         Some(t)
     }
@@ -239,6 +270,10 @@ impl Title {
 
     /// Records a dispatch of a program that walks for `rays`.
     fn walk(&mut self, program: (Kind, usize), rays: &Placed, start: Start) {
+        self.walk_as(How::Groups, program, rays, start);
+    }
+
+    fn walk_as(&mut self, how: How, program: (Kind, usize), rays: &Placed, start: Start) {
         let out = self.outs[self.recorded.len()];
         let two = |x: u64| [x as u32, (x >> 32) as u32];
         let [(a, a_root), (b, b_root)] = start.tops;
@@ -255,7 +290,18 @@ impl Title {
         let header = two(self.w.put(&header.concat()));
         slot::<extern "system" fn(This, This)>(self.list, 25 * 8)(self.list, self.programs[&program]);
         slot::<extern "system" fn(This, u32, u32, *const u32, u32)>(self.list, 39 * 8)(self.list, 0, 2, header.as_ptr(), 0);
-        slot::<extern "system" fn(This, u32, u32, u32)>(self.list, 14 * 8)(self.list, rays.of.len() as u32 / 32, 1, 1);
+        let threads = rays.of.len() as u32;
+        match how {
+            How::Groups => slot::<extern "system" fn(This, u32, u32, u32)>(self.list, 14 * 8)(self.list, threads / 32, 1, 1),
+            How::Threads => slot::<extern "system" fn(This, u32, u32, u32, u32)>(self.list, method(self.list, 78))(self.list, threads, 1, 1, 0x20),
+            How::Record => {
+                type Execute = extern "system" fn(This, This, u32, This, u64, This, u64);
+                // The same for every walk.
+                // SAFETY: the buffer's memory, of 64 KiB.
+                unsafe { self.record.1.cast::<[u32; 3]>().write_volatile([threads / 32, 1, 1]) };
+                slot::<Execute>(self.list, method(self.list, 59))(self.list, self.signature, 1, self.record.0, 0, NULL, 0);
+            }
+        }
         self.recorded.push(Walk { out, rays: rays.of.len() });
     }
 
@@ -288,6 +334,7 @@ impl Title {
 
 impl Drop for Title {
     fn drop(&mut self) {
+        crate::metal::memory::unwrap(self.record.1 as usize, 0);
         for &o in &self.ours {
             slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         }
@@ -558,8 +605,8 @@ fn heaps(at: u64, round: u64) -> Scene {
 /// A bottom level is built again between two dispatches, without the top
 /// level it is in: the second walk reads the nodes as they are, to the bit
 /// as without queries, whether they are in one list or in two, in whatever
-/// order those were recorded. Built with the top level again, a query
-/// answers for the new triangles.
+/// order those were recorded, and however the program is dispatched. Built
+/// with the top level again, a query answers for the new triangles.
 #[test]
 fn a_tree_built_again_between_two_walks() {
     let name = "a_tree_built_again_between_two_walks";
@@ -587,9 +634,9 @@ fn a_tree_built_again_between_two_walks() {
     let read = |found: &[Vec<Found>], what: &str| {
         assert!(found[1..].iter().all(|g| *g == found[OFF]), "{what}: not as without queries");
     };
-    for v in 1..VARIANTS.len() {
-        println!("{}", VARIANTS[v].0);
-        let both = |t: &mut Title| [OFF, v].into_iter().for_each(|v| t.walk((Kind::Plain, v), &rays, start));
+    for (v, how) in [(1, How::Groups), (2, How::Groups), (3, How::Groups), (1, How::Threads), (1, How::Record)] {
+        println!("{} {how:?}", VARIANTS[v].0);
+        let both = |t: &mut Title| [OFF, v].into_iter().for_each(|v| t.walk_as(how, (Kind::Plain, v), &rays, start));
         // One list: before, built again without its top level, with it.
         t.blank(&old);
         t.build(&old, old_copy, &[0, 1, 2], &[0], true);

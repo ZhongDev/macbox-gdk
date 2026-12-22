@@ -492,7 +492,10 @@ pub(crate) struct Counts {
 impl Counts {
     /// The counts for a line about all of the switch (`crate::rays::line`).
     pub(crate) fn line(&self) -> String {
-        let not = |n: u32, why: &[u32]| format!("{n} not ({})", crate::rays::by_reason(&WHY, why));
+        let not = |n: u32, why: &[u32]| match crate::rays::by_reason(&WHY, why) {
+            why if why.is_empty() => format!("{n} not"),
+            why => format!("{n} not ({why})"),
+        };
         format!(
             "bottom levels valid {}, {}; top levels valid {}, {}, given up {} as a tree of theirs changed; \
              not taken: too large {}, odd address {}, no room {}; forgotten {}, evicted {}; standing {}+{}, {} MiB",
@@ -631,7 +634,7 @@ pub(crate) fn counts() -> Counts {
 /// Whether a valid top level stands, as far as the GPU has come: a look at
 /// shared memory, no wait.
 pub(crate) fn any_top() -> bool {
-    rays().is_some_and(|r| (0..RAY_TOPS).any(|k| r.top_word(k, 8) != 0))
+    rays().is_some_and(Rays::any_top)
 }
 
 /// Title memory `[at, at + len)` is unmapped: structures over any of it are
@@ -701,6 +704,10 @@ impl Rays {
     fn top_word(&self, k: u32, at: u32) -> u32 {
         // SAFETY: inside the ray data, as in `word`.
         unsafe { &*((self.data.cpu + (AT_TOPS + k * TOP_BYTES + at) as usize) as *const AtomicU32) }.load(Ordering::Relaxed)
+    }
+
+    fn any_top(&self) -> bool {
+        (0..RAY_TOPS).any(|k| self.top_word(k, 8) != 0)
     }
 
     fn rec_word(&self, rec: u32, at: usize) -> u32 {

@@ -904,6 +904,28 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
 
+/// The place of `va` in its own wrap, never in a span ([`translate`] gives
+/// one for a range over several). A span over wraps that are buffers of their
+/// own is one more buffer over their memory, at other GPU addresses, and what
+/// the GPU writes at one address of memory is not seen at another by work of
+/// the same time, whatever barriers and fences stand between: shaders that
+/// find memory through the page table read it at the wraps' addresses.
+pub(crate) fn translate_in_wrap(va: u64) -> Option<Place> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let place = find(&map, va as usize)?;
+    collect(place.handle, place.wrap_id);
+    Some(place)
+}
+
+/// Whether a span that is a buffer of its own ([`translate_in_wrap`]) covers
+/// `va`.
+pub(crate) fn doubled(va: u64) -> bool {
+    let _map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+    let lowest = (va as usize).saturating_sub(SPAN_MAX.load(Ordering::Relaxed) as usize);
+    spans.range((lowest, 0)..=(va as usize, usize::MAX)).any(|(&(start, len), w)| w.owned && va as usize - start < len)
+}
+
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `unmap_epoch` is unchanged) rather than a multi-wrap span.

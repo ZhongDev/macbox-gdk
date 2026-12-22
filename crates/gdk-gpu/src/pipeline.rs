@@ -244,7 +244,7 @@ impl Shader {
             let form = builder::group_size(&container).map(|group| {
                 let options = gdk_shader::emit::Options {
                     thread_counts: true,
-                    ..crate::runtime_options()
+                    ..self.options.unwrap_or_else(crate::runtime_options)
                 };
                 let shader = Shader::own("compute", &container, options);
                 builder::ThreadForm {
@@ -1329,11 +1329,14 @@ pub(crate) extern "system" fn create_compute(
 }
 
 /// Tests: a compute pipeline of the container `code`, as [`create_compute`]
-/// makes it but translated as `options` say.
+/// makes it but translated as `options` say, its form for dispatches in
+/// threads too (named now: its container goes once it is translated).
 #[cfg(all(test, windows))]
 pub(crate) fn compute_with(code: &[u8], options: gdk_shader::emit::Options) -> This {
     let mut out = std::ptr::null();
-    let made = hand_out(vec![Shader::own("compute", code, options)], None, &[code.as_ptr()], &PIPELINE_IIDS[0], &mut out);
+    let shader = Shader::own("compute", code, options);
+    shader.counted_form();
+    let made = hand_out(vec![shader], None, &[code.as_ptr()], &PIPELINE_IIDS[0], &mut out);
     assert_eq!(made, crate::object::S_OK);
     out
 }

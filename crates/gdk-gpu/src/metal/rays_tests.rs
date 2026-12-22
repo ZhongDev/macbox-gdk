@@ -178,20 +178,11 @@ pub(super) struct World {
 
 impl World {
     /// In several wraps: a node can lie across two.
-    fn new(m: &'static Metal, bytes: usize) -> World {
-        World::wrapped(m, bytes, 1 << 16, 4 << 20)
-    }
-
-    /// In one wrap.
-    pub(super) fn whole(m: &'static Metal, bytes: usize) -> World {
-        World::wrapped(m, bytes, usize::MAX, 0)
-    }
-
-    fn wrapped(m: &'static Metal, bytes: usize, first: usize, then: usize) -> World {
+    pub(super) fn new(m: &'static Metal, bytes: usize) -> World {
         let memory = std::mem::ManuallyDrop::new(Memory::new(bytes.next_multiple_of(1 << 16)));
         let mut at = 0;
         while at < memory.len {
-            let len = (memory.len - at).min(if at == 0 { first } else { then });
+            let len = (memory.len - at).min(if at == 0 { 1 << 16 } else { 4 << 20 });
             memory::wrap(memory.at as usize + at, len);
             pages::name_buffer(memory.at as u64 + at as u64, len as u64);
             at += len;
@@ -1004,7 +995,9 @@ fn an_address_forgotten_or_unmapped_is_not_known_until_built_again() {
     w.same(&r, at, &to, &want);
     // By the list that asks for it.
     let k = r.state().tops[&at].k;
+    assert!(r.any_top());
     w.build(&r, &[Ask::Forget { dest: at }, Ask::Forget { dest: of[0].1 }]);
+    assert!(!r.any_top());
     assert_eq!((r.top_word(k, 8), r.known(at), r.known(of[0].1)), (0, None, None));
     assert_eq!(r.known(of[1].1), Some(asks[1]));
     r.frame();
@@ -1027,6 +1020,38 @@ fn an_address_forgotten_or_unmapped_is_not_known_until_built_again() {
     let inside = of[1].1 + 256;
     w.build(&r, &[Ask::Bottom { dest: inside, triangles: 1 }]);
     assert_eq!(r.known(of[1].1), None);
+}
+
+/// A range over two wraps is named through a buffer of its own; that is said
+/// of the memory from then on, and a place in one wrap is still the wrap's.
+#[test]
+fn memory_with_a_second_buffer_is_known() {
+    let Some(m) = bridge("memory_with_a_second_buffer_is_known") else { return };
+    let w = World::new(m, 1 << 20);
+    let first = w.memory.at as u64;
+    let next = first + (1 << 16);
+    let places = || [next - 16, next].map(|at| memory::translate_in_wrap(at).map(|p| (p.handle, p.offset, p.left)));
+    let [Some(a), Some(b)] = places() else { panic!("both in a wrap") };
+    assert!(a.0 != b.0 && a.1 == 0xFFF0 && a.2 == 16 && b.1 == 0, "{a:?} {b:?}");
+    assert!(![first, next].into_iter().any(memory::doubled));
+    let both = memory::translate(next - 16, 32).expect("a span");
+    assert!(both.handle != a.0 && both.handle != b.0 && both.left >= 32);
+    assert!([first, next - 16, next, next + 16].into_iter().all(memory::doubled));
+    assert!(!memory::doubled(first - 1) && !memory::doubled(first + (1 << 20)));
+    assert_eq!(places(), [Some(a), Some(b)], "as before");
+    drop(w);
+    assert!(!memory::doubled(next) && memory::translate_in_wrap(next).is_none());
+    // Two views that are slices of one buffer have no other over them.
+    let of = Memory::new(1 << 17);
+    let (at, half) = (of.at as usize, 1 << 16);
+    let whole = m.wrap(of.at, of.len).expect("a wrap");
+    for k in [0, half] {
+        memory::wrap_slice(at + k, half, whole.handle, k, whole.gpu + k as u64);
+    }
+    let across = memory::translate((at + half - 16) as u64, 32).expect("a span");
+    assert!(across.handle == whole.handle && across.left >= 32 && !memory::doubled((at + half) as u64));
+    memory::unwrap(at, of.len);
+    memory::bury(whole.handle);
 }
 
 /// Past the budget bottom levels no top level has named for a while go, and

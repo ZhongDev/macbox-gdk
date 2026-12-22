@@ -977,7 +977,7 @@ fn hardware_walks_of_a_synthetic_city() {
     let mut rng = Rng(77);
     hits.fill_with(|| rng.next());
     // A view heap with the ray data, and one that leaves it no room.
-    let [heap, bare] = [8, gdk_shader::rays::RAY_DATA].map(|n| crate::descriptor::metal::MetalHeap::new(false, n).expect("a view heap twin"));
+    let [heap, bare] = [8, crate::descriptor::metal::TOO_LARGE_FOR_RAYS].map(|n| crate::descriptor::metal::MetalHeap::new(false, n).expect("a view heap twin"));
 
     let mut memory: &mut [u32] = &mut [];
     let city = served_city(|bytes| {
