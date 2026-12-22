@@ -8,6 +8,8 @@ use crate::rays::{HwRays, has_query, walk};
 
 #[cfg(all(test, target_os = "macos"))]
 mod metal;
+#[cfg(test)]
+mod twin;
 
 /// `image_bvh64_intersect_ray v[20:23], [v40, v41, v6, v11, .. v19], s[24:27]`.
 const NODE_TEST: [u32; 5] = [0xF19C_9F07, 0x0006_1428, 0x0C0B_0629, 0x100F_0E0D, 0x0013_1211];
