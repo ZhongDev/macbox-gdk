@@ -66,7 +66,13 @@
 //!   queries whatever the score is, so that it can change again. Only those
 //!   write to it. A score is one of [`crate::rays::SCORES`], by the
 //!   program's code: two programs that share one choose alike, and lose
-//!   time at worst.
+//!   time at worst. No other memory is written: without
+//!   [`crate::rays::MARK`] a lane asks and counts nothing.
+//!
+//! What the score does not see: a program with many values to hold through
+//! its walk pays for them at each step of a query. With 96 dwords held, near
+//! and coherent rays that take their first hit were slower by a third with
+//! one, where rays in all directions were faster by more than twice.
 //!
 //! What a walk finds is the same either way.
 
@@ -75,9 +81,12 @@ use super::*;
 use crate::emit::{EmitInput, HostShader, Options, emit_form};
 use crate::structure::skipped::{self, Mask};
 use crate::rays::{
-    AT_LIMIT, AT_SCORES, AT_TOPS, HwRays, LEAF_PAIR, LEAF_POINTER, RAY_DATA, RAY_TOPS, ROW_BYTES,
-    SCORES, TOP_BYTES,
+    AT_LIMIT, AT_MARK, AT_SCORES, AT_TOPS, HwRays, LEAF_PAIR, LEAF_POINTER, MARK, RAY_DATA, RAY_TOPS,
+    ROW_BYTES, SCORES, TOP_BYTES,
 };
+
+// Read with one load.
+const _: () = assert!(AT_MARK == AT_LIMIT + 4);
 
 /// No instance, primitive or node.
 const NONE: u32 = u32::MAX;
@@ -98,10 +107,13 @@ const SEEN: usize = 4;
 /// queries, with none 1.3 to 4 times as long:
 /// `emit::rays_tests::metal::speed`.)
 const REFUSED: i32 = 4;
-/// How far a score goes.
-const MOST_SCORE: u32 = 1 << 13;
-/// One thread group in so many asks queries whatever the score is.
-const SAMPLED: u32 = 32;
+/// How far a score goes: it turns within 90,000 walks that are all refused,
+/// and within 270,000 that are all taken.
+const MOST_SCORE: u32 = 1 << 11;
+/// One thread group in so many asks queries whatever the score is. (With 1
+/// in 32 the rays from one eye, half of their hits refused, took 6 of 100
+/// longer than the plain walk, with 1 in 128 3.)
+const SAMPLED: u32 = 128;
 
 const FORCE_OPAQUE: u32 = 1;
 const FORCE_NON_OPAQUE: u32 = 2;
@@ -564,7 +576,7 @@ impl Lower<'_> {
         let code = &self.x.native.code;
         let key = code.iter().fold(0x811C_9DC5u32, |k, &b| (k ^ u32::from(b)).wrapping_mul(0x0100_0193));
         let (zero, at) = (self.k(0), self.k(AT_SCORES + 4 * ((key ^ key >> 16) % SCORES)));
-        let [limit] = self.ray_data(&m, zero, AT_LIMIT);
+        let [limit, mark] = self.ray_data(&m, zero, AT_LIMIT);
         let [score] = self.ray_data(&m, at, 0);
         // One value for the wave, whatever is added meanwhile.
         self.s.flags |= flags::WAVE_OPS;
@@ -588,11 +600,16 @@ impl Lower<'_> {
         let x = self.b2(Bin::Mul, x, k);
         let by = self.k(32 - SAMPLED.trailing_zeros());
         let x = self.b2(Bin::LShr, x, by);
-        let counts = self.is(pred::EQ, x, zero);
+        let sampled = self.is(pred::EQ, x, zero);
         let good = self.is(pred::SGE, score, zero);
-        let on = self.or2(good, counts);
+        let on = self.or2(good, sampled);
+        // Nothing to ask, or the slot names something else.
         let some = self.is(pred::NE, limit, zero);
+        let k = self.k(MARK);
+        let ours = self.is(pred::EQ, mark, k);
+        let some = self.and2(some, ours);
         let on = self.and2(on, some);
+        let counts = self.and2(sampled, some);
         let on = self.s.m.cast(e, Cast::ZExt, on, t);
         self.cur = back;
         let c = Choice { on, counts, score, data, at };

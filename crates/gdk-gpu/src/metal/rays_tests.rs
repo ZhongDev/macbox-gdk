@@ -642,7 +642,7 @@ fn the_ray_data_is_as_the_walks_read_it() {
     let at = w.put(&top(&on, &mut rng));
     asks.push(Ask::Top { dest: at, instances: 4 });
     // The programs' scores are 0 at first, and no build's to write.
-    use gdk_shader::rays::{AT_SCORES, SCORES};
+    use gdk_shader::rays::{AT_MARK, AT_SCORES, MARK, SCORES};
     // SAFETY: inside the ray data, which no program runs with here.
     let scores = unsafe { std::slice::from_raw_parts_mut((r.data.cpu + AT_SCORES as usize) as *mut u32, SCORES as usize) };
     assert!(scores.iter().all(|&s| s == 0));
@@ -656,7 +656,7 @@ fn the_ray_data_is_as_the_walks_read_it() {
     let root = w.node(at, 0)[12] & LEAF_POINTER;
     let node = |base: u64, p: u32| base + (u64::from(p) & !7) * 8;
     let address = |byte: u32| u64::from(data(byte)) | u64::from(data(byte + 4)) << 32;
-    assert_eq!(data(AT_LIMIT), 1);
+    assert_eq!((data(AT_LIMIT), data(AT_MARK)), (1, MARK));
     let entry = AT_TOPS;
     assert_eq!(address(entry), node(at, root));
     assert_eq!((data(entry + 8), data(entry + 16), data(entry + 20), data(entry + 28)), (root, 4, RAY_FIRST, 0));

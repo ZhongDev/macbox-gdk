@@ -84,6 +84,14 @@ pub fn walk(loops: u32, live: bool) -> NativeProgram {
     whole(&code, live)
 }
 
+/// `of` with every SGPR up to s105 its own, so that none is left to choose
+/// a copy of its loops by (`crate::ir::fork`).
+pub fn no_register_left(of: &NativeProgram) -> NativeProgram {
+    // s_mov_b32 s<n>, 0
+    let all = (41..=105u32).flat_map(|n| (0xBE80_0380 | n << 16).to_le_bytes());
+    NativeProgram { code: all.chain(of.code.iter().copied()).collect(), ..of.clone() }
+}
+
 /// One walk that leaves its loop after `steps` steps (1 to 64) and goes on
 /// in a second one, with the pointers it has yet to visit.
 pub fn parted(steps: u32) -> NativeProgram {

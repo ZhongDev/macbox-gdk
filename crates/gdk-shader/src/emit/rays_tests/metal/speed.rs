@@ -30,6 +30,8 @@ fn times() {
     let masked = |name, flags| Mix { flags, ..of(name, 0) };
     let mixes = [
         of("all taken", 0),
+        mesh("1 in 8 refused", FEWER),
+        mesh("1 in 4 refused", FEW),
         of("1 in 2 refused", refuse(1)),
         of("3 in 4 refused", refuse(3)),
         of("7 in 8 refused", refuse(7)),

@@ -27,6 +27,8 @@ const TREES: u64 = 0x14_0000_0000;
 /// Heap slots of their views, in pairs (a read-only and a writable one).
 const VIEWS: [u32; 3] = [4, 6, 8];
 const NULLS: u32 = 2;
+/// Bytes behind the results that nothing writes to ([`Data::Other`]).
+const BEHIND: usize = 1 << 16;
 
 /// The converter, or none to test with.
 fn converter() -> Option<PathBuf> {
@@ -94,6 +96,9 @@ enum Data {
     Invalid,
     /// The view of it is empty.
     Empty,
+    /// The slot names something else: memory behind the results, which
+    /// looks like one entry in use, but has no [`MARK`](crate::rays::MARK).
+    Other,
 }
 
 /// One dispatch: a program over a set of rays.
@@ -160,16 +165,21 @@ fn table(scene: &Scene) -> Vec<u32> {
 const MESHES_HALF: u32 = 1;
 const MESHES_MOST: u32 = 7;
 const LEAVES_MOST: u32 = 7 << 3;
+/// 1 in 4 or in 8 of any triangles.
+const FEW: u32 = 1 << 6;
+const FEWER: u32 = 1 << 7;
 
 /// The second table of hits, by instance (`walk::by_mesh`).
 fn meshes(scene: &Scene) -> Vec<u32> {
-    let mut rng = Rng(78);
+    let (mut rng, mut other) = (Rng(78), Rng(81));
     let mut of = vec![0; 65536];
     for (node, row) in scene.tops[0].nodes() {
         let whole = if row.mask == 0xFF { 7 } else { rng.next() & 7 };
         for k in 0..32 {
             let each = if row.model >= LOOSE { rng.next() & 7 } else { 7 };
-            of[walk::mesh_index(node, k)] = whole | each << 3;
+            // 3 in 4 have bit 6, 7 in 8 bit 7, of any triangle's.
+            let some = u32::from(!other.one_in(4)) << 6 | u32::from(!other.one_in(8)) << 7;
+            of[walk::mesh_index(node, k)] = whole | each << 3 | some;
         }
     }
     of
@@ -234,7 +244,7 @@ fn run_with(
     }
     let pages = page_table(&[
         (INPUT, input.len() * 4, VIEWS[0]),
-        (OUTPUT, most * 32, VIEWS[1]),
+        (OUTPUT, most * 32 + BEHIND, VIEWS[1]),
         (TREES, scene.words.len() * 4, VIEWS[2]),
     ]);
     let mut buffers = 0;
@@ -244,7 +254,7 @@ fn run_with(
         buffers - 1
     };
     let data = [put(&input), (0, 0), put(&scene.words)];
-    let copies = [data[0].1, most * 32, data[2].1];
+    let copies = [data[0].1, most * 32 + BEHIND, data[2].1];
     let memory: Vec<usize> = (0..3).map(|k| buffer(&mut script, copies[k], data[k])).collect();
     let nulls = buffer(&mut script, 0x1_0000, (0, 0));
     let pages = buffer(&mut script, 0, put(&pages));
@@ -296,24 +306,26 @@ fn run_with(
             let rays = put(&data);
             let rays = buffer(&mut script, 0, rays);
             let heap = buffer(&mut script, HEAP_VIEWS as usize * 24, (0, 0));
-            let mut entry = |slot: u32, kind: &str, of: usize, bytes: usize| {
+            let mut entry = |slot: u32, kind: &str, of: usize, add: usize, bytes: usize| {
                 let at = slot as usize * 24;
-                writeln!(script, "address {heap} {at} {kind} {of} 0").unwrap();
+                writeln!(script, "address {heap} {at} {kind} {of} {add}").unwrap();
                 writeln!(script, "size {heap} {} {bytes}", at + 16).unwrap();
             };
             for k in 0..3 {
-                entry(VIEWS[k], "b", memory[k], copies[k]);
-                entry(VIEWS[k] + 1, "b", memory[k], copies[k]);
+                entry(VIEWS[k], "b", memory[k], 0, copies[k]);
+                entry(VIEWS[k] + 1, "b", memory[k], 0, copies[k]);
             }
             for k in [0, NULLS] {
-                entry(k, "b", nulls, 0);
-                entry(k + 1, "b", nulls, 0);
+                entry(k, "b", nulls, 0, 0);
+                entry(k + 1, "b", nulls, 0, 0);
             }
-            if r.data != Data::Empty {
-                entry(RAY_DATA, "b", rays, 4 * data.len());
+            if matches!(r.data, Data::Whole | Data::Invalid) {
+                entry(RAY_DATA, "b", rays, 0, 4 * data.len());
+            } else if r.data == Data::Other {
+                entry(RAY_DATA, "b", memory[1], most * 32, BEHIND);
             }
             for (k, &t) in r.known.iter().enumerate() {
-                entry(RAY_FIRST + k as u32, "s", t, 0);
+                entry(RAY_FIRST + k as u32, "s", t, 0, 0);
             }
             heaps.push(((r.known, r.data), heap));
             heap
@@ -329,9 +341,11 @@ fn run_with(
         for (k, b) in [pages, bitmap].into_iter().enumerate() {
             writeln!(script, "address {args} {} b {b} 0", 4 * ud.len() + 8 * k).unwrap();
         }
+        // Dword 0 behind the results.
+        let behind = if r.data == Data::Other { format!(" {} 1", most * 32) } else { String::new() };
         writeln!(
             script,
-            "run {} {heap} {args} {} {} {} {} {}",
+            "run {} {heap} {args} {} {} {} {} {}{behind}",
             r.program,
             4 * ud.len() + 16,
             r.rays.len() / 32,
@@ -360,6 +374,9 @@ fn run_with(
         .map(|(n, r)| {
             let bytes = std::fs::read(dir.join(format!("out{n}"))).expect("results");
             let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            let (rest, behind) = words[r.rays.len() * 8..].split_at((most - r.rays.len()) * 8);
+            let kept = rest.iter().chain(&behind[1..]).all(|&w| w == 0) && behind[0] == u32::from(r.data == Data::Other);
+            assert!(kept, "{name}, run {n}: written behind the results");
             Ran {
                 out: words.as_chunks::<8>().0.iter().take(r.rays.len()).copied().collect(),
                 ms: times.next().expect("times").split(' ').map(|x| x.parse().unwrap()).collect(),
@@ -705,6 +722,8 @@ enum Kind {
     /// A ray's mask of 2, held with a bit more that no instance has: the
     /// query is not given it, and the program refuses them itself.
     NotProven,
+    /// No register is left to choose a copy of the loop by.
+    Full,
 }
 
 /// The loop's mask test with a constant for the ray's mask:
@@ -748,7 +767,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
     let rows: Vec<usize> = s.tops.iter().map(|t| t.rows.len()).collect();
     println!("{name}: {} models, {rows:?} rows, {} KiB of nodes", s.models.len(), s.words.len() / 256);
     let mut programs = Vec::new();
-    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare, Kind::Parted, Kind::PartedLater, Kind::OtherMask, Kind::NotProven] {
+    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare, Kind::Parted, Kind::PartedLater, Kind::OtherMask, Kind::NotProven, Kind::Full] {
         for (h, m) in [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true), (HwRays::Auto, false)] {
             let (native, mut options) = match kind {
                 Kind::Plain => (walk::walk(1, false), settings(h)),
@@ -759,6 +778,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
                 Kind::PartedLater => (walk::parted(9), settings(h)),
                 Kind::OtherMask => (walk::with(&walk::parted(1), 1, &walk::MASK_TEST, &ONE), settings(h)),
                 Kind::NotProven => (walk::with(&walk::walk(1, false), 0, &walk::MASK_TEST, &UNPROVEN), settings(h)),
+                Kind::Full => (walk::no_register_left(&walk::walk(1, false)), settings(h)),
             };
             options.hw_rays_mask = m;
             programs.push((native, options));
@@ -785,7 +805,8 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
                 Same::Edges => d.lost * 100 <= c.rays.len(),
                 Same::Ways => {
                     let both = five[0].out.iter().zip(&g.out).zip(c.rays);
-                    let other = both.filter(|((a, b), ray)| a[4..6] != b[4..6] && !grazes(s, c.tops[0], ray)).count();
+                    // A few tell, and each is looked for in all triangles.
+                    let other = both.filter(|((a, b), ray)| a[4..6] != b[4..6] && !grazes(s, c.tops[0], ray)).take(20).count();
                     println!("        {other} rays with other hits on the way that no edge explains");
                     other == 0
                 }
@@ -889,6 +910,10 @@ fn walks_with_queries_find_what_the_walk_finds() {
         Case { name: "another known", known: &[1], same: Same::Bits, ..base },
         Case { name: "being changed", data: Data::Invalid, same: Same::Bits, ..base },
         Case { name: "no ray data", data: Data::Empty, same: Same::Bits, ..base },
+        Case { name: "something else in its place", data: Data::Other, same: Same::Bits, ..base },
+        Case { name: "no copy of the loop, 1 in 2 refused", program: Kind::Full, flags: EVERY | refuse(1), ..base },
+        Case { name: "no copy, no ray data", program: Kind::Full, data: Data::Empty, same: Same::Bits, ..base },
+        Case { name: "no copy, something else in its place", program: Kind::Full, data: Data::Other, same: Same::Bits, ..base },
     ]);
     let less = |name, by: f64| {
         let [off, first, _] = steps[name];

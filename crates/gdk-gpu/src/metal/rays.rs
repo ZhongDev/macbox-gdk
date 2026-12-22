@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use gdk_shader::rays::{
-    AT_LIMIT, AT_REST, AT_TOPS, LEAF_PAIR, LEAF_POINTER, MOST_INSTANCES, RAY_DATA_BYTES, RAY_FIRST, RAY_SLOTS, RAY_STRUCTURES, RAY_TOPS,
+    AT_LIMIT, AT_MARK, AT_REST, AT_TOPS, LEAF_PAIR, LEAF_POINTER, MARK, MOST_INSTANCES, RAY_DATA_BYTES, RAY_FIRST, RAY_SLOTS, RAY_STRUCTURES, RAY_TOPS,
     ROOT_POINTER, ROW_BYTES, TOP_BYTES,
 };
 
@@ -664,6 +664,8 @@ impl Rays {
                 ..Default::default()
             }),
         };
+        // SAFETY: inside the ray data, which nothing else has yet.
+        unsafe { &*((r.data.cpu + AT_MARK as usize) as *const AtomicU32) }.store(MARK, Ordering::Relaxed);
         for i in 0..DIRECTORY as usize {
             r.pair(i).store(u64::from(EMPTY) << 32, Ordering::Relaxed);
         }

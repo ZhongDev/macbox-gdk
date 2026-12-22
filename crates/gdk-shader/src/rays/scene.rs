@@ -398,6 +398,7 @@ impl Scene {
     pub fn ray_data(&self, known: &[usize]) -> Vec<u32> {
         let mut w = vec![0u32; AT_REST as usize / 4];
         w[AT_LIMIT as usize / 4] = known.len() as u32;
+        w[AT_MARK as usize / 4] = MARK;
         let leaves: Vec<u32> = self
             .models
             .iter()

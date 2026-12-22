@@ -28,8 +28,10 @@
 //! | 24 | the instance's index (diagnosis) |
 //! | 28 | 0 |
 //!
-//! Between the entries and the rows ([`AT_SCORES`]) the programs keep their
-//! scores, the one thing here that they write.
+//! Before the entries come how many are in use ([`AT_LIMIT`]) and
+//! [`MARK`]. Between them and the rows ([`AT_SCORES`]) the programs keep
+//! their scores, the one thing here that they write, and only where they
+//! find the mark.
 //!
 //! A leaf table is one dword per Metal primitive: the triangle's own node
 //! pointer ([`LEAF_POINTER`]), with [`LEAF_PAIR`].
@@ -57,6 +59,11 @@ pub const RAY_TOPS: u32 = 16;
 
 /// Byte offset of the number of entries in use (the highest index plus 1).
 pub const AT_LIMIT: u32 = 0;
+/// Byte offset of [`MARK`], which the host writes once: programs write
+/// their scores to nothing that has it not. The slot of a view heap that is
+/// not given the ray data may hold any view, or none.
+pub const AT_MARK: u32 = 4;
+pub const MARK: u32 = 0x7261_7973;
 /// Byte offset of the entries.
 pub const AT_TOPS: u32 = 0x40;
 pub const TOP_BYTES: u32 = 32;
@@ -81,6 +88,7 @@ pub const ROOT_POINTER: u32 = 0x3FFF_FFFF;
 
 const _: () = {
     assert!(RAY_FIRST + RAY_STRUCTURES == NULL_BUFFER_VIEW - 1);
+    assert!(AT_MARK == AT_LIMIT + 4 && AT_MARK < AT_TOPS);
     assert!(AT_TOPS + RAY_TOPS * TOP_BYTES <= AT_SCORES);
     assert!(AT_SCORES + 4 * SCORES <= AT_REST);
 };

@@ -22,9 +22,10 @@ cat > "$source/harness.mm" <<'EOF'
 //                                            top level's descriptor)
 //   size <buffer> <byte> <value>             a 64-bit number
 //   pipeline <container> <threads a group> [bounds]
-//   run <pipeline> <heap> <arguments> <bytes> <groups> <times> <out> <file>
-//                                            clears `out`, writes it to the
-//                                            file; prints the GPU's times
+//   run <pipeline> <heap> <arguments> <bytes> <groups> <times> <out> <file> [<byte> <value>]
+//                                            clears `out` (but for a dword of
+//                                            it), writes it to the file;
+//                                            prints the GPU's times
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
@@ -210,6 +211,7 @@ int main(int argc, char **argv)
                 printf("ran");
                 for (size_t k = 0; k < n(6); k++) {
                     memset(out.contents, 0, out.length);
+                    if (w.count > 10) *(uint32_t *)((char *)out.contents + n(9)) = (uint32_t)n(10);
                     printf(" %.4f", submit(^(id<MTLCommandBuffer> c) {
                         id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
                         [e setComputePipelineState:pipelines[n(1)]];
