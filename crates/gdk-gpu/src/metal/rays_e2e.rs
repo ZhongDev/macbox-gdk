@@ -166,8 +166,10 @@ impl Title {
                     slot::<extern "system" fn(This, This)>(list, 25 * 8)(list, runs);
                     slot::<extern "system" fn(This, u32, u32, u32)>(list, 14 * 8)(list, 1, 1, 1);
                 }
+                // Newer lists have two methods more before it.
+                let copy = if crate::list::has_newer_table(list) { 62 } else { 60 };
                 for &(to, from, bytes) in &script.copies {
-                    slot::<extern "system" fn(This, u64, u64, u64, u32)>(list, 60 * 8)(list, to, from, bytes, 0);
+                    slot::<extern "system" fn(This, u64, u64, u64, u32)>(list, copy * 8)(list, to, from, bytes, 0);
                 }
                 0
             }

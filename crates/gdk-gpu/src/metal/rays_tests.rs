@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+
 use super::*;
 use crate::metal::tests::{Memory, bridge};
 use crate::metal::{memory, pages};
@@ -168,7 +170,7 @@ fn model(rng: &mut Rng, nodes: usize, halves: bool) -> Model {
 /// twin has them.
 pub(super) struct World {
     pub(super) m: &'static Metal,
-    memory: Memory,
+    memory: std::mem::ManuallyDrop<Memory>,
     used: usize,
     table: Arc<pages::Table>,
     entries: pages::Ours,
@@ -186,7 +188,7 @@ impl World {
     }
 
     fn wrapped(m: &'static Metal, bytes: usize, first: usize, then: usize) -> World {
-        let memory = Memory::new(bytes.next_multiple_of(1 << 16));
+        let memory = std::mem::ManuallyDrop::new(Memory::new(bytes.next_multiple_of(1 << 16)));
         let mut at = 0;
         while at < memory.len {
             let len = (memory.len - at).min(if at == 0 { first } else { then });
@@ -260,6 +262,11 @@ impl Drop for World {
     fn drop(&mut self) {
         memory::unwrap(self.memory.at as usize, self.memory.len);
         pages::forget(&self.table);
+        // The pages go, their addresses stay taken: they are named for the
+        // run (`pages::name_holding`), and a test after this one may look for
+        // memory that is not.
+        // SAFETY: our allocation, no longer used.
+        unsafe { VirtualFree(self.memory.at.cast(), 0, MEM_DECOMMIT) };
     }
 }
 
