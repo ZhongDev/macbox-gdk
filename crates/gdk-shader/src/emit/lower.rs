@@ -1846,7 +1846,7 @@ impl<'a> Lower<'a> {
     /// What comes after the blocks: the phis' incoming values, then the
     /// module and what the host binds.
     fn finish(mut self) -> Result<Lowered, Stop> {
-        self.reset_rays();
+        self.enter_rays();
         self.each_lane(|l| l.fill_phis())?;
         #[cfg(test)]
         if self.paired {

@@ -480,6 +480,9 @@ struct Differs {
     /// hit is within 0.1% of one, they are not at one distance, and the ray
     /// does not start on either's triangle.
     unexplained: usize,
+    /// Hits at a distance where the ray is more than 5 cm away from all of
+    /// the triangle (from its bounds).
+    astray: usize,
     /// Other hits on the way.
     sums: usize,
 }
@@ -543,6 +546,18 @@ fn compare(scene: &Scene, c: &Case, want: &Ran, got: &Ran) -> Differs {
             continue;
         }
         d.sums += usize::from(w[4..6] != g[4..6]);
+        if c.flags & EXTENT_STAYS == 0 && g[1] != NONE {
+            let row = scene.tops[top].row_of(g[2]).expect("an instance of the top level");
+            let of = &scene.models[row.model].triangles;
+            let v = of.iter().find(|t| t.0 & LEAF_POINTER == g[1]).expect("a triangle of it").1;
+            let p = apply(&row.to_node, add(ray.origin, ray.dir, f32::from_bits(g[0])), 1.0);
+            let off = |k: usize| {
+                let of = v.map(|v| v[k]);
+                let (a, b) = (of.into_iter().fold(f32::MAX, f32::min), of.into_iter().fold(f32::MIN, f32::max));
+                p[k] < a - 0.05 || p[k] > b + 0.05
+            };
+            d.astray += usize::from((0..3).any(off));
+        }
         if let Some(r) = scene.tops[top].row_of(g[2]).filter(|r| r.root & 7 < 4) {
             assert_eq!(g[1] & !7, r.root & !7, "ray {n}: a triangle not of that part");
         }
@@ -607,7 +622,9 @@ fn layers(n: usize) -> Scene {
         index: k as u16,
         part: Part::Whole,
     });
-    s.top(&list, Halves::None);
+    // Its root has the other box type than the towns'.
+    s.top(&list, Halves::All);
+    assert_eq!(s.tops[0].root & 7, 4);
     s
 }
 
@@ -615,13 +632,15 @@ fn layers(n: usize) -> Scene {
 enum Same {
     /// But for rays along an edge, or that start on a triangle.
     Hits,
-    /// And the same hits on the way, the extent staying as it is, but for
-    /// 1 ray in 10,000 (`lower::rays::SEEN`).
+    /// And the same hits on the way, the extent staying as it is.
     Ways,
     /// The rays are aimed at edges, to a bit: Metal itself finds neither
     /// triangle for 1 in 500 of them. No more than 1 in 100 lost.
     Edges,
-    /// Software answers all of it: all but the steps.
+    /// The rays run along the triangles, where any test finds what it will:
+    /// what is found is where the triangle is.
+    Near,
+    /// Software answers all of it: every bit and as many steps.
     Bits,
 }
 
@@ -634,6 +653,9 @@ enum Kind {
     Two,
     /// None of the translator's other options.
     Bare,
+    /// A walk that goes on in a second loop after 6 or 9 steps.
+    Parted,
+    PartedLater,
 }
 
 #[derive(Clone, Copy)]
@@ -668,16 +690,18 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 2
     let rows: Vec<usize> = s.tops.iter().map(|t| t.rows.len()).collect();
     println!("{name}: {} models, {rows:?} rows, {} KiB of nodes", s.models.len(), s.words.len() / 256);
     let mut programs = Vec::new();
-    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare] {
+    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare, Kind::Parted, Kind::PartedLater] {
         for (h, m) in [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true)] {
-            let (loops, live, mut options) = match kind {
-                Kind::Plain => (1, false, settings(h)),
-                Kind::Live => (1, true, settings(h)),
-                Kind::Two => (2, false, settings(h)),
-                Kind::Bare => (1, false, Options { hw_rays: h, ..Options::default() }),
+            let (native, mut options) = match kind {
+                Kind::Plain => (walk::walk(1, false), settings(h)),
+                Kind::Live => (walk::walk(1, true), settings(h)),
+                Kind::Two => (walk::walk(2, false), settings(h)),
+                Kind::Bare => (walk::walk(1, false), Options { hw_rays: h, ..Options::default() }),
+                Kind::Parted => (walk::parted(6), settings(h)),
+                Kind::PartedLater => (walk::parted(9), settings(h)),
             };
             options.hw_rays_mask = m;
-            programs.push((walk::walk(loops, live), options));
+            programs.push((native, options));
         }
     }
     let mut runs = Vec::new();
@@ -697,17 +721,20 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 2
             let ms = g.ms.iter().copied().fold(f64::INFINITY, f64::min);
             println!("  {what:<5} {ms:.3} ms, {:.1} steps, {d:?}", steps as f64 / c.rays.len() as f64);
             let same = match c.same {
-                Same::Hits => true,
+                Same::Hits | Same::Near => true,
                 Same::Edges => d.lost * 100 <= c.rays.len(),
                 Same::Ways => {
                     let both = four[0].out.iter().zip(&g.out).zip(c.rays);
                     let other = both.filter(|((a, b), ray)| a[4..6] != b[4..6] && !grazes(s, c.tops[0], ray)).count();
                     println!("        {other} rays with other hits on the way that no edge explains");
-                    other * 10_000 <= c.rays.len()
+                    other == 0
                 }
-                Same::Bits => four[0].out.iter().zip(&g.out).all(|(a, b)| (&a[..3], &a[4..]) == (&b[..3], &b[4..])),
+                Same::Bits => four[0].out.iter().zip(&g.out).all(|(a, b)| a == b),
             };
-            if !same || d.unexplained > 0 || d.distance > 0 || c.same != Same::Edges && d.far * 20_000 > c.rays.len() {
+            if c.same == Same::Near && d.astray == 0 {
+                continue;
+            }
+            if !same || d.astray > 0 || d.unexplained > 0 || d.distance > 0 || c.same != Same::Edges && d.far * 20_000 > c.rays.len() {
                 wrong.push(format!("{} ({what}): {d:?}", c.name));
             }
         }
@@ -777,11 +804,16 @@ fn walks_with_queries_find_what_the_walk_finds() {
         Case { name: "two walks in a row, 1 in 2 refused", program: Kind::Two, flags: EVERY | refuse(1), ..base },
         Case { name: "no other option, 1 in 2 refused", program: Kind::Bare, flags: EVERY | refuse(1), ..base },
         Case { name: "two walks each, the first's tree unknown", program: Kind::Two, tops: [1, 0], walks: 2, known: &[0], ..base },
+        Case { name: "a walk of two loops", program: Kind::Parted, ..base },
+        Case { name: "a walk of two loops, 1 in 2 refused", program: Kind::Parted, flags: EVERY | refuse(1), ..base },
+        Case { name: "a walk of two loops, the second later", program: Kind::PartedLater, flags: EVERY | refuse(1), ..base },
+        Case { name: "a walk of two loops, unknown", program: Kind::Parted, known: &[1], same: Same::Bits, ..base },
         Case { name: "at edges, the ground alone", rays: &at_edges, flags: mask(4), same: Same::Edges, ..base },
         Case { name: "the other top level", tops: [1, 1], ..base },
         Case { name: "four walks in turn", tops: [1, 0], walks: 4, ..base },
         Case { name: "four walks, one tree unknown", tops: [1, 0], walks: 4, known: &[1], ..base },
         Case { name: "four walks, the other unknown", tops: [1, 0], walks: 4, known: &[0], ..base },
+        Case { name: "the last of 16 known", known: &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0], ..base },
         Case { name: "from one eye", rays: &eye, ..base },
         Case { name: "from one eye, 1 in 2 refused", rays: &eye, flags: EVERY | refuse(1), ..base },
         Case { name: "from one eye, 7 in 8 refused", rays: &eye, flags: EVERY | refuse(7), ..base },
@@ -855,6 +887,42 @@ fn a_long_query_goes_on_in_software() {
     ]);
 }
 
+/// Blades the rays run nearly along: a hit there has weights of little but
+/// rounding, and a distance made of them may be anything.
+#[test]
+#[ignore = "this Mac's GPU"]
+fn a_blade_is_met_where_it_is() {
+    use crate::rays::scene::Halves;
+    let mut rng = Rng(41);
+    let mut s = Scene::new(TREES);
+    // Upright, all with the same plane directions, 1 to 5 long.
+    let leaves: Vec<Leaf> = (0..4000)
+        .map(|_| {
+            let at = [rng.within(-10.0, 10.0), rng.within(-1.0, 1.0), rng.within(-10.0, 10.0)];
+            let (long, high) = (rng.within(1.0, 5.0), rng.within(0.1, 1.0));
+            Leaf::First([at, add(at, [1.0, 0.0, 0.37], long), add(at, [0.3, 1.0, 0.111], high)])
+        })
+        .collect();
+    let model = s.model(&leaves, Halves::Lowest);
+    let one = Instance { model, to_world: placed(0.4, 0.0, [1.0; 3], [3.0, 0.0, 5.0]), mask: 0xFF, index: 0, part: Part::Whole };
+    let below = Instance { model, to_world: placed(0.4, 0.0, [1.0; 3], [3.0, -500.0, 5.0]), mask: 0xFF, index: 1, part: Part::Whole };
+    s.top(&[one, below], Halves::None);
+    let row = &s.tops[0].rows[0];
+    let r: Vec<Ray> = (0..count())
+        .map(|_| {
+            let v = s.models[model].triangles[rng.next() as usize % 4000].1;
+            let (a, b) = (rng.within(0.0, 0.5), rng.within(0.0, 0.5));
+            let p = add(add(v[0], add(v[1], v[0], -1.0), a), add(v[2], v[0], -1.0), b);
+            let off = 10f32.powf(rng.within(-7.5, -3.0));
+            let dir = add([1.0, rng.within(-0.2, 0.2), 0.37], rng.unit(), off);
+            let from = add(p, dir, -rng.within(5.0, 20.0));
+            Ray { origin: apply(&row.to_world, from, 1.0), far: 1000.0, dir: apply(&row.to_world, dir, 0.0) }
+        })
+        .collect();
+    let base = Case { same: Same::Near, ..Case::of(&r, &[0]) };
+    check("blades", &s, &[Case { ..base }, Case { name: "1 in 2 refused", flags: EVERY | refuse(1), ..base }]);
+}
+
 /// `r` with directions of other lengths, some along an axis or in a plane of
 /// two.
 fn lengths(r: &[Ray]) -> Vec<Ray> {
@@ -886,7 +954,7 @@ fn odd_rays(n: usize, side: f32) -> Vec<Ray> {
             0 => x.dir[k % 3] = if of == 0.0 { f32::NAN } else { of },
             1 => x.origin[k % 3] = if of == 0.0 { f32::NAN } else { of },
             2 => x.dir = [0.0; 3],
-            _ => x.far = if of > 0.0 { f32::NAN } else { of },
+            _ => x.far = if of == 0.0 { -1.0 } else if of > 0.0 { f32::NAN } else { of },
         }
     }
     r

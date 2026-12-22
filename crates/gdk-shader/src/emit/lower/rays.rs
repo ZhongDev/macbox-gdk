@@ -13,7 +13,9 @@
 //!
 //! Which tests: a compute program of 32 lanes, a test that lies in one
 //! natural loop alone, which holds no other ([`plan`]), and whose nodes are
-//! read from title memory. The others are translated as without the option.
+//! read from title memory. The others are translated as without the option,
+//! and none of them may come after a loop that is served: they would not
+//! know an "ask me again" pointer the program still has.
 //!
 //! State ([`Made`]) is each lane's own thread memory, changed only where the
 //! instruction runs. `w` holds
@@ -24,10 +26,13 @@
 //! | 2-3 | phase: 1 a nearest hit was asked for, 2 the triangles come in turn, 3 no more |
 //! | 4 | the instance handed out reached its root box |
 //! | 5 | its triangle was handed out |
+//! | 6 | the loop was entered since the last test |
 //! | 8-15 | the top level's entry in the ray data |
 //!
-//! and is cleared on the edges into the loop. A triangle handed out counts
-//! as accepted when the extent has come down to its distance; the query is
+//! Where a loop was entered (bit 6, set on the edges into it) a walk may
+//! start whatever the mode was, or one go on that left an earlier loop with
+//! pointers on its stack: only "ask me again" says so. A triangle handed out
+//! counts as accepted when the extent has come down to its distance; the query is
 //! then told (or, after a nearest hit, done). Software is right from any
 //! node on, since the extent is the program's: an unknown root, a ray with
 //! no sound direction, a node not handed out or a query of more than
@@ -63,6 +68,7 @@ const IN_TURN: u32 = 2 << 2;
 const NO_MORE: u32 = 3 << 2;
 const ENTERED: u32 = 1 << 4;
 const TAKEN: u32 = 1 << 5;
+const AFRESH: u32 = 1 << 6;
 const ENTRY_SHIFT: u32 = 8;
 
 /// The tests a query may answer, and what they share once one is lowered.
@@ -96,7 +102,7 @@ struct Made {
     /// The last nodes of two triangles handed out of that instance, or
     /// [`NONE`].
     seen: [V; SEEN],
-    /// The nearest hit the program refused: instance, and primitive
+    /// The nearest hit the program refused: instance, and leaf word
     /// ([`NONE`]: all of the instance).
     ri: V,
     rp: V,
@@ -133,8 +139,9 @@ pub(super) struct Answer {
 }
 
 /// The node tests of `p` that a query may answer, with their loop's header:
-/// those in one natural loop alone that holds no other. `order` is its
-/// reverse postorder. None where a cycle has two ways in.
+/// those in one natural loop alone that holds no other, and from which no
+/// test is reached that is not one of them. `order` is its reverse
+/// postorder. None where a cycle has two ways in.
 pub(in crate::emit) fn plan(p: &Program, order: &[usize]) -> Vec<(Site, usize)> {
     let mut index = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {
@@ -179,7 +186,7 @@ pub(in crate::emit) fn plan(p: &Program, order: &[usize]) -> Vec<(Site, usize)> 
             loops.push((h, body));
         }
     }
-    tests
+    let mut found: Vec<(Site, usize)> = tests
         .iter()
         .filter_map(|&(b, i)| {
             let mut around = loops.iter().filter(|l| l.1.contains(&b));
@@ -188,7 +195,18 @@ pub(in crate::emit) fn plan(p: &Program, order: &[usize]) -> Vec<(Site, usize)> 
                 && tests.iter().filter(|t| body.contains(&t.0)).count() == 1;
             alone.then_some(((b, i), *h))
         })
-        .collect()
+        .collect();
+    // The blocks a test that is none of them is reached from.
+    let mut before: Set<usize> = Set::default();
+    let mut work: Vec<usize> = Vec::new();
+    work.extend(tests.iter().filter(|t| found.iter().all(|f| f.0 != **t)).map(|t| t.0));
+    while let Some(b) = work.pop() {
+        if before.insert(b) {
+            work.extend(p.blocks[b].preds.iter().filter(|&&q| index[q] != usize::MAX));
+        }
+    }
+    found.retain(|f| !before.contains(&f.0.0));
+    found
 }
 
 fn is_node_test(inst: &Inst) -> bool {
@@ -231,13 +249,15 @@ impl Lower<'_> {
         }
     }
 
-    /// Clears the state on the edges into the loops, once all blocks are
-    /// lowered.
-    pub(super) fn reset_rays(&mut self) {
+    /// Notes in the state that a loop is entered, on the edges into them,
+    /// once all blocks are lowered.
+    pub(super) fn enter_rays(&mut self) {
         let Some(m) = self.rays.made else { return };
-        let zero = self.s.m.i32(0);
+        let afresh = self.s.m.i32(AFRESH);
         for via in std::mem::take(&mut self.rays.entries) {
-            self.s.m.store(via, m.w, zero);
+            let w = self.s.m.load(via, m.w);
+            let w = self.s.m.bin(via, Bin::Or, w, afresh);
+            self.s.m.store(via, m.w, w);
         }
     }
 
@@ -263,7 +283,8 @@ impl Lower<'_> {
         let mut float = || self.s.m.alloca(e, f32t);
         let [ct, he, tmin] = std::array::from_fn(|_| float());
         let ray = std::array::from_fn(|_| float());
-        self.s.m.store(e, w, zero);
+        let afresh = self.s.m.i32(AFRESH);
+        self.s.m.store(e, w, afresh);
         let m = Made {
             q,
             data,
@@ -457,7 +478,7 @@ impl Lower<'_> {
         let tk = self.eighth(lo, hi);
         let tk = self.or2(tk, ty);
         let w = self.get_slot(m.w);
-        let given = self.bits_are(w, MODE | TAKEN, 1 | TAKEN);
+        let given = self.bits_are(w, MODE | TAKEN | AFRESH, 1 | TAKEN);
         let last = self.get_slot(m.tk);
         let same = self.is(pred::EQ, tk, last);
         self.and2(given, same)
@@ -534,18 +555,27 @@ impl Lower<'_> {
         let [at_top, top_type, in_root, root_type] = [r[0], r[1], r[2], r[3]];
         let row_root = [r[4], r[5], r[6]];
 
-        // A walk starts at a true root.
+        // A walk starts at a true root, and where the loop was entered
+        // unless it goes on from an earlier one. (In that one's instance at
+        // the true root it may be either: software.)
         let hardware = self.bits_are(w, MODE, 1);
-        let fresh = self.bits_are(w, MODE, 0);
-        let again = self.and2(at_top, top_type);
-        let again = self.and2(hardware, again);
-        let start = self.or2(fresh, again);
+        let afresh = self.bits_are(w, AFRESH, AFRESH);
+        let true_top = self.and2(at_top, top_type);
+        let true_root = self.and2(in_root, root_type);
+        let ours = self.or2(at_top, in_root);
+        let is_true = self.or2(true_top, true_root);
+        let asked = self.not(is_true);
+        let asked = self.and2(ours, asked);
+        let asked = self.and2(hardware, asked);
+        let again = self.and2(hardware, true_top);
+        let not_asked = self.not(asked);
+        let anew = self.and2(afresh, not_asked);
+        let start = self.or2(anew, again);
         self.when_else(
             start,
             |l| l.ray_start(m, node, ty, ray, w),
             |l| {
                 l.when(hardware, |l| {
-                    let ours = l.or2(at_top, in_root);
                     l.when_else(
                         ours,
                         |l| l.ray_next(m, at_top, row_root, ray),
@@ -667,8 +697,9 @@ impl Lower<'_> {
 
         // 0 to 2 and 1 to 3.
         self.cur = missing;
-        let two = self.k(2);
+        let (two, keep) = (self.k(2), self.k(!AFRESH));
         let state = self.or2(w, two);
+        let state = self.and2(state, keep);
         self.set_slot(m.w, state);
         self.s.m.terminate(missing, Term::Br(join));
         self.cur = join;
@@ -716,7 +747,7 @@ impl Lower<'_> {
         let go_on = self.or2(taken, skip);
         let (entered, zero) = (self.k(ENTERED), self.k(0));
         let entered = self.s.m.select(self.cur, at_top, zero, entered);
-        let keep = self.k(!TAKEN);
+        let keep = self.k(!(TAKEN | AFRESH));
         let state = self.and2(w, keep);
         let state = self.or2(state, entered);
         self.set_slot(m.w, state);
@@ -779,8 +810,9 @@ impl Lower<'_> {
         // a triangle node, the program has been to that.
         let rows = self.get_slot(m.rows);
         let row = self.row_at(rows, ci);
-        let [mask] = self.ray_data(m, row, 20);
-        let rp = self.s.m.select(self.cur, skip, none, cp);
+        let [leaves, mask] = self.ray_data(m, row, 16);
+        let leaf = self.leaf(m, leaves, cp);
+        let rp = self.s.m.select(self.cur, skip, none, leaf);
         let start = |l: &mut Self, flags: u32, phase: u32| {
             l.set_k(m.flags, flags);
             l.change_w(m, PHASE, phase);
@@ -921,19 +953,18 @@ impl Lower<'_> {
         let i = self.query_int(m, 201);
         let p = self.query_int(m, 204);
         let beyond = self.is(pred::OGT, t, far);
-        let same = self.is(pred::EQ, i, ri);
+        let in_refused = self.is(pred::EQ, i, ri);
         let whole = self.is(pred::EQ, rp, none);
-        let that = self.is(pred::EQ, p, rp);
-        let refused = self.or2(whole, that);
-        let refused = self.and2(same, refused);
+        let refused = self.and2(in_refused, whole);
         let skipped = self.is(pred::EQ, i, old);
         let drop = self.or2(beyond, refused);
         let drop = self.or2(drop, skipped);
         self.s.m.terminate(some, Term::CondBr(drop, head, look));
 
-        // Then those its leaf tells: the other triangle of a node handed
-        // out, whose two the program visits; a triangle the program
-        // cannot reach, as the instance's root is another one.
+        // Then those its leaf tells: the nearest one refused; the other
+        // triangle of a node handed out, whose two the program visits; a
+        // triangle the program cannot reach, as the instance's root is
+        // another one.
         self.cur = look;
         let row = self.row_at(rows, i);
         let [root, _, _, leaves] = self.ray_data(m, row, 4);
@@ -947,6 +978,12 @@ impl Lower<'_> {
         }
         let seen = self.and2(pair, visiting);
         let seen = self.and2(seen, node);
+        let that = self.is(pred::EQ, leaf, rp);
+        let beside = self.same_leaf(leaf, rp);
+        let beside = self.and2(pair, beside);
+        let that = self.or2(that, beside);
+        let that = self.and2(in_refused, that);
+        let seen = self.or2(seen, that);
         let (seven, four) = (self.k(7), self.k(4));
         let kind = self.and2(root, seven);
         let leaf_root = self.is(pred::IULT, kind, four);

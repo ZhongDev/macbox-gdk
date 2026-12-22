@@ -722,7 +722,9 @@ impl Lower<'_> {
         child
     }
 
-    /// The triangle result of a triangle node (`w`: its 16 dwords).
+    /// The triangle result of a triangle node (`w`: its 16 dwords). In the
+    /// lanes `found` a ray query says that the ray meets it: a hit also just
+    /// past an edge.
     fn bvh_triangle(&mut self, w: &[V], ty: V, ray: &Ray, found: Option<V>) -> [V; 4] {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -812,11 +814,25 @@ impl Lower<'_> {
         };
         let (ge, le) = (all(self, pred::OGE), all(self, pred::OLE));
         let mut inside = self.s.m.bin(c, Bin::Or, ge, le);
-        if let Some(found) = found {
-            inside = self.s.m.bin(c, Bin::Or, inside, found);
-        }
         let vw = self.s.m.bin(c, Bin::Add, v, ww);
         let det = self.s.m.bin(c, Bin::Add, u, vw);
+        if let Some(found) = found {
+            // Past an edge by as little as rounding makes it. Not by any
+            // more: with a weight well below 0 the distance is not one on
+            // the triangle, as where the ray runs along its plane.
+            let behind = self.s.m.cmp(c, pred::OLT, det, zero);
+            let least = self.s.m.f32((-1e-3f32).to_bits());
+            let size = abs(self, det);
+            let least = self.s.m.bin(c, Bin::Mul, size, least);
+            let mut near = found;
+            for x in [u, v, ww] {
+                let minus = self.s.m.bin(c, Bin::Sub, zero, x);
+                let x = self.s.m.select(c, behind, minus, x);
+                let x = self.s.m.cmp(c, pred::OGE, x, least);
+                near = self.s.m.bin(c, Bin::And, near, x);
+            }
+            inside = self.s.m.bin(c, Bin::Or, inside, near);
+        }
         let ua = self.s.m.bin(c, Bin::Mul, u, a[2]);
         let vb = self.s.m.bin(c, Bin::Mul, v, b[2]);
         let wc = self.s.m.bin(c, Bin::Mul, ww, cc[2]);

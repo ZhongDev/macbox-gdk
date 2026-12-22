@@ -38,7 +38,8 @@ fn planned(code: &[u32]) -> usize {
     lower::rays::plan(&p, &ir::reverse_postorder(&p.blocks)).len()
 }
 
-/// A test is a walk's when it lies in one loop alone, which holds no other.
+/// A test is a walk's when it lies in one loop alone, which holds no other,
+/// and the program comes to none that is not a walk's afterwards.
 #[test]
 fn which_node_tests_are_a_walk() {
     let test = &NODE_TEST[..];
@@ -50,12 +51,16 @@ fn which_node_tests_are_a_walk() {
     assert_eq!(planned(&looped(&[&start()[..], &one].concat())), 0, "a loop round the walk");
     assert_eq!(planned(&looped(&[test, &one].concat())), 0, "tests in both loops of a nest");
     assert_eq!(planned(&looped(&[test, &looped(&start())].concat())), 1, "a loop beside the test in its loop");
-    let walk = |n| {
-        let w = walk::walk(n, false);
+    let two = looped(&[test, test].concat());
+    assert_eq!(planned(&[&one[..], test].concat()), 0, "a test after the loop");
+    assert_eq!(planned(&[&one[..], &two].concat()), 0, "two in a loop after it");
+    assert_eq!(planned(&[&two[..], &one].concat()), 1, "two in a loop before it");
+    assert_eq!(planned(&[test, &one, &one].concat()), 2, "a test before them");
+    let walk = |w: NativeProgram| {
         let p = ir::build(&w.code, false, w.vgprs).expect("ir");
         lower::rays::plan(&p, &ir::reverse_postorder(&p.blocks)).len()
     };
-    assert_eq!([walk(1), walk(2)], [1, 2]);
+    assert_eq!([walk::walk(1, false), walk::walk(2, false), walk::parted(6)].map(walk), [1, 2, 2]);
 }
 
 /// Queries are made with the option alone, in compute programs of 32 lanes
@@ -101,8 +106,7 @@ fn the_option_changes_walks_alone() {
 #[test]
 fn the_clean_up_keeps_what_a_query_does() {
     use bitcode::opt::check;
-    for (loops, live) in [(1, false), (2, false), (1, true)] {
-        let native = walk::walk(loops, live);
+    for native in [walk::walk(1, false), walk::walk(2, false), walk::walk(1, true), walk::parted(6)] {
         for (hw_rays, hw_rays_mask) in [(HwRays::First, false), (HwRays::First, true), (HwRays::All, false)] {
             check::arm(true);
             let sh = translate(&native, Options { hw_rays, hw_rays_mask, shader_clean: clean::ALL, ..Options::default() });

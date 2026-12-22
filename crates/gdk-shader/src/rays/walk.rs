@@ -54,6 +54,28 @@ pub fn table_index(instance: u32, triangle: u32) -> usize {
 /// The walk: `loops` of it one after the other (1 or 2), with [`LIVE`]
 /// dwords held through them if `live`. Groups of 32 threads.
 pub fn walk(loops: u32, live: bool) -> NativeProgram {
+    let begun = |n| if n == 0 { BEGIN.to_vec() } else { [AGAIN, BEGIN].concat() };
+    let code: Vec<u32> = (0..loops).flat_map(|n| [&begun(n)[..], LOOP].concat()).collect();
+    whole(&code, live)
+}
+
+/// One walk that leaves its loop after `steps` steps (1 to 64) and goes on
+/// in a second one, with the pointers it has yet to visit.
+pub fn parted(steps: u32) -> NativeProgram {
+    let (back, end) = (LOOP.len() - 2, LOOP[LOOP.len() - 1]);
+    let more = [
+        0x7D88_4C80 + steps, // v_cmp_gt_u32_e32 vcc_lo, <steps>, v38
+        0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+        LOOP[back] - 2, // s_cbranch_execnz loop
+        end,
+        0x7D84_6680, // v_cmp_eq_u32_e32 vcc_lo, 0, v51
+        0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+    ];
+    whole(&[BEGIN, &LOOP[..back], &more, LOOP].concat(), false)
+}
+
+/// The program round the walk `of`.
+fn whole(of: &[u32], live: bool) -> NativeProgram {
     let mut code = START.to_vec();
     if live {
         // s_and_b32 s22, s22, 0xffff0000
@@ -66,13 +88,7 @@ pub fn walk(loops: u32, live: bool) -> NativeProgram {
         }
         code.push(0xBF8C_0070);
     }
-    for n in 0..loops {
-        if n > 0 {
-            code.extend(AGAIN);
-        }
-        code.extend(BEGIN);
-        code.extend(LOOP);
-    }
+    code.extend(of);
     if live {
         // v_add_nc_u32_e32 v38, v38, v[66+2k]
         // v_xor_b32_e32 v38, v38, v[67+2k]
