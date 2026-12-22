@@ -76,6 +76,12 @@ pub(crate) enum Kind {
     /// Rectangles of a render target or depth-stencil texture, by a draw
     /// ([`Stream::clear_rects`]).
     ClearRect = 32,
+    /// Compute kernels of `metal::rays` ([`Stream::ray_kernels`]).
+    RayKernels = 33,
+    /// Bottom-level acceleration structures built ([`Stream::ray_bottoms`]).
+    RayBottoms = 34,
+    /// A top-level one ([`Stream::ray_top`]).
+    RayTop = 35,
 }
 
 /// What [`Stream::clear_rects`] writes.
@@ -806,6 +812,32 @@ impl Stream {
         *header |= Self::COPY_STENCIL_PLANE_BIT;
     }
 
+    /// Kernels of `metal::rays` with their arguments at `arguments` (buffer,
+    /// offset), as `rays::Step` encodes each: which one and how, and its
+    /// threads or the thread groups at `level`.
+    pub(crate) fn ray_kernels(&mut self, arguments: (Handle, u64), level: (Handle, u64), steps: &[[u64; 2]]) {
+        let mut o = vec![arguments.0, arguments.1, level.0, level.1];
+        o.extend(steps.iter().flatten());
+        self.push(Kind::RayKernels, &o);
+    }
+
+    /// Builds bottom-level structures, each (structure, triangles, their
+    /// offset in `corners`, its offset in `scratch`), perhaps at once.
+    pub(crate) fn ray_bottoms(&mut self, corners: Handle, scratch: Handle, builds: &[[u64; 4]]) {
+        let mut o = vec![corners, scratch];
+        o.extend(builds.iter().flatten());
+        self.push(Kind::RayBottoms, &o);
+    }
+
+    /// Builds top-level `structure` of at most `most` instances from
+    /// indirect instance descriptors and their count.
+    pub(crate) fn ray_top(&mut self, structure: Handle, most: u32, instances: (Handle, u64), count: (Handle, u64), scratch: (Handle, u64)) {
+        self.push(
+            Kind::RayTop,
+            &[structure, u64::from(most), instances.0, instances.1, count.0, count.1, scratch.0, scratch.1],
+        );
+    }
+
     /// Commands recorded.
     #[cfg(test)]
     pub(crate) fn commands(&self) -> usize {
@@ -1061,6 +1093,16 @@ mod tests {
         assert_eq!(s.commands(), 2);
         assert_eq!(s.words()[0] >> 16, 7 + 2 * 16384);
         assert_eq!(s.words()[7 + 2 * 16384] >> 16, 9);
+    }
+
+    #[test]
+    fn ray_commands_are_framed() {
+        let mut s = Stream::default();
+        s.ray_kernels((1, 2), (3, 4), &[[5, 6], [7, 8]]);
+        s.ray_bottoms(9, 10, &[[11, 12, 13, 14]]);
+        s.ray_top(15, 16, (17, 18), (19, 20), (21, 22));
+        let words: Vec<u64> = [33 | 9 << 16].into_iter().chain(1..=8).chain([34 | 7 << 16]).chain(9..=14).chain([35 | 9 << 16]).chain(15..=22).collect();
+        assert_eq!(s.words(), words);
     }
 
     #[test]

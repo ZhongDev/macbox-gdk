@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 29
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3987,6 +3987,13 @@ enum {
     K_CLEAR_RECT = 32, // what (0 float, 1 unsigned, 2 signed colour; 4 | 1 depth | 2 stencil), target,
                      // level | first slice << 16, slices, v0 | v1 << 32 (depth bits | stencil << 32),
                      // v2 | v3 << 32, then per rectangle x | y << 32, width | height << 32
+    K_RAY_KERNELS = 33, // arguments buffer, offset, buffer of a level's thread groups, offset, then per
+                     // dispatch: kernel (RAY_*) | 1 << 8 (after a barrier) | 1 << 9 (a level's thread
+                     // groups), threads
+    K_RAY_BOTTOMS = 34, // corners buffer, scratch buffer, then per bottom-level structure to build: it,
+                     // its triangles, their offset in the corners, its offset in the scratch
+    K_RAY_TOP = 35,  // structure, most instances, instances buffer, offset, count buffer, offset,
+                     // scratch buffer, offset
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects (a record) | records << 32, elems_len, elems...
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
@@ -4697,6 +4704,490 @@ static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuf
     [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
+// MACBOX_HW_RAYS: compute kernels that read the console's ray-tracing trees
+// in title memory and write what Metal's acceleration structures are built
+// from (crates/gdk-gpu/src/metal/rays.rs says how they follow each other and
+// has the same structs; node formats: crates/gdk-shader/src/emit/lower/bvh.rs).
+// A tree is walked a level at a time from its root, all trees of a batch
+// together. Every loop is bounded, whatever memory holds.
+static const char *RAYS_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "constant uint NONE = 0xffffffffu, LEAF = 0x1fffffffu, PAIR = 0x80000000u, NO_ROOT = 0x3fffffffu;\n"
+    "// Why a structure cannot be used (metal/rays.rs, WHY): a bit each.\n"
+    "constant uint UNKNOWN = 1, STALE = 2, OVERFLOW = 4, LEVELS = 8, UNNAMED = 16, SPLIT = 32, MATRIX = 64, ODD = 128;\n"
+    "struct Args {\n"
+    "    ulong table, entries;               // a view heap twin's page table and entries\n"
+    "    ulong data;                         // the ray data\n"
+    "    ulong dir, recs, live, stamps, names, owners, stats;    // the book, kept for the run\n"
+    "    ulong jobs, groups;                 // this recording's\n"
+    "    ulong tail, counts, queue, corners, leaves, best, desc, made;   // scratch\n"
+    "    uint queue_most, dir_mask, frame, kind;\n"
+    "    uint k, generation, slot, serial, rows, rows_most, forgets, pad;\n"
+    "};\n"
+    "struct Job { ulong va, as; uint slot0, most, nodes_most, leaves, rec, structure, serial, pad; };\n"
+    "struct Rec { ulong as; uint base, leaves, structure, serial, root, print, count, why, reach, pad; };\n"
+    "struct Tail { atomic_uint tail; uint start, end, pad; uint groups[3]; uint pad2; };\n"
+    "struct Count { atomic_uint leaves, nodes, why, reach; };\n"
+    "struct Owner { uint allowed, now, reach, pad; };\n"
+    "struct Forget { uint kind, index, generation, why; };\n"
+    "struct Row { uint node, root, low, high, leaves, mask, index, pad; };\n"
+    "struct Top { uint low, high, root, rows, count, slot, serial, pad; };\n"
+    "// MTLIndirectAccelerationStructureInstanceDescriptor, its matrix in rows.\n"
+    "struct Desc { packed_float4 m[3]; uint options, mask, functions, user; packed_uint2 as; };\n"
+    "static_assert(sizeof(Args) == 208 && sizeof(Job) == 48 && sizeof(Rec) == 48 && sizeof(Desc) == 72, \"metal/rays.rs has the same\");\n"
+    "#define A constant Args &a [[buffer(0)]]\n"
+    "#define AT(T, p) ((device T *)(p))\n"
+    "#define LOAD(x) atomic_load_explicit(&(x), memory_order_relaxed)\n"
+    "#define STORE(x, v) atomic_store_explicit(&(x), (v), memory_order_relaxed)\n"
+    "#define ADD(x, v) atomic_fetch_add_explicit(&(x), (v), memory_order_relaxed)\n"
+    "#define OR(x, v) atomic_fetch_or_explicit(&(x), (v), memory_order_relaxed)\n"
+    "\n"
+    "// 64 bytes of title memory at a multiple of 64, through the page table; 0\n"
+    "// where it names nothing. (A longer node can lie in two wraps.)\n"
+    "static device const uint *block(constant Args &a, ulong va) {\n"
+    "    if (va >> 40) return 0;\n"
+    "    device const uint *t = AT(const uint, a.table);\n"
+    "    uint b = t[uint(va >> 28)];\n"
+    "    if (!b) return 0;\n"
+    "    uint2 e = AT(const uint2, a.table + 16384)[b * 4096 + (uint(va >> 16) & 4095)];\n"
+    "    device const ulong *h = AT(const ulong, a.entries + ulong(e.x) * 24);\n"
+    "    uint len = uint(h[2]), off = uint(va) - e.y;\n"
+    "    ulong g = h[0];\n"
+    "    return g && len >= 64 && off <= len - 64 ? AT(const uint, g + off) : 0;\n"
+    "}\n"
+    "static ulong node_at(ulong base, uint p) { return base + (ulong(p & ~7u) << 3); }\n"
+    "static bool is_box(uint p) { return (p & 6) == 4; }\n"
+    "// The words of the box or triangle node `p`, mixed; false: not named.\n"
+    "static bool print_of(constant Args &a, ulong base, uint p, thread uint &print) {\n"
+    "    uint h = 2166136261u;\n"
+    "    for (uint k = 0; k < ((p & 7) == 5 ? 2u : 1u); k++) {\n"
+    "        device const uint *w = block(a, node_at(base, p) + 64 * k);\n"
+    "        if (!w) return false;\n"
+    "        for (uint i = 0; i < 16; i++) h = (h ^ w[i]) * 16777619u;\n"
+    "    }\n"
+    "    print = h;\n"
+    "    return true;\n"
+    "}\n"
+    "// The leaf words of triangle pointer `p`: two where its node holds two\n"
+    "// triangles and a walk given the first goes on to the second by itself.\n"
+    "static uint leaf_words(constant Args &a, ulong base, uint p, thread uint *l, thread uint &why) {\n"
+    "    if ((p & 7) == 0) {\n"
+    "        device const uint *w = block(a, node_at(base, p));\n"
+    "        if (!w) { why |= UNNAMED; return 0; }\n"
+    "        if (w[12] & 0x80) { l[0] = p | PAIR; l[1] = p | 1 | PAIR; return 2; }\n"
+    "    }\n"
+    "    l[0] = p;\n"
+    "    return 1;\n"
+    "}\n"
+    "static device uint *leaves_of(constant Args &a, thread const Job &b) { return AT(uint, a.kind ? a.leaves : a.data + b.leaves); }\n"
+    "\n"
+    "kernel void rays_begin(A) {\n"
+    "    device Tail &t = *AT(Tail, a.tail);\n"
+    "    STORE(t.tail, 0);\n"
+    "    t.start = t.end = 0;\n"
+    "}\n"
+    "kernel void rays_seed(A, uint j [[thread_position_in_grid]]) {\n"
+    "    Job b = AT(const Job, a.jobs)[j];\n"
+    "    uint why = 0, root = NONE, print = 0, count = 0, nodes = 0, l[2];\n"
+    "    device const uint *h = block(a, b.va);\n"
+    "    if (!h) why = UNNAMED;\n"
+    "    else if (h[12] == NONE) why = ODD;\n"
+    "    else {\n"
+    "        root = h[12] & LEAF;\n"
+    "        if (!print_of(a, b.va, root, print)) why = UNNAMED;\n"
+    "        else if (is_box(root)) {\n"
+    "            uint at = ADD(AT(Tail, a.tail)->tail, 1);\n"
+    "            if (at < a.queue_most) AT(uint2, a.queue)[at] = uint2(j, root); else why = OVERFLOW;\n"
+    "            nodes = 1;\n"
+    "        } else if (a.kind == 0 && (root & 7) < 4) {\n"
+    "            count = leaf_words(a, b.va, root, l, why);\n"
+    "            for (uint k = 0; k < count && k < b.most; k++) leaves_of(a, b)[k] = l[k];\n"
+    "        } else why = ODD;\n"
+    "    }\n"
+    "    device Count &c = AT(Count, a.counts)[j];\n"
+    "    STORE(c.leaves, count); STORE(c.nodes, nodes); STORE(c.why, why); STORE(c.reach, root == NONE ? 2 : (root >> 3) + 2);\n"
+    "    if (a.kind == 0) AT(Rec, a.recs)[b.rec] = Rec{b.as, uint(b.va >> 8), b.leaves, b.structure, b.serial, root, print, 0, UNKNOWN, 0, 0};\n"
+    "    else AT(uint, a.made)[1] = root;\n"
+    "}\n"
+    "// The next level: what was put on the queue since the last one.\n"
+    "kernel void rays_step(A) {\n"
+    "    device Tail &t = *AT(Tail, a.tail);\n"
+    "    uint to = min(LOAD(t.tail), a.queue_most);\n"
+    "    t.start = t.end; t.end = to;\n"
+    "    t.groups[0] = (to - t.start + 31) / 32; t.groups[1] = t.groups[2] = 1;\n"
+    "}\n"
+    "kernel void rays_walk(A, uint i [[thread_position_in_grid]]) {\n"
+    "    device Tail &t = *AT(Tail, a.tail);\n"
+    "    uint at = t.start + i;\n"
+    "    if (at >= t.end) return;\n"
+    "    uint2 q = AT(const uint2, a.queue)[at];\n"
+    "    Job b = AT(const Job, a.jobs)[q.x];\n"
+    "    device Count &c = AT(Count, a.counts)[q.x];\n"
+    "    device const uint *w = block(a, node_at(b.va, q.y));\n"
+    "    if (!w) { OR(c.why, UNNAMED); return; }\n"
+    "    uint4 child = *(device const uint4 *)w;\n"
+    "    uint l[8], d[4], nl = 0, nd = 0, why = 0, reach = 0;\n"
+    "    for (uint k = 0; k < 4; k++) {\n"
+    "        if (child[k] == NONE) continue;\n"
+    "        uint p = child[k] & LEAF;\n"
+    "        reach = max(reach, (p >> 3) + 2);\n"
+    "        if (is_box(p)) d[nd++] = p;\n"
+    "        else if (a.kind ? (p & 7) == 6 : (p & 7) < 4) {\n"
+    "            if (a.kind) l[nl++] = p; else nl += leaf_words(a, b.va, p, l + nl, why);\n"
+    "        } else why |= ODD;\n"
+    "    }\n"
+    "    if (nl) {\n"
+    "        uint to = ADD(c.leaves, nl);\n"
+    "        for (uint k = 0; k < nl; k++) if (to + k < b.most) leaves_of(a, b)[to + k] = l[k];\n"
+    "    }\n"
+    "    // A tree that is none (a loop, freed memory) ends at its own bound, and\n"
+    "    // leaves the others of the batch their room on the queue.\n"
+    "    if (nd) {\n"
+    "        if (ADD(c.nodes, nd) + nd > b.nodes_most) why |= OVERFLOW;\n"
+    "        else {\n"
+    "            uint to = ADD(t.tail, nd);\n"
+    "            for (uint k = 0; k < nd; k++) if (to + k < a.queue_most) AT(uint2, a.queue)[to + k] = uint2(q.x, d[k]); else why |= OVERFLOW;\n"
+    "        }\n"
+    "    }\n"
+    "    atomic_fetch_max_explicit(&c.reach, reach, memory_order_relaxed);\n"
+    "    if (why) OR(c.why, why);\n"
+    "}\n"
+    "// Nodes left when every level recorded was walked.\n"
+    "kernel void rays_rest(A, uint i [[thread_position_in_grid]]) {\n"
+    "    device Tail &t = *AT(Tail, a.tail);\n"
+    "    if (t.start + i < t.end) OR(AT(Count, a.counts)[AT(const uint2, a.queue)[t.start + i].x].why, LEVELS);\n"
+    "}\n"
+    "// Every slot of every bottom level: a triangle, or NaN past what it holds.\n"
+    "kernel void rays_corners(A, uint i [[thread_position_in_grid]]) {\n"
+    "    uint j = AT(const uint, a.groups)[i >> 6];\n"
+    "    Job b = AT(const Job, a.jobs)[j];\n"
+    "    device Count &c = AT(Count, a.counts)[j];\n"
+    "    uint s = i - b.slot0;\n"
+    "    float3 v[3] = {float3(NAN), float3(NAN), float3(NAN)};\n"
+    "    if (s < b.most && s < LOAD(c.leaves)) {\n"
+    "        uint p = leaves_of(a, b)[s];\n"
+    "        const uchar3 T[4] = {uchar3(0, 1, 2), uchar3(1, 3, 2), uchar3(2, 3, 4), uchar3(2, 4, 0)};\n"
+    "        device const uint *w = block(a, node_at(b.va, p & LEAF));\n"
+    "        if (w) for (uint k = 0; k < 3; k++) v[k] = float3(((device const packed_float3 *)w)[T[p & 3][k]]);\n"
+    "        else OR(c.why, UNNAMED);\n"
+    "    }\n"
+    "    for (uint k = 0; k < 3; k++) AT(packed_float3, a.corners)[3 * i + k] = v[k];\n"
+    "}\n"
+    "static void tally(constant Args &a, uint at, uint why) {\n"
+    "    device atomic_uint *s = AT(atomic_uint, a.stats) + at;\n"
+    "    ADD(s[why ? 1 : 0], 1);\n"
+    "    for (uint k = 0; k < 16; k++) if (why >> k & 1) ADD(s[2 + k], 1);\n"
+    "}\n"
+    "kernel void rays_finish(A, uint j [[thread_position_in_grid]]) {\n"
+    "    Job b = AT(const Job, a.jobs)[j];\n"
+    "    device Count &c = AT(Count, a.counts)[j];\n"
+    "    device Rec &r = AT(Rec, a.recs)[b.rec];\n"
+    "    uint n = LOAD(c.leaves), why = LOAD(c.why) | (n > b.most ? OVERFLOW : 0);\n"
+    "    r.count = n; r.why = why; r.reach = LOAD(c.reach);\n"
+    "    tally(a, 0, why);\n"
+    "    if (!why) ADD(AT(atomic_uint, a.stats)[40], n);\n"
+    "}\n"
+    "kernel void rays_forget(A, uint i [[thread_position_in_grid]]) {\n"
+    "    Forget f = AT(const Forget, a.groups)[i];\n"
+    "    if (f.kind == 0) { AT(Rec, a.recs)[f.index].why = f.why; return; }\n"
+    "    if (AT(Owner, a.owners)[f.index].now != f.generation) return;\n"
+    "    AT(Top, a.data + 64)[f.index].root = 0;\n"
+    "    for (uint w = 0; w < 512; w++) AT(uint, a.names)[f.index * 512 + w] = 0;\n"
+    "}\n"
+    "\n"
+    "// The top level: the walk above gives its instance nodes, of 128 bytes:\n"
+    "// the matrix to the world at +0, the mask in the top byte of +48, the root\n"
+    "// in the bottom level at +56 (bit 31: the matrix to it is the identity), the\n"
+    "// bottom level's address / 256 at +60, the offset and the rows of the matrix\n"
+    "// to it at +64 and +76, the index at +112. (WinMac, GPL-3, names the fields.)\n"
+    "kernel void rays_open(A) {\n"
+    "    device Owner &o = AT(Owner, a.owners)[a.k];\n"
+    "    STORE(*AT(atomic_uint, a.made), 0);\n"
+    "    if (o.allowed != a.generation && o.now != a.generation) return;    // another top level's entry by now\n"
+    "    AT(Top, a.data + 64)[a.k].root = 0;\n"
+    "    o.now = o.allowed == a.generation ? a.generation : 0;\n"
+    "    for (uint w = 0; w < 512; w++) AT(uint, a.names)[a.k * 512 + w] = 0;\n"
+    "}\n"
+    "kernel void rays_clear(A, uint i [[thread_position_in_grid]]) { AT(uint4, a.best)[i] = uint4(NONE); }\n"
+    "struct Instance { device const uint *w, *x; uint p, root, mask, index; bool there; };\n"
+    "static Instance instance(constant Args &a, ulong base, uint p, thread uint &why) {\n"
+    "    Instance n;\n"
+    "    n.w = block(a, node_at(base, p)); n.x = block(a, node_at(base, p) + 64); n.p = p; n.there = false;\n"
+    "    if (!n.w || !n.x) { why |= UNNAMED; return n; }\n"
+    "    n.root = n.w[14] & NO_ROOT; n.mask = n.w[12] >> 24; n.index = n.x[12] & 0xffff;\n"
+    "    n.there = n.root != NO_ROOT && n.mask != 0;\n"
+    "    return n;\n"
+    "}\n"
+    "// Of an instance split into several nodes one with a box root stands for\n"
+    "// all: the one with the lowest pointer, the same every time.\n"
+    "kernel void rays_pick(A, uint i [[thread_position_in_grid]]) {\n"
+    "    Job b = AT(const Job, a.jobs)[0];\n"
+    "    device Count &c = *AT(Count, a.counts);\n"
+    "    if (i >= min(b.most, LOAD(c.leaves))) return;\n"
+    "    uint why = 0;\n"
+    "    Instance n = instance(a, b.va, AT(const uint, a.leaves)[i], why);\n"
+    "    if (n.there && is_box(n.root)) atomic_fetch_min_explicit(AT(atomic_uint, a.best) + n.index, n.p, memory_order_relaxed);\n"
+    "    if (why) OR(c.why, why);\n"
+    "}\n"
+    "// Metal's matrix, bottom level to world: the node's own where it undoes the\n"
+    "// walk's matrix `r` and offset `t`, else the inverse of those.\n"
+    "static bool matrix_of(device const uint *w, thread const float3 *r, float3 t, thread packed_float4 *m, thread bool &inverted) {\n"
+    "    bool same = true;\n"
+    "    for (uint i = 0; i < 3; i++) {\n"
+    "        float4 o = float4(((device const packed_float4 *)w)[i]), e = float4(0);\n"
+    "        e[i] = 1;\n"
+    "        float3 p = o.x * r[0] + o.y * r[1] + o.z * r[2];\n"
+    "        float s = o.x * t.x + o.y * t.y + o.z * t.z + o.w, size = abs(o.x * t.x) + abs(o.y * t.y) + abs(o.z * t.z) + abs(o.w);\n"
+    "        same = same && all(abs(p - e.xyz) <= 2e-5f) && abs(s) <= 1e-4f + 1e-6f * size && isfinite(size);\n"
+    "        m[i] = o;\n"
+    "    }\n"
+    "    inverted = !same;\n"
+    "    if (same) return true;\n"
+    "    float3 c[3] = {cross(r[1], r[2]), cross(r[2], r[0]), cross(r[0], r[1])};\n"
+    "    float det = dot(r[0], c[0]);\n"
+    "    if (!isfinite(det) || det == 0) return false;\n"
+    "    bool good = true;\n"
+    "    for (uint i = 0; i < 3; i++) {\n"
+    "        float3 o = float3(c[0][i], c[1][i], c[2][i]) / det;\n"
+    "        float4 v = float4(o, -(o.x * t.x + o.y * t.y + o.z * t.z));\n"
+    "        good = good && all(isfinite(v));\n"
+    "        m[i] = v;\n"
+    "    }\n"
+    "    return good;\n"
+    "}\n"
+    "kernel void rays_place(A, uint i [[thread_position_in_grid]]) {\n"
+    "    Job b = AT(const Job, a.jobs)[0];\n"
+    "    device Count &c = *AT(Count, a.counts);\n"
+    "    if (i >= min(b.most, LOAD(c.leaves))) return;\n"
+    "    uint why = 0;\n"
+    "    Instance n = instance(a, b.va, AT(const uint, a.leaves)[i], why);\n"
+    "    if (!n.there) { if (why) OR(c.why, why); return; }\n"
+    "    if ((n.root & 7) > 5) { OR(c.why, ODD); return; }\n"
+    "    uint win = AT(const uint, a.best)[n.index];\n"
+    "    if (win != NONE && win != n.p) {    // a part of a split instance: the same tree at the same place?\n"
+    "        Instance o = instance(a, b.va, win, why);\n"
+    "        if (why) { OR(c.why, why); return; }\n"
+    "        bool same = n.w[15] == o.w[15] && n.w[14] >> 31 == o.w[14] >> 31;\n"
+    "        if (!(n.w[14] >> 31)) for (uint k = 0; k < 12; k++) same = same && n.x[k] == o.x[k];\n"
+    "        if (!same) OR(c.why, SPLIT);\n"
+    "        return;\n"
+    "    }\n"
+    "    uint base = n.w[15], h = base * 2654435761u >> 12, rec = NONE;\n"
+    "    for (uint k = 0; k < 64; k++) {\n"
+    "        uint2 e = AT(const uint2, a.dir)[(h + k) & a.dir_mask];\n"
+    "        if (e.y == NONE) break;\n"
+    "        if (e.x == base && e.y != NONE - 1) { rec = e.y; break; }\n"
+    "    }\n"
+    "    if (rec == NONE) { OR(c.why, UNKNOWN); return; }\n"
+    "    Rec r = AT(const Rec, a.recs)[rec];\n"
+    "    ulong at = ulong(base) << 8;\n"
+    "    uint print = 0;\n"
+    "    if (r.base != base) why = UNKNOWN;\n"
+    "    else if (r.why) why = r.why;\n"
+    "    else if (AT(const uint, a.live)[r.structure] != r.serial) why = UNKNOWN;\n"
+    "    else if (!print_of(a, at, r.root, print)) why = UNNAMED;\n"
+    "    else if (print != r.print) why = STALE;\n"
+    "    if (why) { OR(c.why, why); return; }\n"
+    "    float3 rows[3] = {float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1)}, t = float3(((device const packed_float3 *)n.x)[0]);\n"
+    "    if (!(n.w[14] >> 31)) for (uint k = 0; k < 3; k++) rows[k] = float3(((device const packed_float3 *)n.x)[1 + k]);\n"
+    "    Desc d;\n"
+    "    bool inverted;\n"
+    "    if (!matrix_of(n.w, rows, t, d.m, inverted)) { OR(c.why, MATRIX); return; }\n"
+    "    if (inverted) ADD(AT(atomic_uint, a.stats)[41], 1);\n"
+    "    uint to = ADD(*AT(atomic_uint, a.made), 1);\n"
+    "    if (to >= a.rows_most) { OR(c.why, OVERFLOW); return; }\n"
+    "    d.options = 0; d.mask = n.mask; d.functions = 0; d.user = n.p; d.as = as_type<uint2>(r.as);\n"
+    "    AT(Desc, a.desc)[to] = d;\n"
+    "    ulong root = node_at(at, n.root);\n"
+    "    AT(Row, a.data + a.rows)[to] = Row{n.p, n.root, uint(root), uint(root >> 32), r.leaves, n.mask, n.index, 0};\n"
+    "    OR(AT(atomic_uint, a.names)[a.k * 512 + r.structure / 32], 1u << (r.structure % 32));\n"
+    "    STORE(AT(atomic_uint, a.stamps)[r.structure], a.frame);\n"
+    "}\n"
+    "kernel void rays_crown(A) {\n"
+    "    Job b = AT(const Job, a.jobs)[0];\n"
+    "    device Count &c = *AT(Count, a.counts);\n"
+    "    device Owner &o = AT(Owner, a.owners)[a.k];\n"
+    "    uint root = AT(const uint, a.made)[1], why = LOAD(c.why) | (LOAD(c.leaves) > b.most ? OVERFLOW : 0), n = LOAD(*AT(atomic_uint, a.made));\n"
+    "    bool ours = o.now == a.generation;\n"
+    "    tally(a, 20, why);\n"
+    "    if (why || !ours) { STORE(*AT(atomic_uint, a.made), 0); n = 0; }\n"
+    "    if (!ours) return;\n"
+    "    o.reach = LOAD(c.reach);\n"
+    "    ulong at = root == NONE ? 0 : node_at(b.va, root);\n"
+    "    AT(Top, a.data + 64)[a.k] = Top{uint(at), uint(at >> 32), why ? 0 : root, a.rows, n, a.slot, a.serial, 0};\n"
+    "    if (!why) atomic_fetch_max_explicit(AT(atomic_uint, a.data), a.k + 1, memory_order_relaxed);\n"
+    "}\n";
+
+// Tests: a ray query of ours through a top level (`MTLCompileOptions` as above).
+static const char *RAYS_TRACE_SOURCE =
+    "#include <metal_stdlib>\n"
+    "#include <metal_raytracing>\n"
+    "using namespace metal;\n"
+    "struct Header { raytracing::instance_acceleration_structure as; ulong contributions; ulong pad[6]; };\n"
+    "struct Args { ulong rays, out, data, header; uint k, all, first, pad; };\n"
+    "struct Ray { packed_float3 from; float far; packed_float3 to; uint mask; };\n"
+    "// Tests: rays through top level `k`: t, the leaf word and the instance's\n"
+    "// node of what is hit, and how many triangles were met.\n"
+    "kernel void rays_trace(constant Args &a [[buffer(0)]], uint id [[thread_position_in_grid]]) {\n"
+    "    Ray r = ((device const Ray *)a.rays)[id];\n"
+    "    device const uint *top = (device const uint *)(a.data + 64 + 32 * a.k);\n"
+    "    uint4 o = uint4(as_type<uint>(r.far), ~0u, ~0u, 0);\n"
+    "    if (top[2]) {\n"
+    "        raytracing::ray q(float3(r.from), float3(r.to), 0, r.far);\n"
+    "        raytracing::intersection_params p;\n"
+    "        p.assume_geometry_type(raytracing::geometry_type::triangle);\n"
+    "        p.force_opacity(a.all ? raytracing::forced_opacity::non_opaque : raytracing::forced_opacity::opaque);\n"
+    "        raytracing::intersection_query<raytracing::triangle_data, raytracing::instancing> i;\n"
+    "        i.reset(q, ((device const Header *)a.header)[top[5] - a.first].as, r.mask, p);\n"
+    "        uint n = 0;\n"
+    "        while (n < 4096 && i.next()) { n++; i.commit_triangle_intersection(); }\n"
+    "        if (i.get_committed_intersection_type() == raytracing::intersection_type::triangle) {\n"
+    "            device const uint *row = (device const uint *)(a.data + top[3] + 32 * i.get_committed_instance_id());\n"
+    "            uint leaf = ((device const uint *)(a.data + row[4]))[i.get_committed_primitive_id()];\n"
+    "            o = uint4(as_type<uint>(i.get_committed_distance()), leaf, row[0], n);\n"
+    "        }\n"
+    "    }\n"
+    "    ((device uint4 *)a.out)[id] = o;\n"
+    "}\n";
+
+enum { RAY_KERNELS = 13, RAY_TRACE = 13, RAY_WALK_THREADS = 32 };
+static __strong id<MTLComputePipelineState> ray_pipelines[RAY_KERNELS + 1];
+
+static int make_ray_pipelines(const char *source, NSString *const __strong *names, int first, int count, char *err, size_t errlen)
+{
+    MTLCompileOptions *o = [MTLCompileOptions new];
+    // NaN ends unused triangles and refuses broken matrices.
+    o.mathMode = MTLMathModeSafe;
+    o.languageVersion = MTLLanguageVersion3_1;
+    NSError *e = nil;
+    id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:o error:&e];
+    for (int i = 0; i < count; i++) {
+        id<MTLFunction> f = [l newFunctionWithName:names[i]];
+        ray_pipelines[first + i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!ray_pipelines[first + i]) {
+            snprintf(err, errlen, "%s: %s", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// 25: the kernels of MACBOX_HW_RAYS, made once; with `trace`, the tests' too.
+struct rays_init_args { u64 trace, ok; char err[256]; };
+static NTSTATUS rays_init(void *p)
+{
+    struct rays_init_args *a = p;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static NSString *names[RAY_KERNELS] = {
+        @"rays_begin", @"rays_seed", @"rays_step", @"rays_walk", @"rays_rest", @"rays_corners", @"rays_finish",
+        @"rays_forget", @"rays_open", @"rays_clear", @"rays_pick", @"rays_place", @"rays_crown",
+    };
+    static NSString *trace[1] = { @"rays_trace" };
+    @autoreleasepool {
+        if (!device.supportsRaytracing) {
+            SAY(a->err, "the device has no ray tracing");
+            return 0;
+        }
+        pthread_mutex_lock(&lock);
+        a->ok = ray_pipelines[RAY_KERNELS - 1] || make_ray_pipelines(RAYS_SOURCE, names, 0, RAY_KERNELS, a->err, sizeof(a->err));
+        if (a->ok && a->trace && !ray_pipelines[RAY_TRACE])
+            a->ok = make_ray_pipelines(RAYS_TRACE_SOURCE, trace, RAY_TRACE, 1, a->err, sizeof(a->err));
+        pthread_mutex_unlock(&lock);
+    }
+    return 0;
+}
+
+// The geometry of a bottom level: `most` triangles of packed corners, not
+// opaque. Built whole every time, never refitted.
+static MTLPrimitiveAccelerationStructureDescriptor *ray_bottom(id<MTLBuffer> corners, NSUInteger offset, NSUInteger most)
+{
+    MTLAccelerationStructureTriangleGeometryDescriptor *g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    g.vertexBuffer = corners;
+    g.vertexBufferOffset = offset;
+    g.vertexStride = 12;
+    g.vertexFormat = MTLAttributeFormatFloat3;
+    g.triangleCount = most;
+    g.opaque = NO;
+    MTLPrimitiveAccelerationStructureDescriptor *d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    d.geometryDescriptors = @[g];
+    d.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    return d;
+}
+
+static MTLIndirectInstanceAccelerationStructureDescriptor *ray_top(id<MTLBuffer> instances, NSUInteger offset, NSUInteger most,
+                                                                 id<MTLBuffer> count, NSUInteger count_offset)
+{
+    MTLIndirectInstanceAccelerationStructureDescriptor *d = [MTLIndirectInstanceAccelerationStructureDescriptor descriptor];
+    d.instanceDescriptorBuffer = instances;
+    d.instanceDescriptorBufferOffset = offset;
+    d.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+    d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    d.instanceTransformationMatrixLayout = MTLMatrixLayoutRowMajor;
+    d.maxInstanceCount = most;
+    d.instanceCountBuffer = count;
+    d.instanceCountBufferOffset = count_offset;
+    return d;
+}
+_Static_assert(sizeof(MTLIndirectAccelerationStructureInstanceDescriptor) == 72, "Desc in RAYS_SOURCE");
+
+// Acceleration structures come from private heaps of their own, which are
+// what the residency set holds: thousands of structures are few allocations.
+static NSMutableArray<id<MTLHeap>> *ray_heaps;
+static os_unfair_lock ray_heap_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic u64 res_ah_cnt, res_ah_bytes;
+static const NSUInteger RAY_HEAP_BYTES = 64ull << 20;
+static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p,
+                                   NSMutableArray *gone);
+
+// 26: an acceleration structure for `most` triangles (kind 0) or instances
+// (1), with nothing built in it; its bytes and what a build needs as scratch.
+// Released with entry 5.
+struct ray_structure_args { u64 kind, most, ok, handle, resource_id, bytes, scratch; };
+static NTSTATUS ray_structure(void *p)
+{
+    struct ray_structure_args *a = p;
+    @autoreleasepool {
+        if (!a->most) return 0;
+        MTLAccelerationStructureDescriptor *d = a->kind ? (MTLAccelerationStructureDescriptor *)ray_top(nil, 0, a->most, nil, 0)
+                                                        : ray_bottom(nil, 0, a->most);
+        MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:d];
+        MTLSizeAndAlign sa = [device heapAccelerationStructureSizeAndAlignWithSize:sizes.accelerationStructureSize];
+        if (!sa.size) return 0;
+        id<MTLAccelerationStructure> s = nil;
+        os_unfair_lock_lock(&ray_heap_lock);
+        if (!ray_heaps) ray_heaps = [NSMutableArray new];
+        for (id<MTLHeap> h in ray_heaps) {
+            if ([h maxAvailableSizeWithAlignment:sa.align] < sa.size) continue;
+            s = [h newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+            if (s) break;
+        }
+        if (!s) {
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.type = MTLHeapTypeAutomatic;
+            hd.storageMode = MTLStorageModePrivate;
+            hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            hd.size = sa.size > RAY_HEAP_BYTES ? sa.size : RAY_HEAP_BYTES;
+            id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+            if (h) {
+                make_resident(h);
+                atomic_fetch_add(&res_ah_cnt, 1);
+                atomic_fetch_add(&res_ah_bytes, (u64)h.allocatedSize);
+                [ray_heaps addObject:h];
+                s = [h newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+            }
+        }
+        os_unfair_lock_unlock(&ray_heap_lock);
+        if (!s) return 0;
+        a->resource_id = s.gpuResourceID._impl;
+        a->bytes = s.size;
+        a->scratch = sizes.buildScratchBufferSize;
+        a->handle = hand_out(s);
+        a->ok = 1;
+    }
+    return 0;
+}
+
 // What the converter's emulated stages read at buffer 5 (object and mesh).
 struct __attribute__((packed)) draw_info {
     uint16_t index_type;
@@ -4821,6 +5312,7 @@ static NTSTATUS submit(void *p)
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
+        id<MTLAccelerationStructureCommandEncoder> accel = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         // MACBOX_METAL_ERROR_INFO: the open compute encoder has work in it.
@@ -4935,7 +5427,8 @@ static NTSTATUS submit(void *p)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
-#define COMPUTE if (!compute) { END_BLIT END_RENDER \
+#define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; rfence_armed = 0; render_barrier_pending = 0; }
+#define COMPUTE if (!compute) { END_BLIT END_RENDER END_ACCEL \
             if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -4953,7 +5446,7 @@ static NTSTATUS submit(void *p)
             } \
             [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) compute.label = [NSString stringWithFormat:@"compute#%llu", (unsigned long long)st_cenc]; }
-#define BLIT if (!blit) { END_COMPUTE END_RENDER \
+#define BLIT if (!blit) { END_COMPUTE END_RENDER END_ACCEL \
             if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
                 bpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb; \
@@ -4970,6 +5463,11 @@ static NTSTATUS submit(void *p)
             } \
             [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) blit.label = [NSString stringWithFormat:@"blit#%llu", (unsigned long long)st_benc]; }
+// Builds of acceleration structures; those of one encoder may run at once.
+#define ACCEL if (!accel) { END_COMPUTE END_BLIT END_RENDER \
+            accel = [commands accelerationStructureCommandEncoder]; \
+            [accel waitForFence:fence]; if (rfence_armed) [accel waitForFence:rfence]; cb_encoded = 1; \
+            if (__builtin_expect(err_info > 0, 0)) accel.label = @"aux:ray-structures"; }
 // Before an internal helper's compute work, named `tag`. At
 // MACBOX_METAL_STATS=3, a timed encoder holding title work ends, so the
 // helper's time is not charged to the title pipeline before it.
@@ -5012,7 +5510,7 @@ static NTSTATUS submit(void *p)
         } while (0)
 #define FLUSH_PRE_MFX() do { \
             if (render || rfence_armed) { BLIT END_BLIT } \
-            else { END_COMPUTE END_BLIT END_RENDER } \
+            else { END_COMPUTE END_BLIT END_RENDER END_ACCEL } \
             FLUSH_RESIDENCY(); \
             if (cb_encoded) { \
                 id<MTLCommandBuffer> _pre_cb = commands; \
@@ -5427,6 +5925,7 @@ static NTSTATUS submit(void *p)
                 // cleared), which otherwise waits for it with its fragments only.
                 if (render || rfence_armed) render_barrier_pending = 1;
                 END_BLIT
+                END_ACCEL
                 break;
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
@@ -5443,6 +5942,7 @@ static NTSTATUS submit(void *p)
             case K_PASS: {
                 if (len != 53) { ok = 0; break; }
                 END_BLIT
+                END_ACCEL
                 END_RENDER
                 // Hoist indirect-draw clamping across all consecutive barrier-free render
                 // passes (no intervening K_BARRIER / compute / blit), avoiding redundant
@@ -6754,6 +7254,7 @@ static NTSTATUS submit(void *p)
                 if (!fill) break;
                 END_COMPUTE
                 END_BLIT
+                END_ACCEL
                 END_RENDER
                 // A pass a slice that loads it, so that what lies outside the
                 // rectangles stays, and draws them all.
@@ -6830,6 +7331,7 @@ static NTSTATUS submit(void *p)
                 if (!o[0] || !o[2]) break;
                 END_COMPUTE
                 END_BLIT
+                END_ACCEL
                 END_RENDER
                 id<MTLTexture> src_t = OBJ(o[0]);
                 id<MTLTexture> dst_t = OBJ(o[2]);
@@ -6980,6 +7482,45 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
+            case K_RAY_KERNELS: {
+                if (len < 5 || (len - 5) % 2) { ok = 0; break; }
+                ERR_AUX_COMPUTE("aux:ray-structures");
+                COMPUTE
+                [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                for (const u64 *x = o + 4; x < o + len - 1; x += 2) {
+                    u64 k = x[0] & 0xff;
+                    __unsafe_unretained id<MTLComputePipelineState> cp = k <= RAY_TRACE ? ray_pipelines[k] : nil;
+                    if (!cp) { ok = 0; break; }
+                    if ((x[0] >> 8 & 1) || (x == o + 4 && compute_dirty))
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    [compute setComputePipelineState:cp];
+                    if (x[0] >> 9 & 1) {
+                        [compute dispatchThreadgroupsWithIndirectBuffer:OBJ(o[2]) indirectBufferOffset:o[3]
+                                                  threadsPerThreadgroup:MTLSizeMake(RAY_WALK_THREADS, 1, 1)];
+                    } else if (x[1]) {
+                        [compute dispatchThreads:MTLSizeMake(x[1], 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)64, cp.maxTotalThreadsPerThreadgroup), 1, 1)];
+                    }
+                }
+                RESET_COMPUTE_CACHE();
+                GPROF_TAG(4);
+                compute_dirty = 1;
+                compute_wrote_since_enc = 1;
+                break;
+            }
+            case K_RAY_BOTTOMS:
+                if (len < 7 || (len - 3) % 4) { ok = 0; break; }
+                ACCEL
+                for (const u64 *x = o + 2; x < o + len - 1; x += 4)
+                    [accel buildAccelerationStructure:OBJ(x[0]) descriptor:ray_bottom(OBJ(o[0]), x[2], x[1])
+                                        scratchBuffer:OBJ(o[1]) scratchBufferOffset:x[3]];
+                break;
+            case K_RAY_TOP:
+                if (len != 9) { ok = 0; break; }
+                ACCEL
+                [accel buildAccelerationStructure:OBJ(o[0]) descriptor:ray_top(OBJ(o[2]), o[3], o[1], OBJ(o[4]), o[5])
+                                    scratchBuffer:OBJ(o[6]) scratchBufferOffset:o[7]];
+                break;
             default:
                 ok = 0;
             }
@@ -6988,6 +7529,7 @@ static NTSTATUS submit(void *p)
         }
         END_COMPUTE
         END_BLIT
+        END_ACCEL
         END_RENDER
         free(clamped_at);
         free(rect_offs);
@@ -7002,10 +7544,12 @@ static NTSTATUS submit(void *p)
 #undef END_COMPUTE
 #undef END_BLIT
 #undef END_RENDER
+#undef END_ACCEL
 #undef FLUSH_PRE_MFX
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
 #undef BLIT
+#undef ACCEL
         if (!ok) {
             if (!sub_cb_committed) {
                 rfence_armed = saved_rfence_armed;
@@ -7299,6 +7843,9 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_lock(&buf_heap_lock);
     prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes, gone);
     os_unfair_lock_unlock(&buf_heap_lock);
+    os_unfair_lock_lock(&ray_heap_lock);
+    prune_heap_pool_locked(ray_heaps, 1, &res_ah_cnt, &res_ah_bytes, gone);
+    os_unfair_lock_unlock(&ray_heap_lock);
     [gone removeAllObjects];
 }
 
@@ -7882,6 +8429,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     present_into,
     user_activity,
     note_thread,
+    rays_init,
+    ray_structure,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

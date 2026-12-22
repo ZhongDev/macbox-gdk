@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 28;
+pub(crate) const ABI: u64 = 29;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +55,30 @@ pub(crate) enum Call {
     PresentInto = 22,
     UserActivity = 23,
     Thread = 24,
+    RaysInit = 25,
+    RayStructure = 26,
+}
+
+/// The kernels of `metal::rays` (`rays_init`); `trace` (1): the tests' too.
+#[repr(C)]
+pub(crate) struct RaysInitArgs {
+    pub(crate) trace: u64,
+    pub(crate) ok: u64,
+    pub(crate) err: [u8; 256],
+}
+
+/// An acceleration structure (`ray_structure`) for at most `most` triangles
+/// (`kind` 0) or instances (1); its size and its builds' scratch in bytes.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct RayStructureArgs {
+    pub(crate) kind: u64,
+    pub(crate) most: u64,
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) resource_id: u64,
+    pub(crate) bytes: u64,
+    pub(crate) scratch: u64,
 }
 
 /// What the calling thread does for the title (`note_thread`).

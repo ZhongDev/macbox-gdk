@@ -430,6 +430,23 @@ impl Metal {
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
     }
 
+    /// Makes the kernels of [`rays`], once; with `trace`, the tests' too.
+    pub(crate) fn rays_init(&self, trace: bool) -> Result<(), String> {
+        let mut a = bridge::RaysInitArgs { trace: u64::from(trace), ok: 0, err: [0; 256] };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::RaysInit, &mut a) };
+        if a.ok == 0 { Err(bridge::text(&a.err)) } else { Ok(()) }
+    }
+
+    /// An acceleration structure for `most` instances (`top`) or triangles,
+    /// with nothing built in it, resident until released.
+    pub(crate) fn ray_structure(&self, top: bool, most: u32) -> Option<bridge::RayStructureArgs> {
+        let mut a = bridge::RayStructureArgs { kind: u64::from(top), most: u64::from(most), ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::RayStructure, &mut a) };
+        (a.ok != 0).then_some(a)
+    }
+
     /// The pipeline archive's counters; with `flush`, after queued
     /// registrations are written as new shards (tests only: it waits).
     pub(crate) fn archive_stats(&self, flush: bool) -> ArchiveStatsArgs {
