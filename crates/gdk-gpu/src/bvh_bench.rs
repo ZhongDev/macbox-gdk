@@ -1009,7 +1009,7 @@ fn hardware_walks_of_a_synthetic_city() {
     // For either heap, whose page table names entries of its own.
     let programs = [&heap, &bare].map(|heap| {
         let (table, _) = heap.memory().expect("the twin's page table");
-        [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true)]
+        [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true), (HwRays::Auto, false)]
             .map(|(hw_rays, hw_rays_mask)| translated(m, &native, Options { hw_rays, hw_rays_mask, ..now }, false, address(header), table))
     });
     let mut point = |flags: u32| {
@@ -1020,7 +1020,7 @@ fn hardware_walks_of_a_synthetic_city() {
     };
     let rounds = std::env::var("MACBOX_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
     let places = Places::new(&city);
-    println!("{:<14}{:<30}{:>7}{:>9}{:>18}{:>18}{:>18}   steps a ray", "", "", "hit", "off", "first", "all", "first + masks");
+    println!("{:<14}{:<30}{:>7}{:>9}{:>18}{:>18}{:>18}{:>18}   steps a ray", "", "", "hit", "off", "first", "all", "first + masks", "auto");
     // SAFETY: the CPU looks at these only between runs, which it waits for.
     let (of, out) = unsafe { (std::slice::from_raw_parts_mut(address(of) as *mut u32, of.len()), std::slice::from_raw_parts_mut(address(out) as *mut u32, out.len())) };
     camera(of);
@@ -1060,34 +1060,37 @@ fn hardware_walks_of_a_synthetic_city() {
                 steps.push(out.chunks_exact(8).map(|o| u64::from(o[3])).sum::<u64>() as f64 / RAYS as f64);
                 found.push(out.as_chunks::<8>().0.iter().copied().step_by(4).collect());
             }
-            for (g, p) in found[1..].iter().zip(["first", "all", "first + masks"]) {
+            for (g, p) in found[1..].iter().zip(["first", "all", "first + masks", "auto"]) {
                 let d = places.compare(&looked, flags, |_| 0, &found[0], g);
                 let same = if data { Same::Hits } else { Same::Bits };
                 assert!(same.holds(&d, &places, &looked, |_| 0, &found[0], g), "{set}, {what}, {p}: {d:?}");
             }
             let since = Instant::now();
+            // And until "auto" has made up its mind about these rays.
             while since.elapsed() < Duration::from_secs(1) {
-                run(m, heap, &programs[0]);
+                run(m, heap, &programs[4]);
             }
-            let mut least = [f64::INFINITY; 4];
+            let mut least = [f64::INFINITY; 5];
             for round in 0..rounds {
-                for k in 0..4 {
-                    let k = (k + round) % 4;
+                for k in 0..5 {
+                    let k = (k + round) % 5;
                     least[k] = least[k].min(run(m, heap, &programs[k]));
                 }
             }
             let hit = found[0].iter().filter(|o| o[1] != NONE).count() * 100 / found[0].len();
             let against = |k: usize| format!("{:.2} ({:.2}x)", least[k], least[0] / least[k]);
             println!(
-                "{set:<14}{what:<30}{hit:>6}%{:>9.2}{:>18}{:>18}{:>18}   {:.1} / {:.1} / {:.1} / {:.1}",
+                "{set:<14}{what:<30}{hit:>6}%{:>9.2}{:>18}{:>18}{:>18}{:>18}   {:.1} / {:.1} / {:.1} / {:.1} / {:.1}",
                 least[0],
                 against(1),
                 against(2),
                 against(3),
+                against(4),
                 steps[0],
                 steps[1],
                 steps[2],
-                steps[3]
+                steps[3],
+                steps[4]
             );
         }
     }

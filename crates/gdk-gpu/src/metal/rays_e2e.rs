@@ -42,8 +42,8 @@ enum Kind {
 }
 
 /// How it is translated.
-const VARIANTS: [(&str, HwRays, bool); 4] =
-    [("off", HwRays::Off, false), ("first", HwRays::First, false), ("all", HwRays::All, false), ("masks", HwRays::First, true)];
+const VARIANTS: [(&str, HwRays, bool); 5] =
+    [("off", HwRays::Off, false), ("first", HwRays::First, false), ("all", HwRays::All, false), ("masks", HwRays::First, true), ("auto", HwRays::Auto, false)];
 const OFF: usize = 0;
 
 /// What the builder's next call does.
@@ -379,7 +379,7 @@ fn steps(of: &[Found]) -> f64 {
 
 /// Builds `s` through the builder, runs `cases` and says what differs; the
 /// steps a ray takes, by variant.
-fn check(t: &mut Title, s: &Scene, copy: u64, cases: &[Case]) -> HashMap<&'static str, [f64; 4]> {
+fn check(t: &mut Title, s: &Scene, copy: u64, cases: &[Case]) -> HashMap<&'static str, [f64; 5]> {
     let r = super::rays().expect("the switch");
     t.blank(s);
     let all: Vec<usize> = (0..s.tops.len()).filter(|&k| !s.tops[k].rows.is_empty()).collect();
@@ -517,10 +517,11 @@ fn walks_on_built_structures_find_what_the_walk_finds() {
         t.walk((Kind::Plain, v), &rays, start);
     }
     let found = t.finish();
-    for g in &found[1..] {
+    for (g, (what, ..)) in found.iter().zip(VARIANTS).skip(1) {
         let d = places.compare(rays.of, start.flags, |n| n % 2, &found[OFF], g);
         assert!(Same::Hits.holds(&d, &places, rays.of, |n| n % 2, &found[OFF], g), "{d:?}");
-        assert!(steps(g) < 0.8 * steps(&found[OFF]), "a copy is known as what it was made from");
+        // By its score, "auto" does without where half of the hits are refused.
+        assert!(what == "auto" || steps(g) < 0.8 * steps(&found[OFF]), "a copy is known as what it was made from");
     }
 }
 
