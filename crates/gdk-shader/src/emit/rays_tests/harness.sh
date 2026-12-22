@@ -22,6 +22,9 @@ cat > "$source/harness.mm" <<'EOF'
 //                                            top level's descriptor)
 //   size <buffer> <byte> <value>             a 64-bit number
 //   pipeline <container> <threads a group> [bounds]
+//                                            prints the milliseconds in the
+//                                            converter and in Metal, and how
+//                                            many threads a group may have
 //   run <pipeline> <heap> <arguments> <bytes> <groups> <times> <out> <file> [<byte> <value>]
 //                                            clears `out` (but for a dword of
 //                                            it), writes it to the file;
@@ -190,8 +193,10 @@ int main(int argc, char **argv)
                 memcpy((char *)buffers[n(1)].contents + n(2), &x, 8);
             } else if ([what isEqual:@"pipeline"]) {
                 NSString *why = @"";
+                double start = CFAbsoluteTimeGetCurrent();
                 NSData *lib = convert(converter, [NSData dataWithContentsOfFile:w[1]], w.count > 3, &why);
                 id<MTLComputePipelineState> p = nil;
+                double mid = CFAbsoluteTimeGetCurrent();
                 if (lib) {
                     dispatch_data_t data = dispatch_data_create(lib.bytes, lib.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
                     id<MTLLibrary> l = [device newLibraryWithData:data error:&error];
@@ -204,6 +209,7 @@ int main(int argc, char **argv)
                     if (!p) why = error.localizedDescription;
                 }
                 if (!p) stop([NSString stringWithFormat:@"%@: %@", w[1], why]);
+                printf("made %.1f %.1f %lu\n", (mid - start) * 1e3, (CFAbsoluteTimeGetCurrent() - mid) * 1e3, (unsigned long)p.maxTotalThreadsPerThreadgroup);
                 pipelines.push_back(p);
                 threads.push_back(n(2));
             } else if ([what isEqual:@"run"]) {

@@ -185,6 +185,43 @@ fn meshes(scene: &Scene) -> Vec<u32> {
     of
 }
 
+/// A program translated, and its container with the root signature the host
+/// gives it.
+fn container(native: &NativeProgram, options: Options) -> (HostShader, Vec<u8>) {
+    let sh = translate(native, options);
+    let dwords = sh.user_data_dwords();
+    let param = |kind, space| root::Param { kind, register: 0, space, visibility: root::Visibility::All };
+    let layout = root::RootLayout {
+        params: vec![
+            param(root::ParamKind::Constants { dwords }, USER_DATA_SPACE),
+            param(root::ParamKind::Srv, MEMORY_SPACE),
+            param(root::ParamKind::Uav, MEMORY_SPACE),
+        ],
+        samplers: Vec::new(),
+        flags: root::RootLayout::flags_for(true),
+    };
+    assert!(sh.memory && sh.memory_writes && !sh.view_marks && dwords.is_multiple_of(2));
+    let dxil = root::with_root_signature(&sh.dxil, &layout.serialize()).expect("a container");
+    (sh, dxil)
+}
+
+/// What the harness says to `script`.
+fn harness(name: &str, dir: &std::path::Path, script: &str, blob: &[u8]) -> String {
+    std::fs::write(dir.join("script"), script).expect("the script");
+    std::fs::write(dir.join("blob"), blob).expect("the blob");
+    let harness = dir.join("harness");
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/src/emit/rays_tests/harness.sh");
+    assert!(Command::new("sh").arg(source).arg(&harness).status().expect("sh").success(), "the harness does not build");
+    let said = Command::new(&harness)
+        .arg(converter().expect("a converter (MACBOX_MSC_LIB)"))
+        .args([dir.join("script"), dir.join("blob")])
+        .output()
+        .expect("the harness");
+    let text = String::from_utf8_lossy(&said.stdout).into_owned();
+    assert!(text.ends_with("DONE\n"), "{name}: {text}{}", String::from_utf8_lossy(&said.stderr));
+    text
+}
+
 /// Runs `runs` with the programs (translated: native, options).
 fn run(name: &str, scene: &Scene, programs: &[(NativeProgram, Options)], runs: &[Run]) -> Vec<Ran> {
     run_with(name, scene, programs, runs, |_, dxil| dxil)
@@ -275,20 +312,7 @@ fn run_with(
     }
     let mut arguments = Vec::new();
     for (n, (native, options)) in programs.iter().enumerate() {
-        let sh = translate(native, *options);
-        let dwords = sh.user_data_dwords();
-        let param = |kind, space| root::Param { kind, register: 0, space, visibility: root::Visibility::All };
-        let layout = root::RootLayout {
-            params: vec![
-                param(root::ParamKind::Constants { dwords }, USER_DATA_SPACE),
-                param(root::ParamKind::Srv, MEMORY_SPACE),
-                param(root::ParamKind::Uav, MEMORY_SPACE),
-            ],
-            samplers: Vec::new(),
-            flags: root::RootLayout::flags_for(true),
-        };
-        assert!(sh.memory && sh.memory_writes && !sh.view_marks && dwords.is_multiple_of(2));
-        let dxil = root::with_root_signature(&sh.dxil, &layout.serialize()).expect("a container");
+        let (sh, dxil) = container(native, *options);
         let dxil = instead(n, dxil);
         let path = dir.join(format!("{n}.dxil"));
         std::fs::write(&path, dxil).expect("a container's file");
@@ -355,18 +379,7 @@ fn run_with(
         )
         .unwrap();
     }
-    std::fs::write(dir.join("script"), &script).expect("the script");
-    std::fs::write(dir.join("blob"), &blob).expect("the blob");
-    let harness = dir.join("harness");
-    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/src/emit/rays_tests/harness.sh");
-    assert!(Command::new("sh").arg(source).arg(&harness).status().expect("sh").success(), "the harness does not build");
-    let said = Command::new(&harness)
-        .arg(converter().expect("a converter (MACBOX_MSC_LIB)"))
-        .args([dir.join("script"), dir.join("blob")])
-        .output()
-        .expect("the harness");
-    let text = String::from_utf8_lossy(&said.stdout).into_owned();
-    assert!(text.ends_with("DONE\n"), "{name}: {text}{}", String::from_utf8_lossy(&said.stderr));
+    let text = harness(name, &dir, &script, &blob);
     let mut times = text.lines().filter_map(|l| l.strip_prefix("ran "));
     let ran = runs
         .iter()

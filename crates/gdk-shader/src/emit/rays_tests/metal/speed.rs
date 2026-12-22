@@ -9,6 +9,7 @@
 //! of an earlier build's: those are run beside this build's.
 
 use super::*;
+use crate::native::StageIo;
 
 /// Hits refused at random, or by instance ([`meshes`]).
 #[derive(Clone, Copy)]
@@ -125,4 +126,46 @@ fn times() {
         }
         println!("  hits {:.1}", of[0].out.iter().map(|o| f64::from(o[5])).sum::<f64>() / of[0].out.len() as f64);
     }
+}
+
+/// Programs of many walks in a row, as a title's largest have (`WALKS`: how
+/// many, `1,8,20`): how long each is translated, converted and made a
+/// pipeline of, for groups of 1,024 threads, the most there are. A query
+/// takes none of them away. Metal takes longer by the square of the walks
+/// with one: with 41, 20 seconds in place of 2. (It keeps what it has made:
+/// a second run's times are not those.)
+#[test]
+#[ignore = "this Mac's Metal compiler, for its times"]
+fn long_programs() {
+    let dir = std::env::temp_dir().join(format!("macbox-rays-{}-long", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let walks = std::env::var("WALKS").unwrap_or("1,8,20".into());
+    let walks: Vec<u32> = walks.split(',').map(|n| n.parse().expect("a number")).collect();
+    let (mut script, mut lines) = (String::new(), Vec::new());
+    for (live, held) in [(false, ""), (true, ", values held")] {
+        for &walks in &walks {
+            for (h, name) in [(HwRays::Off, "off"), (HwRays::First, "first"), (HwRays::Auto, "auto")] {
+                let mut native = walk::walk(walks, live);
+                let StageIo::Cs(io) = &mut native.io else { unreachable!() };
+                io.threads = [8, 8, 16];
+                let since = std::time::Instant::now();
+                let (_, dxil) = container(&native, settings(h));
+                let ms = since.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(has_query(&dxil), h != HwRays::Off);
+                lines.push(format!("{walks:>2} walks{held}, {name:<5} {ms:>5.0} ms translated, {:>5} KiB", dxil.len() >> 10));
+                let path = dir.join(format!("{walks}-{live}-{name}.dxil"));
+                std::fs::write(&path, dxil).expect("a container's file");
+                writeln!(script, "pipeline {} 1024", path.display()).unwrap();
+            }
+        }
+    }
+    let text = harness("long", &dir, &script, &[]);
+    let made: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("made ")).collect();
+    assert_eq!(made.len(), lines.len());
+    for (line, made) in lines.iter().zip(made) {
+        let [convert, make, threads] = made.split(' ').collect::<Vec<_>>()[..] else { panic!("{made}") };
+        println!("{line}, {convert} ms converted, {make} ms made");
+        assert_eq!(threads, "1024");
+    }
+    std::fs::remove_dir_all(&dir).expect("the folder goes");
 }
