@@ -368,6 +368,14 @@ impl Scene {
         self.tops.len() - 1
     }
 
+    /// Bottom level `model` as a walk may start from it: a top level with no
+    /// rows, for no entry of the ray data.
+    pub fn alone(&mut self, model: usize) -> usize {
+        let Model { base, root, .. } = self.models[model];
+        self.tops.push(Top { base, root, rows: Vec::new(), row_of: Vec::new() });
+        self.tops.len() - 1
+    }
+
     /// The ray data with the top levels `known` as its entries, their
     /// structures in the slots from [`RAY_FIRST`] on in that order.
     pub fn ray_data(&self, known: &[usize]) -> Vec<u32> {

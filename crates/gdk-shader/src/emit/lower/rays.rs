@@ -562,8 +562,8 @@ impl Lower<'_> {
         let afresh = self.bits_are(w, AFRESH, AFRESH);
         let true_top = self.and2(at_top, top_type);
         let true_root = self.and2(in_root, root_type);
-        let ours = self.or2(at_top, in_root);
         let is_true = self.or2(true_top, true_root);
+        let ours = self.or2(at_top, in_root);
         let asked = self.not(is_true);
         let asked = self.and2(ours, asked);
         let asked = self.and2(hardware, asked);
@@ -571,6 +571,12 @@ impl Lower<'_> {
         let not_asked = self.not(asked);
         let anew = self.and2(afresh, not_asked);
         let start = self.or2(anew, again);
+        // The instance's root by its true pointer once more: another walk,
+        // of that bottom level alone.
+        let entered = self.bits_are(w, ENTERED, ENTERED);
+        let other = self.and2(true_root, entered);
+        let same_walk = self.not(other);
+        let ours = self.and2(ours, same_walk);
         self.when_else(
             start,
             |l| l.ray_start(m, node, ty, ray, w),
@@ -705,11 +711,11 @@ impl Lower<'_> {
         self.cur = join;
     }
 
-    /// Whether a query takes the ray: finite, with a direction, and an
-    /// extent of 0 or more.
+    /// Whether a query takes the ray: finite, with a direction (not of
+    /// denormals alone, which are 0 to the GPU), and an extent of 0 or more.
     fn sound_ray(&mut self, ray: &Ray) -> V {
         let (magnitude, inf) = (self.k(0x7FFF_FFFF), self.k(0x7F80_0000));
-        let zero = self.k(0);
+        let least = self.k(f32::MIN_POSITIVE.to_bits());
         let nil = self.fk(0.0);
         let mut sound = self.is(pred::OGE, ray.extent, nil);
         let mut some = self.s.m.bool(false);
@@ -719,7 +725,7 @@ impl Lower<'_> {
             let finite = self.is(pred::IULT, x, inf);
             sound = self.and2(sound, finite);
             if k >= 3 {
-                let not_zero = self.is(pred::NE, x, zero);
+                let not_zero = self.is(pred::IUGE, x, least);
                 some = self.or2(some, not_zero);
             }
         }

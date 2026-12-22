@@ -216,7 +216,7 @@ fn run(name: &str, scene: &Scene, programs: &[(NativeProgram, Options)], runs: &
         let (at, _) = put(&corners);
         writeln!(script, "blas {at} {}", m.triangles.len()).unwrap();
     }
-    for t in &scene.tops {
+    for t in scene.tops.iter().filter(|t| !t.rows.is_empty()) {
         let mut w = Vec::new();
         for r in &t.rows {
             w.extend([r.model as u32, u32::from(r.mask)]);
@@ -635,7 +635,8 @@ enum Same {
     /// And the same hits on the way, the extent staying as it is.
     Ways,
     /// The rays are aimed at edges, to a bit: Metal itself finds neither
-    /// triangle for 1 in 500 of them. No more than 1 in 100 lost.
+    /// triangle for 1 in 500 of them; or they end on triangles, to 8 bits.
+    /// No more than 1 in 100 lost.
     Edges,
     /// The rays run along the triangles, where any test finds what it will:
     /// what is found is where the triangle is.
@@ -685,8 +686,8 @@ impl<'a> Case<'a> {
 }
 
 /// Runs `cases` without queries and with, and says what differs. The steps a
-/// ray takes, without and with the nearest hit asked for.
-fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 2]> {
+/// ray takes: without, with the nearest hit asked for, and with all of them.
+fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3]> {
     let rows: Vec<usize> = s.tops.iter().map(|t| t.rows.len()).collect();
     println!("{name}: {} models, {rows:?} rows, {} KiB of nodes", s.models.len(), s.words.len() / 256);
     let mut programs = Vec::new();
@@ -741,7 +742,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 2
     }
     assert!(wrong.is_empty(), "{name}: {wrong:#?}");
     let steps = |g: &Ran| g.out.iter().map(|o| f64::from(o[3])).sum::<f64>() / g.out.len() as f64;
-    cases.iter().zip(ran.chunks(4)).map(|(c, four)| (c.name, [steps(&four[0]), steps(&four[1])])).collect()
+    cases.iter().zip(ran.chunks(4)).map(|(c, four)| (c.name, [0, 1, 2].map(|k| steps(&four[k])))).collect()
 }
 
 /// How many rays: more of them for times that mean something (`RAYS=21`).
@@ -826,7 +827,7 @@ fn walks_with_queries_find_what_the_walk_finds() {
         Case { name: "no ray data", data: Data::Empty, same: Same::Bits, ..base },
     ]);
     let less = |name, by: f64| {
-        let [off, first] = steps[name];
+        let [off, first, _] = steps[name];
         assert!(first < by * off, "{name}: a query answers ({off} steps, {first} with it)");
     };
     less("all taken", 0.3);
@@ -843,13 +844,16 @@ fn instances_split_into_triangles_keep_their_own() {
     let s = town(side, 1500, Split::Leaves);
     let r = rays(count(), side, 13);
     let base = Case::of(&r, &[0]);
-    check("parts", &s, &[
+    let steps = check("parts", &s, &[
         Case { ..base },
         Case { name: "1 in 2 refused", flags: EVERY | refuse(1), ..base },
         Case { name: "7 in 8 refused", flags: EVERY | refuse(7), ..base },
         Case { name: "half of the instances, 1 in 2 refused", flags: mask(1) | refuse(1), ..base },
         Case { name: "each counted", flags: EVERY | EXTENT_STAYS, same: Same::Ways, ..base },
     ]);
+    // An instance is not handed out for another part's triangle.
+    let [off, _, all] = steps["all taken"];
+    assert!(all < 0.125 * off, "{all} steps of {off}");
 }
 
 /// A walk that takes every hit and leaves its extent as it is meets each
@@ -885,6 +889,78 @@ fn a_long_query_goes_on_in_software() {
         Case { name: "1 in 65536 taken", flags: EVERY | refuse(0xFFFF), ..base },
         Case { name: "the last alone", flags: mask(2), ..base },
     ]);
+}
+
+/// Triangles that lie on each other, of which the program may take but one,
+/// and rays that end just behind them: a nearest hit that is refused there
+/// ends nothing.
+#[test]
+#[ignore = "this Mac's GPU"]
+fn triangles_on_each_other_are_all_looked_at() {
+    use crate::rays::scene::Halves;
+    let mut rng = Rng(51);
+    let mut s = Scene::new(TREES);
+    let leaves: Vec<Leaf> = (0..300)
+        .flat_map(|_| {
+            let at = add([0.0; 3], rng.unit(), rng.within(1.0, 8.0));
+            let v = [at, add(at, rng.unit(), 2.0), add(at, rng.unit(), 2.0)];
+            [Leaf::First(v), Leaf::Second(v), Leaf::First(v)]
+        })
+        .collect();
+    let model = s.model(&leaves, Halves::Lowest);
+    let list = [0.0, 40.0].map(|x| Instance { model, to_world: placed(0.0, 0.0, [1.0; 3], [x, 0.0, 0.0]), mask: 0xFF, index: x as u16, part: Part::Whole });
+    s.top(&list, Halves::None);
+    let mut r = rays(count(), 8.0, 17);
+    r.iter_mut().for_each(|x| x.far = 2000.0);
+    let near = Run { program: 0, rays: &r, tops: [0, 0], flags: EVERY, walks: 1, known: &[], data: Data::Whole, times: 1 };
+    let found = run("near", &s, &[(walk::walk(1, false), settings(HwRays::Off))], &[near]);
+    let mut ends = r.clone();
+    for (x, o) in ends.iter_mut().zip(&found[0].out).filter(|(_, o)| o[1] != NONE) {
+        x.far = f32::from_bits(o[0] + 8);
+    }
+    let base = Case::of(&r, &[0]);
+    check("coplanar", &s, &[
+        Case { name: "1 in 2 refused", flags: EVERY | refuse(1), ..base },
+        Case { name: "7 in 8 refused", flags: EVERY | refuse(7), ..base },
+        Case { name: "rays to the nearest", rays: &ends, same: Same::Edges, ..base },
+        Case { name: "rays to the nearest, 1 in 2 refused", rays: &ends, flags: EVERY | refuse(1), same: Same::Edges, ..base },
+    ]);
+}
+
+/// A walk of a bottom level alone, after one that ended in an instance of
+/// it: it starts anew, though it comes to the root of that instance.
+#[test]
+#[ignore = "this Mac's GPU"]
+fn a_walk_of_a_bottom_level_starts_anew() {
+    use crate::rays::scene::Halves;
+    let mut rng = Rng(61);
+    let mut s = Scene::new(TREES);
+    let leaves: Vec<Leaf> = (0..200)
+        .map(|_| {
+            let at = add([0.0; 3], rng.unit(), rng.within(1.0, 8.0));
+            Leaf::First([at, add(at, rng.unit(), 3.0), add(at, rng.unit(), 3.0)])
+        })
+        .collect();
+    let model = s.model(&leaves, Halves::Lowest);
+    let list = [0.0, 40.0].map(|x| Instance { model, to_world: placed(0.3, 0.0, [1.0; 3], [x, 0.0, 1.0]), mask: 0xFF, index: x as u16, part: Part::Whole });
+    let top = s.top(&list, Halves::None);
+    let alone = s.alone(model);
+    let r = rays(count(), 8.0, 19);
+    let known = [top];
+    for flags in [EVERY | ANY, EVERY | ANY | refuse(1), EVERY] {
+        // Both walks in one loop, or two loops of them. Where the last is
+        // the top level's, any hit will do.
+        for loops in [1, 2] {
+            let programs = [HwRays::Off, HwRays::First, HwRays::All].map(|h| (walk::walk(loops, false), settings(h)));
+            let runs = [0, 1, 2].map(|program| Run { program, rays: &r, tops: [top, alone], flags, walks: 2, known: &known, data: Data::Whole, times: 1 });
+            let ran = run("alone", &s, &programs, &runs);
+            for (g, what) in ran[1..].iter().zip(["first", "all"]) {
+                let last = |n: usize, o: &[u32; 8]| ((n + loops as usize) % 2 == 1).then_some([o[0], o[1], o[2]]);
+                let wrong = (0..r.len()).filter(|&n| last(n, &ran[0].out[n]) != last(n, &g.out[n])).count();
+                assert_eq!(wrong, 0, "{what}, flags {flags:x}, {loops} loops");
+            }
+        }
+    }
 }
 
 /// Blades the rays run nearly along: a hit there has weights of little but
@@ -953,7 +1029,7 @@ fn odd_rays(n: usize, side: f32) -> Vec<Ray> {
         match k / 12 % 4 {
             0 => x.dir[k % 3] = if of == 0.0 { f32::NAN } else { of },
             1 => x.origin[k % 3] = if of == 0.0 { f32::NAN } else { of },
-            2 => x.dir = [0.0; 3],
+            2 => x.dir = [if of == 0.0 { 1e-40 } else { 0.0 }; 3],
             _ => x.far = if of == 0.0 { -1.0 } else if of > 0.0 { f32::NAN } else { of },
         }
     }
