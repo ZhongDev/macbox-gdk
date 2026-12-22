@@ -261,10 +261,17 @@ fn entry_ask(entry: &[u8]) -> (Ask, bool) {
         0 => (Ask::Top { dest, instances: number }, true),
         1 if layout == 0 => {
             let geometries = read(qword(entry, 24), number as usize * GEOMETRY_BYTES);
+            let unread = geometries.is_none();
             let triangles = geometries.and_then(|g| triangles(&g));
+            if triangles.is_none() {
+                NOT_TAKEN[if unread { 2 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+            }
             (triangles.map_or(Ask::Forget { dest }, |triangles| Ask::Bottom { dest, triangles }), false)
         }
-        _ => (Ask::Forget { dest }, false),
+        _ => {
+            NOT_TAKEN[1].fetch_add(1, Ordering::Relaxed);
+            (Ask::Forget { dest }, false)
+        }
     }
 }
 
@@ -406,6 +413,10 @@ static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The builder's dispatches inside those, and outside.
 static INSIDE: AtomicU64 = AtomicU64::new(0);
 static OUTSIDE: AtomicU64 = AtomicU64::new(0);
+/// Bottom levels no structure is made of: one of other things than triangles,
+/// described another way than in an array, and descriptions that cannot be
+/// read.
+static NOT_TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Structures recorded, and those at memory that a second buffer of Metal's
 /// covers too (`crate::metal::memory::doubled`): if the builder writes
 /// through that one, our kernels read what was there before, and the
@@ -541,9 +552,16 @@ pub(crate) fn line() -> Option<String> {
         "not to be had (see the warning)".to_owned()
     };
     let (walks, with_top) = (get(&WALKS), get(&WALKS_WITH_TOP));
+    let scores = match crate::metal::rays::scores() {
+        [0, 0] => "none".to_owned(),
+        [asking, reading] => format!("{asking} programs go on asking queries, {reading} mostly read their nodes"),
+    };
+    let [boxes, layout, unread] = NOT_TAKEN.each_ref().map(get);
     Some(format!(
         "programs: {programs}, pipelines refused with a query {}; walks: {walks} dispatches, {with_top} while some top level was valid; \
+         scores: {scores}; \
          builder: {builder}, its dispatches {} in its exports, {} outside; \
+         bottom levels not of triangles {boxes}, not in an array {layout}, not read {unread}; \
          structures recorded: {}, {} of them at memory with a second Metal buffer; {structures}",
         crate::pipeline::queries_refused(),
         get(&INSIDE),

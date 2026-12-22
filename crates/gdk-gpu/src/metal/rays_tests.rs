@@ -773,12 +773,37 @@ fn a_top_level_with_any_part_wrong_is_not_valid_until_it_is_right() {
     }
     // A matrix with no inverse, and none at all.
     let first = 32;
-    for (rows, value) in [(19..22, 0f32), (19..20, f32::NAN), (16..17, f32::INFINITY)] {
+    for (rows, value) in [(19..22, 0f32), (16..17, f32::INFINITY), (16..17, 1e30)] {
         let mut words = good.clone();
         words[first..][rows].fill(value.to_bits());
         w.write(at, &words);
         wrong(&w, "matrix", &[]);
     }
+    // One scaled to nothing, whose matrix is NaN or 0, is hit by no ray and
+    // hides nothing else.
+    for (rows, value) in [(19..28, 0f32), (19..28, f32::NAN), (21..22, f32::NAN), (17..18, f32::NAN)] {
+        let mut words = good.clone();
+        words[first..][rows].fill(value.to_bits());
+        w.write(at, &words);
+        w.build(&r, &[&asks[..], &[ask]].concat());
+        let hidden = w.walks(at, &to);
+        assert!(hidden != want);
+        w.same(&r, at, &to, &hidden);
+    }
+    w.write(at, &good);
+    // Nor is a triangle without sound corners.
+    let mut words = of[1].0.words.clone();
+    let leaf = |words: &[u32]| (32..words.len()).step_by(16).find(|&n| words[n + 15] == 0x0909).expect("a triangle node");
+    let node = leaf(&words);
+    for value in [f32::NAN, f32::INFINITY, 1e30, f32::MAX] {
+        words[node..node + 12].fill(value.to_bits());
+        w.write(of[1].1, &words);
+        w.build(&r, &[&asks[..], &[ask]].concat());
+        w.same(&r, at, &to, &w.walks(at, &to));
+    }
+    w.write(of[1].1, &of[1].0.words);
+    w.build(&r, &[&asks[..], &[ask]].concat());
+    w.same(&r, at, &to, &want);
     // More instances or triangles than there may be are not taken at all.
     w.build(&r, &[Ask::Top { dest: at, instances: MOST_INSTANCES + 1 }]);
     assert_eq!((r.counts().too_many, r.known(at)), (1, None));
@@ -1435,4 +1460,139 @@ fn the_time_of_a_frames_worst() {
     if std::env::var_os("MTL_SHADER_VALIDATION").is_none() {
         assert!(best[2] < 7.0, "{best:?}");
     }
+}
+
+/// Structures in a ring of memory, each frame's at addresses none had
+/// before: what stands stays as many as the memory can hold, however long it
+/// goes on.
+#[test]
+fn trees_that_move_every_frame_leave_nothing_behind() {
+    let Some(m) = bridge("trees_that_move_every_frame_leave_nothing_behind") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(82);
+    let mut w = World::new(m, 16 << 20);
+    let made: Vec<_> = (0..40).map(|_| model(&mut rng, 60, false)).collect();
+    let bytes = |m: &Model| (m.words.len() as u64 * 4).next_multiple_of(256);
+    let size = made.iter().map(bytes).sum::<u64>() + 256 * 500;
+    let ring = w.block(size as usize * 4);
+    let table = w.block(64 << 10);
+    let mut most = [Counts::default(), Counts::default()];
+    for frame in 0..400u64 {
+        let mut at = ring + frame % 4 * size + 256 * (u64::from(rng.next()) % 500);
+        let (mut asks, mut on) = (Vec::new(), Vec::new());
+        for (i, m) in made.iter().enumerate() {
+            w.write(at, &m.words);
+            asks.push(Ask::Bottom { dest: at, triangles: m.triangles });
+            on.push(Instance::of(m, at, placed(&mut rng, 5.0), i as u32));
+            at += bytes(m);
+        }
+        let words = top(&on, &mut rng);
+        assert!(words.len() * 4 <= 64 << 10);
+        w.write(table, &words);
+        asks.push(Ask::Top { dest: table, instances: on.len() as u32 });
+        w.build(&r, &asks);
+        assert!(valid(&r, table), "frame {frame}: {:?}", r.counts());
+        r.frame();
+        let now = r.counts();
+        let most = &mut most[usize::from(frame >= 100)];
+        if now.standing >= most.standing {
+            *most = now;
+        }
+    }
+    let [early, late] = most;
+    println!("{}", late.line());
+    assert!(late.standing <= early.standing * 5 / 4 && late.bytes <= early.bytes * 5 / 4, "{early:?} {late:?}");
+    // The sums kept are those of what stands.
+    let s = r.state();
+    let live: Vec<_> = s.bottoms.iter().filter_map(|(&d, b)| Some((d, b.live.as_ref()?.bytes))).collect();
+    assert_eq!(s.bytes, live.iter().map(|l| l.1).sum::<u64>());
+    assert!(live.iter().map(|l| l.0).eq(s.standing.iter().copied()));
+}
+
+/// Trees with words that are none of a tree's: the memory was used for other
+/// things, or is being written. Whatever is made of them, the GPU gets to
+/// the end, rays too, and the trees built after are as they should be.
+#[test]
+fn memory_that_holds_no_tree_is_no_fault() {
+    let Some(m) = bridge("memory_that_holds_no_tree_is_no_fault") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(84);
+    let mut w = World::new(m, 2 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[40, 200, 5]);
+    let on: Vec<_> = (0..12).map(|i| Instance::of(&of[i % 3].0, of[i % 3].1, placed(&mut rng, 5.0), i as u32)).collect();
+    let good = top(&on, &mut rng);
+    let at = w.put(&good);
+    let ask = Ask::Top { dest: at, instances: 12 };
+    let to = rays(&mut rng, 200, 5.0);
+    let mut stood = 0;
+    for round in 0..300 {
+        // A few words wrong, or most of them.
+        let some = [1, 3, 20, 2000][round % 4];
+        let spoil = |rng: &mut Rng, words: &[u32]| {
+            let mut words = words.to_vec();
+            for _ in 0..some {
+                let i = rng.next() as usize % words.len();
+                words[i] = match rng.next() % 6 {
+                    0 => rng.next(),
+                    1 => rng.next() % (words.len() as u32 / 2),
+                    2 => f32::NAN.to_bits(),
+                    3 => f32::MAX.to_bits(),
+                    4 => 0,
+                    _ => words[rng.next() as usize % words.len()],
+                };
+            }
+            words
+        };
+        for (m, dest) in &of {
+            w.write(*dest, &spoil(&mut rng, &m.words));
+        }
+        w.write(at, &if round % 3 == 0 { good.clone() } else { spoil(&mut rng, &good) });
+        w.build(&r, &[&asks[..], &[ask]].concat());
+        if valid(&r, at) {
+            stood += 1;
+            w.trace(&r, at, &to, false);
+        }
+    }
+    let c = r.counts();
+    println!("{stood} top levels stood; {}", c.line());
+    assert!(stood > 0 && c.tops_invalid > 100, "{c:?}");
+    for (m, dest) in &of {
+        w.write(*dest, &m.words);
+    }
+    w.write(at, &good);
+    w.build(&r, &[&asks[..], &[ask]].concat());
+    w.same(&r, at, &to, &w.walks(at, &to));
+}
+
+/// After an error of the GPU's no top level from before it is walked, until
+/// it is built again; the log says what an unknown tree's address was.
+#[test]
+fn an_error_of_the_gpu_leaves_no_top_level() {
+    let Some(m) = bridge("an_error_of_the_gpu_leaves_no_top_level") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(85);
+    let mut w = World::new(m, 1 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[40, 50]);
+    let on = [0, 1].map(|i| Instance::of(&of[i].0, of[i].1, placed(&mut rng, 5.0), i as u32));
+    let at = w.put(&top(&on, &mut rng));
+    let ask = Ask::Top { dest: at, instances: 2 };
+    w.build(&r, &[&asks[..], &[ask]].concat());
+    r.frame();
+    w.build(&r, &[]);
+    assert!(valid(&r, at));
+    // As if one more had ended in an error since.
+    r.state().errors += 1;
+    r.frame();
+    w.build(&r, &[]);
+    assert!(!valid(&r, at) && r.known(of[0].1).is_some());
+    w.build(&r, &[ask]);
+    assert!(valid(&r, at));
+    let unknown = |asks: &[Ask], says: &str| {
+        w.build(&r, asks);
+        let c = r.counts();
+        assert!(!valid(&r, at) && c.unknown_last == says, "{c:?}");
+    };
+    unknown(&[Ask::Forget { dest: of[1].1 }, ask], "was built again unseen or not of triangles");
+    r.unmapped(of[0].1, 64);
+    unknown(&[asks[1], ask], "was unmapped");
 }

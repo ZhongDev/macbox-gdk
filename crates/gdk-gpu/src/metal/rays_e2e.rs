@@ -20,6 +20,7 @@ use super::tests::{World, valid};
 use super::turn_on_for_tests;
 use crate::list::metal as lists;
 use crate::metal::tests::bridge;
+use crate::metal::queue;
 use crate::object::{S_OK, This, slot};
 use crate::rays::seam::{self, Builder};
 
@@ -683,4 +684,142 @@ fn a_tree_built_again_between_two_walks() {
             assert!(!valid(r, old.tops[0].base), "{what}: the top level stands again");
         }
     }
+}
+
+/// Lists of one thread's that are at the GPU together, with their results.
+const LISTS: usize = 3;
+const SETS: usize = 2;
+
+struct Sent {
+    /// Its place and round, and the variant of its second walk.
+    of: (usize, usize, usize),
+    walks: Vec<Walk>,
+    runs: usize,
+}
+
+/// One of the threads of `threads_build_and_walk_at_once`; the walks that
+/// ran with a query, and those of them it answered.
+fn busy(name: &str, thread: usize, frames: usize) -> [usize; 2] {
+    let headers = frames * LISTS * 2 * 256;
+    let mut t = Title::new(name, (24 << 20) + headers, &[Kind::Plain]).expect("the bridge");
+    let mut rng = Rng(900 + thread as u64);
+    let mut below = |n: usize| (rng.within(0.0, n as f32) as usize).min(n - 1);
+    // Two places, and the trees each may hold by turns.
+    let scenes: [Vec<(Scene, u64)>; 2] = std::array::from_fn(|place| {
+        let first = t.scene(1 << 20, |at| heaps(at, 10 * place as u64));
+        let at = first.0.at;
+        t.blank(&first.0);
+        let more = (1..3).map(|round| {
+            let s = heaps(at, 10 * place as u64 + round);
+            let copy = t.w.block(s.words.len() * 4);
+            t.w.write(copy, &s.words);
+            (s, copy)
+        });
+        let more: Vec<_> = more.collect();
+        std::iter::once(first).chain(more).collect()
+    });
+    let places: Vec<Vec<Places>> = scenes.iter().map(|of| of.iter().map(|(s, _)| Places::new(s)).collect()).collect();
+    let of = cases::rays(512, 20.0, 31 + thread as u64);
+    let rays = t.put_rays(&of);
+    // A list and an allocator for each that is at the GPU.
+    let first = (t.allocator, t.list);
+    let sets: Vec<Vec<_>> = (0..SETS)
+        .map(|_| {
+            let one = |_| {
+                let (mut allocator, mut list) = (NULL, NULL);
+                assert_eq!(crate::list::create_allocator(NULL, 0, &crate::list::ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+                assert_eq!(crate::list::create_list(NULL, 0, 0, allocator, NULL, &crate::list::LIST_IIDS[1], &mut list), S_OK);
+                assert_eq!(slot::<extern "system" fn(This) -> i32>(list, 9 * 8)(list), S_OK);
+                t.ours.extend([list, allocator]);
+                (allocator, list, [(); 2].map(|()| t.w.block(of.len() * 32)))
+            };
+            (0..LISTS).map(one).collect()
+        })
+        .collect();
+    let mut sent: Vec<Option<(u64, Vec<Sent>)>> = (0..SETS).map(|_| None).collect();
+    let mut answered = [0; 2];
+    for frame in 0..frames + SETS {
+        let set = frame % SETS;
+        if let Some((token, lists)) = sent[set].take() {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while !queue::token_finished(token) {
+                assert!(std::time::Instant::now() < until, "the GPU did not finish");
+                queue::run_ready();
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            assert_eq!(t.w.m.errors(), 0, "a command buffer ended in an error");
+            for l in lists.iter().filter(|l| l.runs > 0) {
+                let (place, round, v) = l.of;
+                let [off, g] = [0, 1].map(|k| t.w.words(l.walks[k].out, 8 * l.walks[k].rays).as_chunks::<8>().0.to_vec());
+                let places = &places[place][round];
+                let d = places.compare(rays.of, EVERY, |_| 0, &off, &g);
+                assert!(Same::Hits.holds(&d, places, rays.of, |_| 0, &off, &g), "thread {thread}, frame {frame}, {}: {d:?}", VARIANTS[v].0);
+                answered[0] += 1;
+                answered[1] += usize::from(steps(&g) < 0.6 * steps(&off));
+            }
+        }
+        if frame >= frames {
+            continue;
+        }
+        let mut lists = Vec::new();
+        for (allocator, list, outs) in &sets[set] {
+            (t.allocator, t.list, t.outs) = (*allocator, *list, outs.to_vec());
+            assert_eq!(slot::<extern "system" fn(This, This, This) -> i32>(t.list, 10 * 8)(t.list, t.allocator, NULL), S_OK);
+            t.heap(0);
+            // Whole in itself, whatever ran before it.
+            let of = (below(2), below(3), 1 + below(VARIANTS.len() - 1));
+            let (s, copy) = &scenes[of.0][of.1];
+            if below(2) == 0 {
+                t.build(s, *copy, &[0, 1, 2], &[0], true);
+            } else {
+                t.build(s, *copy, &[1], &[], true);
+                t.build(s, *copy, &[2, 0], &[], true);
+                t.build(s, *copy, &[], &[0], true);
+            }
+            let start = Start { tops: [(s.tops[0].base, s.tops[0].root); 2], flags: EVERY, walks: 1 };
+            t.walk((Kind::Plain, OFF), &rays, start);
+            t.walk((Kind::Plain, of.2), &rays, start);
+            assert_eq!(slot::<extern "system" fn(This) -> i32>(t.list, 9 * 8)(t.list), S_OK);
+            lists.push(Sent { of, walks: std::mem::take(&mut t.recorded), runs: [0, 1, 1, 1, 1, 1, 1, 2][below(8)] });
+        }
+        // In any order, on two queues.
+        let mut order: Vec<usize> = lists.iter().enumerate().flat_map(|(i, l)| vec![i; l.runs]).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, below(i + 1));
+        }
+        for i in order {
+            queue::execute((0x1000 * (2 * thread + 1 + below(2))) as This, &[sets[set][i].1]);
+        }
+        queue::flush_submits();
+        sent[set] = Some((queue::pending_token(), lists));
+        // Memory goes while the GPU is at it; what stood there is forgotten.
+        if below(16) == 0 {
+            super::unmapped(scenes[below(2)][0].0.at, 1 << 16);
+        }
+        if thread == 0 {
+            crate::rays::frame();
+        }
+    }
+    (t.allocator, t.list) = first;
+    answered
+}
+
+/// As a title with several queues: threads record lists at once, which run
+/// in another order than they were recorded in, once, twice or never, some
+/// frames at the GPU together, while memory goes. Every list builds other
+/// trees over the last ones and walks them, with queries and without.
+/// `FRAMES` says how many frames (2000 were run).
+#[test]
+fn threads_build_and_walk_at_once() {
+    let name = "threads_build_and_walk_at_once";
+    if bridge(name).is_none() {
+        return;
+    }
+    let frames = std::env::var("FRAMES").map_or(60, |n| n.parse().expect("a number of frames"));
+    let all = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4).map(|k| s.spawn(move || busy(name, k, frames))).collect();
+        threads.into_iter().map(|t| t.join().expect("a thread")).fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+    });
+    println!("{} of {} walks answered by queries; {}", all[1], all[0], super::counts().line());
+    assert!(all[1] * 2 > all[0], "{all:?}");
 }

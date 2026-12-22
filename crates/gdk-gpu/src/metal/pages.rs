@@ -434,6 +434,15 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     }
 }
 
+/// [`name_holding`] for all of `[address, address + len)`: memory in no
+/// buffer is named in windows, and a large structure lies over several.
+pub(crate) fn name_all(address: u64, len: u64) {
+    let last = address.saturating_add(len.max(1) - 1);
+    for at in (address..last).step_by(WINDOW as usize).chain([last]) {
+        name_holding(at, 1);
+    }
+}
+
 /// One bit per 1 MiB below 2^40: the wide loose window starting there is named.
 const WIDE_BITS: usize = 1 << 20;
 const WIDE_WORDS: usize = WIDE_BITS / 64;
