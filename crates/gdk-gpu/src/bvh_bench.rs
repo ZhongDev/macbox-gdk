@@ -959,9 +959,9 @@ fn served_city(at: impl FnOnce(usize) -> u64) -> scene::Scene {
 /// `MACBOX_HW_RAYS` against today's walk (as `tools/macos/run.sh` starts a
 /// title, no bounds checks), in one city: a walk of the kind a query can
 /// answer, closest hits, on structures built from title memory. The figures
-/// are the least over the rounds (`MACBOX_BENCH_ROUNDS`, 24), each of which
-/// runs every program once, in an order that turns; for "auto" the median, so
-/// that a score which does not come to rest shows.
+/// are the medians over the rounds (`MACBOX_BENCH_ROUNDS`, 24), each of which
+/// runs every program once, in an order that turns: the least time would hide
+/// a score ("auto") that does not come to rest.
 ///
 /// `tools/macos/test-metal.sh --release -p gdk-gpu --lib bvh_bench::hardware -- --ignored --nocapture`
 #[test]
@@ -1071,23 +1071,19 @@ fn hardware_walks_of_a_synthetic_city() {
             while since.elapsed() < Duration::from_secs(1) {
                 run(m, heap, &programs[4]);
             }
-            let (mut least, mut autos) = ([f64::INFINITY; 5], Vec::new());
+            let mut times: [Vec<f64>; 5] = Default::default();
             for round in 0..rounds {
                 for k in 0..5 {
                     let k = (k + round) % 5;
-                    let ms = run(m, heap, &programs[k]);
-                    least[k] = least[k].min(ms);
-                    if k == 4 {
-                        autos.push(ms);
-                    }
+                    times[k].push(run(m, heap, &programs[k]));
                 }
             }
-            least[4] = median(&autos)[0];
+            let ms = times.map(|t| median(&t)[0]);
             let hit = found[0].iter().filter(|o| o[1] != NONE).count() * 100 / found[0].len();
-            let against = |k: usize| format!("{:.2} ({:.2}x)", least[k], least[0] / least[k]);
+            let against = |k: usize| format!("{:.2} ({:.2}x)", ms[k], ms[0] / ms[k]);
             println!(
                 "{set:<14}{what:<30}{hit:>6}%{:>9.2}{:>18}{:>18}{:>18}{:>18}   {:.1} / {:.1} / {:.1} / {:.1} / {:.1}",
-                least[0],
+                ms[0],
                 against(1),
                 against(2),
                 against(3),

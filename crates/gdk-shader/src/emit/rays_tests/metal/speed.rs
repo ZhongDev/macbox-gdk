@@ -1,9 +1,9 @@
 //! How long walks take without a query and with one, in milliseconds of the
 //! GPU's: `RAYS=20 cargo test --release -p gdk-shader --lib
 //! rays_tests::metal::speed -- --ignored --nocapture`. Every variant of a
-//! case runs in turn, `ROUNDS` times over, and the least time counts, but
-//! for "auto": there the median of the later half, so that a score which
-//! does not come to rest shows.
+//! case runs in turn, `ROUNDS` times over, and the median of the later half
+//! counts: the least time would hide a score ("auto") that does not come to
+//! rest.
 //!
 //! `RAYS_KEEP` names a folder the programs are written to, `RAYS_BEFORE` one
 //! of an earlier build's: those are run beside this build's.
@@ -107,18 +107,16 @@ fn times() {
     }
     println!("  off/auto  off/first   off/all  steps");
     for ((m, eye), of) in lines.iter().zip(ran.chunks(rounds * variants)) {
-        let mut least: Vec<f64> = (0..variants)
-            .map(|v| (0..rounds).flat_map(|r| of[r * variants + v].ms.iter().copied()).fold(f64::INFINITY, f64::min))
-            .collect();
-        for v in (1..variants).step_by(4) {
+        let median = |v: usize| {
             let mut ms: Vec<f64> = (rounds / 2..rounds).flat_map(|r| of[r * variants + v].ms.iter().copied()).collect();
             ms.sort_by(f64::total_cmp);
-            least[v] = ms[ms.len() / 2];
-        }
+            ms[ms.len() / 2]
+        };
+        let ms: Vec<f64> = (0..variants).map(median).collect();
         let name = format!("{}{}", if *eye { "from one eye: " } else { "" }, m.name);
         print!("{name:<44}");
-        least.iter().for_each(|ms| print!("{ms:>10.2}"));
-        (1..4).for_each(|v| print!("{:>10.2}", least[0] / least[v]));
+        ms.iter().for_each(|ms| print!("{ms:>10.2}"));
+        (1..4).for_each(|v| print!("{:>10.2}", ms[0] / ms[v]));
         print!("  ");
         for r in &of[..4] {
             let waves: f64 = r.out.chunks(32).map(|w| f64::from(w.iter().map(|o| o[3]).max().unwrap())).sum();
