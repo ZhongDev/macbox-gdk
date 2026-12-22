@@ -5,7 +5,7 @@ use super::*;
 use crate::rays::walk::translate;
 use crate::rays::{HwRays, has_query, walk};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 mod metal;
 
 /// `image_bvh64_intersect_ray v[20:23], [v40, v41, v6, v11, .. v19], s[24:27]`.

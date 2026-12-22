@@ -7,6 +7,7 @@
 //! or that of the Wine under `target`.
 
 use std::collections::HashMap;
+use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
@@ -238,7 +239,7 @@ fn run(name: &str, scene: &Scene, programs: &[(NativeProgram, Options)], runs: &
             samplers: Vec::new(),
             flags: root::RootLayout::flags_for(true),
         };
-        assert!(sh.memory && sh.memory_writes && !sh.view_marks && dwords % 2 == 0);
+        assert!(sh.memory && sh.memory_writes && !sh.view_marks && dwords.is_multiple_of(2));
         let dxil = root::with_root_signature(&sh.dxil, &layout.serialize()).expect("a container");
         let path = dir.join(format!("{n}.dxil"));
         std::fs::write(&path, dxil).expect("a container's file");
@@ -319,9 +320,9 @@ fn run(name: &str, scene: &Scene, programs: &[(NativeProgram, Options)], runs: &
         .enumerate()
         .map(|(n, r)| {
             let bytes = std::fs::read(dir.join(format!("out{n}"))).expect("results");
-            let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
             Ran {
-                out: words.chunks_exact(8).take(r.rays.len()).map(|o| o.try_into().unwrap()).collect(),
+                out: words.as_chunks::<8>().0.iter().take(r.rays.len()).copied().collect(),
                 ms: times.next().expect("times").split(' ').map(|x| x.parse().unwrap()).collect(),
             }
         })
@@ -374,7 +375,7 @@ fn town(side: f32, count: usize, split: Split) -> Scene {
         whole.push(s.model(&pairs(q), [Halves::Lowest, Halves::None, Halves::All][n % 3]));
     }
     // A closed, curved surface with a pointer a triangle.
-    let ball = sheet([0.0; 3], [6.2831855, 0.0, 0.0], [0.0, 3.1415927, 0.0], [32, 16], |p| {
+    let ball = sheet([0.0; 3], [2.0 * PI, 0.0, 0.0], [0.0, PI, 0.0], [32, 16], |p| {
         let ((s, c), (t, y)) = (p[0].sin_cos(), p[1].sin_cos());
         [1.5 * t * c, 1.5 - 1.5 * y * (1.0 + 0.2 * (3.0 * p[0]).sin()), 1.5 * t * s]
     });

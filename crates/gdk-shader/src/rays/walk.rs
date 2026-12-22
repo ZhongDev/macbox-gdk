@@ -62,7 +62,7 @@ pub fn walk(loops: u32, live: bool) -> NativeProgram {
         // s_waitcnt vmcnt(0) lgkmcnt(0)
         code.extend([0x8716_FF16, 0xFFFF_0000, 0x3544_0089]);
         for k in 0..LIVE / 4 {
-            code.extend([0xDC38_8000 | 16 * k, 0x0016_00A2 | (66 + 4 * k) << 24]);
+            code.extend([0xDC38_8000 | (16 * k), 0x0016_00A2 | (66 + 4 * k) << 24]);
         }
         code.push(0xBF8C_0070);
     }
