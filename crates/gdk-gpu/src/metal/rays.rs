@@ -540,7 +540,14 @@ pub(crate) fn turn_on_for_tests() -> bool {
     ready()
 }
 
-fn asked_for() -> bool {
+/// Tests: the switch is unset for this thread, whatever others turned on.
+#[cfg(test)]
+pub(crate) fn not_here() {
+    NOT_HERE.set(true);
+}
+
+/// Whether `MACBOX_HW_RAYS` is set.
+pub(crate) fn asked_for() -> bool {
     #[cfg(test)]
     if ON_FOR_TESTS.load(Ordering::Acquire) && !NOT_HERE.get() {
         return true;
@@ -1381,6 +1388,9 @@ fn bytes_of<T: Copy>(of: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(of.as_ptr().cast(), size_of_val(of)) }
 }
 
+#[cfg(test)]
+#[path = "rays_e2e.rs"]
+mod e2e;
 #[cfg(test)]
 #[path = "rays_tests.rs"]
 mod tests;

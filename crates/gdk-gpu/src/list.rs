@@ -18,7 +18,7 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
-const ALLOCATOR_IIDS: [Iid; 4] = [
+pub(crate) const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
         0xaf59,
@@ -34,7 +34,7 @@ const ALLOCATOR_IIDS: [Iid; 4] = [
 /// all their slots): those whose ids are the same as on PC, the console's
 /// own List5 and List6 (a console title asks for List6), then the
 /// device child's.
-const LIST_IIDS: [Iid; 10] = [
+pub(crate) const LIST_IIDS: [Iid; 10] = [
     guid(
         0x7116d91c,
         0xe7e4,

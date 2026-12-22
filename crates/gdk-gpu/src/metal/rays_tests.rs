@@ -166,8 +166,8 @@ fn model(rng: &mut Rng, nodes: usize, halves: bool) -> Model {
 
 /// Title memory with a page table and entries that name it, as a view heap
 /// twin has them.
-struct World {
-    m: &'static Metal,
+pub(super) struct World {
+    pub(super) m: &'static Metal,
     memory: Memory,
     used: usize,
     table: Arc<pages::Table>,
@@ -175,12 +175,21 @@ struct World {
 }
 
 impl World {
+    /// In several wraps: a node can lie across two.
     fn new(m: &'static Metal, bytes: usize) -> World {
+        World::wrapped(m, bytes, 1 << 16, 4 << 20)
+    }
+
+    /// In one wrap.
+    pub(super) fn whole(m: &'static Metal, bytes: usize) -> World {
+        World::wrapped(m, bytes, usize::MAX, 0)
+    }
+
+    fn wrapped(m: &'static Metal, bytes: usize, first: usize, then: usize) -> World {
         let memory = Memory::new(bytes.next_multiple_of(1 << 16));
-        // Several wraps: a node can lie across two.
         let mut at = 0;
         while at < memory.len {
-            let len = (memory.len - at).min(if at == 0 { 1 << 16 } else { 4 << 20 });
+            let len = (memory.len - at).min(if at == 0 { first } else { then });
             memory::wrap(memory.at as usize + at, len);
             pages::name_buffer(memory.at as u64 + at as u64, len as u64);
             at += len;
@@ -199,12 +208,22 @@ impl World {
         self.memory.at as u64 + at as u64
     }
 
-    fn write(&self, at: u64, words: &[u32]) {
+    /// Room for `bytes` at a multiple of 64 KiB.
+    pub(super) fn block(&mut self, bytes: usize) -> u64 {
+        self.used = self.used.next_multiple_of(1 << 16);
+        self.room(bytes.div_ceil(4))
+    }
+
+    pub(super) fn words(&self, at: u64, n: usize) -> &[u32] {
+        &self.memory.words()[(at - self.memory.at as u64) as usize / 4..][..n]
+    }
+
+    pub(super) fn write(&self, at: u64, words: &[u32]) {
         let first = (at - self.memory.at as u64) as usize / 4;
         self.memory.words()[first..first + words.len()].copy_from_slice(words);
     }
 
-    fn put(&mut self, words: &[u32]) -> u64 {
+    pub(super) fn put(&mut self, words: &[u32]) -> u64 {
         let at = self.room(words.len());
         self.write(at, words);
         at
@@ -512,7 +531,7 @@ impl World {
     }
 }
 
-fn valid(r: &Rays, top: u64) -> bool {
+pub(super) fn valid(r: &Rays, top: u64) -> bool {
     r.state().tops.get(&top).is_some_and(|t| r.top_word(t.k, 8) != 0)
 }
 

@@ -95,7 +95,7 @@ fn on() -> bool {
     if seam::on() {
         return true;
     }
-    crate::mac_switches::hw_rays() != gdk_shader::rays::HwRays::Off
+    crate::metal::rays::asked_for()
 }
 
 /// Counts in `counter`, and says so (`say`, with the count) the first time
@@ -504,7 +504,8 @@ pub(crate) fn line() -> Option<String> {
             || "none with box tests".to_owned(),
             |p| {
                 let why = by_reason(&WHY_NOT, &p.why);
-                format!("{} with a query, {} with one for some of their box tests, {} without ({why})", p.whole, p.partly, p.without)
+                let why = if why.is_empty() { why } else { format!(" ({why})") };
+                format!("{} with a query, {} with one for some of their box tests, {} without{why}", p.whole, p.partly, p.without)
             },
         )
     };
@@ -740,7 +741,8 @@ mod tests {
     fn only_the_builders_exports_are_tapped_and_only_with_the_switch() {
         let names = [BUILD, REHYDRATE, COPY].map(super::seam::name);
         let dll = "XboxBvhBuilder.dll";
-        if crate::mac_switches::hw_rays() == gdk_shader::rays::HwRays::Off {
+        crate::metal::rays::not_here();
+        if !on() {
             for n in &names {
                 assert_eq!(tap(dll, n, 0x1234), 0x1234, "switch off");
             }
@@ -838,7 +840,8 @@ mod tests {
     /// The line that sums a run up names what each counter is of.
     #[test]
     fn a_run_sums_itself_up() {
-        if crate::mac_switches::hw_rays() == gdk_shader::rays::HwRays::Off {
+        crate::metal::rays::not_here();
+        if !on() {
             assert_eq!(line(), None, "switch off");
         }
         let _seam = Put::new(Seam::default());
