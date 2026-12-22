@@ -501,6 +501,16 @@ fn grazes(scene: &Scene, top: usize, ray: &Ray) -> bool {
     })
 }
 
+/// The distance of the nearest triangle, of all of them.
+fn nearest(scene: &Scene, top: usize, ray: &Ray) -> Option<f64> {
+    let rows = scene.tops[top].rows.iter();
+    let all = rows.flat_map(|r| scene.models[r.model].triangles.iter().map(move |t| (r, t)));
+    all.filter_map(|(r, t)| meet(r, &t.1, ray.origin, ray.dir))
+        .filter(|(t, w)| w.iter().all(|&w| w >= 0.0) && *t >= 0.0 && *t < f64::from(ray.far))
+        .map(|(t, _)| t)
+        .min_by(f64::total_cmp)
+}
+
 fn compare(scene: &Scene, top: usize, rays: &[Ray], any: bool, want: &Ran, got: &Ran) -> Differs {
     let mut d = Differs::default();
     for (n, ray) in rays.iter().enumerate() {
@@ -517,6 +527,8 @@ fn compare(scene: &Scene, top: usize, rays: &[Ray], any: bool, want: &Ran, got: 
         }
         d.sums += usize::from(w[4..6] != g[4..6]);
         if w[1] == g[1] && row(w) == row(g) {
+            // The first loop walked as the second did.
+            assert_eq!(w[6..], g[6..], "ray {n}: the first of two walks");
             d.distance += usize::from(w[0] != g[0]);
             continue;
         }
@@ -591,6 +603,17 @@ enum Same {
 }
 
 #[derive(Clone, Copy)]
+enum Kind {
+    Plain,
+    /// With 96 dwords held through the walk.
+    Live,
+    /// The walk twice, each a loop of its own.
+    Two,
+    /// None of the translator's other options.
+    Bare,
+}
+
+#[derive(Clone, Copy)]
 struct Case<'a> {
     name: &'static str,
     rays: &'a [Ray],
@@ -599,13 +622,13 @@ struct Case<'a> {
     walks: u32,
     known: &'a [usize],
     data: Data,
-    live: bool,
+    program: Kind,
     same: Same,
 }
 
 impl<'a> Case<'a> {
     fn of(rays: &'a [Ray], known: &'a [usize]) -> Self {
-        Case { name: "all taken", rays, tops: [0, 0], flags: EVERY, walks: 1, known, data: Data::Whole, live: false, same: Same::Hits }
+        Case { name: "all taken", rays, tops: [0, 0], flags: EVERY, walks: 1, known, data: Data::Whole, program: Kind::Plain, same: Same::Hits }
     }
 }
 
@@ -614,15 +637,22 @@ fn check(name: &str, s: &Scene, cases: &[Case]) {
     let rows: Vec<usize> = s.tops.iter().map(|t| t.rows.len()).collect();
     println!("{name}: {} models, {rows:?} rows, {} KiB of nodes", s.models.len(), s.words.len() / 256);
     let mut programs = Vec::new();
-    for live in [false, true] {
+    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare] {
         for (h, m) in [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true)] {
-            programs.push((walk::walk(1, live), Options { hw_rays_mask: m, ..settings(h) }));
+            let (loops, live, mut options) = match kind {
+                Kind::Plain => (1, false, settings(h)),
+                Kind::Live => (1, true, settings(h)),
+                Kind::Two => (2, false, settings(h)),
+                Kind::Bare => (1, false, Options { hw_rays: h, ..Options::default() }),
+            };
+            options.hw_rays_mask = m;
+            programs.push((walk::walk(loops, live), options));
         }
     }
     let mut runs = Vec::new();
     for c in cases {
         for p in 0..4 {
-            let program = p + if c.live { 4 } else { 0 };
+            let program = p + 4 * c.program as usize;
             runs.push(Run { program, rays: c.rays, tops: c.tops, flags: c.flags, walks: c.walks, known: c.known, data: c.data, times: 5 });
         }
     }
@@ -676,6 +706,12 @@ fn walks_with_queries_find_what_the_walk_finds() {
     for (x, o) in ends.iter_mut().zip(&found[0].out).filter(|(_, o)| o[1] != NONE) {
         x.far = f32::from_bits(o[0]);
     }
+    // The walk itself, against every triangle.
+    for (ray, o) in r.iter().zip(&found[0].out).take(300) {
+        let (t, want) = (f64::from(f32::from_bits(o[0])), nearest(&s, 0, ray));
+        let same = want.map_or(o[1] == NONE, |w| o[1] != NONE && (w - t).abs() < 1e-4 * w.max(1.0));
+        assert!(same || grazes(&s, 0, ray), "{want:?}, and the walk {o:x?} at {t}");
+    }
     let base = Case::of(&r, &[0, 1]);
     check("town", &s, &[
         Case { ..base },
@@ -689,8 +725,10 @@ fn walks_with_queries_find_what_the_walk_finds() {
         Case { name: "the ground alone", flags: mask(4), ..base },
         Case { name: "no back faces", flags: EVERY | NO_BACK, ..base },
         Case { name: "no front faces, 1 in 2 refused", flags: EVERY | NO_FRONT | refuse(1), ..base },
-        Case { name: "values held", live: true, ..base },
-        Case { name: "values held, 7 in 8 refused", live: true, flags: EVERY | refuse(7), ..base },
+        Case { name: "values held", program: Kind::Live, ..base },
+        Case { name: "values held, 7 in 8 refused", program: Kind::Live, flags: EVERY | refuse(7), ..base },
+        Case { name: "two walks in a row, 1 in 2 refused", program: Kind::Two, flags: EVERY | refuse(1), ..base },
+        Case { name: "no other option, 1 in 2 refused", program: Kind::Bare, flags: EVERY | refuse(1), ..base },
         Case { name: "the other top level", tops: [1, 1], ..base },
         Case { name: "four walks in turn", tops: [1, 0], walks: 4, ..base },
         Case { name: "four walks, one tree unknown", tops: [1, 0], walks: 4, known: &[1], ..base },

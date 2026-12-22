@@ -95,3 +95,42 @@ fn which_programs_get_a_query() {
     assert!(!with(HwRays::Off, plain, false));
     assert!(!with(HwRays::Off, Options { hw_rays_mask: true, ..plain }, false));
 }
+
+/// A program without a walk is the same, byte for byte, with the option;
+/// and so is a walk without it, whatever goes with it.
+#[test]
+fn the_option_changes_walks_alone() {
+    let of = |code: &[u32], wave64, options| translate(&walk::compute(code, 64, wave64), options).dxil;
+    let all = |code: &[u32]| [&start()[..], code, &[S_ENDPGM]].concat();
+    let plain = Options { shader_clean: clean::ALL, ..Options::default() };
+    let twice = [NODE_TEST; 2].concat();
+    for (code, wave64) in [(all(&NODE_TEST), false), (all(&looped(&twice)), false), (all(&looped(&NODE_TEST)), true)] {
+        let off = of(&code, wave64, plain);
+        for hw_rays in [HwRays::First, HwRays::All] {
+            assert!(of(&code, wave64, Options { hw_rays, hw_rays_mask: true, ..plain }) == off, "{hw_rays:?}");
+        }
+    }
+    let walk = walk::walk(1, false);
+    let off = translate(&walk, plain).dxil;
+    assert!(translate(&walk, Options { hw_rays_mask: true, ..plain }).dxil == off);
+    assert!(translate(&walk, Options { hw_rays: HwRays::First, ..plain }).dxil != off);
+}
+
+/// The clean-up leaves a walk with a query doing what it did: the effects of
+/// both, step by step, and no value read where it is not defined.
+#[test]
+fn the_clean_up_keeps_what_a_query_does() {
+    use bitcode::opt::check;
+    for (loops, live) in [(1, false), (2, false), (1, true)] {
+        let native = walk::walk(loops, live);
+        for (hw_rays, hw_rays_mask) in [(HwRays::First, false), (HwRays::First, true), (HwRays::All, false)] {
+            check::arm(true);
+            let sh = translate(&native, Options { hw_rays, hw_rays_mask, shader_clean: clean::ALL, ..Options::default() });
+            let report = check::take(&sh.dxil).expect("the passes ran on the module written");
+            check::arm(false);
+            assert!(has_query(&sh));
+            assert_eq!(report.differs, None);
+            assert_eq!((report.ssa_before, report.ssa_after), (None, None));
+        }
+    }
+}

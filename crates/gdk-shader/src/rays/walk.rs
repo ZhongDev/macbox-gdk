@@ -29,8 +29,8 @@
 //! A result: distance, triangle pointer and instance pointer of the last hit
 //! (all ones: none), steps, a sum over the hits taken ([`sum_of`]), how many
 //! those were, 0, 0. With more walks than one the sum takes the earlier
-//! walks' results in. With two loops ([`walk`]) it is the first loop's
-//! triangle, and the number its distance.
+//! walks' results in. With two loops ([`walk`]) the last two are the first
+//! loop's triangle pointer and distance.
 //!
 //! Assembled with `llvm-mc -mcpu=gfx1030`.
 
@@ -128,6 +128,8 @@ const START: &[u32] = &[
     0x7E4802C1, // v_mov_b32_e32 v36, -1
     0x7E800306, // v_mov_b32_e32 v64, v6
     0x36141481, // v_and_b32_e32 v10, 1, v10
+    0x7E7C0280, // v_mov_b32_e32 v62, 0
+    0x7E7E0280, // v_mov_b32_e32 v63, 0
 ];
 
 #[rustfmt::skip]
@@ -446,8 +448,8 @@ const LOOP: &[u32] = &[
 
 #[rustfmt::skip]
 const AGAIN: &[u32] = &[
-    0x7E680323, // v_mov_b32_e32 v52, v35
-    0x7E6A0306, // v_mov_b32_e32 v53, v6
+    0x7E7C0323, // v_mov_b32_e32 v62, v35
+    0x7E7E0306, // v_mov_b32_e32 v63, v6
     0x7E0C0340, // v_mov_b32_e32 v6, v64
     0x7E4602C1, // v_mov_b32_e32 v35, -1
     0x7E4802C1, // v_mov_b32_e32 v36, -1
@@ -459,10 +461,9 @@ const END: &[u32] = &[
     0x7E0E0323, // v_mov_b32_e32 v7, v35
     0x7E100324, // v_mov_b32_e32 v8, v36
     0x7E120326, // v_mov_b32_e32 v9, v38
-    0x7E6C0280, // v_mov_b32_e32 v54, 0
-    0x7E6E0280, // v_mov_b32_e32 v55, 0
+    0x7E6C033E, // v_mov_b32_e32 v54, v62
+    0x7E6E033F, // v_mov_b32_e32 v55, v63
     0xDC788000, 0x000C0602, // global_store_dwordx4 v2, v[6:9], s[12:13]
     0xDC788010, 0x000C3402, // global_store_dwordx4 v2, v[52:55], s[12:13] offset:16
     0xBF810000, // s_endpgm
 ];
-
