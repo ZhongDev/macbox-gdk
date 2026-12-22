@@ -1188,6 +1188,57 @@ pub(crate) fn bvh_record_lookup() -> bool {
     })
 }
 
+/// How box nodes of the title's ray-tracing walks are answered by Metal ray
+/// queries (`gdk_shader::emit::Options::hw_rays`, [`gdk_shader::rays`]):
+/// `MACBOX_HW_RAYS=1` (or `first`) and `all`; off by default, without the
+/// Metal backend and with `MACBOX_BVH_MISS=1`.
+pub(crate) fn hw_rays() -> gdk_shader::rays::HwRays {
+    use gdk_shader::rays::HwRays;
+    static RAYS: OnceLock<HwRays> = OnceLock::new();
+    *RAYS.get_or_init(|| {
+        let value = std::env::var("MACBOX_HW_RAYS").ok();
+        let Some(rays) = hw_rays_of(value.as_deref()) else {
+            tracing::warn!(?value, "MACBOX_HW_RAYS is not 0, 1, first or all: left off");
+            return HwRays::Off;
+        };
+        if rays == HwRays::Off {
+            return rays;
+        }
+        if !metal_default() || bvh_miss() {
+            tracing::warn!("MACBOX_HW_RAYS needs MACBOX_GPU=metal and no MACBOX_BVH_MISS: left off");
+            return HwRays::Off;
+        }
+        tracing::info!(?rays, "MACBOX_HW_RAYS: ray-tracing walks ask Metal ray queries for the triangles they meet");
+        rays
+    })
+}
+
+/// `MACBOX_HW_RAYS`'s value; `None` where it is not one.
+fn hw_rays_of(value: Option<&str>) -> Option<gdk_shader::rays::HwRays> {
+    use gdk_shader::rays::HwRays;
+    match value.unwrap_or_default().trim() {
+        "" | "0" => Some(HwRays::Off),
+        "1" | "first" => Some(HwRays::First),
+        "all" => Some(HwRays::All),
+        _ => None,
+    }
+}
+
+/// With [`hw_rays`]: instances the program refuses take their mask bits out
+/// of the ray's (`gdk_shader::emit::Options::hw_rays_mask`):
+/// `MACBOX_HW_RAYS_MASK=1`.
+pub(crate) fn hw_rays_mask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MACBOX_HW_RAYS_MASK").ok();
+        let on = setting(value.as_deref().map(str::trim), false) && hw_rays() != gdk_shader::rays::HwRays::Off;
+        if on {
+            tracing::info!("MACBOX_HW_RAYS_MASK=1: a refused instance takes its mask bits out of the ray's");
+        }
+        on
+    })
+}
+
 /// Whether the steps of the IEEE f32 division sequence refuse a program,
 /// as before (`gdk_shader::emit::Options::no_ieee_div`):
 /// `MACBOX_IEEE_DIV=0`. By default they are lowered.

@@ -514,6 +514,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And box nodes answered by a Metal ray query (`MACBOX_HW_RAYS`); off,
+    // nothing.
+    let key = if options.hw_rays != gdk_shader::rays::HwRays::Off {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"hw rays 1");
+        h.update(&[options.hw_rays as u8, u8::from(options.hw_rays_mask)]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And normalized codes converted in integers, as before
     // (`MACBOX_FLOAT_NORM=0`); the float form (the default), nothing.
     let key = if options.no_float_norm {
@@ -908,6 +919,8 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_bvh_node_guard: crate::mac_switches::no_bvh_node_guard(),
         no_bvh_short_box: crate::mac_switches::no_bvh_short_box(),
         bvh_record_lookup: crate::mac_switches::bvh_record_lookup(),
+        hw_rays: crate::mac_switches::hw_rays(),
+        hw_rays_mask: crate::mac_switches::hw_rays_mask(),
         no_float_norm: crate::mac_switches::no_float_norm(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
@@ -1908,6 +1921,27 @@ mod tests {
         assert_ne!(translation_build(wide), translation_build(narrow));
         let off = gdk_shader::emit::Options::default();
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { no_wide_memory: true, ..off }));
+    }
+
+    /// Box nodes answered by Metal ray queries (`Options::hw_rays`) change
+    /// translations, so the cache keys on the form and the mask rule; off,
+    /// nothing, and the mask rule alone neither.
+    #[test]
+    fn the_cache_keys_on_hw_rays() {
+        use gdk_shader::rays::HwRays;
+        let off = gdk_shader::emit::Options::default();
+        let of = |hw_rays, hw_rays_mask| translation_build(gdk_shader::emit::Options { hw_rays, hw_rays_mask, ..off });
+        assert_eq!(translation_build(off), of(HwRays::Off, true));
+        let keys = [
+            translation_build(off),
+            of(HwRays::First, false),
+            of(HwRays::First, true),
+            of(HwRays::All, false),
+            of(HwRays::All, true),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            assert!(keys[i + 1..].iter().all(|b| a != b));
+        }
     }
 
     /// Wrapping wide title-memory loads in one call

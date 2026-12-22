@@ -38,6 +38,8 @@ const ORDER: Mac = Mac {
     no_bvh_node_guard: false,
     no_bvh_short_box: false,
     bvh_record_lookup: false,
+    hw_rays: crate::rays::HwRays::Off,
+    hw_rays_mask: false,
     no_float_norm: false,
     lds_rounds: false,
     descriptor_as_data: false,

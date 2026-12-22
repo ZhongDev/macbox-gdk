@@ -1,0 +1,84 @@
+//! Mac: what a translation with ray queries (`emit::Options::hw_rays`) and
+//! the host that builds the Metal structures agree on: descriptor heap slots
+//! and the layout of the ray data, a raw buffer of the host's that the GPU
+//! writes in the order of its structure builds.
+//!
+//! All fields are little-endian `u32`. An entry of a top level, at
+//! [`AT_TOPS`]` + `[`TOP_BYTES`]` * k`:
+//!
+//! | Byte | Field |
+//! |---|---|
+//! | 0, 4 | address of its root box node, low and high dword |
+//! | 8 | that root's node pointer (type 4 or 5); 0: unused or not valid |
+//! | 12 | byte offset of its instance rows |
+//! | 16 | how many rows |
+//! | 20 | view-heap slot of its Metal structure |
+//! | 24 | serial of the build (diagnosis) |
+//! | 28 | 0 |
+//!
+//! A row, one per Metal instance:
+//!
+//! | Byte | Field |
+//! |---|---|
+//! | 0 | the instance's node pointer in the top level (type 6) |
+//! | 4 | its root's node pointer in the bottom level (type 0 to 5) |
+//! | 8, 12 | address of that root node, low and high dword |
+//! | 16 | byte offset of the bottom level's leaf table |
+//! | 20 | the instance's mask (bits 0-7) |
+//! | 24 | the instance's index (diagnosis) |
+//! | 28 | 0 |
+//!
+//! A leaf table is one dword per Metal primitive: the triangle's own node
+//! pointer ([`LEAF_POINTER`]), with [`LEAF_PAIR`].
+
+use crate::emit::NULL_BUFFER_VIEW;
+
+/// Metal top-level structures a view heap names.
+pub const RAY_STRUCTURES: u32 = 32;
+/// View-heap slots kept for them: the ray data's view, then the structures.
+pub const RAY_SLOTS: u32 = 1 + RAY_STRUCTURES;
+/// The slot of the raw view of the ray data (`NULL_BUFFER_VIEW - 1` is the
+/// null unordered access view).
+pub const RAY_DATA: u32 = NULL_BUFFER_VIEW - 1 - RAY_SLOTS;
+/// The first structure's slot.
+pub const RAY_FIRST: u32 = RAY_DATA + 1;
+/// Top levels known at once.
+pub const RAY_TOPS: u32 = 16;
+
+/// Byte offset of the number of entries in use (the highest index plus 1).
+pub const AT_LIMIT: u32 = 0;
+/// Byte offset of the entries.
+pub const AT_TOPS: u32 = 0x40;
+pub const TOP_BYTES: u32 = 32;
+/// Rows and leaf tables lie from here on, aligned to 256 bytes.
+pub const AT_REST: u32 = 0x1000;
+pub const ROW_BYTES: u32 = 32;
+pub const RAY_DATA_BYTES: u32 = 128 << 20;
+/// Instances of one top level.
+pub const MOST_INSTANCES: u32 = 65_536;
+
+/// The node pointer in a leaf word.
+pub const LEAF_POINTER: u32 = 0x1FFF_FFFF;
+/// The leaf's node holds two triangles, and a walk that is given its first
+/// goes on to the second by itself.
+pub const LEAF_PAIR: u32 = 1 << 31;
+/// The node pointer in an instance node's root word.
+pub const ROOT_POINTER: u32 = 0x3FFF_FFFF;
+
+const _: () = {
+    assert!(RAY_FIRST + RAY_STRUCTURES == NULL_BUFFER_VIEW - 1);
+    assert!(AT_TOPS + RAY_TOPS * TOP_BYTES <= AT_REST);
+};
+
+/// How box tests of a walk are answered by a Metal ray query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HwRays {
+    /// Not at all: the nodes are read and tested.
+    #[default]
+    Off,
+    /// The nearest triangle first; the others in turn once the program has
+    /// refused it.
+    First,
+    /// Every triangle the ray meets, in the query's order.
+    All,
+}

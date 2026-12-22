@@ -1018,6 +1018,17 @@ pub struct Options {
     /// it on unless `MACBOX_BVH_RECORD_LOOKUP=0`. The shader cache keys on
     /// it. Mac.
     pub bvh_record_lookup: bool,
+    /// Box nodes of a ray-tracing walk are answered by a Metal ray query
+    /// over structures the host built from the program's own
+    /// ([`crate::rays`]), where the walk's form allows it and the host knows
+    /// the structure; everything else of the walk, and any other walk, runs
+    /// as without it. `MACBOX_HW_RAYS`. The shader cache keys on it. Mac.
+    pub hw_rays: crate::rays::HwRays,
+    /// With [`Options::hw_rays`]: an instance the program refuses before its
+    /// first node takes its mask bits out of the ray's (assumes the refusal
+    /// was for the mask). `MACBOX_HW_RAYS_MASK=1`. The shader cache keys on
+    /// it. Mac.
+    pub hw_rays_mask: bool,
     /// UNORM and SNORM codes of typed buffer and vertex loads
     /// (`tbuffer_load_format_*`) convert in integers with a division by a
     /// constant, as before (`MACBOX_FLOAT_NORM=0`). Without it (the
@@ -1869,6 +1880,8 @@ fn emit_form_with(
             no_bvh_node_guard: options.no_bvh_node_guard,
             no_bvh_short_box: options.no_bvh_short_box,
             bvh_record_lookup: options.bvh_record_lookup,
+            hw_rays: options.hw_rays,
+            hw_rays_mask: options.hw_rays_mask,
             no_float_norm: options.no_float_norm,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,

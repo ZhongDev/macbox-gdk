@@ -241,6 +241,11 @@ pub(crate) struct Mac {
     /// lies in that lookup's 64 KiB page (`lower::record`,
     /// `emit::Options::bvh_record_lookup`, `MACBOX_BVH_RECORD_LOOKUP=0` turns it off).
     pub bvh_record_lookup: bool,
+    /// Box nodes answered by a Metal ray query (`emit::Options::hw_rays`,
+    /// [`crate::rays`]).
+    pub hw_rays: crate::rays::HwRays,
+    /// `emit::Options::hw_rays_mask`.
+    pub hw_rays_mask: bool,
     /// Normalized codes of typed buffer loads convert in integers, as
     /// before (`Lower::norm_quotient`, `emit::Options::no_float_norm`,
     /// `MACBOX_FLOAT_NORM=0`).
