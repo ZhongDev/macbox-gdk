@@ -18,12 +18,18 @@
 //! against itself: its interval is what the machine can tell apart today.
 //! `MACBOX_BENCH_ROUNDS` sets the rounds (40); 0 only checks the results. The scene is not a title's: take the sign
 //! and the order of a difference from here, not its share of a frame.
+//!
+//! [`hardware_walks_of_a_synthetic_city`] is the same city for
+//! `MACBOX_HW_RAYS`: Metal's structures built of it as of a title's, and a
+//! walk a ray query can answer (`gdk_shader::rays::walk`).
 
 use std::time::{Duration, Instant};
 
 use gdk_shader::emit::root::{Visibility, with_root_signature};
 use gdk_shader::emit::{self, Options};
 use gdk_shader::native::{ComputeIo, StageIo};
+use gdk_shader::rays::cases::{EVERY, Found, Places, Ray, Same, mask, refuse};
+use gdk_shader::rays::{HwRays, scene};
 use gdk_shader::{Container, HwStage, NativeProgram, RootParam, RootType};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
@@ -517,29 +523,21 @@ fn address(of: &[u32]) -> u64 {
     of.as_ptr() as u64
 }
 
-/// The city in title memory: its top tree's address and root pointer. Each
-/// model is there `copies` times and an instance names any of them: the same
-/// picture over more memory, for walks that wait on it.
-fn city(copies: usize) -> (u64, u32) {
+/// The city's models and where each stands; its random numbers go on.
+fn plan() -> (Rng, Vec<Vec<Quad>>, Vec<Instance>) {
     let mut rng = Rng(0xC17);
-    let mut trees: Vec<Tree> = Vec::new();
-    for _ in 0..240 {
-        trees.push(Tree::of_quads(&building(&mut rng)));
-    }
-    let cars = trees.len();
-    for _ in 0..40 {
-        trees.push(Tree::of_quads(&car(&mut rng)));
-    }
-    let plants = trees.len();
-    for _ in 0..24 {
-        trees.push(Tree::of_quads(&tree(&mut rng)));
-    }
-    let ground = trees.len();
+    let mut models: Vec<Vec<Quad>> = Vec::new();
+    models.extend((0..240).map(|_| building(&mut rng)));
+    let cars = models.len();
+    models.extend((0..40).map(|_| car(&mut rng)));
+    let plants = models.len();
+    models.extend((0..24).map(|_| tree(&mut rng)));
+    let ground = models.len();
     let mut q = Vec::new();
     patch(&mut q, [-20.0, 0.0, -20.0], [40.0, 0.0, 0.0], [0.0, 0.0, 40.0], [16, 16], |p| {
         [p[0], 0.05 * (p[0] * 1.3).sin() * (p[2] * 0.9).cos(), p[2]]
     });
-    trees.push(Tree::of_quads(&q));
+    models.push(q);
 
     // A street grid, 40 m a block: a building, cars at its kerb, trees.
     let mut instances = Vec::new();
@@ -559,6 +557,15 @@ fn city(copies: usize) -> (u64, u32) {
             }
         }
     }
+    (rng, models, instances)
+}
+
+/// The city in title memory: its top tree's address and root pointer. Each
+/// model is there `copies` times and an instance names any of them: the same
+/// picture over more memory, for walks that wait on it.
+fn city(copies: usize) -> (u64, u32) {
+    let (mut rng, models, instances) = plan();
+    let trees: Vec<Tree> = models.iter().map(|q| Tree::of_quads(q)).collect();
 
     // The bottom trees over several allocations, as a title's heaps.
     let mut bases = vec![0u64; trees.len() * copies];
@@ -646,8 +653,12 @@ fn settings() -> Options {
 
 /// [`walk`] translated with `options`, `bounds` the converter's checks.
 fn program(m: &Metal, options: Options, bounds: bool, live: bool, header: u64, table: u64) -> Program {
+    translated(m, &native(live), options, bounds, header, table)
+}
+
+fn native(live: bool) -> NativeProgram {
     let rsrc2 = 2 << 1 | 1 << 7 | (STACK * 4 * 32 / 512) << 15;
-    let native = NativeProgram {
+    NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
         vgprs: if live { 164 } else { 68 },
@@ -655,7 +666,11 @@ fn program(m: &Metal, options: Options, bounds: bool, live: bool, header: u64, t
         used: Vec::new(),
         io: StageIo::Cs(ComputeIo { rsrc2, threads: [32, 1, 1] }),
         code: walk(live).iter().flat_map(|w| w.to_le_bytes()).collect(),
-    };
+    }
+}
+
+/// `native`, which takes the header's address in its root constants.
+fn translated(m: &Metal, native: &NativeProgram, options: Options, bounds: bool, header: u64, table: u64) -> Program {
     let mut empty = b"DXBC".to_vec();
     empty.extend([0; 16]);
     for w in [1u32, 32, 0] {
@@ -665,8 +680,8 @@ fn program(m: &Metal, options: Options, bounds: bool, live: bool, header: u64, t
     let ir = gdk_shader::ir::build(&native.code, false, native.vgprs).expect("ir");
     let st = gdk_shader::structure::structure(&ir).expect("structure");
     let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("resources");
-    let io = gdk_shader::io::raise(&ir, &native).expect("io");
-    let sh = emit::emit_with(&container, &native, &ir, &st, &io, &res, options).expect("emit");
+    let io = gdk_shader::io::raise(&ir, native).expect("io");
+    let sh = emit::emit_with(&container, native, &ir, &st, &io, &res, options).expect("emit");
     let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
     let dxil = with_root_signature(&sh.dxil, &built.root.serialize()).expect("container");
     let pipeline = m.compute_pipeline(&dxil, bounds).expect("pipeline");
@@ -696,10 +711,20 @@ fn program(m: &Metal, options: Options, bounds: bool, live: bool, header: u64, t
 
 /// One dispatch over every ray; the GPU's milliseconds.
 fn run(m: &Metal, heap: u64, p: &Program) -> f64 {
+    run_some(m, heap, p, RAYS)
+}
+
+/// The same over the first `rays` alone.
+fn run_some(m: &Metal, heap: u64, p: &Program, rays: usize) -> f64 {
     let mut s = Stream::default();
-    s.dispatch(p.pipeline.handle, p.pipeline.threads, (heap, 0), &p.arguments, [RAYS as u32 / 32, 1, 1]);
+    s.dispatch(p.pipeline.handle, p.pipeline.threads, (heap, 0), &p.arguments, [rays as u32 / 32, 1, 1]);
+    timed(m, &mut s)
+}
+
+/// Runs `s`; the GPU's milliseconds.
+fn timed(m: &Metal, s: &mut Stream) -> f64 {
     crate::metal::take_gpu_ns();
-    let serial = m.submit(&mut s).expect("submit");
+    let serial = m.submit(s).expect("submit");
     assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let since = Instant::now();
@@ -743,9 +768,10 @@ fn ray(to: &mut [u32], origin: V3, far: f32, dir: V3) {
 /// From where the rays before hit, one in any direction back out of the
 /// surface each, as reflections off rough ones; some as corrupt as a title's
 /// own: no direction at all, or a NaN or infinite component.
-fn bounced(rays: &mut [u32], out: &[u32]) {
+/// `each`: the dwords of a result.
+fn bounced(rays: &mut [u32], out: &[u32], each: usize) {
     let mut rng = Rng(0xB0);
-    for (r, o) in rays.chunks_exact_mut(8).zip(out.chunks_exact(4)) {
+    for (r, o) in rays.chunks_exact_mut(8).zip(out.chunks_exact(each)) {
         let f = |k: usize| f32::from_bits(r[k]);
         let (from, d) = ([f(0), f(1), f(2)], [f(4), f(5), f(6)]);
         let t = if o[1] == NONE { 50.0 } else { f32::from_bits(o[0]) };
@@ -836,7 +862,7 @@ fn walks_of_a_synthetic_city() {
         for set in ["camera rays", "bounced rays"] {
             if set == "bounced rays" {
                 run(m, heap.handle(), checked);
-                bounced(rays, out);
+                bounced(rays, out, 4);
             }
             out.fill(0);
             run(m, heap.handle(), checked);
@@ -895,6 +921,174 @@ fn walks_of_a_synthetic_city() {
                     );
                 }
             }
+        }
+    }
+}
+
+// ---- the same with ray queries ----
+
+/// The city as a walk that a query can answer reads it, at `at`: two
+/// triangles a node under one pointer, each instance with an index of its
+/// own, and in one of two halves by its mask.
+fn served_city(at: impl FnOnce(usize) -> u64) -> scene::Scene {
+    let make = |at: u64| {
+        let (mut rng, models, instances) = plan();
+        let mut s = scene::Scene::new(at);
+        for q in &models {
+            s.model(&q.iter().map(|q| scene::Leaf::Pair(*q)).collect::<Vec<_>>(), scene::Halves::Lowest);
+        }
+        let on: Vec<_> = instances
+            .iter()
+            .zip(0..)
+            .map(|(i, index)| scene::Instance {
+                model: i.tree,
+                to_world: scene::placed(i.turn, 0.0, [i.scale; 3], i.at),
+                mask: 1 << (rng.next() % 2),
+                index,
+                part: scene::Part::Whole,
+            })
+            .collect();
+        s.top(&on, scene::Halves::None);
+        s
+    };
+    // Its size does not depend on where it is.
+    let bytes = make(0).words.len() * 4;
+    make(at(bytes))
+}
+
+/// `MACBOX_HW_RAYS` against today's walk (as `tools/macos/run.sh` starts a
+/// title, no bounds checks), in one city: a walk of the kind a query can
+/// answer, closest hits, on structures built from title memory. The figures
+/// are the least over the rounds (`MACBOX_BENCH_ROUNDS`, 24), each of which
+/// runs every program once, in an order that turns.
+///
+/// `tools/macos/test-metal.sh --release -p gdk-gpu --lib bvh_bench::hardware -- --ignored --nocapture`
+#[test]
+#[ignore = "a benchmark: an idle machine and no title running"]
+fn hardware_walks_of_a_synthetic_city() {
+    use crate::metal::rays::{self, Ask};
+    let m = crate::metal::metal().expect("a Metal bridge (tools/macos/test-metal.sh)");
+    assert!(rays::turn_on_for_tests(), "Metal's structures");
+    let of = title_memory(RAYS * 32);
+    let out = title_memory(RAYS * 32);
+    let header = title_memory(64);
+    // Random, so hits are refused at random, but each always or never.
+    let hits = title_memory(65536 * 4);
+    let mut rng = Rng(77);
+    hits.fill_with(|| rng.next());
+    // A view heap with the ray data, and one that leaves it no room.
+    let [heap, bare] = [8, gdk_shader::rays::RAY_DATA].map(|n| crate::descriptor::metal::MetalHeap::new(false, n).expect("a view heap twin"));
+
+    let mut memory: &mut [u32] = &mut [];
+    let city = served_city(|bytes| {
+        memory = title_memory(bytes);
+        address(memory)
+    });
+    memory[..city.words.len()].copy_from_slice(&city.words);
+    let top = &city.tops[0];
+    let bottoms = city.models.iter().map(|b| Ask::Bottom { dest: b.base, triangles: b.triangles.len() as u32 });
+    let tops = [Ask::Top { dest: top.base, instances: top.rows.len() as u32 }];
+    let build = |asks: &[Ask]| {
+        let (mut s, mut keep) = (Stream::default(), Vec::new());
+        rays::record(&mut s, &mut keep, heap.table_and_entries().expect("tables"), asks);
+        timed(m, &mut s)
+    };
+    let all = build(&bottoms.collect::<Vec<_>>());
+    let of_top = (0..5).map(|_| build(&tops)).fold(f64::INFINITY, f64::min);
+    let counts = rays::counts();
+    println!(
+        "scene: {} models of {} thousand triangles, built in {all:.1} ms; {} instances, built in {of_top:.2} ms",
+        city.models.len(),
+        city.models.iter().map(|b| b.triangles.len()).sum::<usize>() / 1000,
+        top.rows.len()
+    );
+    assert!(rays::any_top() && counts.bottoms_invalid + counts.tops_invalid == 0, "{counts:?}");
+
+    let now = Options { bvh_record_lookup: true, bvh_wide_shift: true, ..settings() };
+    let native = gdk_shader::rays::walk::walk(1, false);
+    // For either heap, whose page table names entries of its own.
+    let programs = [&heap, &bare].map(|heap| {
+        let (table, _) = heap.memory().expect("the twin's page table");
+        [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true)]
+            .map(|(hw_rays, hw_rays_mask)| translated(m, &native, Options { hw_rays, hw_rays_mask, ..now }, false, address(header), table))
+    });
+    let mut point = |flags: u32| {
+        let two = |x: u64| [x as u32, (x >> 32) as u32];
+        let [base, held] = [top.base >> 3, address(hits)].map(two);
+        let parts = [base, two(address(of)), two(address(out)), [top.root, flags], base, [top.root, 1], held, held];
+        header[..16].copy_from_slice(&parts.concat());
+    };
+    let rounds = std::env::var("MACBOX_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+    let places = Places::new(&city);
+    println!("{:<14}{:<30}{:>7}{:>9}{:>18}{:>18}{:>18}   steps a ray", "", "", "hit", "off", "first", "all", "first + masks");
+    // SAFETY: the CPU looks at these only between runs, which it waits for.
+    let (of, out) = unsafe { (std::slice::from_raw_parts_mut(address(of) as *mut u32, of.len()), std::slice::from_raw_parts_mut(address(out) as *mut u32, out.len())) };
+    camera(of);
+    for set in ["camera rays", "bounced rays"] {
+        point(EVERY);
+        if set == "bounced rays" {
+            run(m, heap.handle(), &programs[0][0]);
+            bounced(of, out, 8);
+        }
+        // No ray may take steps enough to hang the machine: a few first.
+        let some = run_some(m, heap.handle(), &programs[0][0], 1 << 14);
+        let most = out[..8 << 14].chunks_exact(8).map(|o| o[3]).max().unwrap_or(0);
+        assert!(some < 100.0 && most < 200_000, "{set}: {some} ms, {most} steps");
+        // One ray in four is looked at.
+        let looked: Vec<Ray> = of
+            .chunks_exact(8)
+            .step_by(4)
+            .map(|r| {
+                let f = |k: usize| f32::from_bits(r[k]);
+                Ray { origin: [f(0), f(1), f(2)], far: f(3), dir: [f(4), f(5), f(6)] }
+            })
+            .collect();
+        for (what, flags, data) in [
+            ("all accepted", EVERY, true),
+            ("1 in 2 refused", EVERY | refuse(1), true),
+            ("7 in 8 refused", EVERY | refuse(7), true),
+            ("half the instances masked", mask(1), true),
+            ("no ray data", EVERY, false),
+        ] {
+            point(flags);
+            let (heap, programs) = if data { (heap.handle(), &programs[0]) } else { (bare.handle(), &programs[1]) };
+            let mut found: Vec<Vec<Found>> = Vec::new();
+            let mut steps = Vec::new();
+            for p in programs {
+                out.fill(0);
+                run(m, heap, p);
+                steps.push(out.chunks_exact(8).map(|o| u64::from(o[3])).sum::<u64>() as f64 / RAYS as f64);
+                found.push(out.as_chunks::<8>().0.iter().copied().step_by(4).collect());
+            }
+            for (g, p) in found[1..].iter().zip(["first", "all", "first + masks"]) {
+                let d = places.compare(&looked, flags, |_| 0, &found[0], g);
+                let same = if data { Same::Hits } else { Same::Bits };
+                assert!(same.holds(&d, &places, &looked, |_| 0, &found[0], g), "{set}, {what}, {p}: {d:?}");
+            }
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_secs(1) {
+                run(m, heap, &programs[0]);
+            }
+            let mut least = [f64::INFINITY; 4];
+            for round in 0..rounds {
+                for k in 0..4 {
+                    let k = (k + round) % 4;
+                    least[k] = least[k].min(run(m, heap, &programs[k]));
+                }
+            }
+            let hit = found[0].iter().filter(|o| o[1] != NONE).count() * 100 / found[0].len();
+            let against = |k: usize| format!("{:.2} ({:.2}x)", least[k], least[0] / least[k]);
+            println!(
+                "{set:<14}{what:<30}{hit:>6}%{:>9.2}{:>18}{:>18}{:>18}   {:.1} / {:.1} / {:.1} / {:.1}",
+                least[0],
+                against(1),
+                against(2),
+                against(3),
+                steps[0],
+                steps[1],
+                steps[2],
+                steps[3]
+            );
         }
     }
 }
