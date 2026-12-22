@@ -101,7 +101,7 @@ pub enum HwRays {
     Off,
     /// [`First`](Self::First) in a program that mostly takes what it is
     /// given, and hardly at all in the others: each keeps a score of the
-    /// nearest triangles it refused.
+    /// triangles it is given after one it refused.
     Auto,
     /// The nearest triangle first; the others in turn once the program has
     /// refused it.

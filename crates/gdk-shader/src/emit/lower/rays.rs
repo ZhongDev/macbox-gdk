@@ -48,10 +48,10 @@
 //!
 //! # Where queries do not pay
 //!
-//! A program that refuses what a query finds (an alpha test, a mask) is
-//! slower with one: every further triangle is a step of the query and a turn
+//! A program that refuses much of what a query finds (an alpha test, a mask)
+//! can be slower with one: every further triangle is a step of the query and a turn
 //! of the program's loop, which takes about as long as the whole search for
-//! a nearest one, and most of them are refused too. No way of handing them out
+//! a nearest one, and many of them are refused too. No way of handing them out
 //! made up for that (several triangles an answer, the nearest few traced
 //! for again, software from the first refusal on: 0.7 to 0.95 of the plain
 //! walk's speed). So with [`HwRays::Auto`] a program finds out for itself:
@@ -61,7 +61,7 @@
 //!   a compare. Within one loop the same choice costs 5 to 8 of 100, for
 //!   the state that is looked at in each step and the registers it is in;
 //! * it keeps a score in the ray data ([`crate::rays::AT_SCORES`]):
-//!   [`Choice`], [`REFUSED`]. Whole thread groups go one way, so the lanes
+//!   [`Choice`], [`WALK`]. Whole thread groups go one way, so the lanes
 //!   of a wave do not wait for each other, and 1 group in [`SAMPLED`] asks
 //!   queries whatever the score is, so that it can change again. Only those
 //!   write to it. A score is one of [`crate::rays::SCORES`], by the
@@ -100,16 +100,26 @@ const MOST_STEPS: u32 = 4096;
 /// other hit, but a second look (no ray of 2^20 in the tests).
 const SEEN: usize = 4;
 
-/// A program's score ([`HwRays::Auto`]): 1 for a walk that asks a query,
-/// and this much off where the program refuses the nearest triangle. So
-/// queries go on while fewer than 1 walk in 4 is refused. (With half of the
-/// hits refused the plain walk took 0.8 to 0.9 of the time of one with
-/// queries, with none 1.3 to 4 times as long:
-/// `emit::rays_tests::metal::speed`.)
-const REFUSED: i32 = 4;
-/// How far a score goes: it turns within 90,000 walks that are all refused,
-/// and within 270,000 that are all taken.
-const MOST_SCORE: u32 = 1 << 11;
+/// A program's score ([`HwRays::Auto`]): this much for a walk that asks a
+/// query, and off it for each triangle it is given after one it refused, as
+/// the turns of its loop go: back to the root of the instance it is in, or
+/// out of that and through another one's.
+///
+/// Refusals alone do not tell where a query pays: with 1 in 2 refused it
+/// was 1.4 times as fast as the plain walk where the next triangle was
+/// often the last, and 0.8 times where several followed. By these weights
+/// the mixes of both benchmarks (`emit::rays_tests::metal::speed` and
+/// `hardware_walks_of_a_synthetic_city` in gdk-gpu) go the faster way, or
+/// come within 7 of 100 of it, but for two: bounced rays of the city, 7 in
+/// 8 refused, which a query would serve a fifth faster (with a `WALK` of 6
+/// it does, and others lose as much), and the one the module notes name.
+const WALK: i32 = 5;
+const SAME_INSTANCE: i32 = 2;
+const OTHER_INSTANCE: i32 = 6;
+/// How far a score goes: with every hit taken it turns within 420,000
+/// walks, and sooner where many are refused. (Much less, and it turns
+/// within one image, as the sky takes all and the trees refuse.)
+const MOST_SCORE: u32 = 1 << 14;
 /// One thread group in so many asks queries whatever the score is. (With 1
 /// in 32 the rays from one eye, half of their hits refused, took 6 of 100
 /// longer than the plain walk, with 1 in 128 3.)
@@ -617,19 +627,15 @@ impl Lower<'_> {
         c
     }
 
-    /// Adds `x` to the program's score, if the lane counts and the score has
-    /// not come to its end on that side.
-    fn count_walk(&mut self, x: i32) {
-        if self.x.mac.hw_rays != HwRays::Auto {
-            return;
-        }
+    /// Adds `x` to the program's score (`up`: it is above 0), if the lane
+    /// counts and the score has not come to its end on that side.
+    fn count_walk(&mut self, x: V, up: bool) {
         let c = self.choice();
-        let up = x > 0;
         let end = self.k(if up { MOST_SCORE } else { MOST_SCORE.wrapping_neg() });
         let within = self.is(if up { pred::SLT } else { pred::SGT }, c.score, end);
         let add = self.and2(c.counts, within);
         self.when(add, |l| {
-            let (sum, u, x) = (l.k(0), l.s.m.undef(l.s.t.i32), l.k(x as u32));
+            let (sum, u) = (l.k(0), l.s.m.undef(l.s.t.i32));
             let b = l.cur;
             l.atomic_bin_op(b, &[c.data, sum, c.at, u, u, x]);
         });
@@ -886,7 +892,10 @@ impl Lower<'_> {
             .m
             .terminate(self.cur, Term::CondBr(sound, begin, missing));
         self.cur = begin;
-        self.count_walk(1);
+        if self.x.mac.hw_rays == HwRays::Auto {
+            let x = self.k(WALK as u32);
+            self.count_walk(x, true);
+        }
         let (phase, flags) = if self.x.mac.hw_rays == HwRays::All {
             (IN_TURN, FORCE_NON_OPAQUE)
         } else {
@@ -917,7 +926,10 @@ impl Lower<'_> {
 
         // 0 to 2 and 1 to 3.
         self.cur = missing;
-        self.count_walk(-1);
+        if self.x.mac.hw_rays == HwRays::Auto {
+            let x = self.k(-WALK as u32);
+            self.count_walk(x, false);
+        }
         let (two, keep) = (self.k(2), self.k(!AFRESH));
         let state = self.or2(w, two);
         let state = self.and2(state, keep);
@@ -1032,7 +1044,6 @@ impl Lower<'_> {
                     l.when_else(
                         refused,
                         |l| {
-                            l.count_walk(-REFUSED);
                             l.ray_refused(m, skip, row_root[0], ct);
                         },
                         |l| {
@@ -1246,7 +1257,12 @@ impl Lower<'_> {
         self.set_slot(m.ci, i);
         self.set_slot(m.cp, p);
         self.set_slot(m.ct, t);
-        self.s.m.terminate(take, Term::Br(join));
+        if self.x.mac.hw_rays == HwRays::Auto {
+            let [same, other] = [SAME_INSTANCE, OTHER_INSTANCE].map(|x| self.k(-x as u32));
+            let x = self.s.m.select(take, visiting, same, other);
+            self.count_walk(x, false);
+        }
+        self.s.m.terminate(self.cur, Term::Br(join));
 
         // Too many: software from this node on.
         self.cur = over;
