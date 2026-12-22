@@ -16,6 +16,7 @@ use super::*;
 use crate::rays::scene::{Instance, Leaf, Part, Rng, Scene, V3, add, apply, meet, placed};
 use crate::rays::{AT_TOPS, LEAF_POINTER, RAY_DATA, RAY_FIRST, TOP_BYTES};
 
+#[cfg(test)]
 mod speed;
 
 const NONE: u32 = u32::MAX;
