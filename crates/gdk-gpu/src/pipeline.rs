@@ -306,6 +306,11 @@ impl Shader {
                         && self.options.is_none() && self.counted.get().is_none()
                         && self.spilled.get().is_none()
                         && (done.0.is_ok() || builder::group_size(&container).is_some());
+                    // mac: translated again without its ray query where its
+                    // pipeline is refused (`make::without_query`).
+                    let keep = keep
+                        || (self.stage == "compute"
+                            && self.options.is_some_and(|o| o.hw_rays != gdk_shader::rays::HwRays::Off));
                     if !keep && !need_counted_source {
                         *container = Vec::new();
                     }

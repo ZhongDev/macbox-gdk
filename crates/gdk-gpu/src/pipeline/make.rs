@@ -170,6 +170,13 @@ impl Pending {
                 let made = self.or_panicked(|| {
                     super::metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
                 });
+                let made = made.or_else(|| {
+                    let shaders = without_query(&self.shaders)?;
+                    let made = self.or_panicked(|| super::metal::MetalPipeline::new(&shaders, None));
+                    tracing::warn!(shaders = ?self.shaders, made = made.is_some(), "hardware rays: a pipeline with a ray query was refused; made without");
+                    QUERIES_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    made
+                });
                 tracing::debug!(
                     shaders = ?self.shaders,
                     ms = started.elapsed().as_millis() as u64,
@@ -221,6 +228,42 @@ impl Pending {
             Ordering::Relaxed,
         );
     }
+}
+
+/// Compute pipelines made again without ray queries ([`without_query`]).
+static QUERIES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// How many compute pipelines were refused with a ray query so far.
+#[allow(dead_code)]
+pub(crate) fn queries_refused() -> u64 {
+    QUERIES_REFUSED.load(Ordering::Relaxed)
+}
+
+/// The shader of a refused compute pipeline, to be translated without ray
+/// queries (`crate::mac_switches::hw_rays`), if it makes one or did not
+/// translate with them allowed: a query takes thread memory, and a large
+/// program's pipeline may no longer run its group size.
+fn without_query(shaders: &[Arc<Shader>]) -> Option<Vec<Arc<Shader>>> {
+    use gdk_shader::rays::{HwRays, has_query};
+    let [shader] = shaders else { return None };
+    let options = shader.options.unwrap_or_else(crate::runtime_options);
+    if shader.stage != "compute"
+        || options.hw_rays == HwRays::Off
+        || shader.translated().is_some_and(|t| !has_query(&t.host.dxil))
+    {
+        return None;
+    }
+    let container = {
+        let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+        shader.reload_container(&mut container);
+        container.clone()
+    };
+    if container.is_empty() {
+        tracing::warn!(?shader, "hardware rays: a refused shader's container is gone; its dispatches are dropped");
+        return None;
+    }
+    let options = gdk_shader::emit::Options { hw_rays: HwRays::Off, hw_rays_mask: false, ..options };
+    Some(vec![Shader::own("compute", &container, options)])
 }
 
 /// Whether a pipeline is a pass over the screen (see [`screen`]): a vertex
@@ -973,6 +1016,32 @@ mod tests {
         assert!(!screen_pass(&[shader("mesh"), shader("pixel")], Some(&state)));
         assert!(!screen_pass(&[shader("vertex"), shader("pixel")], None));
         assert!(!screen_pass(&[shader("compute")], None));
+    }
+
+    /// A refused compute pipeline is made again without ray queries if its
+    /// program makes one, or did not translate where it might.
+    #[test]
+    fn a_refused_query_is_made_again_without() {
+        use gdk_shader::emit::Options;
+        use gdk_shader::rays::{HwRays, walk};
+        let of = |stage, hw_rays, translation: Option<HwRays>| {
+            let shader = Shader::own(stage, b"not a container", Options { hw_rays, hw_rays_mask: true, ..Options::default() });
+            let host = translation.map(|hw_rays| {
+                walk::translate(&walk::walk(1, false), Options { hw_rays, ..Options::default() })
+            });
+            let _ = shader.translated.set(host.map(|host| super::super::Translated { host, used: Vec::new() }));
+            without_query(&[shader])
+        };
+        for again in [of("compute", HwRays::First, Some(HwRays::First)), of("compute", HwRays::All, None)] {
+            let again = again.expect("another try");
+            let options = again[0].options.expect("options of its own");
+            assert_eq!((options.hw_rays, options.hw_rays_mask), (HwRays::Off, false));
+            assert_eq!(*again[0].container.lock().unwrap(), b"not a container");
+            assert!(without_query(&again).is_none(), "once");
+        }
+        assert!(of("compute", HwRays::First, Some(HwRays::Off)).is_none(), "no query to go without");
+        assert!(of("compute", HwRays::Off, None).is_none());
+        assert!(of("vertex", HwRays::First, None).is_none());
     }
 
     /// In every build, not only with diagnostics.
