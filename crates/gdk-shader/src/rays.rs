@@ -33,6 +33,11 @@
 
 use crate::emit::NULL_BUFFER_VIEW;
 
+#[doc(hidden)]
+pub mod scene;
+#[doc(hidden)]
+pub mod walk;
+
 /// Metal top-level structures a view heap names.
 pub const RAY_STRUCTURES: u32 = 32;
 /// View-heap slots kept for them: the ray data's view, then the structures.

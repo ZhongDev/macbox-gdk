@@ -59,6 +59,7 @@ mod paired;
 mod phis;
 mod quad_mask;
 mod quad_swap;
+pub(in crate::emit) mod rays;
 mod record;
 mod scalar;
 mod smem;
@@ -729,6 +730,8 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Mac: node tests a ray query answers (`rays`).
+    rays: rays::Rays,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
@@ -1403,6 +1406,7 @@ impl<'a> Lower<'a> {
             ),
             counters: HashMap::new(),
             abort: None,
+            rays: Default::default(),
             round16: round16(p),
             mode16: Some(0),
         }
@@ -1694,6 +1698,7 @@ impl<'a> Lower<'a> {
             self.rpo[b] = n;
         }
         self.mem_cache.start(&p.blocks, &order, &self.rpo);
+        self.plan_rays();
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -1841,6 +1846,7 @@ impl<'a> Lower<'a> {
     /// What comes after the blocks: the phis' incoming values, then the
     /// module and what the host binds.
     fn finish(mut self) -> Result<Lowered, Stop> {
+        self.reset_rays();
         self.each_lane(|l| l.fill_phis())?;
         #[cfg(test)]
         if self.paired {

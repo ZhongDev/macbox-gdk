@@ -78,10 +78,10 @@ struct Lookup {
 }
 
 /// A ray: extent, origin, direction, inverse direction (f32).
-struct Ray {
-    extent: V,
-    origin: [V; 3],
-    dir: [V; 3],
+pub(super) struct Ray {
+    pub(super) extent: V,
+    pub(super) origin: [V; 3],
+    pub(super) dir: [V; 3],
     inv: [V; 3],
 }
 
@@ -206,7 +206,12 @@ impl Lower<'_> {
         };
         // Inactive lanes may hold any pointer: they read nothing.
         let at = self.begin_guarded(guard);
-        let r = self.bvh_lanes(&nodes, node, &ray);
+        let r = match nodes {
+            Nodes::Raw(address) if self.ray_site((b, i)) => {
+                self.bvh_lanes_by_query(address, node, &ray)
+            }
+            _ => self.bvh_lanes(&nodes, node, &ray),
+        };
         let r = match r {
             Ok(r) => r,
             Err(why) => {
@@ -238,6 +243,45 @@ impl Lower<'_> {
         let ty = self.s.m.bin(c, Bin::And, node, seven);
         let six = self.s.m.i32(6);
         let valid = self.s.m.cmp(c, pred::IULT, ty, six);
+        self.bvh_lanes_of(nodes, ty, valid, ray, false)
+    }
+
+    /// Mac (`lower::rays`): [`Self::bvh_lanes`] with the boxes that a ray
+    /// query can answer answered by it; the triangle it has found counts as
+    /// met by the ray.
+    fn bvh_lanes_by_query(&mut self, address: V, node: V, ray: &Ray) -> Result<[V; 4], Why> {
+        let c = self.cur;
+        let seven = self.s.m.i32(7);
+        let ty = self.s.m.bin(c, Bin::And, node, seven);
+        let (four, six) = (self.s.m.i32(4), self.s.m.i32(6));
+        let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
+        let kind = self.s.m.bin(c, Bin::And, ty, six);
+        let is_box = self.s.m.cmp(c, pred::EQ, kind, four);
+        let answer = self.ray_box(address, ty, is_box, ray);
+        let c = self.cur;
+        let read = self.s.m.bin(c, Bin::Or, is_tri, answer.soft);
+        let r = self.bvh_lanes_of(&Nodes::Raw(address), answer.ty, read, ray, true)?;
+        // No node read: the query's two pointers, none unless it answered.
+        let c = self.cur;
+        let [a, b] = answer.pointers;
+        Ok([
+            self.s.m.select(c, read, r[0], a),
+            self.s.m.select(c, read, r[1], b),
+            r[2],
+            r[3],
+        ])
+    }
+
+    /// [`Self::bvh_lanes`] for nodes of type `ty`, read in the lanes `valid`
+    /// (types 0-5). `query`: a triangle a ray query found counts as met.
+    fn bvh_lanes_of(
+        &mut self,
+        nodes: &Nodes,
+        ty: V,
+        valid: V,
+        ray: &Ray,
+        query: bool,
+    ) -> Result<[V; 4], Why> {
         let at = self.begin_guarded(Some(valid));
         let (w, head) = match self.node_dwords(nodes, 0, 16, None) {
             Ok(r) => r,
@@ -280,7 +324,11 @@ impl Lower<'_> {
         self.s.m.terminate(box_end, Term::Br(join));
         // A triangle.
         self.cur = tri_at;
-        let tri = self.bvh_triangle(&w, ty, ray);
+        let found = match *nodes {
+            Nodes::Raw(address) if query => Some(self.ray_found(address, ty)),
+            _ => None,
+        };
+        let tri = self.bvh_triangle(&w, ty, ray, found);
         let tri_end = self.cur;
         self.s.m.terminate(tri_end, Term::Br(join));
         self.cur = join;
@@ -334,7 +382,7 @@ impl Lower<'_> {
         let boxes = self.bvh_box(&w, ty, ray);
         let boxes = self.end_guarded(at, &boxes.map(|x| (x, none)));
         let at = self.begin_guarded(Some(is_tri));
-        let tri = self.bvh_triangle(&w, ty, ray);
+        let tri = self.bvh_triangle(&w, ty, ray, None);
         let tri = self.end_guarded(at, &tri.map(|x| (x, none)));
         let c = self.cur;
         Ok(std::array::from_fn(|k| self.s.m.select(c, is_tri, tri[k], boxes[k])))
@@ -675,7 +723,7 @@ impl Lower<'_> {
     }
 
     /// The triangle result of a triangle node (`w`: its 16 dwords).
-    fn bvh_triangle(&mut self, w: &[V], ty: V, ray: &Ray) -> [V; 4] {
+    fn bvh_triangle(&mut self, w: &[V], ty: V, ray: &Ray, found: Option<V>) -> [V; 4] {
         let c = self.cur;
         let zero = self.s.m.f32(0);
         // The vertices type 0, 1, 2 or 3 tests.
@@ -763,7 +811,10 @@ impl Lower<'_> {
             l.s.m.bin(c, Bin::And, xy, z)
         };
         let (ge, le) = (all(self, pred::OGE), all(self, pred::OLE));
-        let inside = self.s.m.bin(c, Bin::Or, ge, le);
+        let mut inside = self.s.m.bin(c, Bin::Or, ge, le);
+        if let Some(found) = found {
+            inside = self.s.m.bin(c, Bin::Or, inside, found);
+        }
         let vw = self.s.m.bin(c, Bin::Add, v, ww);
         let det = self.s.m.bin(c, Bin::Add, u, vw);
         let ua = self.s.m.bin(c, Bin::Mul, u, a[2]);

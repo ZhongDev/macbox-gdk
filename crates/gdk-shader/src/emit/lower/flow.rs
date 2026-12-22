@@ -236,6 +236,7 @@ impl<'a> Lower<'a> {
             let z = self.s.m.i32(0);
             incoming.push((z, via));
         }
+        self.ray_loop_entry(to, via);
     }
 
     /// A back edge to header `to` (a back edge keeps its block, no

@@ -286,6 +286,8 @@ mod f64_tests;
 #[cfg(test)]
 mod fast_math_tests;
 #[cfg(test)]
+mod rays_tests;
+#[cfg(test)]
 mod f16_host_tests;
 #[cfg(test)]
 mod ieee_div_tests;
