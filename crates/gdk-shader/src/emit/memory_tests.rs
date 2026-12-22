@@ -2071,6 +2071,76 @@ fn a_wide_load_from_before_its_copys_start_reads_as_a_dword_a_call() {
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
 
+/// A program that holds the address of a table after its code in `v[2:3]`
+/// and loads its first dword, then holds the pointer in user SGPRs 0-1 in
+/// the same registers and loads the dword 8 bytes on; both go to its UAV.
+fn a_table_then_a_pointer_in_the_same_registers() -> HostShader {
+    let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
+    w.push(v_mov_b32(1, ZERO));
+    let pc = w.len();
+    w.push(0xBE8C_1F00); // s_getpc_b64 s[12:13]: the next instruction's byte
+    w.extend([0x800C_FF0C, 0]); // s_add_u32 s12, s12, <the table's offset>
+    w.push(0x820D_800D); // s_addc_u32 s13, s13, 0
+    w.extend([0xD70F_6A02, 0x0202_020C]); // v_add_co_u32 v2, vcc_lo, s12, v1
+    w.extend([0xD528_6A03, 0x01A9_000D]); // v_add_co_ci_u32 v3, vcc_lo, s13, 0, vcc_lo
+    w.extend(global(12, 4, 2, 0, 0x7D, 0)); // global_load_dword v4, v[2:3]
+    w.extend([0xD70F_6A02, 0x0202_0200]); // v_add_co_u32 v2, vcc_lo, s0, v1
+    w.extend([0xD528_6A03, 0x01A9_0001]); // v_add_co_ci_u32 v3, vcc_lo, s1, 0, vcc_lo
+    w.extend(global(12, 5, 2, 0, 0x7D, 8)); // global_load_dword v5, v[2:3] offset:8
+    w.push(S_WAITCNT_ALL);
+    w.extend(buffer_store_dword(4, 8, 0));
+    w.extend(buffer_store_dword(5, 8, 4));
+    w.push(S_ENDPGM);
+    w[pc + 2] = 4 * (w.len() - pc - 1) as u32;
+    w.extend([11, 22, 33, 44]);
+    pointers_and_a_uav(&w, 6, Default::default())
+}
+
+/// The second load of [`a_table_then_a_pointer_in_the_same_registers`]
+/// reads title memory, not the table its registers named before.
+#[test]
+fn a_pointer_in_registers_that_named_a_code_table_reads_title_memory() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let copy: Vec<u32> = (0..64).map(|k| 0x3000_0000 + k).collect();
+    let shader = a_table_then_a_pointer_in_the_same_registers();
+    let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+    for u in &shader.user_data {
+        if u.root == RootType::Constants {
+            ud[u.index as usize] = [TITLE as u32, (TITLE >> 32) as u32, 0, 0][u.dword as usize];
+        }
+    }
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 device ({label}); skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud.clone())),
+                        (1, Root::View { srv: true, data: page_table(1, 3) }),
+                        (2, Root::Uav(2 * 4096 / 32)),
+                    ],
+                    views: &[View::RawUav(2), View::Memory(&copy), View::Pair, View::NullPair, View::Pair],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(out[0], [11, copy[2]], "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
 /// A program that loads two, three and four dwords (`global_load_dwordx2`,
 /// `x3`, `x4`) and two and four (`s_load_dwordx2`, `x4`) at the pointer in
 /// user SGPRs 0-1 and stores them to dwords 0-14 of its UAV; lowered with

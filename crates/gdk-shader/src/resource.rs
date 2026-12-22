@@ -238,7 +238,9 @@ pub fn track(
                     soffset,
                     ..
                 } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
-                    let address = t.smem_address(inst, base, *offset, soffset).map_err(fail)?;
+                    let address = t
+                        .smem_address(site, inst, base, *offset, soffset)
+                        .map_err(fail)?;
                     out.scalar.push((site, address));
                 }
                 Fields::Flat {
@@ -248,7 +250,7 @@ pub fn track(
                     ..
                 } if inst.name().starts_with("global_") => {
                     let address = t
-                        .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+                        .flat_address(site, inst, addr.as_ref(), saddr.as_ref(), *offset)
                         .map_err(fail)?;
                     out.scalar.push((site, address));
                 }
@@ -341,6 +343,17 @@ struct Tracer<'a> {
     spill_at: std::collections::HashMap<usize, Result<u32, &'static str>>,
     /// Address sums already traced, indexed by SSA value.
     sums: std::cell::RefCell<Vec<Option<Sum>>>,
+}
+
+/// The lanes that read a value on the way to an address.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Readers {
+    /// Those that run the access.
+    Access,
+    /// Those that go from the first block to the second.
+    Edge(usize, usize),
+    /// The lane the `v_readfirstlane_b32` there reads.
+    First(Site),
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -799,6 +812,7 @@ impl<'a> Tracer<'a> {
     /// pair.
     fn flat_address(
         &self,
+        site: Site,
         inst: &Inst,
         addr: Option<&Operand>,
         saddr: Option<&Operand>,
@@ -820,7 +834,7 @@ impl<'a> Tracer<'a> {
                     return Err("an offset from a root parameter");
                 }
                 extra.offset = extra.offset.wrapping_add(off);
-                self.address(lo, hi, extra)
+                self.address(&self.known_at(site), lo, hi, extra)
             }
             _ => {
                 let word = |k| inst.read(Reg::V(reg + k)).map(|v| self.vorigin(v));
@@ -828,6 +842,7 @@ impl<'a> Tracer<'a> {
                     return Err("a global address");
                 };
                 self.address(
+                    &self.known_at(site),
                     lo,
                     hi,
                     Sum {
@@ -841,11 +856,17 @@ impl<'a> Tracer<'a> {
     }
 
     /// The address `lo` and `hi` hold, plus `extra` (an instruction's
-    /// immediate and offset register); title memory ([`MEMORY`]) when the
-    /// program computes it from data. Addresses into descriptor heaps, the
-    /// code or an SGPR the root signature does not fill are traced or
-    /// refused.
-    fn address(&self, lo: Term, hi: Term, extra: Sum) -> Result<Address, &'static str> {
+    /// immediate and offset register), where `known` holds in every lane
+    /// that reads it; title memory ([`MEMORY`]) when the program computes it
+    /// from data. Addresses into descriptor heaps, the code or an SGPR the
+    /// root signature does not fill are traced or refused.
+    fn address(
+        &self,
+        known: &Known,
+        lo: Term,
+        hi: Term,
+        extra: Sum,
+    ) -> Result<Address, &'static str> {
         const DATA: &[&str] = &[
             "an address not from a root parameter",
             "an address loaded from memory",
@@ -859,7 +880,7 @@ impl<'a> Tracer<'a> {
             // The code's table at an offset the program computes from the
             // counter (made uniform with a first-lane read, say): lowering
             // gives the counter the code offset, so `lo` is the byte offset.
-            Err(_) if self.reaches_pc(lo) => match (lo, extra.dynamic) {
+            Err(_) if self.reaches_pc(lo, known) => match (lo, extra.dynamic) {
                 (Term::Value(v), None) => Ok(Address {
                     param: CODE,
                     offset: extra.offset,
@@ -876,10 +897,22 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// Whether the low dword `t` of an address is the program counter's plus
-    /// offsets (a table in the code, which is not title memory on the host),
-    /// through copies, additions, lane reads and phis.
-    fn reaches_pc(&self, t: Term) -> bool {
+    /// Whether the low dword `t` of an address is the program counter's
+    /// plus offsets (a table in the code, which is not title memory on the
+    /// host), through copies, additions, lane reads and phis. `known` holds
+    /// in every lane that reads it.
+    ///
+    /// A write to a VGPR reads its old value too, which only lanes outside
+    /// EXEC there keep. That is no part of the address where every lane that
+    /// reads it ran the write: the compiler reuses a register that held a
+    /// table's address for an address in title memory.
+    fn reaches_pc(&self, t: Term, known: &Known) -> bool {
+        // The conditions are asked only where some value on the way is one.
+        self.pc_among(t, None) && self.pc_among(t, Some(known))
+    }
+
+    /// [`Self::reaches_pc`], through every old value without `known`.
+    fn pc_among(&self, t: Term, known: Option<&Known>) -> bool {
         const ADDITIVE: &[&str] = &[
             "s_mov_b32",
             "s_add_u32",
@@ -894,27 +927,104 @@ impl<'a> Tracer<'a> {
             "v_readfirstlane_b32",
         ];
         let Term::Value(v) = t else { return false };
-        let (mut stack, mut seen) = (vec![v], std::collections::HashSet::new());
-        while let Some(v) = stack.pop() {
-            if !seen.insert(v) || seen.len() > 256 {
+        let (mut stack, mut seen) = (vec![(v, Readers::Access)], std::collections::HashSet::new());
+        while let Some((v, readers)) = stack.pop() {
+            if !seen.insert((v, readers)) {
                 continue;
+            }
+            match known {
+                None if seen.len() > 256 => continue,
+                // Undecided: one was found without the conditions.
+                Some(_) if seen.len() > 4096 => return true,
+                _ => {}
             }
             if let Some((b, i)) = self.phis[v.0 as usize] {
-                stack.extend(&self.p.blocks[b].phis[i].args);
+                let block = &self.p.blocks[b];
+                let edges = block.phis[i].args.iter().zip(&block.preds);
+                stack.extend(edges.map(|(&a, &q)| match known {
+                    Some(_) => (a, Readers::Edge(q, b)),
+                    None => (a, readers),
+                }));
                 continue;
             }
-            let Some(inst) = self.def(v) else { continue };
+            let Some(site) = self.defs[v.0 as usize] else {
+                continue;
+            };
+            let inst = self.inst(site);
             if inst.name() == "s_getpc_b64" {
                 return true;
             }
-            if ADDITIVE.contains(&inst.name()) {
+            if !ADDITIVE.contains(&inst.name()) {
+                continue;
+            }
+            // What the first active lane holds goes to every lane.
+            let readers = match inst.name() {
+                "v_readfirstlane_b32" if known.is_some() => Readers::First(site),
+                _ => readers,
+            };
+            let unused = known.and_then(|known| {
+                let old = self.old_only(inst)?;
+                self.runs(site, &self.known(readers, known)).ok()?;
+                Some(old)
+            });
+            for &(reg, r) in &inst.reads {
                 // Not through the lane mask a vector instruction runs under.
-                let operand =
-                    |r: &&(Reg, Value)| !matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
-                stack.extend(inst.reads.iter().filter(operand).map(|r| r.1));
+                let mask = matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1);
+                if !mask && unused != Some(reg) {
+                    stack.push((r, readers));
+                }
             }
         }
         false
+    }
+
+    /// The VGPR that `inst` writes and reads for the lanes outside EXEC
+    /// alone: not as an operand, and not for bits (SDWA) or lanes (DPP) the
+    /// write leaves as they were.
+    fn old_only(&self, inst: &Inst) -> Option<Reg> {
+        let Fields::Valu(f) = &inst.fields else {
+            return None;
+        };
+        let Some(Operand::Vector { reg, .. }) = f.dst else {
+            return None;
+        };
+        let operand = |o: &Operand| matches!(*o, Operand::Vector { reg: r, .. } if r == reg);
+        (f.sdwa.is_none() && f.dpp.is_none() && !f.src.iter().any(operand)).then_some(Reg::V(reg))
+    }
+
+    /// What holds in every lane that runs the instruction at `site`.
+    fn known_at(&self, site: Site) -> Known {
+        let Some(lanes) = self.lanes else {
+            return Vec::new();
+        };
+        let guard = lanes.guards[site.0][site.1].map(|g| (g, true));
+        [(lanes.reach[site.0], true)].into_iter().chain(guard).collect()
+    }
+
+    /// What holds in every lane of `readers`; `known` in those of the access.
+    fn known(&self, readers: Readers, known: &Known) -> Known {
+        let Some(lanes) = self.lanes else {
+            return Vec::new();
+        };
+        match readers {
+            Readers::Access => known.clone(),
+            Readers::Edge(q, b) => {
+                let mut known = vec![(lanes.reach[q], true)];
+                if let LaneExit::Branch {
+                    when,
+                    taken,
+                    not_taken,
+                } = lanes.exits[q]
+                    && taken != not_taken
+                {
+                    known.push((when, taken == b));
+                }
+                known
+            }
+            // With EXEC empty it is lane 0, wherever that lane went.
+            Readers::First((b, i)) if lanes.guards[b][i].is_some() => Vec::new(),
+            Readers::First((b, _)) => vec![(lanes.reach[b], true)],
+        }
     }
 
     /// [`Self::address`] traced to a root parameter or the code.
@@ -1113,6 +1223,7 @@ impl<'a> Tracer<'a> {
 
     fn smem_address(
         &self,
+        site: Site,
         inst: &Inst,
         base: &Operand,
         offset: i32,
@@ -1140,7 +1251,7 @@ impl<'a> Tracer<'a> {
             return Err("an offset from a root parameter");
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
-        self.address(lo, hi, extra)
+        self.address(&self.known_at(site), lo, hi, extra)
     }
 
     /// The source of the descriptor operand `op` of `inst`, in block `at`.
@@ -1212,6 +1323,7 @@ impl<'a> Tracer<'a> {
                 (hi, bits) = (x, bits | more);
             }
             let address = self.address(
+                known,
                 lo,
                 hi,
                 Sum {
@@ -1465,7 +1577,7 @@ impl<'a> Tracer<'a> {
             dynamic: None,
         };
         // A computed base (title memory) is read from the operand.
-        match self.address(lo, hi, at) {
+        match self.address(&Vec::new(), lo, hi, at) {
             Ok(address) if address.param != MEMORY => Ok(Some(Source::Built {
                 address,
                 bits: flags,
@@ -1737,7 +1849,7 @@ impl<'a> Tracer<'a> {
             else {
                 return Err("a global load");
             };
-            self.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+            self.flat_address(site, inst, addr.as_ref(), saddr.as_ref(), *offset)
         };
         let (load, first) = sites[0];
         let a0 = address(load)?;
@@ -2787,6 +2899,107 @@ pub(crate) mod tests {
             HwStage::Cs,
         );
         assert_eq!(r.scalar, [((0, 0), at(MEMORY, 0)), ((0, 1), at(MEMORY, 0))]);
+    }
+
+    /// `v[2:3]` = the table 64 bytes after the program counter, at byte
+    /// `v0 & 12` (`v1`).
+    const TABLE_ADDRESS: &[u32] = &[
+        0xBE86_1F00, // s_getpc_b64 s[6:7]
+        0x8006_C006, // s_add_u32 s6, s6, 64
+        0x8207_8007, // s_addc_u32 s7, s7, 0
+        0x3602_008C, // v_and_b32 v1, 12, v0
+        0xD70F_6A02,
+        0x0202_0206, // v_add_co_u32 v2, vcc_lo, s6, v1
+        0xD528_6A03,
+        0x01A9_0007, // v_add_co_ci_u32 v3, vcc_lo, s7, 0, vcc_lo
+    ];
+    /// `v[2:3]` = the pointer in `s[0:1]` plus `v1`.
+    const TITLE_ADDRESS: &[u32] = &[
+        0xD70F_6A02,
+        0x0202_0200, // v_add_co_u32 v2, vcc_lo, s0, v1
+        0xD528_6A03,
+        0x01A9_0001, // v_add_co_ci_u32 v3, vcc_lo, s1, 0, vcc_lo
+    ];
+    /// `global_load_dword v4, v[2:3] offset:64`.
+    const LOAD: &[u32] = &[0xDC30_8040, 0x047D_0002];
+    /// `v_cmp_gt_u32 vcc_lo, 16, v0`, `s_and_saveexec_b32 s8, vcc_lo`.
+    const LANES_BELOW_16: &[u32] = &[0x7D88_0090, 0xBE88_3C6A];
+    /// `s_mov_b32 exec_lo, s8`.
+    const ALL_LANES: &[u32] = &[0xBEFE_0308];
+    /// `v_readfirstlane_b32 s2, v2`, `s3, v3`, `s_load_dword s4, s[2:3]`.
+    const FIRST_LANE_LOAD: &[u32] = &[0x7E04_0502, 0x7E06_0503, 0xF400_0101, 0xFA00_0000];
+
+    /// Where each load of the parts, one after another, reads.
+    fn loads(parts: &[&[u32]]) -> Vec<usize> {
+        let words = [&parts.concat()[..], &[S_ENDPGM]].concat();
+        let r = track_words(&words, &[param(Constants, 0, 2)], HwStage::Cs);
+        r.scalar.iter().map(|(_, a)| a.param).collect()
+    }
+
+    /// A register that held the address of a table in the code and then one
+    /// in title memory: every lane that loads through it ran the second
+    /// write, so its old value is no part of the address.
+    #[test]
+    fn a_register_reused_from_a_code_table_addresses_title_memory() {
+        let skip = |over: &[&[u32]]| [0xBF88_0000 | over.concat().len() as u32]; // s_cbranch_execz
+        let inside = [TITLE_ADDRESS, LOAD];
+        for (what, parts) in [
+            ("in every lane", vec![]),
+            ("in some lanes, by a mask", vec![LANES_BELOW_16]),
+            (
+                "in some lanes, by a skip",
+                vec![LANES_BELOW_16, &skip(&inside)],
+            ),
+        ] {
+            let parts = [&[TABLE_ADDRESS, LOAD], &parts[..], &inside, &[ALL_LANES]].concat();
+            assert_eq!(loads(&parts), [CODE, MEMORY], "{what}");
+        }
+        // Read from the first lane.
+        let parts = [
+            TABLE_ADDRESS,
+            FIRST_LANE_LOAD,
+            TITLE_ADDRESS,
+            FIRST_LANE_LOAD,
+        ];
+        assert_eq!(loads(&parts), [CODE, MEMORY], "the first lane");
+        // The table's address comes round a loop.
+        let body = [TITLE_ADDRESS, LOAD, TABLE_ADDRESS, LOAD];
+        let back = 0xBF87_0000 | (0xFFFF - body.concat().len() as u32); // s_cbranch_vccnz
+        let parts = [&[0x3602_008C], &body.concat()[..], &[back]]; // v_and_b32 v1, 12, v0
+        assert_eq!(loads(&parts), [MEMORY, CODE], "round a loop");
+    }
+
+    /// Where a lane may still hold the table's address, the load stays one
+    /// of the code.
+    #[test]
+    fn a_code_tables_address_some_lane_keeps_is_one() {
+        // Lanes from 16 on keep it: outside EXEC, or round the write.
+        let skip = [0xBF88_0000 | TITLE_ADDRESS.len() as u32]; // s_cbranch_execz
+        for skip in [&[][..], &skip] {
+            let parts = [
+                TABLE_ADDRESS,
+                LANES_BELOW_16,
+                skip,
+                TITLE_ADDRESS,
+                ALL_LANES,
+            ];
+            assert_eq!(loads(&[&parts[..], &[LOAD]].concat()), [CODE]);
+            assert_eq!(loads(&[&parts[..], &[FIRST_LANE_LOAD]].concat()), [CODE]);
+        }
+        // With no lane below 16 the first lane is one that keeps it.
+        let parts = [
+            TABLE_ADDRESS,
+            LANES_BELOW_16,
+            TITLE_ADDRESS,
+            FIRST_LANE_LOAD,
+        ];
+        assert_eq!(loads(&parts), [CODE]);
+        // As an operand: v_or_b32 v2, 16, v2.
+        assert_eq!(loads(&[TABLE_ADDRESS, &[0x3804_0490], LOAD]), [CODE]);
+        // In the bits a write leaves: v_mov_b32_sdwa v2, v1
+        // dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:WORD_0.
+        let word = [0x7E04_02F9, 0x0004_1401];
+        assert_eq!(loads(&[TABLE_ADDRESS, &word, LOAD]), [CODE]);
     }
 
     #[test]
