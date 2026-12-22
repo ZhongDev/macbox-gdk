@@ -252,11 +252,24 @@ impl Shader {
                     pending: Arc::new(make::Pending::new(vec![shader], None, skip_hashes())),
                 }
             });
-            if self.translated.get().is_some() || self.spilled.get().is_some() {
+            let done = self.translated.get();
+            let needed = done.is_some_and(|t| self.may_go_without_query(t.as_ref().map(|t| &t.host)));
+            if (done.is_some() && !needed) || self.spilled.get().is_some() {
                 *container = Vec::new();
             }
             form
         }).as_ref()
+    }
+
+    /// Mac: whether its pipeline, refused, is made again without a ray query
+    /// (`make::without_query`), for which the container is kept: a compute
+    /// program that makes one, or that did not translate (`done`) where it
+    /// might have.
+    fn may_go_without_query(&self, done: Option<&gdk_shader::emit::HostShader>) -> bool {
+        use gdk_shader::rays::{HwRays, has_query};
+        self.stage == "compute"
+            && self.options.unwrap_or_else(crate::runtime_options).hw_rays != HwRays::Off
+            && done.is_none_or(|host| has_query(&host.dxil))
     }
 
     fn reload_container(&self, container: &mut Vec<u8>) {
@@ -306,11 +319,9 @@ impl Shader {
                         && self.options.is_none() && self.counted.get().is_none()
                         && self.spilled.get().is_none()
                         && (done.0.is_ok() || builder::group_size(&container).is_some());
-                    // mac: translated again without its ray query where its
-                    // pipeline is refused (`make::without_query`).
                     let keep = keep
-                        || (self.stage == "compute"
-                            && self.options.is_some_and(|o| o.hw_rays != gdk_shader::rays::HwRays::Off));
+                        || (self.spilled.get().is_none()
+                            && self.may_go_without_query(done.0.as_ref().ok().map(|t| &t.host)));
                     if !keep && !need_counted_source {
                         *container = Vec::new();
                     }

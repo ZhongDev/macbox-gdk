@@ -173,8 +173,10 @@ impl Pending {
                 let made = made.or_else(|| {
                     let shaders = without_query(&self.shaders)?;
                     let made = self.or_panicked(|| super::metal::MetalPipeline::new(&shaders, None));
-                    tracing::warn!(shaders = ?self.shaders, made = made.is_some(), "hardware rays: a pipeline with a ray query was refused; made without");
-                    QUERIES_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    let is_made = made.is_some();
+                    tracing::warn!(shaders = ?self.shaders, made = is_made, "hardware rays: a pipeline that may make a ray query was refused; tried without");
+                    // One refused both ways is not the query's doing.
+                    QUERIES_REFUSED.fetch_add(u64::from(is_made), Ordering::Relaxed);
                     made
                 });
                 tracing::debug!(
@@ -233,7 +235,8 @@ impl Pending {
 /// Compute pipelines made again without ray queries ([`without_query`]).
 static QUERIES_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// How many compute pipelines were refused with a ray query so far.
+/// How many compute pipelines were refused with a ray query, and made
+/// without, so far.
 #[allow(dead_code)]
 pub(crate) fn queries_refused() -> u64 {
     QUERIES_REFUSED.load(Ordering::Relaxed)
@@ -244,19 +247,16 @@ pub(crate) fn queries_refused() -> u64 {
 /// translate with them allowed: a query takes thread memory, and a large
 /// program's pipeline may no longer run its group size.
 fn without_query(shaders: &[Arc<Shader>]) -> Option<Vec<Arc<Shader>>> {
-    use gdk_shader::rays::{HwRays, has_query};
+    use gdk_shader::rays::HwRays;
     let [shader] = shaders else { return None };
-    let options = shader.options.unwrap_or_else(crate::runtime_options);
-    if shader.stage != "compute"
-        || options.hw_rays == HwRays::Off
-        || shader.translated().is_some_and(|t| !has_query(&t.host.dxil))
-    {
+    if shader.stage != "compute" || !shader.may_go_without_query(shader.translated().map(|t| &t.host)) {
         return None;
     }
+    let options = shader.options.unwrap_or_else(crate::runtime_options);
     let container = {
         let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
         shader.reload_container(&mut container);
-        container.clone()
+        if shader.spilled.get().is_some() { std::mem::take(&mut *container) } else { container.clone() }
     };
     if container.is_empty() {
         tracing::warn!(?shader, "hardware rays: a refused shader's container is gone; its dispatches are dropped");
@@ -1030,6 +1030,9 @@ mod tests {
                 walk::translate(&walk::walk(1, false), Options { hw_rays, ..Options::default() })
             });
             let _ = shader.translated.set(host.map(|host| super::super::Translated { host, used: Vec::new() }));
+            // A dispatch in threads makes its form meanwhile, from the same
+            // container.
+            shader.counted_form();
             without_query(&[shader])
         };
         for again in [of("compute", HwRays::First, Some(HwRays::First)), of("compute", HwRays::All, None)] {

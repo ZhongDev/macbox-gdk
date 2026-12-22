@@ -28,7 +28,7 @@ static BACKING: [u8; 11 * TEXTURE_ALIGNMENT] = [0; 11 * TEXTURE_ALIGNMENT];
 /// groups of 64 whose thread `x` (along the dispatch) stores `[1, 0, 0, 0]`
 /// at texel `x` of the 2D UAV at entry 0 of the table at user data 4 (root
 /// parameter 0).
-fn texel_per_thread_container() -> Vec<u8> {
+pub(super) fn texel_per_thread_container() -> Vec<u8> {
     let words: [u32; 15] = [
         0xBE86_0304, // s_mov_b32 s6, s4: the table's address
         0xBE87_0380, // s_mov_b32 s7, 0

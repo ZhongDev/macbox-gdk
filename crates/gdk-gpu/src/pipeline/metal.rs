@@ -533,6 +533,42 @@ mod tests {
         assert_eq!(write_mask(8), 1, "alpha");
     }
 
+    /// A program with a ray query that Metal does not take (its groups are
+    /// too large) gives the pipeline of its container translated without.
+    #[test]
+    fn a_pipeline_refused_with_a_ray_query_is_made_without() {
+        use super::super::{Shader, Translated, make, thread_dispatch_tests};
+        use gdk_shader::emit::Options;
+        use gdk_shader::native::{ComputeIo, StageIo};
+        use gdk_shader::rays::{HwRays, has_query, walk};
+        if !crate::metal::on() || crate::metal::metal().is_none() {
+            println!("SKIPPED a_pipeline_refused_with_a_ray_query_is_made_without: no Metal bridge");
+            return;
+        }
+        let options = Options { hw_rays: HwRays::First, ..crate::runtime_options() };
+        let container = thread_dispatch_tests::texel_per_thread_container();
+        let shader = Shader::own("compute", &container, options);
+        let mut native = walk::walk(1, false);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 2 << 1 | 1 << 7 | 4 << 15, threads: [32, 32, 4] });
+        let host = walk::translate(&native, options);
+        assert!(has_query(&host.dxil));
+        assert!(shader.translated.set(Some(Translated { host, used: Vec::new() })).is_ok());
+        let before = make::queries_refused();
+        let p = std::sync::Arc::new(make::Pending::new(vec![shader.clone()], None, &[]));
+        make::begin(&p);
+        let started = std::time::Instant::now();
+        while make::state(&p).is_none() {
+            assert!(started.elapsed().as_secs() < 60, "never made");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let made = make::made_metal(&p).expect("made without the query");
+        assert_eq!(made.threads, [64, 1, 1], "the container's program");
+        let (stage, _) = &made.stages[0];
+        assert!(!std::sync::Arc::ptr_eq(stage, &shader));
+        assert!(!has_query(&stage.translated().expect("translated").host.dxil));
+        assert_eq!(make::queries_refused(), before + 1);
+    }
+
     #[test]
     fn graphics_state_becomes_targets_depth_and_raster() {
         let mut g = GraphicsState::default();
