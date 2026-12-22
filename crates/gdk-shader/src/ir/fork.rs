@@ -23,7 +23,9 @@ pub(crate) struct Fork {
 }
 
 /// `p` with each loop entered at one of `headers` forked. `None` where a
-/// header is none, SCC lives into one, or no SGPR is left.
+/// header is none, SCC lives into one, a loop has a group barrier (the waves
+/// of a group may be sent different ways, and would wait at two), or no SGPR
+/// is left.
 pub(crate) fn forked(p: &Program, headers: &[usize]) -> Option<Fork> {
     let mut used: RegSet = [0; REGS.div_ceil(64)];
     p.inputs.iter().for_each(|i| insert(&mut used, i.0));
@@ -61,6 +63,9 @@ pub(crate) fn forked(p: &Program, headers: &[usize]) -> Option<Fork> {
                 copied.push(b);
                 stack.extend(p.blocks[b].preds.iter().filter(|&&q| index[q] != usize::MAX));
             }
+        }
+        if copied.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier")) {
+            return None;
         }
         // From the blocks as they are by now: a loop's way out may lead to
         // another one's fork.
@@ -209,6 +214,11 @@ mod tests {
         let p = build_words(&[&[COMPARE, SELECT][..], &LOOP, &[S_ENDPGM]].concat());
         assert!(forked(&p, &headers(&p)).is_some());
         assert!(forked(&p, &[0]).is_none());
+        // s_barrier in the loop, and before it.
+        let p = build_words(&[&[COMPARE, SELECT, 0xBF8A_0000, LOOP[0], 0xBF84_FFFD][..], &[S_ENDPGM]].concat());
+        assert!(forked(&p, &headers(&p)).is_none());
+        let p = build_words(&[&[COMPARE, SELECT, 0xBF8A_0000][..], &LOOP, &[S_ENDPGM]].concat());
+        assert!(forked(&p, &headers(&p)).is_some());
         // s_mov_b32 s<n>, 0
         let all: Vec<u32> = (40..=105).map(|n| 0xBE80_0380 | n << 16).collect();
         let but = |left: usize| {
