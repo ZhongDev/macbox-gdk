@@ -17,19 +17,20 @@
 //! address ([`Rec`]), written by its builds and read by top levels: a top
 //! level that names a tree we do not know, or one whose root node is not what
 //! it was when we built it, is not valid, and its walks read their nodes as
-//! before. The CPU only hands out room: [`State`].
+//! before. So is a standing one from when a tree it names is built again or
+//! forgotten until it is built again itself: its boxes and the triangles it
+//! hands out are of the nodes before. The CPU only hands out room: [`State`].
 //!
 //! Lifetimes. A recording keeps what it names in a [`Lease`]. A bottom-level
-//! structure that was replaced or forgotten goes only when its record names
-//! another (the GPU got there), no new top level can name it (its serial is
-//! struck from the book and the work of then is done), no standing one does
-//! (each keeps a bit per structure) and no recording holds it; then as every
-//! Metal object, some frames on ([`super::memory::bury`]). Top-level objects
-//! are at most [`RAY_STRUCTURES`], kept for the run, and given to another
-//! address under the same conditions.
+//! structure that was replaced or forgotten goes only when no recording holds
+//! it and its record names another (the GPU got there), so that no new top
+//! level can name it (its serial is struck from the book too), the work of
+//! then is done and no standing one names it (each keeps a bit per
+//! structure); then as every Metal object, some frames on
+//! ([`super::memory::bury`]). Top-level objects are at most
+//! [`RAY_STRUCTURES`], kept for the run, and given to another address once no
+//! entry names them and no recording holds them.
 //!
-//! shortcut: a build whose list is executed again after its structure was
-//! replaced leaves its tree unknown until the next build.
 //! shortcut: an older tree is found under a new one's address only by the
 //! nodes it was seen to have, and only the nearest one before it.
 
@@ -72,10 +73,9 @@ impl Ask {
     }
 }
 
-/// Why a structure is not valid, by bit of `why` in the kernels; the last
-/// two are said by the CPU.
-pub(crate) const WHY: [&str; 9] =
-    ["unknown", "stale", "overflow", "levels", "unnamed page", "split mismatch", "matrix", "odd node", "evicted"];
+/// Why a structure is not valid, by bit of `why` in the kernels.
+pub(crate) const WHY: [&str; 10] =
+    ["unknown", "stale", "overflow", "levels", "unnamed page", "split mismatch", "matrix", "odd node", "evicted", "part of a tree"];
 const UNKNOWN: u32 = 1;
 const EVICTED: u32 = 1 << 8;
 
@@ -104,13 +104,11 @@ struct Limits {
     data: u32,
     /// Bytes of bottom-level structures.
     budget: u64,
-    /// Bytes of structures replaced or forgotten but still named.
-    retired: u64,
     /// Frames after which one no top level has named may go for the budget.
     cold: u32,
 }
 
-const LIMITS: Limits = Limits { data: RAY_DATA_BYTES, budget: 2 << 30, retired: 512 << 20, cold: 600 };
+const LIMITS: Limits = Limits { data: RAY_DATA_BYTES, budget: 2 << 30, cold: 600 };
 
 /// Every kernel's arguments (`Args` in `RAYS_SOURCE`).
 #[repr(C)]
@@ -211,7 +209,8 @@ impl Book {
     /// For each of those: which generation may write it, which did, its reach.
     const OWNERS: usize = Self::NAMES + RAY_TOPS as usize * Self::NAMES_EACH;
     /// Counts: of bottom levels at 0 (valid, not, by reason), of top levels
-    /// at 20, triangles at 40, inverted matrices at 41.
+    /// at 20, triangles at 40, inverted matrices at 41, top levels struck at
+    /// 42.
     const STATS: usize = Self::OWNERS + RAY_TOPS as usize * 16;
     const BYTES: usize = Self::STATS + 256;
 }
@@ -431,8 +430,12 @@ struct State {
     scratch_len: u64,
     /// Forgotten with no list at hand: the next one recorded says so.
     pending: BTreeMap<u64, u32>,
+    /// What a recording had no memory to say, for the next.
+    owed: Vec<Forget>,
     serial: u32,
     frame: u32,
+    /// An ask found no room since the last frame.
+    starved: bool,
     logged: Counts,
     counts: Counts,
 }
@@ -467,6 +470,9 @@ pub(crate) struct Counts {
     /// Matrices to the world made from the walk's, the node's own not
     /// undoing it.
     pub(crate) inverted: u32,
+    /// Standing top levels a tree of which was built again or forgotten
+    /// (most are built again right after).
+    pub(crate) struck: u32,
     /// Asks not taken: more triangles or instances than there may be, an
     /// address no structure can have, no room left.
     pub(crate) too_many: u32,
@@ -685,10 +691,13 @@ impl Rays {
     /// The structures that start before `at` and were seen to reach past it.
     fn over(&self, s: &State, at: u64) -> impl Iterator<Item = u64> + use<> {
         let past = |dest: u64, reach: u32| dest + u64::from(reach) * 64 > at;
+        // Until the GPU has built it, a record or entry is of another.
         let bottom = s.bottoms.range(..at).rev().find(|(_, b)| b.live.is_some());
-        let bottom = bottom.filter(|(d, b)| past(**d, self.rec_word(b.rec, std::mem::offset_of!(Rec, reach)))).map(|(&d, _)| d);
+        let its = |d: u64, b: &Bottom| self.rec_word(b.rec, std::mem::offset_of!(Rec, base)) == (d >> 8) as u32;
+        let bottom = bottom.filter(|&(&d, b)| its(d, b) && past(d, self.rec_word(b.rec, std::mem::offset_of!(Rec, reach)))).map(|(&d, _)| d);
+        let owner = |t: &Top, at: usize| self.word(Book::OWNERS + t.k as usize * 16 + at).load(Ordering::Relaxed);
         let top = s.tops.range(..at).next_back();
-        let top = top.filter(|(d, t)| past(**d, self.word(Book::OWNERS + t.k as usize * 16 + 8).load(Ordering::Relaxed))).map(|(&d, _)| d);
+        let top = top.filter(|&(&d, t)| owner(t, 4) == t.generation && past(d, owner(t, 8))).map(|(&d, _)| d);
         bottom.into_iter().chain(top)
     }
 
@@ -765,7 +774,7 @@ impl Rays {
         }
         let most = (triangles + 64).next_multiple_of(64);
         let Some(b) = self.bottom_at(s, dest) else {
-            s.counts.no_room += 1;
+            (s.counts.no_room, s.starved) = (s.counts.no_room + 1, true);
             return None;
         };
         b.triangles = triangles;
@@ -774,7 +783,7 @@ impl Rays {
             Some(fits) => fits,
             None => {
                 let Some(made) = self.structure(s, most) else {
-                    s.counts.no_room += 1;
+                    (s.counts.no_room, s.starved) = (s.counts.no_room + 1, true);
                     return None;
                 };
                 let old = s.bottoms.get_mut(&dest).and_then(|b| b.live.replace(made.clone()));
@@ -841,7 +850,7 @@ impl Rays {
             return Some((t.k, t.generation, t.object.clone()));
         }
         let Some(object) = self.object(s, need, s.tops.get(&dest).map_or(0, |t| t.object.most)) else {
-            s.counts.no_room += 1;
+            (s.counts.no_room, s.starved) = (s.counts.no_room + 1, true);
             return None;
         };
         if let Some(t) = s.tops.get_mut(&dest) {
@@ -875,8 +884,12 @@ impl Rays {
         if i >= RAY_STRUCTURES {
             return None;
         }
-        let most = need.max(need / 4 + need).max(2 * old).next_multiple_of(1024).min(MOST_INSTANCES);
-        let rows = s.space.as_mut()?.take(most * ROW_BYTES)?;
+        // The last half can take any top level where there is room: the first,
+        // all too small, could not leave one without an object for good.
+        let own = (need + need / 4).max(2 * old).next_multiple_of(1024).min(MOST_INSTANCES);
+        let sizes = [if i < RAY_STRUCTURES / 2 { own } else { MOST_INSTANCES }, own];
+        let space = s.space.as_mut()?;
+        let (most, rows) = sizes.into_iter().find_map(|most| space.take(most * ROW_BYTES).map(|rows| (most, rows)))?;
         let Some(made) = self.m.ray_structure(true, most) else {
             s.space.as_mut()?.give(rows, most * ROW_BYTES);
             return None;
@@ -885,6 +898,12 @@ impl Rays {
         let o = Arc::new(Object { slot: RAY_FIRST + i, handle: made.handle, most, bytes: made.bytes, scratch: made.scratch, rows });
         s.objects.push(o.clone());
         Some(o)
+    }
+
+    /// Whether a standing top level names the structure of `index`.
+    fn named(&self, index: u32) -> bool {
+        let (word, bit) = (index as usize / 32 * 4, 1u32 << (index % 32));
+        (0..RAY_TOPS as usize).any(|k| self.word(Book::NAMES + k * Book::NAMES_EACH + word).load(Ordering::Relaxed) & bit != 0)
     }
 
     /// The buffer kernels work in, or Metal's builds, with room for `bytes`;
@@ -909,7 +928,7 @@ impl Rays {
         for (i, a) in asks.iter().enumerate() {
             last.insert(a.dest(), i);
         }
-        let (mut forgets, mut holds) = (Vec::new(), Holds::default());
+        let (mut forgets, mut holds) = (std::mem::take(&mut s.owed), Holds::default());
         for (dest, why) in std::mem::take(&mut s.pending) {
             if !last.contains_key(&dest) {
                 self.forget(s, dest, why, &mut forgets);
@@ -927,6 +946,10 @@ impl Rays {
                 continue;
             }
             for under in self.over(s, dest) {
+                // Built again by this recording, it may end sooner.
+                if last.get(&under).is_some_and(|&j| !matches!(asks[j], Ask::Forget { .. })) {
+                    continue;
+                }
                 self.forget(s, under, UNKNOWN, &mut forgets);
             }
             let taken = match ask {
@@ -961,16 +984,46 @@ impl Rays {
         // The recording's own memory: an `Args` for each batch and top level
         // and one more for what is forgotten, the jobs, which job each 64
         // slots of corners are of.
-        let batches = batches(&mut bottoms);
+        let mut batches = batches(&mut bottoms);
+        // Room to work in for the largest of them, before anything says that
+        // they are built.
+        let (mut work_len, mut scratch_len) = (0, 0);
+        for batch in &batches {
+            let slots: u32 = bottoms[batch.clone()].iter().map(|j| j.most).sum();
+            work_len = work_len.max(BatchRoom::of(batch.len() as u32, slots).bytes);
+            scratch_len = scratch_len.max(holds.structures[batch.clone()].iter().map(|l| align(l.scratch)).sum());
+        }
+        for (.., nodes, object) in &tops {
+            work_len = work_len.max(TopRoom::of(*nodes, object.most).bytes);
+            scratch_len = scratch_len.max(object.scratch);
+        }
+        let none = SharedBuffer { handle: 0, gpu: 0, cpu: 0 };
+        let (mut work, mut scratch) = (none, none);
+        if !bottoms.is_empty() || !tops.is_empty() {
+            let rooms = self.room(&mut s.work, &mut s.work_len, work_len, &mut holds);
+            match (rooms, self.room(&mut s.scratch, &mut s.scratch_len, scratch_len, &mut holds)) {
+                (Some(w), Some(b)) => (work, scratch) = (w, b),
+                _ => {
+                    tracing::warn!(work_len, scratch_len, "metal rays: no memory to build structures in");
+                    for dest in bottoms.drain(..).map(|j| j.va).chain(tops.drain(..).map(|t| t.0)) {
+                        self.forget(s, dest, UNKNOWN, &mut forgets);
+                    }
+                    batches.clear();
+                }
+            }
+        }
         let args_each = align(size_of::<Args>() as u64) as usize;
         let jobs_at = args_each * (batches.len() + tops.len() + 1);
         let forgets_at = jobs_at + (bottoms.len() + tops.len()) * size_of::<Job>();
         let groups_at = forgets_at + forgets.len() * size_of::<Forget>();
         let groups: usize = bottoms.iter().map(|j| j.most as usize / 64).sum();
         let Some((len, memory)) = self.pool.take(groups_at + groups * 4) else {
-            // Nothing was built: every address says so, once there is memory.
+            // Nothing is built: every address says so, once there is memory.
             tracing::warn!("metal rays: no memory for a recording's builds");
-            s.pending.extend(bottoms.iter().map(|j| (j.va, UNKNOWN)).chain(tops.iter().map(|t| (t.0, UNKNOWN))));
+            for dest in bottoms.iter().map(|j| j.va).chain(tops.iter().map(|t| t.0)) {
+                self.forget(s, dest, UNKNOWN, &mut forgets);
+            }
+            s.owed = forgets;
             return;
         };
         let write = |at: usize, bytes: &[u8]| {
@@ -1014,23 +1067,14 @@ impl Rays {
             let jobs = &bottoms[batch];
             let n = jobs.len() as u32;
             let slots: u32 = jobs.iter().map(|j| j.most).sum();
-            let counts = 256u64;
-            let queue = align(counts + u64::from(n) * 16);
-            let corners = align(queue + u64::from(slots) * 8);
-            let work = self.room(&mut s.work, &mut s.work_len, corners + u64::from(slots) * 36, &mut holds);
+            let BatchRoom { counts, queue, corners, .. } = BatchRoom::of(n, slots);
             let mut builds = Vec::with_capacity(jobs.len());
-            let mut scratch = 0;
+            let mut scratch_at = 0;
             for (j, its) in jobs.iter().zip(&holds.structures[first..]) {
                 debug_assert_eq!(j.serial, its.serial);
-                builds.push([its.handle, u64::from(j.most), corners + u64::from(j.slot0) * 36, scratch]);
-                scratch += align(its.scratch);
+                builds.push([its.handle, u64::from(j.most), corners + u64::from(j.slot0) * 36, scratch_at]);
+                scratch_at += align(its.scratch);
             }
-            let scratch = self.room(&mut s.scratch, &mut s.scratch_len, scratch, &mut holds);
-            let (Some(work), Some(scratch)) = (work, scratch) else {
-                tracing::warn!(slots, "metal rays: no memory to build bottom levels in");
-                s.pending.extend(jobs.iter().map(|j| (j.va, UNKNOWN)));
-                continue;
-            };
             write(job_at, bytes_of(jobs));
             let owners: Vec<u32> = jobs.iter().enumerate().flat_map(|(i, j)| std::iter::repeat_n(i as u32, j.most as usize / 64)).collect();
             write(group_at, bytes_of(&owners));
@@ -1054,17 +1098,7 @@ impl Rays {
             stream.barrier();
         }
         for (dest, k, generation, serial, nodes, object) in tops {
-            let (counts, made, best) = (256u64, 512u64, 1024u64);
-            let queue = best + 65536 * 4;
-            let leaves = align(queue + u64::from(nodes) * 8);
-            let desc = align(leaves + u64::from(nodes) * 4);
-            let work = self.room(&mut s.work, &mut s.work_len, desc + u64::from(object.most) * 72, &mut holds);
-            let scratch = self.room(&mut s.scratch, &mut s.scratch_len, object.scratch, &mut holds);
-            let (Some(work), Some(scratch)) = (work, scratch) else {
-                tracing::warn!("metal rays: no memory to build a top level in");
-                s.pending.insert(dest, UNKNOWN);
-                continue;
-            };
+            let TopRoom { counts, made, best, queue, leaves, desc, .. } = TopRoom::of(nodes, object.most);
             write(job_at, bytes_of(&[Job { va: dest, most: nodes, nodes_most: nodes, ..Default::default() }]));
             let args = place(&Args {
                 jobs: memory.gpu + job_at as u64,
@@ -1086,7 +1120,7 @@ impl Rays {
                 ..base
             });
             job_at += size_of::<Job>();
-            let mut steps = vec![beside(Kernel::Begin, 1), beside(Kernel::Open, 1), beside(Kernel::Clear, 65536 / 4), after(Kernel::Seed, 1)];
+            let mut steps = vec![beside(Kernel::Begin, 1), beside(Kernel::Open, 1), beside(Kernel::Clear, 2 * 65536 / 4), after(Kernel::Seed, 1)];
             levels(&mut steps);
             steps.extend([after(Kernel::Pick, nodes), after(Kernel::Place, nodes), after(Kernel::Crown, 1)]);
             stream.ray_kernels(args, (work.handle, LEVEL_GROUPS), &steps);
@@ -1102,15 +1136,10 @@ impl Rays {
         let s = &mut *state;
         s.frame = s.frame.wrapping_add(1);
         self.let_go(s);
-        let retired: u64 = s.retired.iter().map(|r| r.structure.bytes).sum();
-        if retired > self.limits.retired {
-            // Standing top levels hold them: the oldest go first.
-            let oldest = s.tops.iter().filter(|(d, _)| !s.pending.contains_key(d)).min_by_key(|(_, t)| t.asked);
-            s.pending.extend(oldest.map(|(&d, _)| (d, UNKNOWN)));
-        }
         let live = |s: &State| -> u64 { s.bottoms.values().filter_map(|b| b.live.as_ref()).map(|l| l.bytes).sum() };
         let bytes = live(s);
-        let full = s.recs.free.is_empty() && s.recs.used == MOST_BOTTOMS;
+        // An ask found no room: of whatever kind, some goes.
+        let full = std::mem::take(&mut s.starved);
         if (bytes > self.limits.budget || full) && s.pending.is_empty() {
             let mut cold: Vec<(u32, u64, u64)> = s
                 .bottoms
@@ -1118,7 +1147,9 @@ impl Rays {
                 .filter_map(|(&d, b)| {
                     let l = b.live.as_ref()?;
                     let age = s.frame.wrapping_sub(self.word(Book::STAMPS + l.index as usize * 4).load(Ordering::Relaxed));
-                    (age > self.limits.cold && age < u32::MAX / 2).then_some((age, d, l.bytes))
+                    // One that a standing top level names is in use, and
+                    // would stay for it.
+                    (age > self.limits.cold && age < u32::MAX / 2 && !self.named(l.index)).then_some((age, d, l.bytes))
                 })
                 .collect();
             cold.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
@@ -1132,6 +1163,11 @@ impl Rays {
                 over = over.saturating_sub(its);
                 most = most.saturating_sub(1);
             }
+            // What top levels hold that are no longer built goes with them.
+            if over != 0 || most != 0 {
+                let oldest = s.tops.iter().min_by_key(|(_, t)| t.asked).filter(|(_, t)| s.frame.wrapping_sub(t.asked) > self.limits.cold);
+                s.pending.extend(oldest.map(|(&d, _)| (d, UNKNOWN)));
+            }
         }
         if s.frame.is_multiple_of(LOG_FRAMES) {
             self.log(s);
@@ -1143,6 +1179,10 @@ impl Rays {
         let mut retired = std::mem::take(&mut s.retired);
         retired.retain_mut(|r| {
             let l = &r.structure;
+            // A recording may still build it, and its record name it then.
+            if Arc::strong_count(l) > 1 {
+                return true;
+            }
             let Some(token) = r.struck else {
                 // Until the GPU has come to the build or the forgetting that
                 // retired it, top levels before that may still name it.
@@ -1153,11 +1193,7 @@ impl Rays {
                 }
                 return true;
             };
-            let named = || {
-                let (word, bit) = (l.index as usize / 32 * 4, 1u32 << (l.index % 32));
-                (0..RAY_TOPS as usize).any(|k| self.word(Book::NAMES + k * Book::NAMES_EACH + word).load(Ordering::Relaxed) & bit != 0)
-            };
-            if !super::queue::token_finished(token) || named() || Arc::strong_count(l) > 1 {
+            if !super::queue::token_finished(token) || self.named(l.index) {
                 return true;
             }
             super::memory::bury(l.handle);
@@ -1182,6 +1218,7 @@ impl Rays {
             tops_not: std::array::from_fn(|i| stat(22 + i)),
             triangles: stat(40),
             inverted: stat(41),
+            struck: stat(42),
             standing: live().count() as u32,
             standing_tops: s.tops.len() as u32,
             bytes: live().map(|l| l.bytes).sum::<u64>() + s.objects.iter().map(|o| o.bytes).sum::<u64>(),
@@ -1207,6 +1244,7 @@ impl Rays {
             triangles = since(now.triangles, was.triangles),
             bottoms_invalid = format_args!("{} ({})", since(now.bottoms_invalid, was.bottoms_invalid), by_reason(&now.bottoms_not, &was.bottoms_not)),
             tops_valid = since(now.tops, was.tops),
+            tops_struck = since(now.struck, was.struck),
             tops_invalid = format_args!("{} ({})", since(now.tops_invalid, was.tops_invalid), by_reason(&now.tops_not, &was.tops_not)),
             too_many = since(now.too_many, was.too_many),
             no_room = since(now.no_room, was.no_room),
@@ -1235,6 +1273,45 @@ impl Drop for Rays {
         for b in [&self.data, &self.headers, &self.book] {
             super::memory::bury(b.handle);
         }
+    }
+}
+
+/// Where a batch of bottom levels has what in the work buffer.
+struct BatchRoom {
+    counts: u64,
+    queue: u64,
+    corners: u64,
+    bytes: u64,
+}
+
+impl BatchRoom {
+    fn of(jobs: u32, slots: u32) -> BatchRoom {
+        let counts = 256;
+        let queue = align(counts + u64::from(jobs) * 16);
+        let corners = align(queue + u64::from(slots) * 8);
+        BatchRoom { counts, queue, corners, bytes: corners + u64::from(slots) * 36 }
+    }
+}
+
+/// The same of a top level.
+struct TopRoom {
+    counts: u64,
+    made: u64,
+    /// Two words for each index of an instance.
+    best: u64,
+    queue: u64,
+    leaves: u64,
+    desc: u64,
+    bytes: u64,
+}
+
+impl TopRoom {
+    fn of(nodes: u32, most: u32) -> TopRoom {
+        let (counts, made, best) = (256, 512, 1024);
+        let queue = best + 2 * 65536 * 4;
+        let leaves = align(queue + u64::from(nodes) * 8);
+        let desc = align(leaves + u64::from(nodes) * 4);
+        TopRoom { counts, made, best, queue, leaves, desc, bytes: desc + u64::from(most) * 72 }
     }
 }
 

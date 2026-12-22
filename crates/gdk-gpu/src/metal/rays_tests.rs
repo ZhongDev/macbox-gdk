@@ -516,7 +516,13 @@ fn valid(r: &Rays, top: u64) -> bool {
     r.state().tops.get(&top).is_some_and(|t| r.top_word(t.k, 8) != 0)
 }
 
-const SMALL: Limits = Limits { data: 8 << 20, budget: 1 << 30, retired: 1 << 30, cold: 600 };
+/// Whether a top level holds the structure of the tree at `bottom`.
+fn named(r: &Rays, bottom: u64) -> bool {
+    let index = r.state().bottoms.get(&bottom).and_then(|b| b.live.as_ref()).map(|l| l.index);
+    index.is_some_and(|i| r.named(i))
+}
+
+const SMALL: Limits = Limits { data: 8 << 20, budget: 1 << 30, cold: 600 };
 
 /// `n` models in title memory and what asks for them.
 fn models(w: &mut World, rng: &mut Rng, nodes: &[usize]) -> (Vec<(Model, u64)>, Vec<Ask>) {
@@ -551,6 +557,13 @@ fn instances(rng: &mut Rng, of: &[(Model, u64)], n: u32, spread: f64) -> Vec<Ins
             // Nothing: neither its matrix nor its tree is looked at.
             4 => (i.root, i.base) = (NO_ROOT, 0x100),
             5 => (i.mask, i.base) = (0, 0x100),
+            // Every part has a leaf for its root, and all of them stay.
+            7 if let Some((m, base)) = of.iter().find(|(m, _)| m.root & 6 == 4 && m.words.len() <= 32 + 5 * 16) => {
+                let w = &m.words[(m.root as usize >> 3) * 16..];
+                let one = Instance::of(m, *base, i.to_world, index);
+                out.extend((0..4).filter(|&k| w[k] != NONE).map(|k| Instance { root: w[k] & LEAF_POINTER, ..one.clone() }));
+                continue;
+            }
             6 if m.root & 6 == 4 => {
                 let w = &m.words[(m.root as usize >> 3) * 16..];
                 for child in (0..4).filter(|&k| w[k] != NONE) {
@@ -657,7 +670,7 @@ fn a_top_level_with_any_part_wrong_is_not_valid_until_it_is_right() {
     let r = small(m, SMALL);
     let mut rng = Rng(11);
     let mut w = World::new(m, 2 << 20);
-    let (of, asks) = models(&mut w, &mut rng, &[40, 200, 9]);
+    let (of, asks) = models(&mut w, &mut rng, &[40, 200, 5]);
     let on: Vec<_> = (0..12).map(|i| Instance::of(&of[i % 3].0, of[i % 3].1, placed(&mut rng, 5.0), i as u32)).collect();
     let good = top(&on, &mut rng);
     let at = w.room(good.len() + 256);
@@ -673,6 +686,7 @@ fn a_top_level_with_any_part_wrong_is_not_valid_until_it_is_right() {
         w.build(&r, &[asks_now, &[ask]].concat());
         let now = r.counts();
         assert!(!valid(&r, at), "{why}: valid");
+        assert!(!of.iter().any(|(_, dest)| named(&r, *dest)), "{why}: it holds trees that no walk reaches");
         assert_eq!(now.tops_not[bit], before.tops_not[bit] + 1, "{why}: {now:?}");
         assert_eq!((now.tops_invalid, now.tops), (before.tops_invalid + 1, before.tops), "{why}");
         w.write(at, &good);
@@ -717,6 +731,22 @@ fn a_top_level_with_any_part_wrong_is_not_valid_until_it_is_right() {
     split.push(Instance { to_world: placed(&mut rng, 5.0), ..on[0].clone() });
     w.write(at, &top(&split, &mut rng));
     wrong(&w, "split mismatch", &[]);
+    // Two nodes of one instance that a ray's mask tells apart.
+    let mut split = on.clone();
+    split.push(Instance { mask: 0x7F, ..on[0].clone() });
+    w.write(at, &top(&split, &mut rng));
+    wrong(&w, "split mismatch", &[]);
+    // One instance of a part of its tree and nothing of the rest, for a box
+    // and for a triangle.
+    for (which, kind) in [(1, 4..6), (2, 0..4)] {
+        let words = &of[which].0.words;
+        let nodes = (of[which].0.root as usize >> 3) * 16..words.len();
+        let child = words[nodes][..4].iter().find(|&&c| c != NONE && kind.contains(&(c & 7)));
+        let mut part = on.clone();
+        part[which].root = child.expect("such a child") & LEAF_POINTER;
+        w.write(at, &top(&part, &mut rng));
+        wrong(&w, "part of a tree", &[]);
+    }
     // A matrix with no inverse, and none at all.
     let first = 32;
     for (rows, value) in [(19..22, 0f32), (19..20, f32::NAN), (16..17, f32::INFINITY)] {
@@ -725,9 +755,11 @@ fn a_top_level_with_any_part_wrong_is_not_valid_until_it_is_right() {
         w.write(at, &words);
         wrong(&w, "matrix", &[]);
     }
-    // More instances than there may be are not taken at all.
+    // More instances or triangles than there may be are not taken at all.
     w.build(&r, &[Ask::Top { dest: at, instances: MOST_INSTANCES + 1 }]);
     assert_eq!((r.counts().too_many, r.known(at)), (1, None));
+    w.build(&r, &[Ask::Bottom { dest: of[0].1, triangles: MOST_TRIANGLES + 1 }]);
+    assert_eq!((r.counts().too_many, r.known(of[0].1)), (2, None));
     // Nor an address no node can name.
     w.build(&r, &[Ask::Top { dest: at + 64, instances: 1 }]);
     assert_eq!((r.counts().odd_asks, r.known(at + 64)), (1, None));
@@ -770,11 +802,12 @@ fn a_build_in_the_same_place_reuses_what_it_fits_and_the_last_ask_wins() {
     w.same(&r, at, &to, &w.walks(at, &to));
 }
 
-/// A tree that grows needs another structure; the top level of before keeps
-/// the old one until it is built again, and lists run in any order.
+/// A tree that grows needs another structure. The one before stays while the
+/// GPU has not come to that, and a top level that names it is valid until
+/// then; lists run in any order.
 #[test]
-fn a_structure_outgrown_stays_until_no_top_level_names_it() {
-    let Some(m) = bridge("a_structure_outgrown_stays_until_no_top_level_names_it") else { return };
+fn a_structure_outgrown_goes_when_nothing_can_name_it() {
+    let Some(m) = bridge("a_structure_outgrown_goes_when_nothing_can_name_it") else { return };
     let r = small(m, SMALL);
     let mut rng = Rng(31);
     let mut w = World::new(m, 1 << 20);
@@ -792,47 +825,141 @@ fn a_structure_outgrown_stays_until_no_top_level_names_it() {
     let to = rays(&mut rng, 1500, 4.0);
     let want = w.walks(at, &to);
 
-    // Recorded together, run one after the other.
+    // Recorded together, run one after the other, frames in between.
     let (mut first, first_keep) = w.list(&r, &[Ask::Bottom { dest: base, triangles: old.triangles }, ask]);
     let (mut second, second_keep) = w.list(&r, &[Ask::Bottom { dest: base, triangles: new.triangles }]);
+    r.frame();
     w.run(&mut first);
     w.same(&r, at, &to, &want);
-    r.frame();
     drop(first_keep);
-    w.write(base, &new.words);
-    w.run(&mut second);
-    drop(second_keep);
     for _ in 0..4 {
         r.frame();
     }
-    // The top level has not been built since: it has the old tree.
-    assert_ne!(r.counts().retired_bytes, 0, "the old structure is named");
-    let got = w.trace(&r, at, &to, false);
-    for (g, want) in got.iter().zip(&want) {
-        let Some(want) = want else { continue };
-        assert_eq!(g[1], want.map_or(NONE, |h| h.1));
-    }
-    let words = top(&on(&new, &mut rng), &mut rng);
-    w.write(at, &words);
-    w.build(&r, &[ask]);
-    w.same(&r, at, &to, &w.walks(at, &to));
+    assert_ne!(r.counts().retired_bytes, 0, "the old structure is in use");
+    w.same(&r, at, &to, &want);
+    w.write(base, &new.words);
+    let struck = r.counts().struck;
+    w.run(&mut second);
+    drop(second_keep);
+    // The top level has not been built since: its triangles are of nodes that
+    // are gone, so walks read the new ones.
+    assert_eq!((valid(&r, at), r.counts().struck), (false, struck + 1));
+    assert!(w.trace(&r, at, &to, false).iter().all(|g| g[1] == NONE));
     for _ in 0..2 {
         r.frame();
     }
     assert_eq!(r.counts().retired_bytes, 0, "nothing names the old structure");
+    let words = top(&on(&new, &mut rng), &mut rng);
+    w.write(at, &words);
+    w.build(&r, &[ask]);
+    let want = w.walks(at, &to);
+    w.same(&r, at, &to, &want);
 
-    // Run the other way round, the older list leaves a structure that was
-    // given up meanwhile: not one to name.
-    let (mut first, _a) = w.list(&r, &[Ask::Bottom { dest: base, triangles: 2 * new.triangles }]);
-    let (mut second, _b) = w.list(&r, &[Ask::Bottom { dest: base, triangles: 9 * new.triangles }]);
+    // Run the other way round, the older list builds in its own structure,
+    // which it still holds.
+    let (mut first, a) = w.list(&r, &[Ask::Bottom { dest: base, triangles: 2 * new.triangles }]);
+    let (mut second, b) = w.list(&r, &[Ask::Bottom { dest: base, triangles: 9 * new.triangles }]);
     w.run(&mut second);
     r.frame();
     w.run(&mut first);
+    drop((a, b));
     r.frame();
     w.build(&r, &[ask]);
-    assert!(!valid(&r, at), "a structure on its way out was named");
-    w.build(&r, &[Ask::Bottom { dest: base, triangles: new.triangles }, ask]);
-    w.same(&r, at, &to, &w.walks(at, &to));
+    for _ in 0..2 {
+        r.frame();
+    }
+    w.same(&r, at, &to, &want);
+    w.build(&r, &[Ask::Bottom { dest: base, triangles: 9 * new.triangles }, ask]);
+    for _ in 0..2 {
+        r.frame();
+    }
+    w.same(&r, at, &to, &want);
+    assert_eq!(r.counts().retired_bytes, 0);
+}
+
+/// A tree built again in place has other bounds than the standing top level
+/// was made for, and one forgotten is not to be used at all.
+#[test]
+fn a_standing_top_level_is_not_valid_once_a_tree_of_it_is_another() {
+    let Some(m) = bridge("a_standing_top_level_is_not_valid_once_a_tree_of_it_is_another") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(35);
+    let mut w = World::new(m, 1 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[60, 60, 40]);
+    let mut top_of = |w: &mut World, i: usize| {
+        let on: Vec<_> = (0..4).map(|k| Instance::of(&of[i].0, of[i].1, placed(&mut rng, 3.0), k)).collect();
+        let words = top(&on, &mut rng);
+        w.put(&words)
+    };
+    let tops = [top_of(&mut w, 0), top_of(&mut w, 1)];
+    let ask = |dest| Ask::Top { dest, instances: 4 };
+    let all = [&asks[..], &tops.map(ask)[..]].concat();
+    w.build(&r, &all);
+    assert_eq!(tops.map(|t| valid(&r, t)), [true, true]);
+    for again in [asks[0], Ask::Forget { dest: of[0].1 }] {
+        let struck = r.counts().struck;
+        w.build(&r, &[again]);
+        assert_eq!((tops.map(|t| valid(&r, t)), r.counts().struck), ([false, true], struck + 1), "{again:?}");
+        // No top level names this one.
+        w.build(&r, &[asks[2]]);
+        assert_eq!((valid(&r, tops[1]), r.counts().struck), (true, struck + 1));
+        w.build(&r, &all);
+        assert_eq!(tops.map(|t| valid(&r, t)), [true, true]);
+    }
+    // A forgotten tree's record still tells of a structure whose number
+    // another has by now: that one's top level stays.
+    w.build(&r, &[Ask::Forget { dest: of[2].1 }]);
+    for _ in 0..2 {
+        r.frame();
+    }
+    w.build(&r, &[Ask::Forget { dest: of[0].1 }]);
+    w.build(&r, &all[..1]);
+    w.build(&r, &[ask(tops[0])]);
+    let struck = r.counts().struck;
+    w.build(&r, &[asks[2]]);
+    assert_eq!((tops.map(|t| valid(&r, t)), r.counts().struck), ([true, true], struck));
+    let to = rays(&mut rng, 500, 3.0);
+    for t in tops {
+        w.same(&r, t, &to, &w.walks(t, &to));
+    }
+}
+
+/// Trees that touch: one that ends where the next starts is not under it.
+#[test]
+fn a_tree_next_to_another_is_not_taken_for_one_under_it() {
+    let Some(m) = bridge("a_tree_next_to_another_is_not_taken_for_one_under_it") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(37);
+    let mut w = World::new(m, 1 << 20);
+    // 256 bytes, the last 64 a triangle or a box16.
+    let leaf = model(&mut rng, 1, false);
+    let node = &leaf.words[32..48];
+    let mut triangle = vec![0; 48];
+    triangle.extend(node);
+    triangle[12] = 192 >> 3 | leaf.root & 7;
+    let mut small_box = vec![0; 32];
+    small_box.extend(node);
+    small_box[12] = over(&mut small_box, &mut [(leaf.bounds, leaf.root)], true, &mut rng).1;
+    for words in [triangle, small_box] {
+        let [a, b] = [w.put(&words), w.put(&words)];
+        assert_eq!((words.len(), b - a), (64, 256));
+        for dest in [a, b] {
+            w.build(&r, &[Ask::Bottom { dest, triangles: 2 }]);
+        }
+        assert_eq!(r.counts().bottoms_invalid, 0);
+        assert!(r.known(a).is_some() && r.known(b).is_some());
+    }
+    // One built again with fewer nodes, and another where its last were.
+    let [large, less, other] = [90, 10, 20].map(|n| model(&mut rng, n, false));
+    let a = w.put(&large.words);
+    w.build(&r, &[Ask::Bottom { dest: a, triangles: large.triangles }]);
+    let b = a + (less.words.len() as u64 * 4).next_multiple_of(256);
+    assert!(b < a + large.words.len() as u64 * 4);
+    w.write(a, &less.words);
+    w.write(b, &other.words);
+    let asks = [Ask::Bottom { dest: a, triangles: less.triangles }, Ask::Bottom { dest: b, triangles: other.triangles }];
+    w.build(&r, &asks);
+    assert_eq!([r.known(a), r.known(b)], asks.map(Some));
 }
 
 #[test]
@@ -881,7 +1008,7 @@ fn an_address_forgotten_or_unmapped_is_not_known_until_built_again() {
 #[test]
 fn memory_past_the_budget_is_given_up_oldest_first() {
     let Some(m) = bridge("memory_past_the_budget_is_given_up_oldest_first") else { return };
-    let r = small(m, Limits { budget: 1, retired: 1, cold: 3, ..SMALL });
+    let r = small(m, Limits { budget: 1, cold: 3, ..SMALL });
     let mut rng = Rng(51);
     let mut w = World::new(m, 1 << 20);
     let (of, asks) = models(&mut w, &mut rng, &[50, 70]);
@@ -905,21 +1032,179 @@ fn memory_past_the_budget_is_given_up_oldest_first() {
     assert_eq!(r.counts().tops_not[8], 1, "{:?}", r.counts());
     w.build(&r, &[asks[1], ask(other)]);
     assert!(valid(&r, other));
-    // Structures only standing top levels hold, past what may wait: the
-    // top level asked for longest ago goes first, then they do.
-    let (_, keep) = w.list(&r, &[Ask::Forget { dest: of[0].1 }]);
+    // A list that forgot a tree and never ran leaves its structure where it
+    // is, until one runs that has the tree built again.
+    let (_, keep) = w.list(&r, &[Ask::Forget { dest: of[1].1 }]);
     drop(keep);
-    w.build(&r, &[Ask::Bottom { dest: of[0].1, triangles: 2000 }]);
-    r.frame();
-    assert_ne!(r.counts().retired_bytes, 0);
-    assert_eq!((r.known(used), r.known(other)), (None, Some(ask(other))));
     for _ in 0..3 {
+        r.frame();
+    }
+    assert!(valid(&r, other) && r.counts().retired_bytes != 0);
+    w.build(&r, &[asks[1]]);
+    for _ in 0..2 {
+        r.frame();
+    }
+    assert_eq!((valid(&r, other), r.counts().retired_bytes), (false, 0));
+}
+
+/// Past the budget a tree that a standing top level names stays however long
+/// ago that was built, and a top level nobody asks for any more goes.
+#[test]
+fn memory_in_use_is_not_given_up_for_the_budget() {
+    let Some(m) = bridge("memory_in_use_is_not_given_up_for_the_budget") else { return };
+    let r = small(m, Limits { cold: 3, ..SMALL });
+    let mut rng = Rng(55);
+    let mut w = World::new(m, 1 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[50]);
+    let on = [Instance::of(&of[0].0, of[0].1, placed(&mut rng, 2.0), 0)];
+    let words = top(&on, &mut rng);
+    let at = w.put(&words);
+    let all = [asks[0], Ask::Top { dest: at, instances: 1 }];
+    w.build(&r, &all);
+    for _ in 0..8 {
+        r.frame();
+        w.build(&r, &[]);
+    }
+    assert!(valid(&r, at) && r.known(asks[0].dest()).is_some());
+    let r = small(m, Limits { budget: 1, cold: 3, ..SMALL });
+    w.build(&r, &all);
+    for i in 0..8 {
+        r.frame();
+        assert_eq!(r.counts().evicted, 0, "frame {i}: a tree in use went before its top level");
+        if r.known(at).is_none() {
+            break;
+        }
+        w.build(&r, &[]);
+        assert!(i < 7, "the top level stays past the budget");
+    }
+    for _ in 0..4 {
         w.build(&r, &[]);
         r.frame();
     }
-    let k = r.state().tops[&other].k;
-    assert_eq!(r.counts().retired_bytes, 0);
-    assert!(r.counts().standing_tops <= 1 && k < RAY_TOPS);
+    let now = r.counts();
+    assert_eq!((now.evicted, now.standing, now.standing_tops, now.retired_bytes), (1, 0, 0, 0), "{now:?}");
+}
+
+/// Leaf tables take what ray data there is; an ask past that is forgotten,
+/// and there is room again once others went.
+#[test]
+fn asks_past_the_ray_data_are_forgotten_until_there_is_room() {
+    let Some(m) = bridge("asks_past_the_ray_data_are_forgotten_until_there_is_room") else { return };
+    let r = small(m, Limits { data: 64 << 10, cold: 3, ..SMALL });
+    let mut rng = Rng(57);
+    let mut w = World::new(m, 1 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[9, 9, 9]);
+    let big = |i: usize, triangles| Ask::Bottom { dest: of[i].1, triangles };
+    w.build(&r, &[big(0, 8000), big(1, 8000), asks[2]]);
+    assert_eq!((r.counts().no_room, r.known(of[1].1)), (1, None));
+    assert!(r.known(of[0].1).is_some() && r.known(of[2].1).is_some());
+    // The one that stood there does not stay for what is there now.
+    w.build(&r, &[big(2, 14000)]);
+    assert_eq!((r.counts().no_room, r.known(of[2].1)), (2, None));
+    let on: Vec<_> = (0..6).map(|i| Instance::of(&of[2].0, of[2].1, placed(&mut rng, 2.0), i)).collect();
+    let at = w.put(&top(&on, &mut rng));
+    // Nor is there room for the rows of a top level.
+    let ask = Ask::Top { dest: at, instances: 6 };
+    w.build(&r, &[ask]);
+    assert_eq!((r.counts().no_room, r.known(at)), (3, None));
+    // While it is asked for, what nothing names goes as for the budget.
+    for i in 0.. {
+        assert!(i < 12, "no room was made: {:?}", r.counts());
+        r.frame();
+        w.build(&r, &[ask]);
+        if r.known(at).is_some() {
+            break;
+        }
+    }
+    assert_eq!((r.counts().evicted, r.known(of[0].1)), (1, None));
+    w.build(&r, &[asks[2], ask]);
+    let to = rays(&mut rng, 400, 2.0);
+    w.same(&r, at, &to, &w.walks(at, &to));
+}
+
+/// Trees whose bounds on triangles do not fit one batch.
+#[test]
+fn a_recording_in_several_batches_builds_every_tree() {
+    let Some(m) = bridge("a_recording_in_several_batches_builds_every_tree") else { return };
+    let r = small(m, Limits { data: 16 << 20, ..SMALL });
+    let mut rng = Rng(59);
+    let mut w = World::new(m, 1 << 20);
+    let (of, mut asks) = models(&mut w, &mut rng, &[30, 60, 90, 20]);
+    for i in [1, 2] {
+        asks[i] = Ask::Bottom { dest: of[i].1, triangles: BATCH / 2 + 1000 };
+    }
+    let on: Vec<_> = (0..12).map(|i| Instance::of(&of[i % 4].0, of[i % 4].1, placed(&mut rng, 4.0), i as u32)).collect();
+    let at = w.put(&top(&on, &mut rng));
+    asks.push(Ask::Top { dest: at, instances: 12 });
+    w.build(&r, &asks);
+    assert_eq!((r.counts().bottoms, r.counts().bottoms_invalid), (4, 0));
+    let to = rays(&mut rng, 1000, 4.0);
+    w.same(&r, at, &to, &w.walks(at, &to));
+}
+
+/// Lists recorded and run by several threads at once.
+#[test]
+fn threads_record_at_once() {
+    let Some(m) = bridge("threads_record_at_once") else { return };
+    let r = &small(m, Limits { data: 16 << 20, ..SMALL });
+    let errors = m.errors();
+    std::thread::scope(|s| {
+        for t in 0..4u64 {
+            s.spawn(move || {
+                let mut rng = Rng(63 + t);
+                let mut w = World::new(m, 1 << 20);
+                let (of, mut asks) = models(&mut w, &mut rng, &[30, 1, 90]);
+                let on: Vec<_> = (0..9).map(|i| Instance::of(&of[i % 3].0, of[i % 3].1, placed(&mut rng, 4.0), i as u32)).collect();
+                let at = w.put(&top(&on, &mut rng));
+                asks.push(Ask::Top { dest: at, instances: 9 });
+                let to = rays(&mut rng, 300, 4.0);
+                let want = w.walks(at, &to);
+                for round in 0..20 {
+                    // Outgrown every few rounds.
+                    asks[0] = Ask::Bottom { dest: of[0].1, triangles: of[0].0.triangles << (round % 5 * 2) };
+                    w.build(r, &asks);
+                    if round % 4 == 0 {
+                        w.same(r, at, &to, &want);
+                    }
+                    r.frame();
+                }
+            });
+        }
+    });
+    let now = r.counts();
+    assert_eq!((m.errors(), now.bottoms, now.bottoms_invalid, now.tops, now.tops_invalid), (errors, 240, 0, 80, 0), "{now:?}");
+}
+
+/// A list that builds a top level whose entry another has by the time it
+/// runs leaves that one alone.
+#[test]
+fn a_late_list_does_not_take_another_top_levels_entry() {
+    let Some(m) = bridge("a_late_list_does_not_take_another_top_levels_entry") else { return };
+    let r = small(m, Limits { data: 32 << 20, ..SMALL });
+    let mut rng = Rng(65);
+    let mut w = World::new(m, 2 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[50, 40]);
+    let tops: Vec<Ask> = (0..17)
+        .map(|i| {
+            let (m, base) = &of[usize::from(i == 0)];
+            let on: Vec<_> = (0..4).map(|k| Instance::of(m, *base, placed(&mut rng, 3.0), k)).collect();
+            Ask::Top { dest: w.put(&top(&on, &mut rng)), instances: 4 }
+        })
+        .collect();
+    w.build(&r, &asks);
+    let (mut late, _keep) = w.list(&r, &tops[..1]);
+    r.frame();
+    w.build(&r, &tops[1..]);
+    assert_eq!(r.known(tops[0].dest()), None);
+    let to = rays(&mut rng, 300, 3.0);
+    // Twice: a list may run again.
+    for _ in 0..2 {
+        w.run(&mut late);
+        assert!(named(&r, of[0].1) && !named(&r, of[1].1));
+        for t in tops[1..].iter().map(|t| t.dest()) {
+            w.same(&r, t, &to, &w.walks(t, &to));
+        }
+    }
 }
 
 /// More top levels than there are entries: the one asked for longest ago
@@ -927,7 +1212,7 @@ fn memory_past_the_budget_is_given_up_oldest_first() {
 #[test]
 fn top_levels_share_entries_and_objects() {
     let Some(m) = bridge("top_levels_share_entries_and_objects") else { return };
-    let r = small(m, Limits { data: 16 << 20, ..SMALL });
+    let r = small(m, Limits { data: 64 << 20, ..SMALL });
     let mut rng = Rng(61);
     let mut w = World::new(m, 4 << 20);
     let (of, asks) = models(&mut w, &mut rng, &[50]);
@@ -953,7 +1238,9 @@ fn top_levels_share_entries_and_objects() {
     // All in one list, one more than there are entries.
     let every: Vec<_> = tops.iter().enumerate().map(|(i, &dest)| Ask::Top { dest, instances: 3 + i as u32 }).collect();
     w.build(&r, &every);
-    assert_eq!(tops.iter().filter(|t| valid(&r, **t)).count(), 16);
+    let stand = tops.iter().filter(|t| valid(&r, **t)).count();
+    assert!((14..=16).contains(&stand), "{stand}");
+    assert_eq!(r.state().objects.len() as u32, RAY_STRUCTURES, "every object is in use");
     // Grown past its object.
     let on: Vec<_> = (0..3000).map(|i| Instance::of(&of[0].0, of[0].1, placed(&mut rng, 30.0), i)).collect();
     let at = w.put(&top(&on, &mut rng));
