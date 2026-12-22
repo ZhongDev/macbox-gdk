@@ -153,7 +153,7 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
             *a = f(*a);
             *b = f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => *v = f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::Alloca(_, v) => *v = f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             *a = f(*a);
             *b = f(*b);
@@ -620,6 +620,8 @@ impl Module {
                 }
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
+            // Never merged: two slots are two places.
+            Op::Alloca(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
             Op::Call(f, _) => effects[*f as usize],
         }
@@ -1206,6 +1208,31 @@ mod tests {
             then,
             other,
             join,
+        }
+    }
+
+    /// Thread memory: two slots are two places, though made alike, and what
+    /// is kept in one is read again whatever was written between.
+    #[test]
+    fn slots_are_never_one() {
+        let mut k = kit();
+        let one = k.m.i32(1);
+        let i32t = k.m.type_of(one);
+        let x = k.m.call(k.b, k.reads, vec![one, one]);
+        let [a, b] = [(); 2].map(|()| k.m.alloca(k.b, i32t));
+        k.m.store(k.b, a, x);
+        k.m.store(k.b, b, one);
+        let (p, q) = (k.m.load(k.b, a), k.m.load(k.b, b));
+        k.m.call(k.b, k.writes, vec![p, q]);
+        k.m.terminate(k.b, Term::Ret);
+        let before = body(&k.m, k.b);
+        for seed in 0..8 {
+            let want = check::run(&k.m, seed);
+            let mut m = k.m.clone();
+            m.optimise(ALL);
+            assert_eq!(body(&m, k.b), before, "all of it is needed");
+            assert_eq!(check::run(&m, seed), want);
+            m.write();
         }
     }
 

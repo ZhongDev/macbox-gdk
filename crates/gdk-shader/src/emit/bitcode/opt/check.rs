@@ -320,6 +320,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
     };
     let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
     let mut memory: HashMap<u64, u64> = HashMap::new();
+    let mut slots = 0u64;
     // Bumped by every effect: what reads of memory see.
     let mut writes = 0u64;
     // Bumped by every effect and every block entered: what wave operations
@@ -523,6 +524,11 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                     let mut w = vec![6, u64::from(t.0)];
                     w.extend(&args);
                     hash(seed, &w)
+                }
+                // Another place for each, in the order they run.
+                Op::Alloca(..) => {
+                    slots += 1;
+                    hash(seed, &[11, slots])
                 }
                 Op::Load(_) => {
                     let p = args[0];

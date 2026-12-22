@@ -167,6 +167,9 @@ enum Op {
     /// `getelementptr` over the pointee type, from a pointer.
     Gep(Ty, V, Vec<V>),
     Load(V),
+    /// Thread memory for one value of the type (and the constant 1, how
+    /// many); in the entry block.
+    Alloca(Ty, V),
     /// Pointer, value.
     Store(V, V),
     AtomicRmw(Rmw, V, V),
@@ -569,6 +572,13 @@ impl Module {
         let ty = self.ptr_in(elem, space);
         let zero = self.i32(0);
         self.push(block, ty, Op::Gep(arr, ptr, vec![zero, index]))
+    }
+    /// Thread memory for one value of type `ty`: each lane's own, undefined
+    /// until stored to. In the entry block.
+    pub fn alloca(&mut self, block: usize, ty: Ty) -> V {
+        let one = self.i32(1);
+        let p = self.ptr(ty);
+        self.push(block, p, Op::Alloca(ty, one))
     }
     pub fn load(&mut self, block: usize, ptr: V) -> V {
         let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
@@ -1119,6 +1129,7 @@ impl Module {
             ),
             Op::Phi(inc) => format!("Phi[{}]({})", inc.len(), inc.iter().map(|&(x, _)| d(x)).collect::<Vec<_>>().join(", ")),
             Op::Load(x) => format!("Load({})", d(*x)),
+            Op::Alloca(..) => "Alloca".into(),
             other => format!("{:?}", std::mem::discriminant(other)),
         }
     }
@@ -1820,6 +1831,17 @@ impl Module {
                         r.extend(idx.iter().map(|&i| rel(i)));
                         w.record(43, &r);
                     }
+                    // Type, count's type, count (its number, not relative),
+                    // and an explicit type at alignment 4.
+                    Op::Alloca(ty, one) => w.record(
+                        19,
+                        &[
+                            u64::from(ty.0),
+                            u64::from(self.type_of(*one).0),
+                            u64::from(abs(*one)),
+                            1 << 6 | 3,
+                        ],
+                    ),
                     // Alignment 4 (log2 + 1), not volatile.
                     Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
                     Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
@@ -1955,7 +1977,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::Alloca(_, v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);
