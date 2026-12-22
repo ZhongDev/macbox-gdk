@@ -188,10 +188,15 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
 
 /// What is bound for an export of a title DLL at import binding
 /// (`gdk_loader::WithTitleDlls::tap`).
-#[cfg(windows)]
-use gdk_gpu::rays::tap as title_tap;
-#[cfg(not(windows))]
-fn title_tap(_dll: &str, _symbol: &str, address: usize) -> usize {
+fn title_tap(dll: &str, symbol: &str, address: usize) -> usize {
+    #[cfg(test)]
+    if let Some(tap) = tests::TAP.get() {
+        return tap(dll, symbol, address);
+    }
+    #[cfg(windows)]
+    let address = gdk_gpu::rays::tap(dll, symbol, address);
+    #[cfg(not(windows))]
+    let _ = (dll, symbol);
     address
 }
 
@@ -834,7 +839,7 @@ mod tests {
     /// modules, and exports not found, are left alone.
     #[test]
     fn exports_looked_up_in_title_dlls_are_tapped() {
-        let base = 0x7300_0000_0000usize as *mut c_void;
+        let base = 0x7600_0000_0000usize as *mut c_void; // no other test's
         runtime::set_image_path(base as usize, &std::path::Path::new("title").join("Tapped.dll"));
         let asked = std::cell::RefCell::new(Vec::new());
         let tap = |dll: &str, symbol: &str, address: usize| {
@@ -846,9 +851,36 @@ mod tests {
         assert_eq!(tapped(base, name, at(0x100), tap), at(0x101));
         assert_eq!(tapped(base, 7 as *const u8, at(0x200), tap), at(0x201));
         assert_eq!(tapped(base, name, at(0), tap), at(0), "no such export");
-        assert_eq!(tapped(at(0x7400_0000_0000), name, at(0x300), tap), at(0x300), "a host module");
+        assert_eq!(tapped(at(0x7700_0000_0000), name, at(0x300), tap), at(0x300), "a host module");
         let want = [("?Export@Tapped@@", 0x100), ("#7", 0x200)].map(|(s, a)| ("Tapped.dll".to_owned(), s.to_owned(), a));
         assert_eq!(*asked.borrow(), want);
+    }
+
+    type Tap = fn(&str, &str, usize) -> usize;
+    thread_local! {
+        /// What a test puts in the tap's place, on its own thread.
+        pub(super) static TAP: std::cell::Cell<Option<Tap>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The title's own lookups go through the tap, which leaves every
+    /// export but the structure builder's as it is.
+    #[cfg(windows)]
+    #[test]
+    fn title_lookups_ask_the_tap() {
+        // A DLL no other test here looks at, taken for one of the title's.
+        let module = host::load_library_ex_w(w("version.dll").as_ptr(), std::ptr::null_mut(), 0);
+        let name = c"GetFileVersionInfoSizeW".as_ptr().cast();
+        let own = host::get_proc_address(module, name);
+        assert!(!own.is_null());
+        runtime::set_image_path(module as usize, std::path::Path::new(r"C:\title\XboxBvhBuilder.dll"));
+        assert_eq!(GetProcAddress(module, name), own, "nothing of the builder's");
+        TAP.set(Some(|dll, symbol, address| {
+            assert_eq!((dll, symbol), ("XboxBvhBuilder.dll", "GetFileVersionInfoSizeW"));
+            address + 1
+        }));
+        assert_eq!(GetProcAddress(module, name) as usize, own as usize + 1);
+        TAP.set(None);
+        runtime::forget_image(module as usize);
     }
 
     #[test]
