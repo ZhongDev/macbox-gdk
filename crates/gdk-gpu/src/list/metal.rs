@@ -31,11 +31,13 @@ use super::{List, list_table};
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
 use crate::hold::ValueWait;
+use crate::metal::rays::Ask;
 use crate::metal::stream::{Attachment, RectClear, RenderStage};
 use crate::metal::texture::{self, MetalTexture};
 use crate::metal::{Handle, Stream, format};
 use crate::object::This;
 use crate::queue::Written;
+use crate::rays::{Did, note};
 use gdk_shader::emit::root::{ParamKind, Visibility};
 use gdk_shader::native::RootType;
 
@@ -187,6 +189,8 @@ pub(crate) struct Segment {
     snaps: Vec<Arc<crate::metal::snap::PassDump>>,
     /// The wraps and spans its commands name, kept alive while it lives.
     pub(crate) pins: crate::metal::memory::Pins,
+    /// `MACBOX_HW_RAYS`: what its structure builds name.
+    rays: Vec<Arc<crate::metal::rays::Lease>>,
     /// `memory::epochs()` captured before the first command in this segment
     /// was recorded (`unmap_epoch == 0`: no commands yet). Checked via
     /// `memory::segment_valid` at submission so unrelated streaming maps/unmaps
@@ -385,7 +389,13 @@ pub(crate) struct Recording {
     /// The pixels of a quad the draw being bound keeps (user data
     /// `USER_QUAD_MASK`; all four without a mask).
     quad_bits: u32,
+    /// mac (`crate::rays`): what the title's structure builder was asked
+    /// for since [`Recording::flush_asks`]; empty without `MACBOX_HW_RAYS`.
+    asks: Vec<Ask>,
 }
+
+/// The asks a recording keeps before it records them.
+const MOST_WAITING_ASKS: usize = 256;
 
 const REC_WRAP_SETS: usize = 32;
 const REC_ROOT_SLOTS: usize = 64;
@@ -579,7 +589,67 @@ pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
     r.as_ref().map(|r| r.done.clone()).unwrap_or_default()
 }
 
+/// Whether `list` is a list of ours that records for Metal (its method
+/// table is [`table`]'s). For pointers that may be anything.
+pub(crate) fn is_list(list: This) -> bool {
+    let mut table = [0u8; 8];
+    !list.is_null()
+        && crate::host::read_into(list.cast(), &mut table)
+        && [&super::METAL_LIST_FUNCTIONS, &super::METAL_NEWER_LIST_FUNCTIONS]
+            .iter()
+            .any(|t| t.0.as_ptr() as usize == usize::from_ne_bytes(table))
+}
+
+/// mac (`crate::rays`): `list` ([`is_list`]) has recorded the dispatches
+/// that build what `asks` name. They wait for the ones after them; `now`:
+/// they are recorded here, with those that waited, because what follows may
+/// walk them.
+pub(crate) fn take_asks(list: This, asks: Vec<Ask>, now: bool) {
+    with(list, |r| {
+        r.asks.extend(asks);
+        if now || r.asks.len() >= MOST_WAITING_ASKS {
+            r.flush_asks();
+        }
+    });
+}
+
+/// The last ask for `dest` that waits in `list`, if that is one of ours.
+pub(crate) fn waiting_ask(list: This, dest: u64) -> Option<Ask> {
+    if !is_list(list) {
+        return None;
+    }
+    let mut ask = None;
+    with_state(list, |r| ask = r.asks.iter().rev().find(|a| a.dest() == dest).copied());
+    ask
+}
+
 impl Recording {
+    /// Records the structure builds that wait (`crate::rays`), those left
+    /// without a list first: after everything recorded so far, so after the
+    /// title's builder wrote what they read. Records nothing if none wait.
+    fn flush_asks(&mut self) {
+        let mut asks = crate::rays::take_homeless();
+        asks.append(&mut self.asks);
+        if asks.is_empty() {
+            return;
+        }
+        self.barrier_all();
+        for ask in &asks {
+            if !matches!(ask, Ask::Forget { .. }) {
+                crate::metal::pages::name_holding(ask.dest(), 1);
+            }
+        }
+        // The bound view heap's page table, else that of ours that never goes.
+        let tables = self
+            .view_twin()
+            .and_then(|t| t.table_and_entries())
+            .or_else(|| crate::descriptor::metal::own()?.table_and_entries());
+        if tables.is_none() {
+            crate::rays::forget_all(&mut asks);
+        }
+        crate::rays::record(&mut self.current.stream, &mut self.current.rays, tables.unwrap_or_default(), &asks);
+    }
+
     fn reset_pass_state(&mut self) {
         self.pass_rpipe = None;
         self.pass_raster = None;
@@ -975,6 +1045,7 @@ impl Recording {
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
+        self.flush_asks();
         self.flush_pending_clears();
         self.end_pass();
         if !self.texback_targets.is_empty() {
@@ -2553,12 +2624,16 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with_snap(this, "dispatch", |r| {
         if held_back(r.pipeline as This) {
+            note(Did::Held);
             return;
         }
         let (mut form, mut groups, mut threads) = (None, asked, [0; 3]);
         // Flag 0x20: counted in threads, not groups (as `draw::State::dispatch_x`).
         if flags & 0x20 != 0 {
-            let Some((p, group)) = crate::pipeline::metal_counted(r.pipeline as This) else { return };
+            let Some((p, group)) = crate::pipeline::metal_counted(r.pipeline as This) else {
+                note(Did::Dropped);
+                return;
+            };
             form = Some(p);
             threads = asked;
             groups = std::array::from_fn(|i| asked[i].div_ceil(group[i]));
@@ -2567,6 +2642,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
         else {
+            note(Did::Dropped);
             return;
         };
         r.flush_pending_clears();
@@ -2581,11 +2657,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if !ok {
             r.arg_buf = args;
             r.arg_fixes = arg_fixes;
+            note(Did::Dropped);
             return;
         }
         r.apply_pending_twin_uses();
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        note(Did::Ran);
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
     });
@@ -2991,6 +3069,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
 
 extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) {
     let (Some((to, _)), Some((from, _))) = (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) else {
+        note(Did::Dropped);
         return;
     };
     copy_memory(this, to as u64 + dst_offset, from as u64 + src_offset, len, 0);
@@ -3003,9 +3082,11 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     with(this, |r| {
         let (to, from) = (crate::metal::memory::translate(dst, len), crate::metal::memory::translate(src, len));
         let (Some(to), Some(from)) = (to, from) else {
+            note(Did::Dropped);
             return;
         };
         let bytes = len.min(to.left as u64).min(from.left as u64);
+        note(if bytes == len { Did::Copied } else { Did::Dropped });
         if bytes == 0 {
             return;
         }
@@ -3034,6 +3115,7 @@ impl Recording {
             if INDIRECT_DROPS[reason as usize].fetch_add(1, Ordering::Relaxed) < 3 {
                 tracing::warn!(?reason, max, offset, count_null = count.is_null(), topology = topo, "metal: indirect dropped");
             }
+            note(Did::Dropped);
             false
         };
         let Some((stride, [[kind, ..]])) = crate::signature::layout(signature) else {
@@ -3080,10 +3162,12 @@ impl Recording {
         };
         let widest = crate::indirect::widest();
         if kind == 2 && held_back(self.pipeline as This) {
+            note(Did::Held);
             return true;
         }
         if kind == 2 {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
+                note(Did::Dropped);
                 return true;
             };
             self.flush_pending_clears();
@@ -3097,6 +3181,7 @@ impl Recording {
             if !self.arguments_into(p, 0, true, &mut arguments, &mut arg_fixes) {
                 self.arg_buf = arguments;
                 self.arg_fixes = arg_fixes;
+                note(Did::Dropped);
                 return true;
             }
             self.apply_pending_twin_uses();
@@ -3106,6 +3191,7 @@ impl Recording {
             self.current.stream.fix_bytes(&arg_fixes);
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
+            note(Did::Ran);
             return true;
         }
         self.prepare_render_indirect();
@@ -5817,6 +5903,224 @@ mod tests {
         }
         release(allocator);
         release(pipeline);
+    }
+
+    /// Structure builds that wait are recorded outside any pass, after the
+    /// clears that waited and a barrier, once; those left without a list
+    /// come first. With none waiting nothing is recorded.
+    #[test]
+    fn waiting_structure_builds_follow_everything_recorded() {
+        use crate::metal::stream::Kind;
+        use crate::rays::seam::{self, Put, Seam};
+        let _seam = Put::new(Seam::default());
+        let key = PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) };
+        let mut r = Recording { pass: Some(key), ..Default::default() };
+        r.flush_asks();
+        assert!(r.pass.is_some() && r.current.stream.is_empty() && seam::recorded().is_empty(), "none wait");
+
+        r.asks = vec![Ask::Bottom { dest: 0x100, triangles: 1 }, Ask::Top { dest: 0x200, instances: 1 }];
+        r.flush_asks();
+        assert_eq!(r.current.stream.words(), [Kind::EndPass as u64 | 1 << 16, Stream::BARRIER_WORD]);
+        let recorded = seam::recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, 2, "after the barrier");
+        assert_eq!(recorded[0].2.iter().map(|a| a.dest()).collect::<Vec<_>>(), [0x100, 0x200]);
+        r.flush_asks();
+        assert!(r.asks.is_empty() && seam::recorded().is_empty(), "once");
+
+        // Closing the segment records what waits into it.
+        r.asks = vec![Ask::Forget { dest: 0x300 }];
+        r.close();
+        assert_eq!(seam::recorded().len(), 1);
+        assert_eq!(r.done.len(), 1);
+    }
+
+    /// The title's builder through its tapped exports, on a list: each call's
+    /// structures are recorded after its dispatches, a bottom level's no
+    /// later than the next top level's or the end of its segment, and before
+    /// the dispatch after a top level's; what a call asks for is what its
+    /// dispatches did.
+    #[test]
+    fn builder_calls_are_recorded_after_their_dispatches() {
+        use crate::metal::stream::Kind;
+        use crate::pipeline::{ComputeHead, create_compute};
+        use crate::rays::seam::{self, Builder, Put, Seam, builder, entry, geometry};
+        let name = "builder_calls_are_recorded_after_their_dispatches";
+        let Some((_, on)) = TestList::new(name) else { return };
+        let _one = crate::pipeline::builder_test_lock();
+        let _seam = Put::new(Seam { known: vec![Ask::Top { dest: 0x9_0000, instances: 9 }], ..Seam::default() });
+
+        // Three pipelines: one that runs, the builder's that never is made
+        // (held back), and one of nobody's that never is (dropped).
+        #[repr(C)]
+        struct ComputeDesc {
+            root: This,
+            code: *const u8,
+            size: usize,
+        }
+        let null = std::ptr::null();
+        let compute = |code: &[u8]| {
+            let desc = ComputeDesc { root: null, code: code.as_ptr(), size: code.len() };
+            let mut p = null;
+            let made = create_compute(null, std::ptr::from_ref(&desc).cast::<ComputeHead>(), &crate::resource::PAGEABLE_IIDS[0], &mut p);
+            assert_eq!(made, crate::object::S_OK);
+            p
+        };
+        let (runs, held, dropped) = (crate::pipeline::texel_per_thread_container(), [0xB1u8; 64], [0xC1u8; 64]);
+        crate::pipeline::note_title_dll("XboxBvhBuilder.dll", held.as_ptr() as usize, held.len());
+        let held = compute(&held);
+        crate::pipeline::note_title_dll("XboxBvhBuilder.dll", 0, 0);
+        let (runs, dropped) = (compute(&runs), compute(&dropped));
+        let made = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            crate::pipeline::metal_pipeline(runs).is_some()
+        });
+        assert!(made && held_back(held) && !held_back(dropped));
+        assert!(crate::pipeline::metal_pipeline(dropped).is_none());
+
+        // The builder: records what `script` says into its list.
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Direct(This),
+            Indirect(This),
+            Move(u64),
+        }
+        use Step::{Direct, Indirect, Move};
+        let records = test_buffer(1 << 16);
+        let (memory, len) = buffer_bytes(records).expect("buffer memory");
+        crate::metal::memory::wrap(memory as usize, len as usize);
+        let signature = crate::signature::test_signature(12, 2);
+        let script = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Step>::new()));
+        let result = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let Builder { build, rehydrate, copy } = builder({
+            let (script, result) = (script.clone(), result.clone());
+            move |a| {
+                let list = a[1] as usize as This;
+                for &step in script.borrow().iter() {
+                    match step {
+                        Direct(p) => {
+                            set_pipeline(list, p);
+                            dispatch(list, 1, 1, 1);
+                        }
+                        Indirect(p) => {
+                            set_pipeline(list, p);
+                            execute_indirect(list, signature, 1, records, 0, null, 0);
+                        }
+                        Move(from) => copy_memory(list, memory as u64, from, 64, 0),
+                    }
+                }
+                result.get()
+            }
+        });
+        let list = on.list;
+        assert!(is_list(list) && !is_list(null) && !is_list(on.allocator) && !is_list(0x10 as This));
+        let at = list as usize;
+        let one = geometry(0, 0, 30, 0);
+        let bottom = |dest| entry(80, dest, 1, 1, 0, one.as_ptr() as u64);
+        let top = |dest| entry(80, dest, 0, 4, 0, 0);
+        let call = |steps: &[Step], descs: &[Vec<u8>]| {
+            *script.borrow_mut() = steps.to_vec();
+            let all = descs.concat();
+            build(1, at, descs.len() as u32, all.as_ptr() as usize);
+        };
+        let state = || {
+            // SAFETY: the list made above.
+            let l = unsafe { &*list.cast::<List>() }.metal.lock().unwrap();
+            let r = l.as_ref().unwrap();
+            (kinds(r), r.current.stream.words().len(), r.asks.len(), r.done.len())
+        };
+        let (d, b) = (Kind::Dispatch as u64, Kind::Barrier as u64);
+        let tables = crate::descriptor::metal::own().unwrap().table_and_entries().unwrap();
+
+        // A bottom level waits, past the title's own barrier, for the top
+        // level's call, and is recorded with it.
+        let far = 0x61_2345_0000; // in no buffer and near nothing else named
+        call(&[Direct(runs)], &[bottom(far)]);
+        assert!(seam::recorded().is_empty());
+        assert!(!crate::metal::pages::is_page_covered(far));
+        barrier(list, 0, null.cast());
+        call(&[Direct(runs), Indirect(runs)], &[bottom(0x2_0000), top(0x3_0000)]);
+        let (words, len, waiting, _) = state();
+        assert_eq!((words, waiting), (vec![d, b, d, Kind::Indirect as u64, b], 0));
+        let want = vec![
+            Ask::Bottom { dest: far, triangles: 10 },
+            Ask::Bottom { dest: 0x2_0000, triangles: 10 },
+            Ask::Top { dest: 0x3_0000, instances: 4 },
+        ];
+        assert_eq!(seam::recorded(), [(len, tables, want)]);
+        assert!(crate::metal::pages::is_page_covered(far), "the page table names it, so the kernels can read it");
+
+        // A wait ends the segment: what waited is recorded into it.
+        call(&[Direct(runs)], &[bottom(0x4_0000)]);
+        wait32(list, 0x5000, 3, 0, u32::MAX, 0);
+        let recorded = seam::recorded();
+        assert_eq!(recorded.iter().map(|r| r.2.clone()).collect::<Vec<_>>(), [[Ask::Bottom { dest: 0x4_0000, triangles: 10 }]]);
+        assert_eq!(state().3, 1, "one segment closed");
+
+        // Held back: nothing changed. In part, dropped or never seen: unknown,
+        // at once.
+        call(&[Direct(held), Indirect(held)], &[bottom(0x5_0000), top(0x6_0000)]);
+        assert!(seam::recorded().is_empty());
+        assert_eq!(state().2, 0);
+        for steps in [
+            &[Direct(runs), Direct(held)][..],
+            &[Indirect(held), Indirect(runs)],
+            &[Direct(dropped)],
+            &[Direct(runs), Direct(dropped)],
+            &[Direct(runs), Indirect(dropped)],
+            &[Direct(runs), Move(0x10)],
+            &[],
+        ] {
+            call(steps, &[bottom(0x5_0000)]);
+            let recorded = seam::recorded();
+            assert_eq!(recorded.iter().map(|r| r.2.clone()).collect::<Vec<_>>(), [[Ask::Forget { dest: 0x5_0000 }]], "{steps:?}");
+        }
+
+        // A rehydrate's entries are 48 bytes; those of a call
+        // that fails are not known.
+        *script.borrow_mut() = vec![Direct(runs)];
+        let entries = [entry(48, 0x7_0000, 1, 1, 0, one.as_ptr() as u64), entry(48, 0x8_0000, 0, 2, 0, 0)].concat();
+        rehydrate(1, at, 2, entries.as_ptr() as usize, 0);
+        result.set(0x8000_4005);
+        rehydrate(1, at, 2, entries.as_ptr() as usize, 0);
+        result.set(0);
+        let want = vec![Ask::Bottom { dest: 0x7_0000, triangles: 10 }, Ask::Top { dest: 0x8_0000, instances: 2 }];
+        let forgotten = vec![Ask::Forget { dest: 0x7_0000 }, Ask::Forget { dest: 0x8_0000 }];
+        assert_eq!(seam::recorded().into_iter().map(|r| r.2).collect::<Vec<_>>(), [want, forgotten]);
+
+        // Copies (by a buffer copy, or a dispatch): of what is known, of neither
+        // and into another format.
+        for (dest, source, mode, want) in [
+            (0xA_0000, 0x9_0000, 1, Ask::Top { dest: 0xA_0000, instances: 9 }),
+            (0xB_0000, 0x7_7000, 0, Ask::Forget { dest: 0xB_0000 }),
+            (0xC_0000, 0x9_0000, 3, Ask::Forget { dest: 0xC_0000 }),
+        ] {
+            *script.borrow_mut() = vec![Move(memory as u64 + 0x100)];
+            copy(1, at, dest, source, mode);
+            assert_eq!(seam::recorded().pop().unwrap().2, [want]);
+        }
+        call(&[Direct(runs)], &[bottom(0xD_0000)]);
+        copy(1, at, 0xE_0000, 0xD_0000, 1);
+        assert_eq!(state().2, 2, "both wait");
+        assert_eq!(close(list), crate::object::S_OK);
+        let want = [Ask::Bottom { dest: 0xD_0000, triangles: 10 }, Ask::Bottom { dest: 0xE_0000, triangles: 10 }];
+        assert_eq!(seam::recorded().pop().unwrap().2, want);
+
+        // Many bottom levels are not kept for long, and a reset drops them.
+        assert_eq!(reset(list, on.allocator, null), crate::object::S_OK);
+        let many: Vec<_> = (1..MOST_WAITING_ASKS as u64).map(|i| bottom(i << 16)).collect();
+        call(&[Direct(runs)], &many);
+        assert_eq!((state().2, seam::recorded().len()), (MOST_WAITING_ASKS - 1, 0));
+        call(&[Direct(runs)], &[bottom(0x1000_0000)]);
+        assert_eq!((state().2, seam::recorded()[0].2.len()), (0, MOST_WAITING_ASKS));
+        call(&[Direct(runs)], &[bottom(0x1_0000)]);
+        reset(list, on.allocator, null);
+        assert_eq!(close(list), crate::object::S_OK);
+        assert!(seam::recorded().is_empty());
+        for p in [runs, held, dropped] {
+            crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
+        }
+        crate::metal::memory::unwrap(memory as usize, 0);
     }
 
     /// Newer lists' 0x470 is the quad mask on Metal; a mask that leaves

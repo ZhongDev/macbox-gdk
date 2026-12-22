@@ -396,6 +396,8 @@ pub(crate) struct MetalHeap {
     entries: *mut Entry,
     bytes: usize,
     handle: Handle,
+    /// The entries' GPU address.
+    gpu: u64,
     /// The record key each slot was made from (generation << 32 | index;
     /// 0: null or never made).
     keys: Box<[AtomicU64]>,
@@ -494,6 +496,7 @@ impl MetalHeap {
             entries,
             bytes,
             handle: w.handle,
+            gpu: w.gpu,
             keys,
             slot_wraps,
             slot_nulls,
@@ -524,6 +527,20 @@ impl MetalHeap {
                     unsafe { entries.add(i as usize).write(null) };
                 }
             }
+            // mac (`MACBOX_HW_RAYS`): the ray data and Metal's structures,
+            // the same in every heap. Without them the slots read as
+            // unwritten, and a walk that looks there reads its nodes.
+            if let Some(rays) = crate::rays::heap_entries() {
+                let first = gdk_shader::rays::RAY_DATA as usize;
+                if count as usize + pages::PAIR_ENTRIES as usize > first {
+                    tracing::warn!(count, "MACBOX_HW_RAYS: a view heap too large for the ray structures: its walks read their nodes");
+                } else {
+                    for (i, e) in rays.into_iter().enumerate() {
+                        // SAFETY: inside the entries, which end past the null views.
+                        unsafe { entries.add(first + i).write(e) };
+                    }
+                }
+            }
             // Pairs are raw buffer views: stride 4.
             heap.strides = Ours::new((entries_count * 4).next_multiple_of(1 << 16));
             if let Some(strides) = &heap.strides {
@@ -551,6 +568,13 @@ impl MetalHeap {
     /// root SRVs `t0` and `t1` in the memory space).
     pub(crate) fn memory(&self) -> Option<(u64, u64)> {
         self.memory.as_ref().map(|(t, a, _)| (t.gpu(), a.gpu))
+    }
+
+    /// GPU addresses of a view heap's page table and of its entries, which
+    /// the table's pairs are among: what a kernel of ours reads title memory
+    /// through (`crate::metal::rays`).
+    pub(crate) fn table_and_entries(&self) -> Option<(u64, u64)> {
+        self.memory.as_ref().map(|(t, _, _)| (t.gpu(), self.gpu))
     }
 
     /// A view heap's view-stride table (GPU address, the root SRV `t255`).
@@ -4273,6 +4297,54 @@ mod tests {
         }
         let samplers = MetalHeap::new(true, 4).expect("a sampler heap twin");
         assert!(samplers.bytes >= HEAP_SAMPLERS as usize * size_of::<Entry>());
+    }
+
+    /// `MACBOX_HW_RAYS`: the entries of the ray data and structures go to
+    /// their slots in every view heap, as they are, and to nothing else. A
+    /// heap whose pairs reach there keeps null entries, and so does every
+    /// heap when there are none to write.
+    #[test]
+    fn view_heaps_hold_the_ray_entries_in_their_slots() {
+        use crate::rays::seam::{Put, Seam};
+        use gdk_shader::emit::NULL_BUFFER_VIEW;
+        use gdk_shader::rays::{RAY_DATA, RAY_SLOTS};
+        let make = |sampler, count| MetalHeap::new(sampler, count);
+        let Some(plain) = make(false, 8) else {
+            println!("SKIPPED view_heaps_hold_the_ray_entries_in_their_slots: no Metal bridge");
+            return;
+        };
+        let at = |h: &MetalHeap, i: u32| {
+            // SAFETY: inside the entries (at least HEAP_VIEWS of them).
+            let e = unsafe { h.entries.add(i as usize).read() };
+            (e.gpu, e.view, e.metadata)
+        };
+        let of = |e: Entry| (e.gpu, e.view, e.metadata);
+        let slots = || RAY_DATA..RAY_DATA + RAY_SLOTS;
+        if crate::rays::heap_entries().is_none() {
+            assert!(slots().all(|i| at(&plain, i) == of(unwritten(false))), "none to write: as before");
+        }
+        let (table, entries) = plain.table_and_entries().expect("a view heap's page table");
+        assert_eq!(Some(table), plain.memory().map(|m| m.0));
+        assert!(entries != 0 && entries != table);
+
+        let rays: [Entry; RAY_SLOTS as usize] = std::array::from_fn(|i| Entry { gpu: 0x1000 + i as u64, view: 7, metadata: i as u64 });
+        let _seam = Put::new(Seam { entries: Some(rays), ..Seam::default() });
+        // The largest heap whose pairs end where the ray slots begin.
+        let most = RAY_DATA - pages::PAIR_ENTRIES;
+        for count in [0, 8, most] {
+            let h = make(false, count).expect("a view heap twin");
+            for (i, e) in slots().zip(rays) {
+                assert_eq!(at(&h, i), of(e), "slot {i} of a heap of {count}");
+            }
+            for i in [NULL_BUFFER_VIEW - 1, NULL_BUFFER_VIEW] {
+                assert_eq!(at(&h, i), at(&plain, i), "the null views");
+            }
+            assert_eq!(at(&h, RAY_DATA - 1).0, 0, "the slot before them");
+        }
+        let h = make(false, most + 1).expect("a view heap twin");
+        assert!(slots().all(|i| at(&h, i).0 == 0), "a heap too large: null entries");
+        let samplers = make(true, 8).expect("a sampler heap twin");
+        assert!(samplers.table_and_entries().is_none());
     }
 
     #[test]

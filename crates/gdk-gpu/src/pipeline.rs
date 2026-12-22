@@ -1000,6 +1000,10 @@ pub(crate) fn shader_hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
         .flat_map(|p: &'a Pipeline| p.shaders.iter().map(|s| s.hash.as_str()))
 }
 
+/// The acceleration-structure builder's file name.
+#[cfg(windows)]
+pub(crate) use builder::FILE as BVH_BUILDER;
+
 /// A title DLL was mapped at `base`, `size` bytes (the acceleration-
 /// structure builder's pipelines are known by its image).
 #[cfg(windows)]
@@ -2113,3 +2117,6 @@ mod loader_lock_tests;
 mod panic_tests;
 #[cfg(all(test, windows))]
 mod thread_dispatch_tests;
+/// For the builder's tests elsewhere (`crate::list::metal`).
+#[cfg(all(test, windows))]
+pub(crate) use {builder::test_lock as builder_test_lock, thread_dispatch_tests::texel_per_thread_container};

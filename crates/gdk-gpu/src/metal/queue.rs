@@ -265,6 +265,7 @@ fn note_present_on_submit(frame: u64) {
     if super::metal().is_none() {
         return;
     }
+    crate::rays::frame();
     let t0 = stats_timing_on().then(std::time::Instant::now);
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
     if reaper() {
@@ -1158,6 +1159,21 @@ fn can_pay_immediately(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `MACBOX_HW_RAYS`: the ray structures hear of each present once, so
+    /// what they no longer use goes.
+    #[test]
+    fn each_present_is_a_frame_for_the_ray_structures() {
+        use crate::rays::seam::{self, Put, Seam};
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED each_present_is_a_frame_for_the_ray_structures: no Metal bridge");
+            return;
+        }
+        let _seam = Put::new(Seam::default());
+        note_present_on_submit(1);
+        note_present_on_submit(2);
+        assert_eq!(seam::with(|s| s.frames), Some(2));
+    }
 
     #[test]
     fn empty_segment_carries_barrier_to_next_non_empty_segment() {

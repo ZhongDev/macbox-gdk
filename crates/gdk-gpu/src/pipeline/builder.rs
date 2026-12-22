@@ -36,7 +36,7 @@ use super::make::{self, Pending};
 static IMAGE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
 /// The builder's file name.
-const FILE: &str = "XboxBvhBuilder.dll";
+pub(crate) const FILE: &str = "XboxBvhBuilder.dll";
 
 /// A title DLL was mapped at `base`, `size` bytes: noted if it is the
 /// builder.

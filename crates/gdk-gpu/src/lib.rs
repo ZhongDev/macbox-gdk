@@ -125,6 +125,10 @@ mod physical_runs;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ranges;
+// mac: the title's calls into its acceleration-structure builder
+// (`MACBOX_HW_RAYS`).
+#[cfg(windows)]
+pub mod rays;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.

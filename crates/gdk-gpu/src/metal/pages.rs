@@ -235,8 +235,9 @@ fn covered_bits() -> &'static [AtomicU64] {
     COVERED.get_or_init(|| (0..COVERED_WORDS).map(|_| AtomicU64::new(0)).collect())
 }
 
+/// Whether the page of `address` is named wherever a wrap holds it.
 #[inline]
-fn is_page_covered(address: u64) -> bool {
+pub(crate) fn is_page_covered(address: u64) -> bool {
     let page = (address >> PAGE_SHIFT) as usize;
     let Some(bits) = COVERED.get() else { return false };
     (bits[page >> 6].load(Ordering::Acquire) & (1u64 << (page & 63))) != 0
