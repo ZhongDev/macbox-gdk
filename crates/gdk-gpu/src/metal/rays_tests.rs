@@ -931,7 +931,15 @@ fn a_structure_outgrown_goes_when_nothing_can_name_it() {
 #[test]
 fn a_standing_top_level_is_not_valid_once_a_tree_of_it_is_another() {
     let Some(m) = bridge("a_standing_top_level_is_not_valid_once_a_tree_of_it_is_another") else { return };
+    // With the first numbers a record and a structure can have, and the last.
+    for first in [0, MOST_BOTTOMS - 6] {
+        strikes(m, first);
+    }
+}
+
+fn strikes(m: &'static Metal, first: u32) {
     let r = small(m, SMALL);
+    (r.state().recs.used, r.state().structures.used) = (first, first);
     let mut rng = Rng(35);
     let mut w = World::new(m, 1 << 20);
     let (of, asks) = models(&mut w, &mut rng, &[60, 60, 40]);
@@ -971,6 +979,7 @@ fn a_standing_top_level_is_not_valid_once_a_tree_of_it_is_another() {
     for t in tops {
         w.same(&r, t, &to, &w.walks(t, &to));
     }
+    assert!(r.state().structures.used > first + 3 && r.counts().no_room == 0, "{:?}", r.counts());
 }
 
 /// Trees that touch: one that ends where the next starts is not under it.

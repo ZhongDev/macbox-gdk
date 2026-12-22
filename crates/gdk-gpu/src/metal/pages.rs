@@ -769,6 +769,20 @@ mod tests {
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
     }
 
+    /// Every window a structure in loose memory lies over is named, not only
+    /// the one it starts in; and none for its size where that is not known.
+    #[test]
+    fn a_large_structure_has_all_its_windows_named() {
+        // As above: addresses of this test alone.
+        let at = 0x77_623f_ff00u64;
+        let named = |a: u64| owners().covered_at(a);
+        name_all(at, 0);
+        assert!(named(at) && !named(at + 0x100));
+        name_all(at, 0x40_0202);
+        assert!(named(at + 0x100) && named(0x77_627f_ffff) && named(0x77_6280_0000), "its last byte is in a third window");
+        assert!(!named(0x77_62c0_0000));
+    }
+
     /// A page's entry passing between two wraps is seen as one or the other,
     /// never the one's pair with the other's address.
     #[test]
