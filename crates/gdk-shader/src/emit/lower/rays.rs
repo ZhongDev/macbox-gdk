@@ -22,7 +22,7 @@
 //!
 //! | Bits | |
 //! |---|---|
-//! | 0-1 | mode: 0 a walk's first test, 1 hardware, 2 software, 3 software after hardware |
+//! | 0-1 | mode: 0 no walk yet, 1 hardware, 2 software, 3 software after hardware |
 //! | 2-3 | phase: 1 a nearest hit was asked for, 2 the triangles come in turn, 3 no more |
 //! | 4 | the instance handed out reached its root box |
 //! | 5 | its triangle was handed out |
@@ -31,13 +31,13 @@
 //!
 //! Where a loop was entered (bit 6, set on the edges into it) a walk may
 //! start whatever the mode was, or one go on that left an earlier loop with
-//! pointers on its stack: only "ask me again" says so. A triangle handed out
-//! counts as accepted when the extent has come down to its distance; the query is
-//! then told (or, after a nearest hit, done). Software is right from any
-//! node on, since the extent is the program's: an unknown root, a ray with
-//! no sound direction, a node not handed out or a query of more than
-//! [`MOST_STEPS`] steps go there, with "ask me again" pointers still on the
-//! program's stack read as the roots they stand for (mode 3).
+//! pointers on its stack: only "ask me again" says so. A triangle handed
+//! out counts as accepted when the extent has come down to its distance; the
+//! query is then told (or, after a nearest hit, done). Software is right
+//! from any node on, since the extent is the program's: an unknown root, a
+//! ray with no sound direction, a node not handed out or a query of more
+//! than [`MOST_STEPS`] steps go there, with "ask me again" pointers still on
+//! the program's stack read as the roots they stand for (mode 3).
 
 use super::bvh::Ray;
 use super::*;
@@ -54,8 +54,7 @@ const MOST_STEPS: u32 = 4096;
 /// Nodes of two triangles that are remembered, so that one is given once:
 /// the program visits both, and Metal finds the second now and then after
 /// others. Where it comes later still, the program has the node twice: no
-/// other hit, but a second look (4 rays of 131,072 in the tests; 182 with one
-/// node remembered).
+/// other hit, but a second look (no ray of 2^20 in the tests).
 const SEEN: usize = 4;
 
 const FORCE_OPAQUE: u32 = 1;
