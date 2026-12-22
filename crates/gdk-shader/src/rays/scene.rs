@@ -104,6 +104,16 @@ pub enum Halves {
     All,
 }
 
+/// What a tree starts with, as a title's builder has it: its root's pointer
+/// at 48, by which the host finds the nodes (`rays_seed` in the bridge). The
+/// nodes follow, so none has pointer 0.
+const HEADER_BYTES: u32 = 128;
+
+/// The words of a tree yet without nodes.
+fn header() -> Vec<u32> {
+    vec![0; HEADER_BYTES as usize / 4]
+}
+
 /// Nodes of one tree, with its table of parents.
 struct Tree {
     words: Vec<u32>,
@@ -119,6 +129,7 @@ impl Tree {
         let parents = vec![NONE; words.len() / 16];
         let mut t = Tree { words, parents, root: NONE, bounds: Bounds::EMPTY };
         (t.bounds, t.root) = if let [one] = leaves[..] { one } else { t.node(&mut leaves, halves) };
+        t.words[12] = t.root;
         t
     }
 
@@ -184,11 +195,13 @@ impl Tree {
 
 /// A bottom level in place.
 pub struct Model {
-    /// The address of its first node, and its root's pointer.
+    /// The address its pointers count from, and its root's pointer.
     pub base: u64,
     pub root: u32,
     /// Each Metal primitive: its leaf word and corners.
     pub triangles: Vec<(u32, [V3; 3])>,
+    /// Its bytes from `base` on.
+    pub bytes: usize,
     bounds: Bounds,
 }
 
@@ -222,6 +235,8 @@ pub struct Row {
 
 pub struct Top {
     pub base: u64,
+    /// Its bytes from `base` on.
+    pub bytes: usize,
     pub root: u32,
     pub rows: Vec<Row>,
     /// Which of `rows` stands for each instance node, by pointer.
@@ -265,10 +280,10 @@ impl Scene {
     }
 
     pub fn model(&mut self, leaves: &[Leaf], halves: Halves) -> usize {
-        let mut words = Vec::new();
+        let mut words = header();
         let (mut of, mut triangles) = (Vec::new(), Vec::new());
         for (n, leaf) in leaves.iter().enumerate() {
-            let p = (n as u32 * 64) >> 3;
+            let p = (HEADER_BYTES + n as u32 * 64) >> 3;
             let far = [9999.0; 3];
             let v = match *leaf {
                 Leaf::Pair(q) | Leaf::Two(q) => q,
@@ -301,12 +316,12 @@ impl Scene {
         }
         let t = Tree::over(words, of, halves);
         let base = self.place(&t);
-        self.models.push(Model { base, root: t.root, triangles, bounds: t.bounds });
+        self.models.push(Model { base, root: t.root, triangles, bytes: 4 * t.words.len(), bounds: t.bounds });
         self.models.len() - 1
     }
 
     pub fn top(&mut self, instances: &[Instance], halves: Halves) -> usize {
-        let mut words = Vec::new();
+        let mut words = header();
         let (mut of, mut rows) = (Vec::new(), Vec::<Row>::new());
         let mut nodes = Vec::new();
         for (n, i) in instances.iter().enumerate() {
@@ -318,7 +333,9 @@ impl Scene {
                     self.words[((model.base - self.at) >> 2) as usize + (model.root as usize >> 3) * 16 + k]
                 }
             };
-            words.extend([0; 12]);
+            // The matrix to the world; some have none that a host could use.
+            let own = if n % 3 == 2 { [[0.0; 4]; 3] } else { inverse(&to_node) };
+            words.extend(own.iter().flatten().map(|x| x.to_bits()));
             words.extend([u32::from(i.mask) << 24, 0, root, (model.base >> 8) as u32]);
             words.extend(to_node.map(|r| r[3].to_bits()));
             words.extend(to_node.iter().flat_map(|r| r[..3].iter().map(|x| x.to_bits())));
@@ -331,7 +348,7 @@ impl Scene {
             // A little wider: the matrix and its inverse round apart.
             let room = |x: f32| 0.01 + x.abs() * 1e-5;
             let wide = Bounds([b.0[0].map(|x| x - room(x)), b.0[1].map(|x| x + room(x))]);
-            let node = (n as u32 * 128) >> 3 | 6;
+            let node = (HEADER_BYTES + n as u32 * 128) >> 3 | 6;
             of.push((wide, node));
             nodes.push((node, i.index, root));
             let row = Row {
@@ -364,15 +381,15 @@ impl Scene {
             Some((node, rows.iter().position(|r| r.node == of.node)?))
         });
         let row_of = row_of.collect();
-        self.tops.push(Top { base, root: t.root, rows, row_of });
+        self.tops.push(Top { base, bytes: 4 * t.words.len(), root: t.root, rows, row_of });
         self.tops.len() - 1
     }
 
     /// Bottom level `model` as a walk may start from it: a top level with no
     /// rows, for no entry of the ray data.
     pub fn alone(&mut self, model: usize) -> usize {
-        let Model { base, root, .. } = self.models[model];
-        self.tops.push(Top { base, root, rows: Vec::new(), row_of: Vec::new() });
+        let Model { base, root, bytes, .. } = self.models[model];
+        self.tops.push(Top { base, bytes, root, rows: Vec::new(), row_of: Vec::new() });
         self.tops.len() - 1
     }
 

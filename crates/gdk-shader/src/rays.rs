@@ -34,6 +34,8 @@
 use crate::emit::NULL_BUFFER_VIEW;
 
 #[doc(hidden)]
+pub mod cases;
+#[doc(hidden)]
 pub mod scene;
 #[doc(hidden)]
 pub mod walk;
