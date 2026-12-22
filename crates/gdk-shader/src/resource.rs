@@ -354,6 +354,41 @@ enum Readers {
     Edge(usize, usize),
     /// The lane the `v_readfirstlane_b32` there reads.
     First(Site),
+    /// The lanes a DPP operand is read from.
+    Others,
+}
+
+/// Whether the address `inst` computes may be an offset from what `reg`
+/// holds: `reg` is an operand, and not one that `v_lshl_add_u32` shifts by a
+/// constant (a node's index, say) or shifts by.
+fn addend(inst: &Inst, reg: Reg) -> bool {
+    let Fields::Valu(f) = &inst.fields else {
+        return true;
+    };
+    let count = match f.src.get(1) {
+        Some(&Operand::Const(c)) => inline(c),
+        Some(&Operand::Literal(x)) => Some(x),
+        _ => None,
+    };
+    let shifts = inst.name() == "v_lshl_add_u32" && count.is_some_and(|c| c & 31 != 0);
+    f.src[if shifts { 2 } else { 0 }..].iter().any(|o| match *o {
+        Operand::Vector { reg: r, .. } => reg == Reg::V(r),
+        Operand::Scalar { code, .. } => reg == Reg::S(code),
+        _ => false,
+    })
+}
+
+/// Whether `reg` is the VGPR `inst` writes, which lanes outside EXEC keep.
+fn old_of(inst: &Inst, reg: Reg) -> bool {
+    matches!(&inst.fields, Fields::Valu(f)
+        if matches!(f.dst, Some(Operand::Vector { reg: r, .. }) if reg == Reg::V(r)))
+}
+
+/// Whether lanes that run `inst` keep some of the VGPR `reg` it writes: bits
+/// (SDWA) or all of it (DPP from a lane outside EXEC).
+fn keeps(inst: &Inst, reg: Reg) -> bool {
+    old_of(inst, reg)
+        && matches!(&inst.fields, Fields::Valu(f) if f.sdwa.is_some() || f.dpp.is_some())
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -957,20 +992,25 @@ impl<'a> Tracer<'a> {
             if !ADDITIVE.contains(&inst.name()) {
                 continue;
             }
-            // What the first active lane holds goes to every lane.
-            let readers = match inst.name() {
-                "v_readfirstlane_b32" if known.is_some() => Readers::First(site),
-                _ => readers,
-            };
-            let unused = known.and_then(|known| {
-                let old = self.old_only(inst)?;
-                self.runs(site, &self.known(readers, known)).ok()?;
-                Some(old)
-            });
             for &(reg, r) in &inst.reads {
                 // Not through the lane mask a vector instruction runs under.
-                let mask = matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1);
-                if !mask && unused != Some(reg) {
+                if matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    continue;
+                }
+                let Some(known) = known else {
+                    stack.push((r, readers));
+                    continue;
+                };
+                if addend(inst, reg) {
+                    // What the first active lane holds goes to every lane.
+                    let from = match &inst.fields {
+                        _ if inst.name() == "v_readfirstlane_b32" => Readers::First(site),
+                        Fields::Valu(f) if f.dpp.is_some() => Readers::Others,
+                        _ => readers,
+                    };
+                    stack.push((r, from));
+                }
+                if keeps(inst, reg) || old_of(inst, reg) && !self.ran(site, readers, known) {
                     stack.push((r, readers));
                 }
             }
@@ -978,18 +1018,9 @@ impl<'a> Tracer<'a> {
         false
     }
 
-    /// The VGPR that `inst` writes and reads for the lanes outside EXEC
-    /// alone: not as an operand, and not for bits (SDWA) or lanes (DPP) the
-    /// write leaves as they were.
-    fn old_only(&self, inst: &Inst) -> Option<Reg> {
-        let Fields::Valu(f) = &inst.fields else {
-            return None;
-        };
-        let Some(Operand::Vector { reg, .. }) = f.dst else {
-            return None;
-        };
-        let operand = |o: &Operand| matches!(*o, Operand::Vector { reg: r, .. } if r == reg);
-        (f.sdwa.is_none() && f.dpp.is_none() && !f.src.iter().any(operand)).then_some(Reg::V(reg))
+    /// Whether every lane of `readers` ran the write at `site`.
+    fn ran(&self, site: Site, readers: Readers, known: &Known) -> bool {
+        self.runs(site, &self.known(readers, known)).is_ok()
     }
 
     /// What holds in every lane that runs the instruction at `site`.
@@ -1016,6 +1047,8 @@ impl<'a> Tracer<'a> {
                     not_taken,
                 } = lanes.exits[q]
                     && taken != not_taken
+                    // Lanes are taken along whose condition does not hold.
+                    && !lanes.lockstep.get(q).is_some_and(|&l| l)
                 {
                     known.push((when, taken == b));
                 }
@@ -1023,6 +1056,8 @@ impl<'a> Tracer<'a> {
             }
             // With EXEC empty it is lane 0, wherever that lane went.
             Readers::First((b, i)) if lanes.guards[b][i].is_some() => Vec::new(),
+            // Outside EXEC too (`fi`).
+            Readers::Others => Vec::new(),
             Readers::First((b, _)) => vec![(lanes.reach[b], true)],
         }
     }
@@ -2996,10 +3031,154 @@ pub(crate) mod tests {
         assert_eq!(loads(&parts), [CODE]);
         // As an operand: v_or_b32 v2, 16, v2.
         assert_eq!(loads(&[TABLE_ADDRESS, &[0x3804_0490], LOAD]), [CODE]);
+        // v_or_b32 v2, v2, 16.
+        let or = [0xD51C_0002, 0x0201_2102];
+        assert_eq!(loads(&[TABLE_ADDRESS, &or, LOAD]), [CODE]);
         // In the bits a write leaves: v_mov_b32_sdwa v2, v1
         // dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:WORD_0.
         let word = [0x7E04_02F9, 0x0004_1401];
         assert_eq!(loads(&[TABLE_ADDRESS, &word, LOAD]), [CODE]);
+    }
+
+    /// A DPP operand is what another lane holds, one outside EXEC too: that
+    /// lane may have skipped the write the reading lanes all ran.
+    #[test]
+    fn an_address_read_across_lanes_may_be_one_they_kept() {
+        let parts: [&[u32]; 5] = [
+            TABLE_ADDRESS,
+            &[
+                0x360C_0081, // v_and_b32 v6, 1, v0
+                0x7D84_0C81, // v_cmp_eq_u32 vcc_lo, 1, v6
+                0xBE88_3C6A, // s_and_saveexec_b32 s8, vcc_lo
+            ],
+            TITLE_ADDRESS,
+            // From the even lane of each pair, `fi:1`.
+            &[
+                0x7E08_02FA,
+                0xFF04_A002, // v_mov_b32_dpp v4, v2 quad_perm:[0,0,2,2]
+                0x7E0A_02FA,
+                0xFF04_A003, // v_mov_b32_dpp v5, v3 quad_perm:[0,0,2,2]
+            ],
+            &[0xDC30_8000, 0x067D_0004], // global_load_dword v6, v[4:5]
+        ];
+        assert_eq!(loads(&parts), [CODE]);
+    }
+
+    /// Round a loop a write under a mask is known to have run only where the
+    /// lanes that come back are the mask's, not where they meet the same
+    /// condition again on the next pass.
+    #[test]
+    fn a_table_address_a_loop_brings_back_is_known_by_the_back_edge() {
+        const COUNT: &[u32] = &[0x4A0E_0E81]; // v_add_nc_u32 v7, 1, v7
+        const MASK: &[u32] = &[0xD4C4_000A, 0x0202_0E90]; // v_cmp_gt_u32 s10, 16, v7
+        const UNDER_IT: &[u32] = &[0xBE88_3C0A]; // s_and_saveexec_b32 s8, s10
+        let loops = |body: &[&[u32]], branch: u32| {
+            let body = body.concat();
+            let back = [branch | (0xFFFF - body.len() as u32)];
+            loads(&[&[0x7E0E_0280], TITLE_ADDRESS, &body, &back]) // v_mov_b32 v7, 0
+        };
+        // A lane that skipped the last pass's write loads on this one.
+        let body = [
+            COUNT,
+            MASK,
+            UNDER_IT,
+            LOAD,
+            ALL_LANES,
+            TABLE_ADDRESS,
+            UNDER_IT,
+            TITLE_ADDRESS,
+            ALL_LANES,
+            &[0xBF07_0401], // s_cmp_lg_u32 s1, s4
+        ];
+        assert_eq!(loops(&body, 0xBF85_0000), [CODE]); // s_cbranch_scc1
+        // The loop goes on in the lanes that ran the write alone.
+        let body = [
+            LOAD,
+            COUNT,
+            TABLE_ADDRESS,
+            LOAD,
+            MASK,
+            &[0x877E_0A7E], // s_and_b32 exec_lo, exec_lo, s10
+            TITLE_ADDRESS,
+        ];
+        assert_eq!(loops(&body, 0xBF89_0000), [MEMORY, CODE]); // s_cbranch_execnz
+    }
+
+    /// What the first lane holds is its own, whichever lanes then load
+    /// through it.
+    #[test]
+    fn a_first_lane_may_keep_a_table_address_the_loading_lanes_do_not() {
+        for first in [
+            ALL_LANES,
+            &[0xBEFE_030B], // s_mov_b32 exec_lo, s11
+        ] {
+            let parts = [
+                TABLE_ADDRESS,
+                &[
+                    0x7E12_0280, // v_mov_b32 v9, 0
+                    0xD4C4_000A,
+                    0x0202_0090, // v_cmp_gt_u32 s10, 16, v0
+                    0xD4C1_000B,
+                    0x0202_0085, // v_cmp_lt_u32 s11, 5, v0
+                    0xBE88_3C0A, // s_and_saveexec_b32 s8, s10
+                ],
+                TITLE_ADDRESS,
+                first,
+                &[
+                    0x7E04_0502, // v_readfirstlane_b32 s2, v2
+                    0x7E06_0503, // v_readfirstlane_b32 s3, v3
+                    0xBEFE_030A, // s_mov_b32 exec_lo, s10
+                    0xDC30_8000,
+                    0x0402_0009, // global_load_dword v4, v9, s[2:3]
+                ],
+            ];
+            assert_eq!(loads(&parts), [CODE], "{first:x?}");
+        }
+    }
+
+    /// Where a group takes a branch together, lanes go along whose own
+    /// condition is the other way: they hold what they held before.
+    #[test]
+    fn a_lane_taken_along_a_lockstep_branch_keeps_its_table_address() {
+        let around = [&[0xBEFE_03C1][..], TITLE_ADDRESS].concat(); // s_mov_b32 exec_lo, -1
+        let words = [
+            TABLE_ADDRESS,
+            LANES_BELOW_16,
+            TITLE_ADDRESS,
+            &[0xBF89_0000 | around.len() as u32], // s_cbranch_execnz
+            &around,
+            &[0x8A7E_6A08], // s_andn2_b32 exec_lo, s8, vcc_lo
+            LOAD,
+            &[S_ENDPGM],
+        ]
+        .concat();
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let together: Vec<bool> = p
+            .blocks
+            .iter()
+            .map(|b| matches!(b.exit, Exit::Branch { .. }))
+            .collect();
+        let st = crate::structure::structure_lockstep(&p, &together).unwrap();
+        let r = track(&p, &[param(Constants, 0, 2)], HwStage::Cs, Some(&st)).unwrap();
+        assert_eq!(r.scalar.len(), 1);
+        assert_eq!(r.scalar[0].1.param, CODE);
+    }
+
+    /// An index shifted into place is no table's address, whatever its
+    /// register held before in some lanes.
+    #[test]
+    fn a_shifted_index_is_no_code_address() {
+        // Lanes below 16 take v1 for the index, the others keep v2's bits.
+        let index = [LANES_BELOW_16, &[0x7E04_0301], ALL_LANES].concat(); // v_mov_b32 v2, v1
+        let node = |shift: u32| [0xD746_0002, 0x0102 | (128 + shift) << 9]; // v_lshl_add_u32 v2, v2, <shift>, s0
+        for (shift, param) in [(6, MEMORY), (0, CODE), (32, CODE)] {
+            let parts = [TABLE_ADDRESS, &index, &node(shift), LOAD];
+            assert_eq!(loads(&parts), [param], "shift {shift}");
+        }
+        // The sum's other term may be one: v_lshl_add_u32 v2, s0, 6, v2.
+        let term = [0xD746_0002, 0x0409_0C00];
+        assert_eq!(loads(&[TABLE_ADDRESS, &term, LOAD]), [CODE]);
     }
 
     #[test]

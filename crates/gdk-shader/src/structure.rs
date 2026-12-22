@@ -635,6 +635,10 @@ pub struct Structured {
     /// enough (lanes outside EXEC then never get there, so a VGPR write
     /// needs no old value). Always `None` for scalar instructions.
     pub guards: Vec<Vec<Option<Bool>>>,
+    /// Per block: whether every lane leaves it the group's way, whatever its
+    /// own bit of the exit's `when` ([`structure_lockstep`]); empty where
+    /// each lane decides alone.
+    pub lockstep: Vec<bool>,
     /// Per block: what holds in every lane that enters it (over forward
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
@@ -1194,6 +1198,7 @@ impl<'a> Lanes<'a> {
             bools: self.b,
             exits,
             guards,
+            lockstep: self.lockstep_branches,
             reach: cond.to_vec(),
             joined,
         })
