@@ -34,8 +34,9 @@
 //!
 //! Assembled with `llvm-mc -mcpu=gfx1030`.
 
+use crate::emit::{HostShader, Options, emit_with};
 use crate::native::{ComputeIo, StageIo};
-use crate::{HwStage, NativeProgram, RootParam, RootType};
+use crate::{Container, HwStage, NativeProgram, RootParam, RootType, io, ir, resource, structure};
 
 /// Dwords the walk can hold through its loop, as a title's larger ones do.
 pub const LIVE: u32 = 96;
@@ -105,6 +106,21 @@ pub fn compute(code: &[u32], vgprs: u16, wave64: bool) -> NativeProgram {
         }),
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     }
+}
+
+/// Such a program translated.
+pub fn translate(native: &NativeProgram, options: Options) -> HostShader {
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    for w in [1u32, 32, 0] {
+        empty.extend(w.to_le_bytes());
+    }
+    let c = Container::parse(&empty).expect("an empty container");
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, native).expect("io");
+    emit_with(&c, native, &p, &st, &io, &res, options).expect("emit")
 }
 
 #[rustfmt::skip]

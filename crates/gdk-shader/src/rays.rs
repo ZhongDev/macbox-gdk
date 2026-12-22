@@ -87,3 +87,11 @@ pub enum HwRays {
     /// Every triangle the ray meets, in the query's order.
     All,
 }
+
+/// Whether a translated container's program makes a ray query: its feature
+/// flags say so.
+pub fn has_query(dxil: &[u8]) -> bool {
+    let c = crate::Container::parse(dxil).ok();
+    let features = c.as_ref().and_then(|c| c.part(crate::FourCC(*b"SFI0")));
+    features.is_some_and(|p| p.data.get(2).is_some_and(|b| b & 0x10 != 0))
+}

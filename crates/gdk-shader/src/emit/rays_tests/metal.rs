@@ -6,6 +6,7 @@
 //! the bridge is part of these tests. The converter is `MACBOX_MSC_LIB`'s,
 //! or that of the Wine under `target`.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
@@ -338,9 +339,18 @@ fn sheet(at: V3, u: V3, v: V3, n: [usize; 2], mut bump: impl FnMut(V3) -> V3) ->
     (0..n[1]).flat_map(|j| (0..n[0]).map(move |i| (i, j))).map(|(i, j)| quad(i, j)).collect()
 }
 
+/// Which instances are split into nodes for parts of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Split {
+    None,
+    Some,
+    /// All, into two triangle nodes.
+    Leaves,
+}
+
 /// A town of every kind of tree and instance: top level 0, and 1 over about
-/// half of it. `split`: some instances are split into nodes for parts of them.
-fn town(side: f32, count: usize, split: bool) -> Scene {
+/// half of it.
+fn town(side: f32, count: usize, split: Split) -> Scene {
     use crate::rays::scene::Halves;
     let mut rng = Rng(0x70_3713);
     let mut s = Scene::new(TREES);
@@ -410,7 +420,11 @@ fn town(side: f32, count: usize, split: bool) -> Scene {
         }
     }
     for _ in 0..count {
-        let k = rng.next() as usize % (whole.len() + if split { 3 } else { 0 });
+        let k = match split {
+            Split::None => rng.next() as usize % whole.len(),
+            Split::Some => rng.next() as usize % (whole.len() + 3),
+            Split::Leaves => whole.len() + 1,
+        };
         let size = rng.within(0.5, 1.6);
         let mirror = if rng.one_in(4) { -1.0 } else { 1.0 };
         let stretch = if rng.one_in(3) { rng.within(0.6, 1.5) } else { 1.0 };
@@ -511,9 +525,11 @@ fn nearest(scene: &Scene, top: usize, ray: &Ray) -> Option<f64> {
         .min_by(f64::total_cmp)
 }
 
-fn compare(scene: &Scene, top: usize, rays: &[Ray], any: bool, want: &Ran, got: &Ran) -> Differs {
+fn compare(scene: &Scene, c: &Case, want: &Ran, got: &Ran) -> Differs {
+    let any = c.flags & ANY != 0;
     let mut d = Differs::default();
-    for (n, ray) in rays.iter().enumerate() {
+    for (n, ray) in c.rays.iter().enumerate() {
+        let top = c.last_top(n);
         let (w, g) = (&want.out[n], &got.out[n]);
         d.hits += usize::from(w[1] != NONE);
         // The nodes an instance is split into are one to Metal.
@@ -526,6 +542,9 @@ fn compare(scene: &Scene, top: usize, rays: &[Ray], any: bool, want: &Ran, got: 
             continue;
         }
         d.sums += usize::from(w[4..6] != g[4..6]);
+        if let Some(r) = scene.tops[top].row_of(g[2]).filter(|r| r.root & 7 < 4) {
+            assert_eq!(g[1] & !7, r.root & !7, "ray {n}: a triangle not of that part");
+        }
         if w[1] == g[1] && row(w) == row(g) {
             // The first loop walked as the second did.
             assert_eq!(w[6..], g[6..], "ray {n}: the first of two walks");
@@ -598,6 +617,9 @@ enum Same {
     /// And the same hits on the way, the extent staying as it is, but for
     /// 1 ray in 10,000 (`lower::rays::SEEN`).
     Ways,
+    /// The rays are aimed at edges, to a bit: Metal itself finds neither
+    /// triangle for 1 in 500 of them. No more than 1 in 100 lost.
+    Edges,
     /// Software answers all of it: all but the steps.
     Bits,
 }
@@ -630,10 +652,18 @@ impl<'a> Case<'a> {
     fn of(rays: &'a [Ray], known: &'a [usize]) -> Self {
         Case { name: "all taken", rays, tops: [0, 0], flags: EVERY, walks: 1, known, data: Data::Whole, program: Kind::Plain, same: Same::Hits }
     }
+
+    /// The top level of ray `n`'s last walk: odd ones start with the second,
+    /// and each walk but a loop's last changes over.
+    fn last_top(&self, n: usize) -> usize {
+        let loops = if matches!(self.program, Kind::Two) { 2 } else { 1 };
+        self.tops[(n + loops * (self.walks as usize - 1)) % 2]
+    }
 }
 
-/// Runs `cases` without queries and with, and says what differs.
-fn check(name: &str, s: &Scene, cases: &[Case]) {
+/// Runs `cases` without queries and with, and says what differs. The steps a
+/// ray takes, without and with the nearest hit asked for.
+fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 2]> {
     let rows: Vec<usize> = s.tops.iter().map(|t| t.rows.len()).collect();
     println!("{name}: {} models, {rows:?} rows, {} KiB of nodes", s.models.len(), s.words.len() / 256);
     let mut programs = Vec::new();
@@ -661,28 +691,29 @@ fn check(name: &str, s: &Scene, cases: &[Case]) {
     for (c, four) in cases.iter().zip(ran.chunks(4)) {
         println!("{}", c.name);
         for (g, what) in four.iter().zip(["off", "first", "all", "masks"]) {
-            // The last walk's tree.
-            let top = c.tops[(c.walks as usize - 1) % 2];
-            let d = compare(s, top, c.rays, c.flags & ANY != 0, &four[0], g);
+            let d = compare(s, c, &four[0], g);
             let steps: u64 = g.out.iter().map(|o| u64::from(o[3])).sum();
             let ms = g.ms.iter().copied().fold(f64::INFINITY, f64::min);
             println!("  {what:<5} {ms:.3} ms, {:.1} steps, {d:?}", steps as f64 / c.rays.len() as f64);
             let same = match c.same {
                 Same::Hits => true,
+                Same::Edges => d.lost * 100 <= c.rays.len(),
                 Same::Ways => {
                     let both = four[0].out.iter().zip(&g.out).zip(c.rays);
-                    let other = both.filter(|((a, b), ray)| a[4..6] != b[4..6] && !grazes(s, top, ray)).count();
+                    let other = both.filter(|((a, b), ray)| a[4..6] != b[4..6] && !grazes(s, c.tops[0], ray)).count();
                     println!("        {other} rays with other hits on the way that no edge explains");
                     other * 10_000 <= c.rays.len()
                 }
                 Same::Bits => four[0].out.iter().zip(&g.out).all(|(a, b)| (&a[..3], &a[4..]) == (&b[..3], &b[4..])),
             };
-            if !same || d.unexplained > 0 || d.distance > 0 || d.far * 20_000 > c.rays.len() {
+            if !same || d.unexplained > 0 || d.distance > 0 || c.same != Same::Edges && d.far * 20_000 > c.rays.len() {
                 wrong.push(format!("{} ({what}): {d:?}", c.name));
             }
         }
     }
     assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+    let steps = |g: &Ran| g.out.iter().map(|o| f64::from(o[3])).sum::<f64>() / g.out.len() as f64;
+    cases.iter().zip(ran.chunks(4)).map(|(c, four)| (c.name, [steps(&four[0]), steps(&four[1])])).collect()
 }
 
 /// How many rays: more of them for times that mean something (`RAYS=21`).
@@ -694,7 +725,7 @@ fn count() -> usize {
 #[ignore = "this Mac's GPU"]
 fn walks_with_queries_find_what_the_walk_finds() {
     let (side, n) = (120.0, count());
-    let s = town(side, 1500, true);
+    let s = town(side, 1500, Split::Some);
     let r = rays(n, side, 9);
     let eye = camera(n, side);
     let odd = odd_rays(n / 4, side);
@@ -713,7 +744,22 @@ fn walks_with_queries_find_what_the_walk_finds() {
         assert!(same || grazes(&s, 0, ray), "{want:?}, and the walk {o:x?} at {t}");
     }
     let base = Case::of(&r, &[0, 1]);
-    check("town", &s, &[
+    // Rays at the edges of the ground's triangles.
+    let mut rng = Rng(31);
+    let ground: Vec<_> = s.tops[0].rows.iter().filter(|r| r.mask == 0xFF).collect();
+    let at_edges: Vec<Ray> = (0..n)
+        .map(|k| {
+            let row = ground[k % ground.len()];
+            let of = &s.models[row.model].triangles;
+            let v = of[rng.next() as usize % of.len()].1;
+            let side = k % 3;
+            let p = add(v[side], add(v[(side + 1) % 3], v[side], -1.0), rng.within(0.0, 1.0));
+            let p = apply(&row.to_world, p, 1.0);
+            let origin = add(p, [rng.within(-3.0, 3.0), 9.0, rng.within(-3.0, 3.0)], 1.0);
+            Ray { origin, far: 2000.0, dir: add(p, origin, -1.0) }
+        })
+        .collect();
+    let steps = check("town", &s, &[
         Case { ..base },
         Case { name: "1 in 2 refused", flags: EVERY | refuse(1), ..base },
         Case { name: "7 in 8 refused", flags: EVERY | refuse(7), ..base },
@@ -729,6 +775,8 @@ fn walks_with_queries_find_what_the_walk_finds() {
         Case { name: "values held, 7 in 8 refused", program: Kind::Live, flags: EVERY | refuse(7), ..base },
         Case { name: "two walks in a row, 1 in 2 refused", program: Kind::Two, flags: EVERY | refuse(1), ..base },
         Case { name: "no other option, 1 in 2 refused", program: Kind::Bare, flags: EVERY | refuse(1), ..base },
+        Case { name: "two walks each, the first's tree unknown", program: Kind::Two, tops: [1, 0], walks: 2, known: &[0], ..base },
+        Case { name: "at edges, the ground alone", rays: &at_edges, flags: mask(4), same: Same::Edges, ..base },
         Case { name: "the other top level", tops: [1, 1], ..base },
         Case { name: "four walks in turn", tops: [1, 0], walks: 4, ..base },
         Case { name: "four walks, one tree unknown", tops: [1, 0], walks: 4, known: &[1], ..base },
@@ -744,6 +792,31 @@ fn walks_with_queries_find_what_the_walk_finds() {
         Case { name: "being changed", data: Data::Invalid, same: Same::Bits, ..base },
         Case { name: "no ray data", data: Data::Empty, same: Same::Bits, ..base },
     ]);
+    let less = |name, by: f64| {
+        let [off, first] = steps[name];
+        assert!(first < by * off, "{name}: a query answers ({off} steps, {first} with it)");
+    };
+    less("all taken", 0.3);
+    // The second loop starts anew, whatever the first came to.
+    less("two walks each, the first's tree unknown", 0.8);
+}
+
+/// Two triangle nodes of one bottom level are two Metal instances of all of
+/// it: each gives the program its own part, and is refused for that alone.
+#[test]
+#[ignore = "this Mac's GPU"]
+fn instances_split_into_triangles_keep_their_own() {
+    let side = 40.0;
+    let s = town(side, 1500, Split::Leaves);
+    let r = rays(count(), side, 13);
+    let base = Case::of(&r, &[0]);
+    check("parts", &s, &[
+        Case { ..base },
+        Case { name: "1 in 2 refused", flags: EVERY | refuse(1), ..base },
+        Case { name: "7 in 8 refused", flags: EVERY | refuse(7), ..base },
+        Case { name: "half of the instances, 1 in 2 refused", flags: mask(1) | refuse(1), ..base },
+        Case { name: "each counted", flags: EVERY | EXTENT_STAYS, same: Same::Ways, ..base },
+    ]);
 }
 
 /// A walk that takes every hit and leaves its extent as it is meets each
@@ -752,7 +825,7 @@ fn walks_with_queries_find_what_the_walk_finds() {
 #[ignore = "this Mac's GPU"]
 fn each_triangle_comes_once_where_the_extent_stays() {
     let side = 120.0;
-    let s = town(side, 1500, false);
+    let s = town(side, 1500, Split::None);
     let r = rays(count(), side, 11);
     let base = Case { same: Same::Ways, ..Case::of(&r, &[0, 1]) };
     check("ways", &s, &[

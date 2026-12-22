@@ -2,24 +2,11 @@
 //! it answers run on the GPU (`metal`).
 
 use super::*;
-use crate::rays::{HwRays, walk};
+use crate::rays::walk::translate;
+use crate::rays::{HwRays, has_query, walk};
 
 #[cfg(target_os = "macos")]
 mod metal;
-
-fn translate(native: &NativeProgram, options: Options) -> HostShader {
-    let mut empty = b"DXBC".to_vec();
-    empty.extend([0; 16]);
-    for w in [1u32, 32, 0] {
-        empty.extend(w.to_le_bytes());
-    }
-    let c = Container::parse(&empty).expect("an empty container");
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
-    let st = structure::structure(&p).expect("structure");
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
-    let io = io::raise(&p, native).expect("io");
-    emit_with(&c, native, &p, &st, &io, &res, options).expect("emit")
-}
 
 /// `image_bvh64_intersect_ray v[20:23], [v40, v41, v6, v11, .. v19], s[24:27]`.
 const NODE_TEST: [u32; 5] = [0xF19C_9F07, 0x0006_1428, 0x0C0B_0629, 0x100F_0E0D, 0x0013_1211];
@@ -51,13 +38,6 @@ fn planned(code: &[u32]) -> usize {
     lower::rays::plan(&p, &ir::reverse_postorder(&p.blocks)).len()
 }
 
-/// Whether the program makes a query: its container says so.
-fn has_query(sh: &HostShader) -> bool {
-    let c = Container::parse(&sh.dxil).expect("a container");
-    let features = c.part(FourCC(*b"SFI0")).expect("the features");
-    features.data[2] & 0x10 != 0
-}
-
 /// A test is a walk's when it lies in one loop alone, which holds no other.
 #[test]
 fn which_node_tests_are_a_walk() {
@@ -84,7 +64,7 @@ fn which_node_tests_are_a_walk() {
 fn which_programs_get_a_query() {
     let code = [&start()[..], &looped(&NODE_TEST), &[S_ENDPGM]].concat();
     let with = |hw_rays, o: Options, wave64| {
-        has_query(&translate(&walk::compute(&code, 64, wave64), Options { hw_rays, ..o }))
+        has_query(&translate(&walk::compute(&code, 64, wave64), Options { hw_rays, ..o }).dxil)
     };
     let plain = Options::default();
     for h in [HwRays::First, HwRays::All] {
@@ -128,7 +108,7 @@ fn the_clean_up_keeps_what_a_query_does() {
             let sh = translate(&native, Options { hw_rays, hw_rays_mask, shader_clean: clean::ALL, ..Options::default() });
             let report = check::take(&sh.dxil).expect("the passes ran on the module written");
             check::arm(false);
-            assert!(has_query(&sh));
+            assert!(has_query(&sh.dxil));
             assert_eq!(report.differs, None);
             assert_eq!((report.ssa_before, report.ssa_after), (None, None));
         }

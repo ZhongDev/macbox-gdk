@@ -775,19 +775,12 @@ impl Lower<'_> {
         let seven = self.k(7);
         let t = self.and2(root, seven);
         let leaf_root = self.is(pred::IULT, t, four);
-        // An instance whose root is a triangle was refused with it, unless
-        // the hit is on another part of its bottom level.
+        // All of an instance refused before its root box: where its root is
+        // a triangle node, the program has been to that.
         let rows = self.get_slot(m.rows);
         let row = self.row_at(rows, ci);
-        let [leaves, mask] = self.ray_data(m, row, 16);
-        let check = self.and2(skip, leaf_root);
-        let at = self.begin_guarded(Some(check));
-        let leaf = self.leaf(m, leaves, cp);
-        let own = self.same_leaf(leaf, root);
-        let yes = self.s.m.bool(true);
-        let own = self.end_guarded(at, &[(own, yes)])[0];
-        let whole = self.and2(skip, own);
-        let rp = self.s.m.select(self.cur, whole, none, cp);
+        let [mask] = self.ray_data(m, row, 20);
+        let rp = self.s.m.select(self.cur, skip, none, cp);
         let start = |l: &mut Self, flags: u32, phase: u32| {
             l.set_k(m.flags, flags);
             l.change_w(m, PHASE, phase);
