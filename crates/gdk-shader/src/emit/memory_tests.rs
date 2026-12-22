@@ -2175,7 +2175,7 @@ fn wide_loads_at_a_pointer(mac: lower::Mac) -> HostShader {
 /// from before the copy's start also a dword a call; aligned, a dword a
 /// call reads the copy's dwords and 0 outside it. (D3DMetal answers a call
 /// that reaches past the end of this small view otherwise than a dword a
-/// call, by default too: printed.)
+/// call, by default too: printed. What it gives from there is not compared.)
 #[test]
 fn wide_loads_that_wrap_read_the_same_with_the_shift() {
     let _one = super::valu_tests::ONE_AT_A_TIME
@@ -2239,7 +2239,13 @@ fn wide_loads_that_wrap_read_the_same_with_the_shift() {
                     out[0][..15].to_vec()
                 })
                 .collect();
-            assert_eq!(got[2], got[1], "{label}, {d:+}: with the shift against four a call");
+            // The dwords past the view's end are whatever D3DMetal has there by
+            // then, another test's too.
+            let inside = |got: &[u32]| -> Vec<u32> {
+                let at = [2, 3, 4, 2, 4].into_iter().flat_map(|n| (0..n).map(|k| d.div_euclid(4) * 4 + 4 * k));
+                got.iter().zip(at).filter(|&(_, b)| b < 256).map(|(&x, _)| x).collect()
+            };
+            assert_eq!(inside(&got[2]), inside(&got[1]), "{label}, {d:+}: with the shift against four a call");
             if got[1] != got[0] {
                 // Not the switch's: one call that reaches past the view's
                 // end, by default too (D3DMetal).
