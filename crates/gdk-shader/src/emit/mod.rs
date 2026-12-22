@@ -337,10 +337,12 @@ mod mask_join_tests;
 mod scalar_pack_tests;
 mod deltas;
 mod quad_ps;
+mod ray_sites;
 mod rect;
 pub use container::sign as sign_container;
 pub use quad_ps::quad_mask_ps;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
+pub use ray_sites::{RAY_SITE_WHY, RaySites, ray_sites};
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;

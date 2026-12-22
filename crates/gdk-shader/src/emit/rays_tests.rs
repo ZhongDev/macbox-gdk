@@ -56,11 +56,47 @@ fn which_node_tests_are_a_walk() {
     assert_eq!(planned(&[&one[..], &two].concat()), 0, "two in a loop after it");
     assert_eq!(planned(&[&two[..], &one].concat()), 1, "two in a loop before it");
     assert_eq!(planned(&[test, &one, &one].concat()), 2, "a test before them");
-    let walk = |w: NativeProgram| {
-        let p = ir::build(&w.code, false, w.vgprs).expect("ir");
-        lower::rays::plan(&p, &ir::reverse_postorder(&p.blocks)).len()
+    assert_eq!([walk::walk(1, false), walk::walk(2, false), walk::parted(6)].map(|w| planned_of(&w)), [1, 2, 2]);
+}
+
+/// What the log says of a program's node tests: as many as a query answers
+/// where they are walks, and for the others the reason.
+#[test]
+fn the_reasons_a_node_test_is_not_served() {
+    let sites = |code: &[u32], wave64| {
+        let code = [&start()[..], code, &[S_ENDPGM]].concat();
+        ray_sites(&crate::native::compute_container(&walk::compute(&code, 64, wave64)), Options::default(), true)
     };
-    assert_eq!([walk::walk(1, false), walk::walk(2, false), walk::parted(6)].map(walk), [1, 2, 2]);
+    let test = &NODE_TEST[..];
+    let (one, two) = (looped(test), looped(&[test, test].concat()));
+    let of = |served, not: &[(usize, u32)]| {
+        let mut s = RaySites { served, ..RaySites::default() };
+        not.iter().for_each(|&(k, n)| s.not[k] = n);
+        Some(s)
+    };
+    let why = |of: &str| RAY_SITE_WHY.iter().position(|w| *w == of).unwrap();
+    assert_eq!(sites(&start(), false), None, "none at all");
+    assert_eq!(sites(&one, false), of(1, &[]));
+    assert_eq!(sites(&[&one[..], &one].concat(), true), of(0, &[(why("64 lanes"), 2)]));
+    assert_eq!(sites(&[test, &one].concat(), false), of(1, &[(why("in no loop"), 1)]));
+    assert_eq!(sites(&two, false), of(0, &[(why("with others in its loop"), 2)]));
+    assert_eq!(sites(&looped(&[&start()[..], &one].concat()), false), of(0, &[(why("in loops in each other"), 1)]));
+    let after = of(0, &[(why("with others after it"), 1), (why("in no loop"), 1)]);
+    assert_eq!(sites(&[&one[..], test].concat(), false), after);
+    // No instruction.
+    let refused = sites(&[test, &[u32::MAX]].concat(), false);
+    assert_eq!(refused, of(0, &[(why("not translated"), 1)]));
+    let walk = crate::native::compute_container(&walk::walk(2, false));
+    assert_eq!(ray_sites(&walk, Options::default(), false), of(0, &[(why("not translated"), 2)]));
+    for w in [walk::walk(1, true), walk::walk(2, false), walk::parted(6)] {
+        let s = ray_sites(&crate::native::compute_container(&w), Options::default(), true).unwrap();
+        assert_eq!((s.served, s.not), (planned_of(&w) as u32, [0; RAY_SITE_WHY.len()]));
+    }
+}
+
+fn planned_of(w: &NativeProgram) -> usize {
+    let p = ir::build(&w.code, false, w.vgprs).expect("ir");
+    lower::rays::plan(&p, &ir::reverse_postorder(&p.blocks)).len()
 }
 
 /// Queries are made with the option alone, in compute programs of 32 lanes

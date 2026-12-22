@@ -298,6 +298,11 @@ impl Shader {
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     note_walk_stalls(&self.hash, &done);
+                    let options = self.options.unwrap_or_else(crate::runtime_options);
+                    if self.stage == "compute" && options.hw_rays != gdk_shader::rays::HwRays::Off {
+                        let dxil = done.0.as_ref().ok().map(|t| &t.host.dxil[..]);
+                        crate::rays::note_program(&self.hash, &container, options, dxil);
+                    }
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
@@ -990,6 +995,13 @@ pub(crate) fn held_back(this: This) -> bool {
     !this.is_null() && pipeline(this).builder && !builder::runs()
 }
 
+/// mac (`crate::rays`): whether the title pipeline is the acceleration-
+/// structure builder's.
+#[cfg(windows)]
+pub(crate) fn of_builder(this: This) -> bool {
+    !this.is_null() && pipeline(this).builder
+}
+
 /// mac: the title pipeline's shader hashes, as logged
 /// (`crate::render_size`).
 #[cfg(windows)]
@@ -1022,6 +1034,12 @@ pub(crate) fn making() -> u64 {
 #[cfg(windows)]
 pub(crate) fn take_pending_skips() -> u64 {
     make::take_pending_skips()
+}
+
+/// See `make::queries_refused` (mac).
+#[cfg(windows)]
+pub(crate) fn queries_refused() -> u64 {
+    make::queries_refused()
 }
 
 /// Of [`take_pending_skips`], those of compute dispatches, since the last call.

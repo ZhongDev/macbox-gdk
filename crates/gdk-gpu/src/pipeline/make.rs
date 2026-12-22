@@ -237,7 +237,6 @@ static QUERIES_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// How many compute pipelines were refused with a ray query, and made
 /// without, so far.
-#[allow(dead_code)]
 pub(crate) fn queries_refused() -> u64 {
     QUERIES_REFUSED.load(Ordering::Relaxed)
 }

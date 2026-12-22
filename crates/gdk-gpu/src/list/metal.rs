@@ -650,6 +650,7 @@ impl Recording {
         if crate::rays::owes() {
             self.record_asks(Vec::new());
         }
+        crate::rays::note_walk();
     }
 
     fn record_asks(&mut self, mut asks: Vec<Ask>) {
@@ -2644,14 +2645,14 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with_snap(this, "dispatch", |r| {
         if held_back(r.pipeline as This) {
-            note(Did::Held);
+            note(Did::Held, r.pipeline as This);
             return;
         }
         let (mut form, mut groups, mut threads) = (None, asked, [0; 3]);
         // Flag 0x20: counted in threads, not groups (as `draw::State::dispatch_x`).
         if flags & 0x20 != 0 {
             let Some((p, group)) = crate::pipeline::metal_counted(r.pipeline as This) else {
-                note(Did::Dropped);
+                note(Did::Dropped, r.pipeline as This);
                 return;
             };
             form = Some(p);
@@ -2662,7 +2663,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
         else {
-            note(Did::Dropped);
+            note(Did::Dropped, r.pipeline as This);
             return;
         };
         r.before_walk(p);
@@ -2678,13 +2679,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if !ok {
             r.arg_buf = args;
             r.arg_fixes = arg_fixes;
-            note(Did::Dropped);
+            note(Did::Dropped, r.pipeline as This);
             return;
         }
         r.apply_pending_twin_uses();
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
-        note(Did::Ran);
+        note(Did::Ran, r.pipeline as This);
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
     });
@@ -3090,7 +3091,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
 
 extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) {
     let (Some((to, _)), Some((from, _))) = (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) else {
-        note(Did::Dropped);
+        note(Did::Dropped, std::ptr::null());
         return;
     };
     copy_memory(this, to as u64 + dst_offset, from as u64 + src_offset, len, 0);
@@ -3103,11 +3104,11 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     with(this, |r| {
         let (to, from) = (crate::metal::memory::translate(dst, len), crate::metal::memory::translate(src, len));
         let (Some(to), Some(from)) = (to, from) else {
-            note(Did::Dropped);
+            note(Did::Dropped, std::ptr::null());
             return;
         };
         let bytes = len.min(to.left as u64).min(from.left as u64);
-        note(if bytes == len { Did::Copied } else { Did::Dropped });
+        note(if bytes == len { Did::Copied } else { Did::Dropped }, std::ptr::null());
         if bytes == 0 {
             return;
         }
@@ -3136,7 +3137,7 @@ impl Recording {
             if INDIRECT_DROPS[reason as usize].fetch_add(1, Ordering::Relaxed) < 3 {
                 tracing::warn!(?reason, max, offset, count_null = count.is_null(), topology = topo, "metal: indirect dropped");
             }
-            note(Did::Dropped);
+            note(Did::Dropped, std::ptr::null());
             false
         };
         let Some((stride, [[kind, ..]])) = crate::signature::layout(signature) else {
@@ -3183,12 +3184,12 @@ impl Recording {
         };
         let widest = crate::indirect::widest();
         if kind == 2 && held_back(self.pipeline as This) {
-            note(Did::Held);
+            note(Did::Held, self.pipeline as This);
             return true;
         }
         if kind == 2 {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
-                note(Did::Dropped);
+                note(Did::Dropped, self.pipeline as This);
                 return true;
             };
             self.before_walk(p);
@@ -3203,7 +3204,7 @@ impl Recording {
             if !self.arguments_into(p, 0, true, &mut arguments, &mut arg_fixes) {
                 self.arg_buf = arguments;
                 self.arg_fixes = arg_fixes;
-                note(Did::Dropped);
+                note(Did::Dropped, self.pipeline as This);
                 return true;
             }
             self.apply_pending_twin_uses();
@@ -3213,7 +3214,7 @@ impl Recording {
             self.current.stream.fix_bytes(&arg_fixes);
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
-            note(Did::Ran);
+            note(Did::Ran, self.pipeline as This);
             return true;
         }
         self.prepare_render_indirect();
@@ -5953,7 +5954,7 @@ mod tests {
         // Closing the segment records what waits into it, after what a call
         // without a list of ours left.
         let homeless = seam::builder(|_| {
-            note(Did::Ran);
+            note(Did::Ran, std::ptr::null());
             0
         });
         (homeless.copy)(1, 0, 0x400, 0x500, 0);
@@ -6132,6 +6133,25 @@ mod tests {
             assert_eq!(recorded.iter().map(|r| r.2.clone()).collect::<Vec<_>>(), [[Ask::Forget { dest: 0x5_0000 }]], "{steps:?}");
         }
 
+        // The builder's dispatches are counted inside its exports and out of
+        // them, those of others outside not.
+        let was = crate::rays::dispatches();
+        call(&[Direct(held), Indirect(held)], &[bottom(0x5_0000)]);
+        set_pipeline(list, held);
+        for step in 0..3 {
+            match step {
+                0 => dispatch(list, 1, 1, 1),
+                1 => execute_indirect(list, signature, 1, records, 0, null, 0),
+                _ => dispatch_x(list, 1, 1, 1, 0x20),
+            }
+        }
+        set_pipeline(list, runs);
+        dispatch(list, 1, 1, 1);
+        let now = crate::rays::dispatches();
+        // Others of this file may record beside this one, not the builder's.
+        assert!(now[0] - was[0] >= 2 && now[1] - was[1] == 3, "{was:?} {now:?}");
+        seam::recorded();
+
         // A rehydrate's entries are 48 bytes; those of a call
         // that fails are not known.
         *script.borrow_mut() = vec![Direct(runs)];
@@ -6258,6 +6278,7 @@ mod tests {
                 assert_eq!(seam::recorded().iter().map(|r| r.2.len()).collect::<Vec<_>>(), vec![0; times], "what was forgotten");
             }
         }
+        assert!(crate::rays::dispatches()[2] >= 8, "each walk is counted");
         for p in [plain, walks] {
             crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
         }

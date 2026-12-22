@@ -12,7 +12,6 @@ pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
-#[allow(dead_code)] // until the lists record builds
 pub(crate) mod rays;
 // mac: frame snapshots on demand (`MACBOX_SNAP_DIR`).
 pub(crate) mod snap;
@@ -769,6 +768,9 @@ impl Metal {
                     "metal cpu breakdown"
                 );
                 tracing::info!(frame, "{}", p.times.line());
+                if let Some(line) = crate::rays::line() {
+                    tracing::info!(frame, "hardware rays since the start: {line}");
+                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             p.times.clear();

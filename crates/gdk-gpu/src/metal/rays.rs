@@ -489,6 +489,30 @@ pub(crate) struct Counts {
     pub(crate) data_bytes: u64,
 }
 
+impl Counts {
+    /// The counts for a line about all of the switch (`crate::rays::line`).
+    pub(crate) fn line(&self) -> String {
+        let not = |n: u32, why: &[u32]| format!("{n} not ({})", crate::rays::by_reason(&WHY, why));
+        format!(
+            "bottom levels valid {}, {}; top levels valid {}, {}, given up {} as a tree of theirs changed; \
+             not taken: too large {}, odd address {}, no room {}; forgotten {}, evicted {}; standing {}+{}, {} MiB",
+            self.bottoms,
+            not(self.bottoms_invalid, &self.bottoms_not),
+            self.tops,
+            not(self.tops_invalid, &self.tops_not),
+            self.struck,
+            self.too_many,
+            self.odd_asks,
+            self.no_room,
+            self.forgotten,
+            self.evicted,
+            self.standing,
+            self.standing_tops,
+            (self.bytes + self.retired_bytes + self.data_bytes) >> 20,
+        )
+    }
+}
+
 pub(crate) struct Rays {
     m: &'static Metal,
     limits: Limits,
@@ -595,6 +619,12 @@ pub(crate) fn frame() {
 /// What happened so far.
 pub(crate) fn counts() -> Counts {
     rays().map(Rays::counts).unwrap_or_default()
+}
+
+/// Whether a valid top level stands, as far as the GPU has come: a look at
+/// shared memory, no wait.
+pub(crate) fn any_top() -> bool {
+    rays().is_some_and(|r| (0..RAY_TOPS).any(|k| r.top_word(k, 8) != 0))
 }
 
 /// Title memory `[at, at + len)` is unmapped: structures over any of it are
@@ -1245,8 +1275,7 @@ impl Rays {
         let (now, was) = (self.count(s), s.logged);
         let since = |now: u32, was: u32| now.wrapping_sub(was);
         let by_reason = |now: &[u32; WHY.len()], was: &[u32; WHY.len()]| {
-            let some = WHY.iter().zip(now.iter().zip(was)).filter(|(_, (n, w))| n != w);
-            some.map(|(why, (n, w))| format!("{why} {}", since(*n, *w))).collect::<Vec<_>>().join(", ")
+            crate::rays::by_reason(&WHY, &std::array::from_fn::<_, { WHY.len() }, _>(|i| since(now[i], was[i])))
         };
         tracing::info!(
             bottoms = since(now.bottoms, was.bottoms),

@@ -22,6 +22,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gdk_shader::emit::RAY_SITE_WHY;
 use gdk_shader::rays::RAY_SLOTS;
 
 use crate::descriptor::metal::Entry;
@@ -198,9 +199,17 @@ thread_local! {
 
 /// A list recorded a command on this thread (or did not): counted if an
 /// export of the builder is what records.
+/// `pipeline`: the title pipeline of a dispatch, null for a copy. The
+/// builder's own dispatches outside its exports are counted apart: they
+/// would be structures we do not see.
 #[inline]
-pub(crate) fn note(did: Did) {
-    let Some(mut t) = TALLY.get() else { return };
+pub(crate) fn note(did: Did, pipeline: This) {
+    let Some(mut t) = TALLY.get() else {
+        if !pipeline.is_null() && on() && crate::pipeline::of_builder(pipeline) {
+            OUTSIDE.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    };
     *match did {
         Did::Ran => &mut t.ran,
         Did::Held => &mut t.held,
@@ -213,7 +222,9 @@ pub(crate) fn note(did: Did) {
 fn tallied<R>(call: impl FnOnce() -> R) -> (R, Tally) {
     let outer = TALLY.replace(Some(Tally::default()));
     let result = call();
-    (result, TALLY.replace(outer).unwrap_or_default())
+    let tally = TALLY.replace(outer).unwrap_or_default();
+    INSIDE.fetch_add(u64::from(tally.ran + tally.held + tally.dropped), Ordering::Relaxed);
+    (result, tally)
 }
 
 /// `len` bytes of title memory at `at`; none where they cannot be read.
@@ -312,7 +323,6 @@ fn copied(list: usize, fate: Fate, dest: u64, source: u64, mode: u32) {
 /// Gives what a call asked for to the list it recorded into. `top`: it is
 /// needed before the list's next dispatch.
 fn hand_over(list: usize, fate: Fate, mut asks: Vec<Ask>, top: bool) {
-    static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     asks.retain(|a| a.dest() != 0);
     count(&CALLS[fate as usize], |n| match fate {
         Fate::Unseen => tracing::warn!(
@@ -383,6 +393,152 @@ pub(crate) fn take_homeless() -> Vec<Ask> {
     with_homeless(std::mem::take)
 }
 
+// What a run says of itself ([`line`]), since its start.
+
+/// Calls of the builder's exports, by [`Fate`].
+static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The builder's dispatches inside those, and outside.
+static INSIDE: AtomicU64 = AtomicU64::new(0);
+static OUTSIDE: AtomicU64 = AtomicU64::new(0);
+/// Dispatches of programs with a ray query, and those recorded while a valid
+/// top level stood (as the CPU sees it, some frames behind the GPU).
+static WALKS: AtomicU64 = AtomicU64::new(0);
+static WALKS_WITH_TOP: AtomicU64 = AtomicU64::new(0);
+
+/// A dispatch of a program with a ray query is recorded.
+pub(crate) fn note_walk() {
+    WALKS.fetch_add(1, Ordering::Relaxed);
+    WALKS_WITH_TOP.fetch_add(crate::metal::rays::any_top().into(), Ordering::Relaxed);
+}
+
+/// The title's compute programs with box tests, each once (a program can
+/// have several pipelines and forms).
+#[derive(Default)]
+struct Programs {
+    seen: std::collections::HashSet<String>,
+    /// With a query for all of their tests, for some of them, and without.
+    whole: u32,
+    partly: u32,
+    without: u32,
+    /// Programs with a test that is not served, by reason; a program can
+    /// have several.
+    why: [u32; WHY_NOT.len()],
+}
+
+/// Why a program's box test is not served: as `gdk_shader` says, or that a
+/// program with tests a query could answer makes none, their nodes not being
+/// read by address.
+const WHY_NOT: [&str; RAY_SITE_WHY.len() + 1] = {
+    let mut why = ["nodes not read by address"; RAY_SITE_WHY.len() + 1];
+    let mut i = 0;
+    while i < RAY_SITE_WHY.len() {
+        why[i] = RAY_SITE_WHY[i];
+        i += 1;
+    }
+    why
+};
+
+static PROGRAMS: Mutex<Option<Programs>> = Mutex::new(None);
+
+impl Programs {
+    /// A compute program with these box tests was translated, with a query
+    /// or none; whether it is a new one.
+    fn note(&mut self, hash: &str, sites: gdk_shader::emit::RaySites, query: bool) -> bool {
+        if !self.seen.insert(hash.to_owned()) {
+            return false;
+        }
+        let not = sites.not.iter().sum::<u32>();
+        *match (query, not) {
+            (false, _) => &mut self.without,
+            (true, 0) => &mut self.whole,
+            (true, _) => &mut self.partly,
+        } += 1;
+        let by_address = u32::from(!query && sites.served != 0);
+        for (n, k) in self.why.iter_mut().zip(sites.not.into_iter().chain([by_address])) {
+            *n += u32::from(k != 0);
+        }
+        true
+    }
+}
+
+/// A compute program of the title's was translated as `options` say
+/// (`MACBOX_HW_RAYS`: they ask for ray queries) to `dxil`, or not: whether
+/// it tests boxes, and a query answers them. Said once a program.
+pub(crate) fn note_program(hash: &str, container: &[u8], options: gdk_shader::emit::Options, dxil: Option<&[u8]>) {
+    if PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.seen.contains(hash)) {
+        return;
+    }
+    let Some(sites) = gdk_shader::emit::ray_sites(container, options, dxil.is_some()) else { return };
+    let query = dxil.is_some_and(gdk_shader::rays::has_query);
+    let new = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().note(hash, sites, query);
+    if new {
+        tracing::info!(
+            hash,
+            query,
+            translated = dxil.is_some(),
+            tests = sites.all(),
+            could_be_served = sites.served,
+            not_served = %by_reason(&RAY_SITE_WHY, &sites.not),
+            "MACBOX_HW_RAYS: a compute program with box tests"
+        );
+    }
+}
+
+/// The reasons that count, with how often.
+pub(crate) fn by_reason(why: &[&str], n: &[u32]) -> String {
+    let some = why.iter().zip(n).filter(|(_, n)| **n != 0);
+    some.map(|(why, n)| format!("{why} {n}")).collect::<Vec<_>>().join(", ")
+}
+
+/// What `MACBOX_HW_RAYS` did since the start, in one line: one run of a
+/// title is to tell whether its walks are served, and if not, where they
+/// fall out. `None` without the switch.
+pub(crate) fn line() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let programs = {
+        let p = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        p.as_ref().map_or_else(
+            || "none with box tests".to_owned(),
+            |p| {
+                let why = by_reason(&WHY_NOT, &p.why);
+                format!("{} with a query, {} with one for some of their box tests, {} without ({why})", p.whole, p.partly, p.without)
+            },
+        )
+    };
+    let builder = if ORIGINALS.iter().all(|o| o.load(Ordering::Relaxed) == 0) {
+        "its exports were not asked for".to_owned()
+    } else {
+        let [built, kept, unknown, unseen] = [Fate::Built, Fate::Kept, Fate::Unknown, Fate::Unseen].map(|f| get(&CALLS[f as usize]));
+        format!("calls built {built}, held back {kept}, in part {unknown}, without a dispatch {unseen}")
+    };
+    let structures = if crate::metal::rays::ready() {
+        crate::metal::rays::counts().line()
+    } else {
+        "not to be had (see the warning)".to_owned()
+    };
+    let (walks, with_top) = (get(&WALKS), get(&WALKS_WITH_TOP));
+    Some(format!(
+        "programs: {programs}, pipelines refused with a query {}; walks: {walks} dispatches, {with_top} with a valid top level; \
+         builder: {builder}, its dispatches {} in its exports, {} outside; structures: {structures}",
+        crate::pipeline::queries_refused(),
+        get(&INSIDE),
+        get(&OUTSIDE),
+    ))
+}
+
+/// Tests: the builder's dispatches inside its exports and outside, walks,
+/// and those with a valid top level.
+#[cfg(test)]
+pub(crate) fn dispatches() -> [u64; 4] {
+    [&INSIDE, &OUTSIDE, &WALKS, &WALKS_WITH_TOP].map(|n| n.load(Ordering::Relaxed))
+}
+
+/// Frames between lines of [`line`] in the log.
+const LINE_FRAMES: u64 = 600;
+
 // `crate::metal::rays`, or what a test put in its place.
 
 fn ready() -> bool {
@@ -436,6 +592,12 @@ pub(crate) fn frame() {
     }
     if on() {
         crate::metal::rays::frame();
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        if (FRAMES.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(LINE_FRAMES)
+            && let Some(line) = line()
+        {
+            tracing::info!("hardware rays since the start: {line}");
+        }
     }
 }
 
@@ -566,6 +728,8 @@ pub(crate) mod seam {
 
 #[cfg(test)]
 mod tests {
+    const NULL: This = std::ptr::null();
+
     use super::seam::{Put, Seam, builder, entry, geometry};
     use super::*;
 
@@ -635,19 +799,58 @@ mod tests {
             assert_eq!((tally.fate(false), tally.fate(true)), (build, copy), "{tally:?}");
         }
         // Commands count only inside an export, and only for it.
-        note(Did::Ran);
-        let ((), tally) = tallied(|| [Did::Ran, Did::Held, Did::Dropped, Did::Copied, Did::Ran].into_iter().for_each(note));
+        note(Did::Ran, NULL);
+        let ((), tally) = tallied(|| [Did::Ran, Did::Held, Did::Dropped, Did::Copied, Did::Ran].into_iter().for_each(|did| note(did, NULL)));
         assert_eq!(tally, t(2, 1, 1, 1));
-        note(Did::Ran);
+        note(Did::Ran, NULL);
         assert_eq!(tallied(|| ()).1, t(0, 0, 0, 0));
         // An export that calls another: each counts its own commands.
         let (inner, outer) = tallied(|| {
-            note(Did::Held);
-            let inner = tallied(|| note(Did::Ran)).1;
-            note(Did::Held);
+            note(Did::Held, NULL);
+            let inner = tallied(|| note(Did::Ran, NULL)).1;
+            note(Did::Held, NULL);
             inner
         });
         assert_eq!((inner, outer), (t(1, 0, 0, 0), t(0, 2, 0, 0)));
+    }
+
+    /// Each program with box tests counts once, by whether a query answers
+    /// them, and by each reason one does not.
+    #[test]
+    fn programs_are_counted_by_what_becomes_of_their_box_tests() {
+        use gdk_shader::emit::RaySites;
+        let not = |of: &[(usize, u32)]| {
+            let mut n = [0; RAY_SITE_WHY.len()];
+            of.iter().for_each(|&(k, v)| n[k] = v);
+            n
+        };
+        let mut p = Programs::default();
+        assert!(p.note("a", RaySites { served: 2, not: not(&[]) }, true));
+        assert!(!p.note("a", RaySites { served: 0, not: not(&[(0, 1)]) }, false), "seen");
+        assert!(p.note("b", RaySites { served: 1, not: not(&[(1, 3)]) }, true));
+        assert!(p.note("c", RaySites { served: 0, not: not(&[(1, 1), (2, 2)]) }, false));
+        assert!(p.note("d", RaySites { served: 1, not: not(&[]) }, false));
+        assert_eq!((p.whole, p.partly, p.without), (1, 1, 2));
+        let last = format!("{} 2, {} 1, nodes not read by address 1", RAY_SITE_WHY[1], RAY_SITE_WHY[2]);
+        assert_eq!(by_reason(&WHY_NOT, &p.why), last);
+    }
+
+    /// The line that sums a run up names what each counter is of.
+    #[test]
+    fn a_run_sums_itself_up() {
+        if crate::mac_switches::hw_rays() == gdk_shader::rays::HwRays::Off {
+            assert_eq!(line(), None, "switch off");
+        }
+        let _seam = Put::new(Seam::default());
+        let _builder = builder(|_| 0);
+        let line = line().expect("a line");
+        for part in ["programs: ", "pipelines refused with a query ", "walks: ", " with a valid top level", "calls built ", " outside; ", "structures: "] {
+            assert!(line.contains(part), "{part:?}: {line}");
+        }
+        let counts = crate::metal::rays::Counts { tops: 7, tops_invalid: 3, ..Default::default() };
+        let mut counts = counts;
+        counts.tops_not[1] = 3;
+        assert!(counts.line().contains("top levels valid 7, 3 not (stale 3), "), "{}", counts.line());
     }
 
     /// The bounds of a bottom level come from its geometries; one we have no
@@ -680,7 +883,7 @@ mod tests {
     fn calls_without_a_list_of_ours_wait_for_the_next_one() {
         let _seam = Put::new(Seam::default());
         let b = builder(|_| {
-            note(Did::Ran);
+            note(Did::Ran, NULL);
             0
         });
         let not_a_list = [0u64; 32];
