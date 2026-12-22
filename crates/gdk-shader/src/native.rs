@@ -571,6 +571,74 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     })
 }
 
+/// Tests only (here and in gdk-gpu, so in no `cfg(test)`): a container as a
+/// title has them, of the compute program `of` alone, as
+/// [`native_programs`] reads it.
+#[doc(hidden)]
+pub fn compute_container(of: &NativeProgram) -> Vec<u8> {
+    let StageIo::Cs(io) = &of.io else { panic!("a compute program") };
+    fn put(to: &mut Vec<u8>, at: usize, bytes: &[u8]) {
+        to.resize(to.len().max(at + bytes.len()), 0);
+        to[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let mut payload = GRAPHICS_SLOT_COUNT.to_le_bytes().to_vec();
+    for (_, at) in SLOTS {
+        put(&mut payload, at, &ABSENT.to_le_bytes());
+    }
+    // The record with its stage data, the root layout, the code.
+    let record = payload.len();
+    let layout = record + RECORD_SIZE as usize + CS_THREADS + 12;
+    let code = layout + of.layout.len() * ENTRY_SIZE as usize;
+    let slot = SLOTS.iter().find(|s| s.0 == HwStage::Cs).map(|s| s.1);
+    put(&mut payload, slot.expect("a slot"), &(record as u64).to_le_bytes());
+    let flags = if of.wave64 { 0 } else { FLAG_WAVE32 };
+    for (at, v) in [(0, code), (8, of.code.len()), (RECORD_LAYOUT, layout)] {
+        put(&mut payload, record + at, &(v as u64).to_le_bytes());
+    }
+    let dwords = [
+        (RECORD_FLAGS, flags),
+        (RECORD_COUNTS, of.layout.len() as u32),
+        (RECORD_REGS, of.vgprs.into()),
+        (RECORD_SIZE as usize + CS_RSRC2, io.rsrc2),
+    ];
+    for (at, v) in dwords.into_iter().chain((0..3).map(|k| (RECORD_SIZE as usize + CS_THREADS + 4 * k, io.threads[k]))) {
+        put(&mut payload, record + at, &v.to_le_bytes());
+    }
+    for (n, p) in of.layout.iter().enumerate() {
+        let root = (0..16).find(|&r| RootType::from_raw(r) == p.root).expect("a root type");
+        let entry = [root, p.table_offset_dwords, p.sgprs, p.base_register, u32::from(p.user_data) | u32::from(p.slot) << 8];
+        put(&mut payload, layout + n * ENTRY_SIZE as usize, &entry.map(u32::to_le_bytes).concat());
+    }
+    put(&mut payload, code, &of.code);
+    let mut fssm = b"FSSM".to_vec();
+    fssm.extend(FSSM_VERSION.to_le_bytes());
+    fssm.extend((payload.len() as u64).to_le_bytes());
+    fssm.extend(payload);
+    let stream = miniz_oxide::deflate::compress_to_vec_zlib(&fssm, 6);
+    let blob = XBCH_HEADER + stream.len();
+    let mut part = vec![0; XDAT_OFFSET];
+    part.extend(b"XDAT");
+    let at = XDAT_OFFSET + 12 + 12;
+    for v in [1, 0x24, KIND_NATIVE, at as u32, blob as u32] {
+        part.extend(v.to_le_bytes());
+    }
+    part.extend(b"XBCH");
+    part.extend(XBCH_VERSION.to_le_bytes());
+    part.extend((stream.len() as u64).to_le_bytes());
+    part.extend((fssm.len() as u64).to_le_bytes());
+    part.extend(stream);
+    // The container of that one part.
+    let mut out = b"DXBC".to_vec();
+    out.extend([0; 16]);
+    for v in [1, 0x2C + part.len() as u32, 1, 0x24] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(crate::FourCC::DXIL.0);
+    out.extend((part.len() as u32).to_le_bytes());
+    out.extend(part);
+    out
+}
+
 fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     if blob.get(0..4) != Some(b"XBCH") {
         return Err(Malformed("native blob lacks XBCH magic"));
@@ -1111,6 +1179,18 @@ pub(crate) mod tests {
         };
         assert_eq!(cs.system_sgprs(), ([Some(6), Some(7), Some(8)], None));
         assert_eq!((cs.thread_id_vgprs(), cs.lds_bytes()), (3, 0));
+    }
+
+    /// What the tests' containers hold comes back out of them.
+    #[test]
+    fn a_containers_compute_program_is_read_back() {
+        for wave64 in [false, true] {
+            let of = crate::rays::walk::compute(&[0xBF81_0000; 5], 164, wave64);
+            let bytes = compute_container(&of);
+            let c = crate::Container::parse(&bytes).unwrap();
+            let back = native_programs(c.part(crate::FourCC::DXIL).unwrap().data).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{:?}", [of]));
+        }
     }
 
     #[test]

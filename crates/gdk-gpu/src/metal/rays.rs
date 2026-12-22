@@ -576,6 +576,15 @@ pub(crate) fn record(stream: &mut Stream, keep: &mut Vec<Arc<Lease>>, tables: (u
     }
 }
 
+/// Whether something was forgotten that no recording has said yet: the next
+/// one does, of whatever asks.
+pub(crate) fn owes() -> bool {
+    rays().is_some_and(|r| {
+        let s = r.state();
+        !s.pending.is_empty() || !s.owed.is_empty()
+    })
+}
+
 /// Once a frame: what is no longer used goes, and the counts are logged.
 pub(crate) fn frame() {
     if let Some(r) = rays() {

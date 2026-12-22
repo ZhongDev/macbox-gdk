@@ -630,9 +630,29 @@ impl Recording {
     fn flush_asks(&mut self) {
         let mut asks = crate::rays::take_homeless();
         asks.append(&mut self.asks);
-        if asks.is_empty() {
+        if !asks.is_empty() {
+            self.record_asks(asks);
+        }
+    }
+
+    /// Before a dispatch of `p`: if its program asks Metal's structures, the
+    /// builds that wait are recorded first, and what was forgotten since
+    /// (memory unmapped) is said. A bottom level built again after the top
+    /// level it is in then takes that one's entry away before the walk, which
+    /// reads the nodes, as it would without the structures. A walk in a list
+    /// of its own needs nothing here: a list records what waits when it is
+    /// closed, so before any list the title runs after it.
+    fn before_walk(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        if !p.ray_query {
             return;
         }
+        self.flush_asks();
+        if crate::rays::owes() {
+            self.record_asks(Vec::new());
+        }
+    }
+
+    fn record_asks(&mut self, mut asks: Vec<Ask>) {
         self.barrier_all();
         for ask in &asks {
             if !matches!(ask, Ask::Forget { .. }) {
@@ -2645,6 +2665,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             note(Did::Dropped);
             return;
         };
+        r.before_walk(p);
         r.flush_pending_clears();
         r.end_pass();
         r.thread_counts = threads;
@@ -3170,6 +3191,7 @@ impl Recording {
                 note(Did::Dropped);
                 return true;
             };
+            self.before_walk(p);
             self.flush_pending_clears();
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
@@ -6155,6 +6177,88 @@ mod tests {
         assert_eq!(close(list), crate::object::S_OK);
         assert!(seam::recorded().is_empty());
         for p in [runs, held, dropped, views] {
+            crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
+        }
+        crate::metal::memory::unwrap(memory as usize, 0);
+    }
+
+    /// Before a dispatch whose program makes a ray query, direct or indirect,
+    /// what waits is recorded: the walk may come to a tree built again after
+    /// the top level it is in. Other dispatches do not hurry it, and a walk
+    /// with nothing waiting records nothing more than itself. What was
+    /// forgotten with no list at hand is said before a walk too.
+    #[test]
+    fn structure_builds_that_wait_are_recorded_before_a_walk() {
+        use crate::metal::stream::Kind;
+        use crate::rays::seam::{self, Put, Seam, builder, entry, geometry};
+        use gdk_shader::rays::{HwRays, walk};
+        let name = "structure_builds_that_wait_are_recorded_before_a_walk";
+        let Some((_, on)) = TestList::new(name) else { return };
+        let _one = crate::pipeline::builder_test_lock();
+        let _seam = Put::new(Seam::default());
+        let code = gdk_shader::native::compute_container(&walk::walk(1, false));
+        let of = |hw_rays| {
+            let options = gdk_shader::emit::Options { hw_rays, hw_rays_mask: false, ..crate::runtime_options() };
+            let p = crate::pipeline::compute_with(&code, options);
+            let made = (0..3000).find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                crate::pipeline::metal_pipeline(p)
+            });
+            (p, made.expect("a pipeline").ray_query)
+        };
+        let [(plain, no), (walks, yes)] = [HwRays::Off, HwRays::First].map(of);
+        assert!(!no && yes, "which one asks");
+
+        let null = std::ptr::null();
+        let records = test_buffer(1 << 16);
+        let (memory, len) = buffer_bytes(records).expect("buffer memory");
+        crate::metal::memory::wrap(memory as usize, len as usize);
+        let signature = crate::signature::test_signature(12, 2);
+        let list = on.list;
+        let go = move |p: This, indirect: bool| {
+            set_pipeline(list, p);
+            constants(list, true, 0, &[0, 0], 0);
+            if indirect { execute_indirect(list, signature, 1, records, 0, null, 0) } else { dispatch(list, 1, 1, 1) }
+        };
+        let b = builder(move |_| {
+            go(plain, false);
+            0
+        });
+        let one = geometry(0, 0, 30, 0);
+        let bottom = |dest| {
+            let e = entry(80, dest, 1, 1, 0, one.as_ptr() as u64);
+            (b.build)(1, list as usize, 1, e.as_ptr() as usize);
+        };
+        let state = || {
+            // SAFETY: the list made above.
+            let l = unsafe { &*list.cast::<List>() }.metal.lock().unwrap();
+            let r = l.as_ref().unwrap();
+            (kinds(r), r.current.stream.words().len(), r.asks.len())
+        };
+        let mut dest = 0;
+        for (indirect, kind) in [(false, Kind::Dispatch as u64), (true, Kind::Indirect as u64)] {
+            dest += 0x1_0000;
+            bottom(dest);
+            go(plain, indirect);
+            let (_, before, waiting) = state();
+            assert!(waiting == 1 && seam::recorded().is_empty(), "a program without a query");
+            go(walks, indirect);
+            let (words, _, waiting) = state();
+            let recorded = seam::recorded();
+            let want = vec![Ask::Bottom { dest, triangles: 10 }];
+            assert_eq!((waiting, recorded.len(), recorded[0].2.clone()), (0, 1, want), "indirect: {indirect}");
+            assert_eq!(recorded[0].0, before + 1, "after a barrier, before the walk");
+            assert_eq!(words[words.len() - 2..], [Kind::Barrier as u64, kind]);
+            go(walks, indirect);
+            assert_eq!(state().0[words.len()..], [kind], "none waits: nothing but itself");
+            assert!(seam::recorded().is_empty());
+            seam::with(|s| s.owes = true);
+            for (p, times) in [(plain, 0), (walks, 1), (walks, 0)] {
+                go(p, indirect);
+                assert_eq!(seam::recorded().iter().map(|r| r.2.len()).collect::<Vec<_>>(), vec![0; times], "what was forgotten");
+            }
+        }
+        for p in [plain, walks] {
             crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
         }
         crate::metal::memory::unwrap(memory as usize, 0);

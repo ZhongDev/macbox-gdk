@@ -410,6 +410,15 @@ pub(crate) fn heap_entries() -> Option<[Entry; RAY_SLOTS as usize]> {
     crate::metal::rays::heap_entries()
 }
 
+/// See `crate::metal::rays::owes`.
+pub(crate) fn owes() -> bool {
+    #[cfg(test)]
+    if let Some(owes) = seam::with(|s| std::mem::take(&mut s.owes)) {
+        return owes;
+    }
+    crate::metal::rays::owes()
+}
+
 /// See `crate::metal::rays::record`.
 pub(crate) fn record(stream: &mut Stream, keep: &mut Vec<Arc<Lease>>, tables: (u64, u64), asks: &[Ask]) {
     #[cfg(test)]
@@ -440,6 +449,8 @@ pub(crate) mod seam {
         /// What stands where, for copies.
         pub(crate) known: Vec<Ask>,
         pub(crate) entries: Option<[Entry; RAY_SLOTS as usize]>,
+        /// Something was forgotten that the next recording says.
+        pub(crate) owes: bool,
         /// What was recorded: the stream's words before it, the tables and
         /// the asks.
         pub(crate) recorded: Vec<(usize, (u64, u64), Vec<Ask>)>,

@@ -1310,6 +1310,16 @@ pub(crate) extern "system" fn create_compute(
     )
 }
 
+/// Tests: a compute pipeline of the container `code`, as [`create_compute`]
+/// makes it but translated as `options` say.
+#[cfg(all(test, windows))]
+pub(crate) fn compute_with(code: &[u8], options: gdk_shader::emit::Options) -> This {
+    let mut out = std::ptr::null();
+    let made = hand_out(vec![Shader::own("compute", code, options)], None, &[code.as_ptr()], &PIPELINE_IIDS[0], &mut out);
+    assert_eq!(made, crate::object::S_OK);
+    out
+}
+
 /// Device method 0x1f0: the plain compute description plus console
 /// extensions `(desc, extension count, extensions, iid, out)`.
 /// shortcut: the extensions (console shader settings) are ignored, as is

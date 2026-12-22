@@ -51,6 +51,9 @@ pub(crate) struct MetalPipeline {
     pub(crate) handle: Handle,
     /// A compute program's or a mesh program's thread-group size.
     pub(crate) threads: [u64; 3],
+    /// A compute program that makes a ray query (`crate::mac_switches::hw_rays`):
+    /// structure builds that wait are recorded before it.
+    pub(crate) ray_query: bool,
     /// The depth-stencil state (0: none, for compute).
     pub(crate) depth: Handle,
     /// Whether it was made for passes with a depth or stencil target.
@@ -397,6 +400,7 @@ impl MetalPipeline {
                     mesh: false,
                     handle: p.handle,
                     threads: p.threads,
+                    ray_query: gdk_shader::rays::has_query(&host[0].0.dxil),
                     depth: 0,
                     depth_target: false,
                     raster: Raster::default(),
@@ -477,6 +481,7 @@ impl MetalPipeline {
             mesh: is_mesh,
             handle: pipeline.handle,
             threads: pipeline.threads,
+            ray_query: false,
             depth,
             depth_target: targets.depth != 0 || targets.stencil != 0,
             raster,
