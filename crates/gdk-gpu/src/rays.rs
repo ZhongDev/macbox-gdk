@@ -42,6 +42,8 @@ const COPY: usize = 2;
 
 /// The builder's own functions, in the order of [`EXPORTS`].
 static ORIGINALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// Their whole mangled names.
+static NAMES: Mutex<[String; 3]> = Mutex::new([const { String::new() }; 3]);
 
 /// Bytes of an entry of the build and rehydrate exports' arrays.
 const BUILD_BYTES: usize = 80;
@@ -68,8 +70,20 @@ pub fn tap(dll: &str, symbol: &str, original: usize) -> usize {
         return original;
     }
     let Some(which) = EXPORTS.iter().position(|(name, _)| symbol.starts_with(name)) else {
+        if symbol.contains("RaytracingAccelerationStructure") && !symbol.contains("PrebuildInfo") {
+            tracing::warn!(symbol, "MACBOX_HW_RAYS: what this BVH builder export builds is not read");
+        }
         return original;
     };
+    // An overload has other arguments and an original of its own. The same
+    // export again may be of the DLL mapped anew: its new address counts.
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if names[which].is_empty() {
+        names[which] = symbol.to_owned();
+    } else if names[which] != symbol {
+        tracing::warn!(symbol, read = names[which], "MACBOX_HW_RAYS: an overload of a BVH builder export is not read");
+        return original;
+    }
     ORIGINALS[which].store(original, Ordering::Release);
     tracing::info!(symbol, "MACBOX_HW_RAYS: calls of this BVH builder export are read");
     EXPORTS[which].1 as usize
@@ -493,10 +507,15 @@ pub(crate) mod seam {
         pub(crate) copy: extern "system" fn(usize, usize, u64, u64, u32) -> usize,
     }
 
+    /// The whole mangled name [`builder`]'s export `which` goes by.
+    pub(super) fn name(which: usize) -> String {
+        format!("{}QEAAXPEAUList@@@Z", EXPORTS[which].0)
+    }
+
     pub(crate) fn builder(does: impl FnMut(&[u64]) -> usize + 'static) -> Builder {
         BODY.set(Some(Box::new(does)));
         let tapped = |which: usize, original: *const ()| {
-            let name = format!("{}QEAAXPEAUList@@@Z", EXPORTS[which].0);
+            let name = name(which);
             let ours = tap("XBOXBVHBUILDER.dll", &name, original as usize);
             assert_ne!(ours, original as usize, "{name}");
             ours
@@ -541,10 +560,10 @@ mod tests {
 
     /// Without the switch no export is tapped. With it, three of the
     /// builder's are, by the start of their mangled names; nothing else of
-    /// the builder's and nothing of another DLL.
+    /// the builder's, no overload of one that is, and nothing of another DLL.
     #[test]
     fn only_the_builders_exports_are_tapped_and_only_with_the_switch() {
-        let names = EXPORTS.map(|(name, _)| format!("{name}QEAAX@Z"));
+        let names = [BUILD, REHYDRATE, COPY].map(super::seam::name);
         let dll = "XboxBvhBuilder.dll";
         if crate::mac_switches::hw_rays() == gdk_shader::rays::HwRays::Off {
             for n in &names {
@@ -557,6 +576,7 @@ mod tests {
         for n in &names {
             for (dll, symbol, original) in [
                 ("other.dll", n.as_str(), 0x1234),
+                (dll, &format!("{n}overload"), 0x1234),
                 (dll, &n[1..], 0x1234),
                 (dll, &format!("x{n}"), 0x1234),
                 (dll, "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAX@Z", 0x1234),
@@ -609,6 +629,14 @@ mod tests {
         assert_eq!(tally, t(2, 1, 1, 1));
         note(Did::Ran);
         assert_eq!(tallied(|| ()).1, t(0, 0, 0, 0));
+        // An export that calls another: each counts its own commands.
+        let (inner, outer) = tallied(|| {
+            note(Did::Held);
+            let inner = tallied(|| note(Did::Ran)).1;
+            note(Did::Held);
+            inner
+        });
+        assert_eq!((inner, outer), (t(1, 0, 0, 0), t(0, 2, 0, 0)));
     }
 
     /// The bounds of a bottom level come from its geometries; one we have no

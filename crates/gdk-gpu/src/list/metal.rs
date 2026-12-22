@@ -5928,11 +5928,21 @@ mod tests {
         r.flush_asks();
         assert!(r.asks.is_empty() && seam::recorded().is_empty(), "once");
 
-        // Closing the segment records what waits into it.
+        // Closing the segment records what waits into it, after what a call
+        // without a list of ours left.
+        let homeless = seam::builder(|_| {
+            note(Did::Ran);
+            0
+        });
+        (homeless.copy)(1, 0, 0x400, 0x500, 0);
         r.asks = vec![Ask::Forget { dest: 0x300 }];
         r.close();
-        assert_eq!(seam::recorded().len(), 1);
+        assert_eq!(seam::recorded()[0].2, [0x400, 0x300].map(|dest| Ask::Forget { dest }));
         assert_eq!(r.done.len(), 1);
+        // One of those alone is enough to record.
+        (homeless.copy)(1, 0, 0x600, 0x500, 0);
+        r.close();
+        assert_eq!(seam::recorded()[0].2, [Ask::Forget { dest: 0x600 }]);
     }
 
     /// The title's builder through its tapped exports, on a list: each call's
@@ -5982,10 +5992,12 @@ mod tests {
         #[derive(Clone, Copy, Debug)]
         enum Step {
             Direct(This),
+            Threads(This),
             Indirect(This),
             Move(u64),
+            MoveBuffer(This),
         }
-        use Step::{Direct, Indirect, Move};
+        use Step::{Direct, Indirect, Move, MoveBuffer, Threads};
         let records = test_buffer(1 << 16);
         let (memory, len) = buffer_bytes(records).expect("buffer memory");
         crate::metal::memory::wrap(memory as usize, len as usize);
@@ -6002,11 +6014,17 @@ mod tests {
                             set_pipeline(list, p);
                             dispatch(list, 1, 1, 1);
                         }
+                        // Counted in threads, not groups.
+                        Threads(p) => {
+                            set_pipeline(list, p);
+                            dispatch_x(list, 1, 1, 1, 0x20);
+                        }
                         Indirect(p) => {
                             set_pipeline(list, p);
                             execute_indirect(list, signature, 1, records, 0, null, 0);
                         }
                         Move(from) => copy_memory(list, memory as u64, from, 64, 0),
+                        MoveBuffer(from) => copy_buffer_region(list, records, 0, from, 0, 64),
                     }
                 }
                 result.get()
@@ -6050,6 +6068,20 @@ mod tests {
         assert_eq!(seam::recorded(), [(len, tables, want)]);
         assert!(crate::metal::pages::is_page_covered(far), "the page table names it, so the kernels can read it");
 
+        // With a view heap bound its table is read, which its views and ours
+        // are all in; without, ours again.
+        let desc: [u32; 8] = [0, 4, 1, 0, 0, 0, 0, 0]; // four views, shader visible
+        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
+        let mut views = null;
+        assert_eq!(crate::descriptor::create_heap(null, desc.as_ptr().cast(), &iid, &mut views), crate::object::S_OK);
+        let bound = crate::descriptor::heap(views).metal().unwrap().table_and_entries().unwrap();
+        assert!(bound.0 != tables.0 && bound.1 != tables.1);
+        for (count, want) in [(1, bound), (0, tables)] {
+            heaps(list, count, &views);
+            call(&[Direct(runs)], &[top(0x3_0000)]);
+            assert_eq!(seam::recorded()[0].1, want);
+        }
+
         // A wait ends the segment: what waited is recorded into it.
         call(&[Direct(runs)], &[bottom(0x4_0000)]);
         wait32(list, 0x5000, 3, 0, u32::MAX, 0);
@@ -6059,7 +6091,7 @@ mod tests {
 
         // Held back: nothing changed. In part, dropped or never seen: unknown,
         // at once.
-        call(&[Direct(held), Indirect(held)], &[bottom(0x5_0000), top(0x6_0000)]);
+        call(&[Direct(held), Threads(held), Indirect(held)], &[bottom(0x5_0000), top(0x6_0000)]);
         assert!(seam::recorded().is_empty());
         assert_eq!(state().2, 0);
         for steps in [
@@ -6067,8 +6099,10 @@ mod tests {
             &[Indirect(held), Indirect(runs)],
             &[Direct(dropped)],
             &[Direct(runs), Direct(dropped)],
+            &[Direct(runs), Threads(dropped)],
             &[Direct(runs), Indirect(dropped)],
             &[Direct(runs), Move(0x10)],
+            &[Direct(runs), MoveBuffer(null)],
             &[],
         ] {
             call(steps, &[bottom(0x5_0000)]);
@@ -6099,11 +6133,14 @@ mod tests {
             copy(1, at, dest, source, mode);
             assert_eq!(seam::recorded().pop().unwrap().2, [want]);
         }
+        // Of one that waits in the list: as it was last asked for.
+        let other = geometry(0, 0, 60, 0);
+        call(&[Direct(runs)], &[entry(80, 0xD_0000, 1, 1, 0, other.as_ptr() as u64)]);
         call(&[Direct(runs)], &[bottom(0xD_0000)]);
         copy(1, at, 0xE_0000, 0xD_0000, 1);
-        assert_eq!(state().2, 2, "both wait");
+        assert_eq!(state().2, 3, "all wait");
         assert_eq!(close(list), crate::object::S_OK);
-        let want = [Ask::Bottom { dest: 0xD_0000, triangles: 10 }, Ask::Bottom { dest: 0xE_0000, triangles: 10 }];
+        let want = [Ask::Bottom { dest: 0xD_0000, triangles: 20 }, Ask::Bottom { dest: 0xD_0000, triangles: 10 }, Ask::Bottom { dest: 0xE_0000, triangles: 10 }];
         assert_eq!(seam::recorded().pop().unwrap().2, want);
 
         // Many bottom levels are not kept for long, and a reset drops them.
@@ -6117,7 +6154,7 @@ mod tests {
         reset(list, on.allocator, null);
         assert_eq!(close(list), crate::object::S_OK);
         assert!(seam::recorded().is_empty());
-        for p in [runs, held, dropped] {
+        for p in [runs, held, dropped, views] {
             crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
         }
         crate::metal::memory::unwrap(memory as usize, 0);
