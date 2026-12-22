@@ -1026,11 +1026,14 @@ pub struct Options {
     /// over structures the host built from the program's own
     /// ([`crate::rays`]), where the walk's form allows it and the host knows
     /// the structure; everything else of the walk, and any other walk, runs
-    /// as without it. `MACBOX_HW_RAYS`. The shader cache keys on it. Mac.
+    /// as without it. [`HwRays::Auto`](crate::rays::HwRays::Auto) has such
+    /// a walk twice and lets the program choose. `MACBOX_HW_RAYS`. The
+    /// shader cache keys on it. Mac.
     pub hw_rays: crate::rays::HwRays,
     /// With [`Options::hw_rays`]: an instance the program refuses before its
     /// first node takes its mask bits out of the ray's (assumes the refusal
-    /// was for the mask). `MACBOX_HW_RAYS_MASK=1`. The shader cache keys on
+    /// was for the mask, where a mask proven from the code, which the query
+    /// has anyway, needs no such thing). `MACBOX_HW_RAYS_MASK=1`. The shader cache keys on
     /// it. Mac.
     pub hw_rays_mask: bool,
     /// UNORM and SNORM codes of typed buffer and vertex loads

@@ -698,7 +698,17 @@ enum Kind {
     /// A walk that goes on in a second loop after 6 or 9 steps.
     Parted,
     PartedLater,
+    /// One that goes on after a step in a loop with a mask of its own, 1 or
+    /// a constant.
+    OtherMask,
 }
+
+/// The loop's mask test with a constant for the ray's mask:
+/// `v_and_b32 v44, 0x01000000, v54` and `v_cmp_ne_u32 vcc_lo, 0, v44`.
+const ONE: [u32; 8] = {
+    let [.., save, branch] = walk::MASK_TEST;
+    [0xBF80_0000, 0xBF80_0000, 0x3658_6CFF, 1 << 24, 0x7D8A_5880, 0xBF80_0000, save, branch]
+};
 
 #[derive(Clone, Copy)]
 struct Case<'a> {
@@ -732,7 +742,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
     let rows: Vec<usize> = s.tops.iter().map(|t| t.rows.len()).collect();
     println!("{name}: {} models, {rows:?} rows, {} KiB of nodes", s.models.len(), s.words.len() / 256);
     let mut programs = Vec::new();
-    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare, Kind::Parted, Kind::PartedLater] {
+    for kind in [Kind::Plain, Kind::Live, Kind::Two, Kind::Bare, Kind::Parted, Kind::PartedLater, Kind::OtherMask] {
         for (h, m) in [(HwRays::Off, false), (HwRays::First, false), (HwRays::All, false), (HwRays::First, true), (HwRays::Auto, false)] {
             let (native, mut options) = match kind {
                 Kind::Plain => (walk::walk(1, false), settings(h)),
@@ -741,6 +751,7 @@ fn check(name: &str, s: &Scene, cases: &[Case]) -> HashMap<&'static str, [f64; 3
                 Kind::Bare => (walk::walk(1, false), Options { hw_rays: h, ..Options::default() }),
                 Kind::Parted => (walk::parted(6), settings(h)),
                 Kind::PartedLater => (walk::parted(9), settings(h)),
+                Kind::OtherMask => (walk::with(&walk::parted(1), 1, &walk::MASK_TEST, &ONE), settings(h)),
             };
             options.hw_rays_mask = m;
             programs.push((native, options));
@@ -849,6 +860,8 @@ fn walks_with_queries_find_what_the_walk_finds() {
         Case { name: "a walk of two loops", program: Kind::Parted, ..base },
         Case { name: "a walk of two loops, 1 in 2 refused", program: Kind::Parted, flags: EVERY | refuse(1), ..base },
         Case { name: "a walk of two loops, the second later", program: Kind::PartedLater, flags: EVERY | refuse(1), ..base },
+        Case { name: "a walk of two loops, the first's mask the ground's", program: Kind::OtherMask, flags: mask(4), ..base },
+        Case { name: "a walk of two loops, the second's mask alone, 1 in 2 refused", program: Kind::OtherMask, flags: mask(2) | refuse(1), ..base },
         Case { name: "a walk of two loops, unknown", program: Kind::Parted, known: &[1], same: Same::Bits, ..base },
         Case { name: "at edges, the ground alone", rays: &at_edges, flags: mask(4), same: Same::Edges, ..base },
         Case { name: "the other top level", tops: [1, 1], ..base },
@@ -872,6 +885,8 @@ fn walks_with_queries_find_what_the_walk_finds() {
         assert!(first < by * off, "{name}: a query answers ({off} steps, {first} with it)");
     };
     less("all taken", 0.3);
+    // The query has the ray's mask: with all in it, a third.
+    less("the ground alone", 0.15);
     // The second loop starts anew, whatever the first came to.
     less("two walks each, the first's tree unknown", 0.8);
 }

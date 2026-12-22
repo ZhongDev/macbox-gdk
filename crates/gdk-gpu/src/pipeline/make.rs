@@ -1034,7 +1034,12 @@ mod tests {
             shader.counted_form();
             without_query(&[shader])
         };
-        for again in [of("compute", HwRays::First, Some(HwRays::First)), of("compute", HwRays::All, None)] {
+        let tries = [
+            of("compute", HwRays::Auto, Some(HwRays::Auto)),
+            of("compute", HwRays::First, Some(HwRays::First)),
+            of("compute", HwRays::All, None),
+        ];
+        for again in tries {
             let again = again.expect("another try");
             let options = again[0].options.expect("options of its own");
             assert_eq!((options.hw_rays, options.hw_rays_mask), (HwRays::Off, false));

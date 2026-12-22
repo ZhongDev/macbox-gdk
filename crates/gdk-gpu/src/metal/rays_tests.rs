@@ -641,7 +641,14 @@ fn the_ray_data_is_as_the_walks_read_it() {
     let on: Vec<_> = (0..4).map(|i| Instance::of(&of[i % 2].0, of[i % 2].1, placed(&mut rng, 4.0), 40 + i as u32)).collect();
     let at = w.put(&top(&on, &mut rng));
     asks.push(Ask::Top { dest: at, instances: 4 });
+    // The programs' scores are 0 at first, and no build's to write.
+    use gdk_shader::rays::{AT_SCORES, SCORES};
+    // SAFETY: inside the ray data, which no program runs with here.
+    let scores = unsafe { std::slice::from_raw_parts_mut((r.data.cpu + AT_SCORES as usize) as *mut u32, SCORES as usize) };
+    assert!(scores.iter().all(|&s| s == 0));
+    scores.fill(0x5C0_4E5);
     w.build(&r, &asks);
+    assert!(scores.iter().all(|&s| s == 0x5C0_4E5));
     let data = |byte: u32| {
         // SAFETY: inside the ray data; the GPU is done.
         unsafe { *((r.data.cpu + byte as usize) as *const u32) }

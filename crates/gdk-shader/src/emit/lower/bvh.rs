@@ -208,7 +208,7 @@ impl Lower<'_> {
         let at = self.begin_guarded(guard);
         let r = match nodes {
             Nodes::Raw(address) if self.ray_site((b, i)) => {
-                self.bvh_lanes_by_query(address, node, &ray)
+                self.bvh_lanes_by_query(address, node, &ray, (b, i))
             }
             _ => self.bvh_lanes(&nodes, node, &ray),
         };
@@ -249,7 +249,7 @@ impl Lower<'_> {
     /// Mac (`lower::rays`): [`Self::bvh_lanes`] with the boxes that a ray
     /// query can answer answered by it; the triangle it has found counts as
     /// met by the ray.
-    fn bvh_lanes_by_query(&mut self, address: V, node: V, ray: &Ray) -> Result<[V; 4], Why> {
+    fn bvh_lanes_by_query(&mut self, address: V, node: V, ray: &Ray, site: crate::resource::Site) -> Result<[V; 4], Why> {
         let c = self.cur;
         let seven = self.s.m.i32(7);
         let ty = self.s.m.bin(c, Bin::And, node, seven);
@@ -257,7 +257,7 @@ impl Lower<'_> {
         let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
         let kind = self.s.m.bin(c, Bin::And, ty, six);
         let is_box = self.s.m.cmp(c, pred::EQ, kind, four);
-        let answer = self.ray_box(address, ty, is_box, ray);
+        let answer = self.ray_box(address, ty, is_box, ray, site);
         let c = self.cur;
         let read = self.s.m.bin(c, Bin::Or, is_tri, answer.soft);
         let r = self.bvh_lanes_of(&Nodes::Raw(address), answer.ty, read, ray, true)?;

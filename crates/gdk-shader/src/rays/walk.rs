@@ -524,3 +524,23 @@ const END: &[u32] = &[
     0xDC788010, 0x000C3402, // global_store_dwordx4 v2, v[52:55], s[12:13] offset:16
     0xBF810000, // s_endpgm
 ];
+
+/// How [`LOOP`] holds the ray's mask against an instance's: its byte of the
+/// flags, the instance's, both, whether any bit is left, and the way past
+/// the instance.
+pub const MASK_TEST: [u32; 8] = [
+    0x93A4_FF0F, 0x0008_0008, 0xBF8C_3F70, 0x2C58_6C98, 0x3658_5824, 0x7D8A_5880, 0xBEA1_3C6A, 0xBF88_0024,
+];
+
+/// `native` with the instructions `from` as `to`, as many dwords, the
+/// `n`th time they come.
+pub fn with(native: &NativeProgram, n: usize, from: &[u32], to: &[u32]) -> NativeProgram {
+    let bytes = |of: &[u32]| -> Vec<u8> { of.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let (from, to) = (bytes(from), bytes(to));
+    assert_eq!(from.len(), to.len());
+    let at = |k: &usize| native.code[*k..].starts_with(&from);
+    let at = (0..native.code.len()).step_by(4).filter(at).nth(n).expect("those instructions");
+    let mut native = native.clone();
+    native.code[at..at + to.len()].copy_from_slice(&to);
+    native
+}

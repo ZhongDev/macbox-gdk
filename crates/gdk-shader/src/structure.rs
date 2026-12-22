@@ -2008,6 +2008,8 @@ const TOO_LARGE: ShaderError = ShaderError::Isa {
     reason: "lane conditions too large",
 };
 
+pub(crate) mod skipped;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -39,6 +39,13 @@
 //! than [`MOST_STEPS`] steps go there, with "ask me again" pointers still on
 //! the program's stack read as the roots they stand for (mode 3).
 //!
+//! # Masks
+//!
+//! A program goes past the instances whose mask byte shares no bit with the
+//! ray's. Where that is proven from its code ([`skipped`]) the query has the
+//! ray's mask and never finds them; else its mask is all bits, and the
+//! program refuses them itself.
+//!
 //! # Where queries do not pay
 //!
 //! A program that refuses what a query finds (an alpha test, a mask) is
@@ -66,6 +73,7 @@
 use super::bvh::Ray;
 use super::*;
 use crate::emit::{EmitInput, HostShader, Options, emit_form};
+use crate::structure::skipped::{self, Mask};
 use crate::rays::{
     AT_LIMIT, AT_SCORES, AT_TOPS, HwRays, LEAF_PAIR, LEAF_POINTER, RAY_DATA, RAY_TOPS, ROW_BYTES,
     SCORES, TOP_BYTES,
@@ -114,6 +122,9 @@ pub(super) struct Rays {
     sites: Set<Site>,
     /// The headers of their loops.
     headers: Set<usize>,
+    /// The masks those hold against an instance's own, as far as proven
+    /// ([`skipped`]).
+    masks: Map<Site, Mask>,
     /// DXIL blocks of the edges into those.
     entries: Vec<usize>,
     made: Option<Made>,
@@ -314,9 +325,12 @@ impl Lower<'_> {
         {
             return;
         }
-        for (site, header) in plan(x.p, &self.order) {
+        let walks = plan(x.p, &self.order);
+        let masks = skipped::masks(x.p, x.st, &self.order, &walks);
+        for ((site, header), mask) in walks.into_iter().zip(masks) {
             self.rays.sites.insert(site);
             self.rays.headers.insert(header);
+            self.rays.masks.extend(mask.map(|m| (site, m)));
         }
     }
 
@@ -658,7 +672,7 @@ impl Lower<'_> {
 
     /// The box node of type `ty` at `address`, in the lanes `is_box`: from
     /// the query, or what is to be tested in software.
-    pub(super) fn ray_box(&mut self, address: V, ty: V, is_box: V, ray: &Ray) -> Answer {
+    pub(super) fn ray_box(&mut self, address: V, ty: V, is_box: V, ray: &Ray, site: Site) -> Answer {
         let m = self.rays_made();
         self.set_k(m.soft, 0);
         self.set_slot(m.ty, ty);
@@ -672,7 +686,7 @@ impl Lower<'_> {
             plain,
             |l| l.set_k(m.soft, 1),
             |l| {
-                l.ray_step(&m, address, ty, ray);
+                l.ray_step(&m, address, ty, ray, site);
                 let c = l.cur;
                 l.forget(&m, c);
             },
@@ -685,7 +699,7 @@ impl Lower<'_> {
         }
     }
 
-    fn ray_step(&mut self, m: &Made, address: V, ty: V, ray: &Ray) {
+    fn ray_step(&mut self, m: &Made, address: V, ty: V, ray: &Ray, site: Site) {
         let node = self.node_halves(address);
         self.set_k(m.tk, NONE);
         let seven = self.k(7);
@@ -755,7 +769,7 @@ impl Lower<'_> {
         let ours = self.and2(ours, same_walk);
         self.when_else(
             start,
-            |l| l.ray_start(m, node, ty, ray, w),
+            |l| l.ray_start(m, node, ty, ray, w, site),
             |l| {
                 l.when(hardware, |l| {
                     l.when_else(
@@ -809,7 +823,7 @@ impl Lower<'_> {
 
     /// A walk's first test: hardware where the root is an entry's and the
     /// ray is sound, software otherwise.
-    fn ray_start(&mut self, m: &Made, node: [V; 2], ty: V, ray: &Ray, w: V) {
+    fn ray_start(&mut self, m: &Made, node: [V; 2], ty: V, ray: &Ray, w: V, site: Site) {
         let (zero, seven) = (self.k(0), self.k(7));
         let limit = self.ray_data::<1>(m, zero, AT_LIMIT)[0];
         let most = self.k(RAY_TOPS);
@@ -871,7 +885,8 @@ impl Lower<'_> {
         for slot in [m.ci, m.hi, m.ri, m.rp] {
             self.set_k(slot, NONE);
         }
-        self.set_k(m.im, 0xFF);
+        let mask = self.ray_mask(site);
+        self.set_slot(m.im, mask);
         self.set_k(m.go, 1);
         self.set_k(m.trace, 1);
         self.set_k(m.flags, flags);
@@ -892,6 +907,31 @@ impl Lower<'_> {
         self.set_slot(m.w, state);
         self.s.m.terminate(self.cur, Term::Br(join));
         self.cur = join;
+    }
+
+    /// The mask of a walk of the loop round `site`: all where the loop's is
+    /// not proven.
+    fn ray_mask(&mut self, site: Site) -> V {
+        let all = self.k(0xFF);
+        let Some(mask) = self.rays.masks.get(&site).cloned() else { return all };
+        let x = self.mask_bits(&mask);
+        self.and2(x, all)
+    }
+
+    fn mask_bits(&mut self, of: &Mask) -> V {
+        match of {
+            Mask::Is(k) => self.k(*k),
+            Mask::Value(v) => self.i32_of(*v).expect("a value of before the loop"),
+            Mask::And(of) => {
+                let [a, b] = [self.mask_bits(&of[0]), self.mask_bits(&of[1])];
+                self.and2(a, b)
+            }
+            Mask::Bits { of, at, width } => {
+                let (x, at, low) = (self.mask_bits(of), self.k(*at), self.k(u32::MAX >> (32 - width)));
+                let x = self.b2(Bin::LShr, x, at);
+                self.and2(x, low)
+            }
+        }
     }
 
     /// Whether a query takes the ray: finite, with a direction (not of
