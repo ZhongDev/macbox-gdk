@@ -59,7 +59,7 @@ struct Case {
     /// nodes is still another model's, at the same offsets, while Metal
     /// builds: what the kernels read where the title's builder wrote a tree
     /// through another buffer over the same memory and the GPU has not
-    /// written its caches back (`metal::memory::translate_in_wrap`).
+    /// written its caches back (`metal::memory::doubled_in`).
     old: Option<usize>,
 }
 

@@ -1189,7 +1189,7 @@ fn memory_with_a_second_buffer_is_known() {
     let w = World::new(m, 1 << 20);
     let first = w.memory.at as u64;
     let next = first + (1 << 16);
-    let places = || [next - 16, next].map(|at| memory::translate_in_wrap(at).map(|p| (p.handle, p.offset, p.left)));
+    let places = || [next - 16, next].map(|at| memory::translate(at, 16).map(|p| (p.handle, p.offset, p.left)));
     let [Some(a), Some(b)] = places() else { panic!("both in a wrap") };
     assert!(a.0 != b.0 && a.1 == 0xFFF0 && a.2 == 16 && b.1 == 0, "{a:?} {b:?}");
     let doubled = |at: u64| memory::doubled_in(at, 1);
@@ -1202,7 +1202,7 @@ fn memory_with_a_second_buffer_is_known() {
     assert!(memory::doubled_in(first - 4096, 4097) && !memory::doubled_in(first - 4096, 4096));
     assert_eq!(places(), [Some(a), Some(b)], "as before");
     drop(w);
-    assert!(!doubled(next) && memory::translate_in_wrap(next).is_none());
+    assert!(!doubled(next) && memory::translate(next, 16).is_none());
     // Two views that are slices of one buffer have no other over them.
     let of = Memory::new(1 << 17);
     let (at, half) = (of.at as usize, 1 << 16);

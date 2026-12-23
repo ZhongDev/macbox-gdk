@@ -219,12 +219,6 @@ pub(crate) fn note(did: Did, pipeline: This) {
     TALLY.set(Some(t));
 }
 
-/// Whether an export of the builder is recording on this thread: never
-/// without the switch.
-pub(crate) fn in_export() -> bool {
-    TALLY.get().is_some()
-}
-
 fn tallied<R>(call: impl FnOnce() -> R) -> (R, Tally) {
     let outer = TALLY.replace(Some(Tally::default()));
     let result = call();

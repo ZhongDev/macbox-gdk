@@ -656,6 +656,46 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
     println!("asks again after {n} frames");
 }
 
+/// The builder's copy of what the same list has just written through one
+/// buffer over several wraps, and a copy of that copy: both are what was
+/// written, as without the switch. (Read at the wraps' addresses, which the
+/// builder's copies once were, both were the older bytes each time.)
+#[test]
+fn the_builders_copy_takes_what_the_list_has_just_written() {
+    let name = "the_builders_copy_takes_what_the_list_has_just_written";
+    let Some(mut t) = Title::new(name, 40 << 20, &[]) else { return };
+    const BYTES: usize = 128 << 10;
+    // Each over a border between two wraps, which are 4 MiB apart.
+    let [source, first, second] = [(); 3].map(|()| {
+        let at = t.w.block(5 << 20);
+        let border = at + crate::metal::memory::translate(at, 1).expect("in a wrap").left as u64;
+        assert!(border > at && border + (BYTES as u64) < at + (5 << 20));
+        border.max(at + BYTES as u64) - BYTES as u64 / 2
+    });
+    let from = t.w.block(BYTES);
+    let copy = slot::<extern "system" fn(This, u64, u64, u64, u32)>(t.list, method(t.list, 60));
+    let mut wrong = [0; 3];
+    for round in 0..20u32 {
+        let words: Vec<u32> = (0..BYTES as u32 / 4).map(|i| i ^ round << 20 ^ 0x5A5A).collect();
+        t.w.write(from, &words);
+        for at in [source, first, second] {
+            t.w.write(at, &vec![NONE; BYTES / 4]);
+        }
+        copy(t.list, source, from, BYTES as u64, 0);
+        for (to, from) in [(first, source), (second, first)] {
+            t.barrier();
+            *t.script.borrow_mut() = Script { runs: false, copies: vec![(to, from, BYTES as u64)] };
+            (t.builder.copy)(1, t.list as usize, to, from, 0);
+        }
+        t.barrier();
+        t.finish();
+        for (n, at) in wrong.iter_mut().zip([source, first, second]) {
+            *n += usize::from(t.w.words(at, BYTES / 4) != words);
+        }
+    }
+    assert_eq!(wrong, [0; 3], "of 20: what the title wrote, its copy, the copy's");
+}
+
 /// Three loose heaps of triangles, 40 instances of them; the second heap has
 /// other triangles for each `round`, and as many.
 fn heaps(at: u64, round: u64) -> Scene {

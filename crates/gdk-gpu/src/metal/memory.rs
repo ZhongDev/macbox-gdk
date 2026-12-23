@@ -904,21 +904,13 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
 
-/// The place of `va` in its own wrap, never in a span ([`translate`] gives
-/// one for a range over several). A span over wraps that are buffers of their
-/// own is one more buffer over their memory, at other GPU addresses, and what
-/// the GPU writes at one address of memory is not seen at another by work of
-/// the same time, whatever barriers and fences stand between: shaders that
-/// find memory through the page table read it at the wraps' addresses.
-pub(crate) fn translate_in_wrap(va: u64) -> Option<Place> {
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let place = find(&map, va as usize)?;
-    collect(place.handle, place.wrap_id);
-    Some(place)
-}
-
-/// Whether a span that is a buffer of its own ([`translate_in_wrap`]) covers
-/// any of the `len` bytes at `va`.
+/// Whether a span that is a buffer of its own covers any of the `len` bytes
+/// at `va`. ([`translate`] gives one for a range over several wraps.) Over
+/// wraps that are buffers of their own it is one more buffer over their
+/// memory, at other GPU addresses, and what the GPU writes at one address of
+/// memory is not seen at another by work of the same time, whatever barriers
+/// and fences stand between: shaders that find memory through the page table
+/// read it at the wraps' addresses.
 ///
 /// shortcut: a span that has gone since something was written through it is
 /// not seen (one goes with the first of its wraps, or unused for long).

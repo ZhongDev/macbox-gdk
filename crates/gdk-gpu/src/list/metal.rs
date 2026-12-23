@@ -653,32 +653,6 @@ impl Recording {
         crate::rays::note_walk();
     }
 
-    /// A copy the title's structure builder records (`crate::rays`), in
-    /// pieces that each lie in one wrap on either side: over several wraps it
-    /// would write through a buffer of its own, and the kernels that read the
-    /// structures right after it find them at the wraps' addresses, where the
-    /// GPU does not see it yet (`memory::translate_in_wrap`). False, and
-    /// nothing recorded, if some of it is in no wrap.
-    fn copy_by_wraps(&mut self, dst: u64, src: u64, bytes: u64) -> bool {
-        let mut pieces = Vec::new();
-        let mut at = 0;
-        while at < bytes {
-            let place = crate::metal::memory::translate_in_wrap;
-            let (Some(to), Some(from)) = (place(dst + at), place(src + at)) else { return false };
-            let len = (bytes - at).min(to.left as u64).min(from.left as u64);
-            pieces.push((at, len, from, to));
-            at += len;
-        }
-        self.end_pass();
-        for (at, len, from, to) in pieces {
-            self.current.stream.copy((from.handle, from.offset), (to.handle, to.offset), len);
-            self.current.stream.fix_place(0, 1, src + at, len);
-            self.current.stream.fix_place(2, 3, dst + at, len);
-        }
-        self.current.gpu_writes.push((dst as usize, bytes as usize));
-        true
-    }
-
     fn record_asks(&mut self, mut asks: Vec<Ask>) {
         self.barrier_all();
         for ask in &asks {
@@ -3132,10 +3106,6 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         return;
     }
     with(this, |r| {
-        if crate::rays::in_export() && r.copy_by_wraps(dst, src, len) {
-            note(Did::Copied, std::ptr::null());
-            return;
-        }
         let (to, from) = (crate::metal::memory::translate(dst, len), crate::metal::memory::translate(src, len));
         let (Some(to), Some(from)) = (to, from) else {
             note(Did::Dropped, std::ptr::null());
