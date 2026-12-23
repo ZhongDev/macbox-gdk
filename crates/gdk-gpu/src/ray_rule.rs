@@ -9,7 +9,9 @@
 //! structures. (At once where the GPU gave up on it.) Then new software times say whether it was the queries. If
 //! so, one thread group in 128 tries them again after a pause (a query 30
 //! times slower than software shows there), then one in 8 (3 times), then one
-//! whole program, then all; each time it is still slow the pause doubles. A
+//! whole program, then all; each time it is still slow the pause doubles.
+//! Where some of the programs held are slow then and the others are not, those
+//! go on without them: each of the slow ones has a hold of its own. A
 //! program that is a little slower with queries at every look goes to its own
 //! walk by itself, for longer.
 
@@ -65,9 +67,11 @@ const BLOWN: f64 = 4.0;
 /// Against software times taken after it, a blow-up must still be this slow.
 const STILL: f64 = 1.5;
 const STILL_MS: f64 = 0.3;
-/// The same where only some thread groups asked.
+/// The same where only some thread groups asked; and what one takes at most
+/// that is surely not slow there.
 const TRIED_SLOW: f64 = 1.25;
 const TRIED_MS: f64 = 0.1;
+const TRIED_WELL: f64 = 1.1;
 /// A program this much slower with queries at so many looks in a row is
 /// better off without.
 const LOSES: f64 = 1.1;
@@ -114,6 +118,8 @@ pub(crate) struct Window {
 pub(crate) struct Program {
     pub(crate) told: Told,
     pub(crate) doing: Doing,
+    /// Held by itself, whatever all others do.
+    alone: bool,
     /// The first frame submitted under `told`.
     since: u64,
     /// The last frame it ran in, and how many after the one before.
@@ -141,6 +147,7 @@ impl Program {
         Program {
             told: Told::Held,
             doing: Doing::New,
+            alone: false,
             since: 0,
             seen: 0,
             every: 1,
@@ -224,7 +231,8 @@ enum Step {
 /// Programs held together.
 #[derive(Debug)]
 struct Hold {
-    /// All there are, those that come later too; else those of `who`.
+    /// All there are, those that come later too, but for those held alone;
+    /// else those of `who`, which are.
     all: bool,
     /// The slow ones, with a slow time.
     who: BTreeMap<usize, Time>,
@@ -301,7 +309,11 @@ impl Rule {
         self.scouts(now, &mut blown);
         self.hold_slow(now, blown);
         let mut holds = std::mem::take(&mut self.holds);
-        holds.retain_mut(|h| self.step(now, h));
+        // One held alone waits while all others are held.
+        let all = holds.iter().any(|h| h.all);
+        holds.retain_mut(|h| (all && !h.all) || self.step(now, h));
+        // Those that a step made.
+        holds.append(&mut self.holds);
         self.holds = holds;
         self.look(now);
         self.programs
@@ -348,6 +360,51 @@ impl Rule {
         self.note(What::StillSlow, &h.who, h.who.len(), h.rest);
     }
 
+    /// In a trial of hold `h` some of its programs are slow. True if it goes on
+    /// without them: they were held with others that surely are not, or that
+    /// were not tried yet.
+    fn part(&mut self, now: u64, h: &mut Hold) -> bool {
+        if !h.all {
+            return false;
+        }
+        let slow: Vec<usize> = h.who.keys().copied().filter(|k| self.programs[k].blown()).collect();
+        let well = |k: &usize| {
+            let p = &self.programs[k];
+            p.asking.back().is_some_and(|t| match (cost(&p.asking, t.groups), cost(&p.soft, t.groups)) {
+                (Some((_, asks)), Some((_, soft))) => p.asking.len() >= ENOUGH && asks < TRIED_WELL * soft,
+                _ => false,
+            })
+        };
+        if !h.who.keys().all(|k| slow.contains(k) || well(k)) {
+            return false;
+        }
+        let others = |r: &Rule, k: usize| r.programs[&k].doing == Doing::Hold && !r.programs[&k].alone && !h.who.contains_key(&k);
+        let untried: Vec<usize> = self.programs.keys().copied().filter(|&k| others(self, k)).collect();
+        if slow.len() == h.who.len() && untried.is_empty() {
+            return false;
+        }
+        let rest = (h.rest * 2).min(h.most);
+        for k in slow {
+            let t = h.who.remove(&k).expect("one of them");
+            let p = self.programs.get_mut(&k).expect("known");
+            let t = p.asking.back().copied().unwrap_or(t);
+            p.alone = true;
+            p.tell(Told::Held, now);
+            let who = BTreeMap::from([(k, t)]);
+            self.note(What::StillSlow, &who, 1, rest);
+            self.holds.push(Hold { all: false, who, step: Step::Rest { until: now + rest }, since: now, began: h.began, rest, most: h.most });
+        }
+        if h.who.is_empty() {
+            for k in untried {
+                let p = self.programs.get_mut(&k).expect("known");
+                p.tell(Told::Tried, now);
+                h.who.insert(k, p.soft.back().copied().unwrap_or_default());
+            }
+            (h.step, h.since) = (Step::Try(Told::Tried), now);
+        }
+        true
+    }
+
     fn hold_slow(&mut self, now: u64, mut who: BTreeMap<usize, Time>) {
         if who.is_empty() {
             return;
@@ -358,16 +415,28 @@ impl Rule {
             || self.holds.iter().any(near)
             || who.iter().any(|(k, t)| t.ms.is_infinite() || self.programs[k].software(t.groups).is_some_and(|(most, _)| t.ms > BLOWN * most));
         if all {
-            for h in self.holds.extract_if(.., |h| !h.all) {
-                if near(&h) {
-                    who.extend(h.who);
+            for h in self.holds.extract_if(.., |h| near(h)) {
+                for k in h.who.keys() {
+                    self.programs.get_mut(k).expect("known").alone = false;
+                }
+                who.extend(h.who);
+            }
+            // What else is held alone stays so, but is not tried now.
+            for h in self.holds.iter_mut().filter(|h| !h.all) {
+                for k in h.who.keys() {
+                    let p = self.programs.get_mut(k).expect("known");
+                    if p.told != Told::Held {
+                        p.tell(Told::Held, now);
+                        (h.step, h.since) = (Step::Rest { until: now + h.rest }, now);
+                    }
                 }
             }
         }
         let mut held = 0;
         for (k, p) in &mut self.programs {
-            if p.doing != Doing::New && (all || who.contains_key(k)) {
+            if p.doing != Doing::New && if all { !p.alone } else { who.contains_key(k) } {
                 p.doing = Doing::Hold;
+                p.alone = !all;
                 held += 1;
                 if p.told != Told::Held {
                     p.tell(Told::Held, now);
@@ -425,6 +494,9 @@ impl Rule {
             }
             Step::Try(told) => {
                 if h.who.keys().any(|k| self.programs[k].blown()) {
+                    if self.part(now, h) {
+                        return true;
+                    }
                     for (k, t) in &mut h.who {
                         *t = self.programs[k].asking.back().copied().unwrap_or(*t);
                     }
@@ -468,11 +540,11 @@ impl Rule {
     fn release(&mut self, now: u64, h: &Hold, what: What, who: &BTreeMap<usize, Time>) {
         let mut programs = 0;
         for (k, p) in &mut self.programs {
-            if p.doing != Doing::Hold || !(h.all || h.who.contains_key(k)) {
+            if p.doing != Doing::Hold || !(if h.all { !p.alone } else { h.who.contains_key(k) }) {
                 continue;
             }
             programs += 1;
-            p.doing = Doing::Asks;
+            (p.doing, p.alone) = (Doing::Asks, false);
             if p.told != Told::Free {
                 p.tell(Told::Free, now);
             }
@@ -516,7 +588,7 @@ impl Rule {
             {
                 // Once more, and it is held again.
                 p.lost = LOOKS - 1;
-                p.doing = Doing::Hold;
+                (p.doing, p.alone) = (Doing::Hold, true);
                 p.asking.clear();
                 let rest = next_rest(p.rest, p.ended, now, REST_LOSER);
                 let who = BTreeMap::from([(k, t)]);

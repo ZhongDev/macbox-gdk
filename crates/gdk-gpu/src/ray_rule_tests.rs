@@ -7,6 +7,9 @@ struct Gpu {
     now: u64,
     late: u64,
     told: BTreeMap<usize, Told>,
+    /// Programs that go by their score to software, but for 1 thread group in
+    /// 128.
+    scored: Vec<usize>,
     /// What each frame's programs were told when it ran.
     running: VecDeque<(u64, Vec<(usize, Time)>)>,
     rng: u64,
@@ -20,7 +23,7 @@ type Costs = Vec<(usize, f64, f64, u64)>;
 
 impl Gpu {
     fn new(late: u64) -> Gpu {
-        Gpu { rule: Rule::default(), now: 0, late, told: BTreeMap::new(), running: VecDeque::new(), rng: 0x9E37_79B9_7F4A_7C15, notes: Vec::new(), ms: 0.0 }
+        Gpu { rule: Rule::default(), now: 0, late, told: BTreeMap::new(), scored: Vec::new(), running: VecDeque::new(), rng: 0x9E37_79B9_7F4A_7C15, notes: Vec::new(), ms: 0.0 }
     }
 
     /// Between 0 and 1.
@@ -42,6 +45,7 @@ impl Gpu {
             .map(|&(k, asks, soft, groups)| {
                 let by = 1.0 + noise * (2.0 * self.any() - 1.0);
                 let ms = match self.told(k) {
+                    Told::Free if self.scored.contains(&k) => soft + (asks - soft) / 128.0,
                     Told::Free => asks,
                     Told::Held => soft,
                     Told::Tried => soft + (asks - soft) / 128.0,
@@ -309,6 +313,46 @@ fn a_program_that_stops_holds_nothing_up() {
     assert!(n < 40 && g.told(0) == Told::Free, "{n} frames");
 }
 
+/// One program is slower with queries for good. Whether its score says so and
+/// it was held with the others in a blow-up of all, or it does not and all
+/// were held for it alone: the others ask again soon, and it does not.
+#[test]
+fn a_program_that_stays_slow_does_not_hold_the_others_for_good() {
+    for (scored, times) in [(true, 4.0), (false, 4.6), (false, 9.0), (false, 60.0)] {
+        let mut g = Gpu::new(3);
+        let of = |times: f64| [by(&ten(), times), vec![(77, 2.0 * if scored { 4.0 * times } else { 1.0 }, 2.0, 8000)]].concat();
+        if scored {
+            g.scored.push(77);
+        }
+        g.frames(400, &of(1.0), 0.05);
+        let mut normal = of(1.0);
+        if scored {
+            g.frames(10, &of(150.0), 0.05);
+        } else {
+            normal[10].1 = 2.0 * times;
+            g.until(&normal, 0.05, |g| g.said(What::Slow) == 1);
+        }
+        assert!((0..10).all(|k| g.told(k) == Told::Held), "{times}");
+        let n = g.until(&normal, 0.05, |g| (0..10).all(|k| g.told(k) == Told::Free));
+        assert!(n < 120, "{times} times: {n} frames");
+        let (mut asked, mut its) = (0, 0);
+        for _ in 0..20_000 {
+            g.frame(&normal, 0.05);
+            asked += (0..10).filter(|&k| g.told(k) == Told::Free).count();
+            its += usize::from(g.told(77) == Told::Free);
+        }
+        println!("{times} times as slow for good: the others ask again after {n} frames, then in {:.2}% of the time", asked as f64 / 2000.0);
+        assert!(asked > 194_000 && its < 100, "{times} times: {asked} of 200000, {its} of 20000; {:?}", g.notes);
+        // A blow-up of all is still seen, and leaves that one where it is.
+        let slow: Costs = normal.iter().map(|&(k, a, s, groups)| (k, if k == 77 { a } else { a * 50.0 }, s, groups)).collect();
+        let n = g.until(&slow, 0.05, |g| (0..10).all(|k| g.told(k) == Told::Held));
+        assert!(n <= 6, "{n} frames");
+        g.frames(500, &slow, 0.05);
+        assert!((0..10).all(|k| g.told(k) != Told::Free));
+        g.until(&normal, 0.05, |g| (0..10).all(|k| g.told(k) == Told::Free));
+    }
+}
+
 /// The GPU gives up on a command buffer: no program asks from the next frame
 /// on, and only some thread groups do after a while. Where software was at it,
 /// nothing changes.
@@ -324,8 +368,10 @@ fn a_program_the_gpu_gave_up_on_is_held_at_once() {
     assert!(n <= 5 || n < 12 && g.notes.len() == before + 2, "{n} frames");
     g.frames(1000, &costs, 0.05);
     assert_eq!(g.notes[before..][..2].iter().map(|n| (n.1.what, n.1.frames)).collect::<Vec<_>>(), [(What::Slow, 0), (What::Confirmed, 60)]);
-    assert!(g.said(What::StillSlow) >= 3 && g.said(What::Released) == 0 && g.told(4) != Told::Free);
-    assert!(g.notes[before + 2..].iter().all(|n| n.1.who.iter().any(|w| w.0 == 4 && w.1.is_infinite())), "{:?}", g.notes);
+    assert!(g.said(What::StillSlow) >= 3 && g.told(4) != Told::Free, "{:?}", g.notes);
+    // The others go on without it.
+    assert!(g.said(What::Released) == 1 && (0..10).filter(|&k| g.told(k) == Told::Free).count() >= 8);
+    assert!(g.notes.iter().filter(|n| n.1.what == What::StillSlow).all(|n| n.1.who.len() == 1 && n.1.who[0].0 == 4 && n.1.who[0].1.is_infinite()));
     g.until(&ten(), 0.05, |g| (0..10).all(|k| g.told(k) == Told::Free));
     // What the log sums up stays a number.
     assert!(g.rule.programs[&4].windows.iter().all(|w| w.ms.is_finite()));
