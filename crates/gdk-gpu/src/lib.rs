@@ -129,6 +129,10 @@ mod ranges;
 // (`MACBOX_HW_RAYS`).
 #[cfg(windows)]
 pub mod rays;
+// mac: which programs may ask ray queries, by the time they take.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ray_rule;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.
