@@ -43,6 +43,14 @@ pub(crate) struct Raster {
     pub(crate) clip: u64,
 }
 
+/// [`MetalPipeline::ray_time`] of a compute program translated to `dxil`:
+/// none without a query, or where it asks whatever the host says.
+fn ray_time(shader: &super::Shader, dxil: &[u8]) -> Option<u8> {
+    let options = shader.options.unwrap_or_else(crate::runtime_options);
+    let chooses = options.hw_rays == gdk_shader::rays::HwRays::Auto && gdk_shader::rays::has_query(dxil);
+    chooses.then(|| crate::metal::rays_guard::number_of(&shader.hash)).flatten()
+}
+
 /// A title pipeline on Metal.
 pub(crate) struct MetalPipeline {
     pub(crate) compute: bool,
@@ -54,6 +62,8 @@ pub(crate) struct MetalPipeline {
     /// A compute program that makes a ray query (`crate::mac_switches::hw_rays`):
     /// structure builds that wait are recorded before it.
     pub(crate) ray_query: bool,
+    /// The number its dispatches are timed under (`crate::metal::rays_guard`).
+    pub(crate) ray_time: Option<u8>,
     /// The depth-stencil state (0: none, for compute).
     pub(crate) depth: Handle,
     /// Whether it was made for passes with a depth or stencil target.
@@ -401,6 +411,7 @@ impl MetalPipeline {
                     handle: p.handle,
                     threads: p.threads,
                     ray_query: gdk_shader::rays::has_query(&host[0].0.dxil),
+                    ray_time: ray_time(&stages[0].0, &host[0].0.dxil),
                     depth: 0,
                     depth_target: false,
                     raster: Raster::default(),
@@ -482,6 +493,7 @@ impl MetalPipeline {
             handle: pipeline.handle,
             threads: pipeline.threads,
             ray_query: false,
+            ray_time: None,
             depth,
             depth_target: targets.depth != 0 || targets.stencil != 0,
             raster,

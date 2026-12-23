@@ -496,6 +496,9 @@ impl Programs {
 /// (`MACBOX_HW_RAYS`: they ask for ray queries) to `dxil`, or not: whether
 /// it tests boxes, and a query answers them. Said once a program.
 pub(crate) fn note_program(hash: &str, container: &[u8], options: gdk_shader::emit::Options, dxil: Option<&[u8]>) {
+    if options.hw_rays == gdk_shader::rays::HwRays::Auto && dxil.is_some_and(gdk_shader::rays::has_query) {
+        crate::metal::rays_guard::note_program(hash, container);
+    }
     if PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.seen.contains(hash)) {
         return;
     }
@@ -644,11 +647,15 @@ pub(crate) fn frame() {
     }
     if on() {
         crate::metal::rays::frame();
+        crate::metal::rays_guard::frame();
         static FRAMES: AtomicU64 = AtomicU64::new(0);
         if (FRAMES.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(LINE_FRAMES)
             && let Some(line) = line()
         {
             tracing::info!("hardware rays since the start: {line}");
+            for line in crate::metal::rays_guard::lines() {
+                tracing::info!("hardware rays, {line}");
+            }
         }
     }
 }

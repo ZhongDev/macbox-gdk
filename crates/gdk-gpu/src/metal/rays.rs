@@ -980,6 +980,14 @@ pub(crate) fn scores() -> [usize; 2] {
     [1, -1].map(|sign| (0..SCORES).filter(|&i| score(i).signum() == sign).count())
 }
 
+/// The dword of the ray data at `at`, one of the tables programs choose by
+/// (`gdk_shader::rays::AT_SCORES` to `AT_REST`).
+pub(crate) fn choice_word(at: u32) -> Option<&'static AtomicU32> {
+    assert!((AT_SCORES..AT_REST).contains(&at) && at.is_multiple_of(4));
+    // SAFETY: inside the ray data, as in `Rays::word`.
+    rays().map(|r| unsafe { &*((r.data.cpu + at as usize) as *const AtomicU32) })
+}
+
 /// Whether a valid top level stands, as far as the GPU has come: a look at
 /// shared memory, no wait.
 pub(crate) fn any_top() -> bool {

@@ -13,6 +13,7 @@ pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
 pub(crate) mod rays;
+pub(crate) mod rays_guard;
 // mac: frame snapshots on demand (`MACBOX_SNAP_DIR`).
 pub(crate) mod snap;
 pub(crate) mod stream;
@@ -431,7 +432,7 @@ impl Metal {
 
     /// Makes the kernels of [`rays`], once; with `trace`, the tests' too.
     pub(crate) fn rays_init(&self, trace: bool) -> Result<(), String> {
-        let mut a = bridge::RaysInitArgs { trace: u64::from(trace), ok: 0, err: [0; 256] };
+        let mut a = bridge::RaysInitArgs { trace: u64::from(trace), times: rays_guard::times(), ok: 0, err: [0; 256] };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::RaysInit, &mut a) };
         if a.ok == 0 { Err(bridge::text(&a.err)) } else { Ok(()) }
@@ -710,6 +711,9 @@ impl Metal {
             if stats {
                 for line in [crate::rays::line().map(|l| format!("hardware rays since the start: {l}")), crate::rays::window()].into_iter().flatten() {
                     tracing::info!(frame, "{line}");
+                }
+                for line in rays_guard::lines() {
+                    tracing::info!(frame, "hardware rays, {line}");
                 }
             }
             tracing::info!(

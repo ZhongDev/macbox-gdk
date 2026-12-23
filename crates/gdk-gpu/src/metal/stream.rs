@@ -301,6 +301,12 @@ impl Stream {
         );
     }
 
+    /// The GPU time of the last command, a dispatch, is taken under `number`
+    /// (`metal-bridge.sh::K_TIMED`, `super::rays_guard`).
+    pub(crate) fn time_last(&mut self, number: u8) {
+        self.words[self.last_op - 1] |= 1 << 32 | u64::from(number) << 33;
+    }
+
     pub(crate) fn barrier(&mut self) {
         if !self.last_barrier {
             self.push(Kind::Barrier, &[]);

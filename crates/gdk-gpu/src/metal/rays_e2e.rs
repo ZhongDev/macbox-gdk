@@ -40,6 +40,8 @@ enum Kind {
     /// A walk that goes on in a second loop after 6 or 9 steps.
     Parted,
     PartedLater,
+    /// Its mask is not proven to be the ray's, so a query is not told.
+    Masked,
 }
 
 /// How it is translated.
@@ -110,6 +112,14 @@ struct Title {
 const MOST_RAYS: usize = 1 << 17;
 const MOST_WALKS: usize = 8;
 
+/// A walk that keeps to instances with mask bit 2 (as `mask(2)` has it) and
+/// some bit no instance has.
+fn masked() -> gdk_shader::native::NativeProgram {
+    let [.., save, branch] = walk::MASK_TEST;
+    let test = [0xBF80_0000, 0xBF80_0000, 0x3658_6CFF, 2 << 24 | 1 << 23, 0x7D8A_5880, 0xBF80_0000, save, branch];
+    walk::with(&walk::walk(1, false), 0, &walk::MASK_TEST, &test)
+}
+
 fn count() -> usize {
     1 << std::env::var("RAYS").map_or(14, |n| n.parse().expect("a power of two up to 17"))
 }
@@ -150,6 +160,7 @@ impl Title {
                 Kind::Two => walk::walk(2, false),
                 Kind::Parted => walk::parted(6),
                 Kind::PartedLater => walk::parted(9),
+                Kind::Masked => masked(),
             };
             let code = compute_container(&native);
             for (v, (_, hw_rays, hw_rays_mask)) in VARIANTS.into_iter().enumerate() {
@@ -575,6 +586,74 @@ fn layers_and_coplanar_triangles_are_all_looked_at() {
         Case { name: "1 in 2 refused", flags: EVERY | refuse(1), ..base },
         Case { name: "7 in 8 refused", flags: EVERY | refuse(7), ..base },
     ]);
+}
+
+/// The guard, from the builder's call to the GPU's times: a program whose
+/// queries meet a wall of 10,000 triangles that it refuses is sent to its own
+/// walk within a few frames, however its score stands, and finds what it
+/// finds there. It asks again some time after the wall is gone.
+#[test]
+fn a_program_slow_with_queries_is_held_within_a_few_frames() {
+    use crate::metal::rays_guard;
+    use gdk_shader::rays::{AT_HELD, AT_SCORES, HELD};
+    let name = "a_program_slow_with_queries_is_held_within_a_few_frames";
+    if bridge(name).is_none() {
+        return;
+    }
+    assert!(turn_on_for_tests());
+    let k = rays_guard::seam::guard_only(&compute_container(&masked()));
+    let Some(mut t) = Title::new(name, 16 << 20, &[Kind::Masked]) else { return };
+    let auto = VARIANTS.len() - 1;
+    assert_eq!((0..=auto).map(|v| made(t.programs[&(Kind::Masked, v)]).ray_time.is_some()).collect::<Vec<_>>(), [false, false, false, false, true]);
+    let word = |table: u32| super::choice_word(table + 4 * k).expect("the ray data");
+    let held = || word(AT_HELD).load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(held(), HELD, "it starts with its software time");
+
+    let (s, copy) = t.scene(3 << 20, |at| layers(at, 10_000));
+    t.build(&s, copy, &[0, 1], &[0], true);
+    t.finish();
+    assert!(valid(super::rays().expect("the switch"), s.tops[0].base));
+    let mut rng = Rng(3);
+    let down: Vec<Ray> = (0..1 << 16)
+        .map(|_| Ray { origin: [rng.within(-2.0, 2.0), 1.0, rng.within(-3.0, 2.0)], far: 1000.0, dir: [rng.within(-0.01, 0.01), -1.0, rng.within(-0.01, 0.01)] })
+        .collect();
+    let rays = t.put_rays(&down);
+    let start = |flags| Start { tops: [(s.tops[0].base, s.tops[0].root); 2], flags, walks: 1 };
+    t.walk((Kind::Masked, OFF), &rays, start(mask(2)));
+    let off = t.finish().remove(0);
+    // One frame: whether no thread group asked.
+    let frame = |t: &mut Title, n: usize| {
+        // As good as one can be: what a score does not see.
+        word(AT_SCORES).store(1 << 14, std::sync::atomic::Ordering::Relaxed);
+        t.walk_as([How::Groups, How::Record][n % 2], (Kind::Masked, auto), &rays, start(mask(2)));
+        let found = t.finish().remove(0);
+        assert!(found.iter().zip(&off).all(|(a, b)| a[..3] == b[..3]), "frame {n}: other hits");
+        found == off
+    };
+    let software: Vec<bool> = (0..60).map(|n| frame(&mut t, n)).collect();
+    println!("{}", software.iter().map(|s| if *s { 's' } else { 'q' }).collect::<String>());
+    // Each clean frame's thread groups, whichever way they were asked for.
+    for (frames, groups) in rays_guard::seam::seen(k) {
+        assert_eq!(groups, u64::from(frames) * (1 << 16) / 32);
+    }
+    rays_guard::lines().iter().for_each(|l| println!("{l}"));
+    let first = software.iter().position(|s| !s).expect("it asks once its software time is known");
+    assert!((2..8).contains(&first), "asks from frame {first} on");
+    let queries = software.iter().filter(|s| !**s).count();
+    assert!(queries <= 6, "{queries} slow frames");
+    assert_eq!(held(), HELD);
+
+    // Below the wall a query meets one triangle.
+    let below: Vec<Ray> = down.iter().map(|r| Ray { origin: [r.origin[0], -150.0, r.origin[2]], ..*r }).collect();
+    let below = t.put_rays(&below);
+    let mut n = 0;
+    while held() != 0 {
+        t.walk((Kind::Masked, auto), &below, start(mask(2)));
+        t.finish();
+        n += 1;
+        assert!(n < 400, "it never asks again");
+    }
+    println!("asks again after {n} frames");
 }
 
 /// Three loose heaps of triangles, 40 instances of them; the second heap has

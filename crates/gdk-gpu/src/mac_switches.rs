@@ -1287,6 +1287,22 @@ pub(crate) fn hw_rays_root_box() -> bool {
     })
 }
 
+/// With `MACBOX_HW_RAYS=1`: programs whose ray queries are slower than their
+/// own walks are kept from asking (`crate::metal::rays_guard`), for which
+/// their GPU time is taken. On by default; `MACBOX_HW_RAYS_GUARD=0` for an
+/// A/B, and to see what queries cost without it.
+pub(crate) fn hw_rays_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MACBOX_HW_RAYS_GUARD").ok();
+        let on = setting(value.as_deref().map(str::trim), true);
+        if !on && hw_rays() == gdk_shader::rays::HwRays::Auto {
+            tracing::info!("MACBOX_HW_RAYS_GUARD=0: programs ask ray queries however slow those are");
+        }
+        on
+    })
+}
+
 /// Whether the steps of the IEEE f32 division sequence refuse a program,
 /// as before (`gdk_shader::emit::Options::no_ieee_div`):
 /// `MACBOX_IEEE_DIV=0`. By default they are lowered.

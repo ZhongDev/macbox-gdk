@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 30
+#define ABI 31
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4011,6 +4011,9 @@ static const u64 K_BARRIER_NO_IND = 1ull << 32;
 // Header bit 32 on K_UPLOAD and K_DOWNLOAD: the copy is of a combined
 // depth-stencil texture's stencil plane, not its depth plane.
 static const u64 K_COPY_STENCIL_PLANE = 1ull << 32;
+// Header bit 32 on K_DISPATCH and on K_INDIRECT of a dispatch: its GPU time
+// goes to `timed_ring`, under the number in bits 33-40.
+static const u64 K_TIMED = 1ull << 32;
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -5286,8 +5289,137 @@ static int make_ray_pipelines(const char *source, NSString *const __strong *name
     return 1;
 }
 
+// The GPU time of the dispatches a stream marks (K_TIMED), at every
+// MACBOX_METAL_STATS level. Metal times whole encoders, so such dispatches
+// have encoders of their own, one for those of one number in a row, with
+// timestamps in small sample buffers of their own. A command buffer without
+// any takes none. The completion handler writes what they took into a ring
+// in the caller's memory (crates/gdk-gpu/src/metal/rays_guard.rs has the same
+// structs), before it raises the completion word.
+enum { TIMED_ENTRIES = 1024, TIMED_CBS = 16, TIMED_RECS = 32, TIMED_INDIRECTS = 64 };
+// `seq`: 1 + how many entries came before, written last.
+struct timed_entry { _Atomic u64 seq; u64 tag, number, groups, ns; };
+// `tag`: the caller's, copied into the entries of what is submitted under it.
+// `lost`: encoders without a time.
+struct timed_ring { _Atomic u64 tag, written, lost; struct timed_entry entries[TIMED_ENTRIES]; };
+static struct timed_ring *_Atomic timed_ring;
+// An encoder: its two samples from `s0` on, in the profiler's sample buffer
+// (`gprof`) where that timed it already.
+struct timed_rec { int number, gprof; u64 s0, groups; };
+struct timed_indirect { struct timed_rec *rec; u64 offset, records; };
+// What one command buffer timed, until its handler is through.
+struct timed_cb {
+    _Atomic int busy;
+    __strong id<MTLCounterSampleBuffer> samples;
+    MTLTimestamp from;
+    u64 tag, n, indirects;
+    struct timed_rec recs[TIMED_RECS];
+    struct timed_indirect indirect[TIMED_INDIRECTS];
+};
+static struct timed_cb timed_cbs[TIMED_CBS];
+// Nanoseconds of a GPU tick, and the first pair of clocks it is told from.
+static _Atomic double timed_tick = 1.0;
+static u64 timed_wall0;
+static MTLTimestamp timed_gpu0;
+
+// A record for an encoder of dispatches of `number`, in `*cb`, which is taken
+// at the command buffer's first; NULL when there is no room. Under the submit
+// lock.
+static struct timed_rec *timed_take(struct timed_cb **cb, int number)
+{
+    static id<MTLCounterSet> set;
+    static int asked;
+    struct timed_ring *ring = atomic_load(&timed_ring);
+    if (!asked) {
+        asked = 1;
+        if ([device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+            for (id<MTLCounterSet> cs in device.counterSets)
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) set = cs;
+        if (!set) fprintf(stderr, "macbox_metal: the GPU has no timestamps: ray query programs are not timed\n");
+    }
+    for (int i = 0; set && !*cb && i < TIMED_CBS; i++) {
+        struct timed_cb *c = &timed_cbs[i];
+        if (atomic_load(&c->busy)) continue;
+        if (!c->samples) {
+            MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+            d.counterSet = set;
+            d.sampleCount = 2 * TIMED_RECS;
+            d.storageMode = MTLStorageModeShared;
+            c->samples = [device newCounterSampleBufferWithDescriptor:d error:nil];
+            if (!c->samples) break;
+        }
+        MTLTimestamp cpu = 0;
+        [device sampleTimestamps:&cpu gpuTimestamp:&c->from];
+        u64 wall = now_ns();
+        if (!timed_wall0) {
+            timed_wall0 = wall;
+            timed_gpu0 = c->from;
+        } else if (wall - timed_wall0 > 100000000ull && c->from > timed_gpu0) {
+            atomic_store(&timed_tick, (double)(wall - timed_wall0) / (double)(c->from - timed_gpu0));
+        }
+        c->n = c->indirects = 0;
+        c->tag = atomic_load(&ring->tag);
+        atomic_store(&c->busy, 1);
+        *cb = c;
+    }
+    if (!*cb || (*cb)->n == TIMED_RECS) {
+        atomic_fetch_add(&ring->lost, 1);
+        return NULL;
+    }
+    struct timed_rec *rec = &(*cb)->recs[(*cb)->n];
+    *rec = (struct timed_rec){ .number = number, .gprof = 0, .s0 = 2 * (*cb)->n };
+    (*cb)->n++;
+    return rec;
+}
+
+// The thread groups of `records` records at `offset` in the scratch buffer
+// are of `rec`: known once the GPU is through.
+static void timed_note_indirect(struct timed_cb *cb, struct timed_rec *rec, u64 offset, u64 records)
+{
+    if (cb->indirects == TIMED_INDIRECTS) {
+        rec->number = -1;
+        return;
+    }
+    cb->indirect[cb->indirects++] = (struct timed_indirect){ rec, offset, records };
+}
+
+// The command buffer is through (`ok`: without an error).
+static void timed_done(struct timed_cb *cb, int ok, id<MTLBuffer> scratch, id<MTLCounterSampleBuffer> gprof)
+{
+    struct timed_ring *ring = atomic_load(&timed_ring);
+    for (u64 i = 0; scratch && i < cb->indirects; i++) {
+        struct timed_indirect in = cb->indirect[i];
+        for (u64 k = 0; k < in.records; k++) {
+            const uint32_t *g = (const uint32_t *)((const uint8_t *)scratch.contents + in.offset + 20 * k);
+            in.rec->groups += (u64)g[0] * g[1] * g[2];
+        }
+    }
+    NSData *own = ok ? [cb->samples resolveCounterRange:NSMakeRange(0, (NSUInteger)(2 * cb->n))] : nil;
+    for (u64 i = 0; i < cb->n; i++) {
+        struct timed_rec *rec = &cb->recs[i];
+        NSData *of = rec->gprof && ok && gprof ? [gprof resolveCounterRange:NSMakeRange((NSUInteger)rec->s0, 2)] : own;
+        u64 at = rec->gprof ? 0 : rec->s0;
+        const MTLCounterResultTimestamp *t = of && of.length >= (at + 2) * sizeof(*t) ? (const MTLCounterResultTimestamp *)of.bytes + at : NULL;
+        if (rec->number < 0 || !t || !t[0].timestamp || t[0].timestamp == MTLCounterErrorValue || t[1].timestamp == MTLCounterErrorValue
+            || t[0].timestamp < cb->from || t[1].timestamp < t[0].timestamp) {
+            atomic_fetch_add(&ring->lost, 1);
+            continue;
+        }
+        u64 k = atomic_fetch_add(&ring->written, 1);
+        struct timed_entry *e = &ring->entries[k % TIMED_ENTRIES];
+        atomic_store(&e->seq, 0);
+        e->tag = cb->tag;
+        e->number = (u64)rec->number;
+        e->groups = rec->groups;
+        e->ns = (u64)((double)(t[1].timestamp - t[0].timestamp) * atomic_load(&timed_tick));
+        atomic_store(&e->seq, k + 1);
+    }
+    atomic_store(&cb->busy, 0);
+}
+
 // 25: the kernels of MACBOX_HW_RAYS, made once; with `trace`, the tests' too.
-struct rays_init_args { u64 trace, ok; char err[256]; };
+// `times`: the caller's `timed_ring`, 0 for none.
+struct rays_init_args { u64 trace, times, ok; char err[256]; };
 static NTSTATUS rays_init(void *p)
 {
     struct rays_init_args *a = p;
@@ -5307,6 +5439,7 @@ static NTSTATUS rays_init(void *p)
         a->ok = ray_pipelines[RAY_KERNELS - 1] || make_ray_pipelines(RAYS_SOURCE, names, 0, RAY_KERNELS, a->err, sizeof(a->err));
         if (a->ok && a->trace && !ray_pipelines[RAY_TRACE])
             a->ok = make_ray_pipelines(RAYS_TRACE_SOURCE, trace, RAY_TRACE, RAY_TESTS, a->err, sizeof(a->err));
+        if (a->ok && a->times) atomic_store(&timed_ring, (struct timed_ring *)(uintptr_t)a->times);
         pthread_mutex_unlock(&lock);
     }
     return 0;
@@ -5612,6 +5745,23 @@ static NTSTATUS submit(void *p)
         }
         u64 gprof_rc = 0, gprof_nsamp = 0;
         int gprof_cur = -1;
+        // Marked dispatches (K_TIMED): what this command buffer timed, the
+        // record of the open compute encoder, and of the one to open next.
+        int timed_on = atomic_load(&timed_ring) != NULL;
+        struct timed_cb *timed = NULL;
+        struct timed_rec *timed_cur = NULL, *timed_next = NULL;
+// The number of the dispatch with header `h`, -1 where it is not marked.
+#define TIMED_NUMBER(h) (timed_on && ((h) & K_TIMED) && (((h) & 0xffff) == K_DISPATCH || ((h) & 0xffff) == K_INDIRECT) \
+            ? (int)((h) >> 33 & 0xff) : -1)
+// Before a dispatch of number `num` (-1: not marked): it goes into an encoder
+// of that number's alone.
+#define TIME_COMPUTE(num) do { \
+            int _n = (num); \
+            if (_n >= 0 && !(timed_cur && timed_cur->number == _n)) { \
+                struct timed_rec *_rec = timed_take(&timed, _n); \
+                if (_rec) { END_COMPUTE timed_next = _rec; } \
+            } \
+        } while (0)
 #define GPROF_TAG(bit) do { if (gprof_cur >= 0) gprof_recs[gprof_cur].flags |= (uint16_t)(bit); } while (0)
 #define GPROF_DISP(n) do { \
             if (gprof_cur >= 0) gprof_recs[gprof_cur].disps += (uint32_t)(n); \
@@ -5638,7 +5788,7 @@ static NTSTATUS submit(void *p)
         } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; timed_cur = NULL; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; rfence_armed = 0; render_barrier_pending = 0; }
@@ -5652,12 +5802,23 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
                 gprof_cur = (int)gprof_rc; \
                 gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 0, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
+                if (timed_next) { timed_next->gprof = 1; timed_next->s0 = gprof_nsamp; } \
                 gprof_nsamp += 2; \
             } else { \
                 if (gprof_sb) atomic_fetch_add(&gprof_dropped, 1); \
-                compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+                if (timed_next) { \
+                    MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
+                    cpd.dispatchType = (serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
+                    cpd.sampleBufferAttachments[0].sampleBuffer = timed->samples; \
+                    cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)timed_next->s0; \
+                    cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)(timed_next->s0 + 1); \
+                    compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
+                } else { \
+                    compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+                } \
                 gprof_cur = -1; \
             } \
+            timed_cur = timed_next; timed_next = NULL; \
             [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) compute.label = [NSString stringWithFormat:@"compute#%llu", (unsigned long long)st_cenc]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER END_ACCEL \
@@ -5815,6 +5976,8 @@ static NTSTATUS submit(void *p)
         static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16];
         static u64 scratch_serial[32];
         static __strong id<MTLBuffer> scratch_buf[32];
+        // A completion handler is still to read it (`timed_done`).
+        static _Atomic int scratch_held[32];
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
@@ -5829,7 +5992,7 @@ static NTSTATUS submit(void *p)
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
         if (indirect) {
             for (int i = 0; i < 32; i++) {
-                if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
+                if (scratch_buf[i] && scratch_serial[i] <= done_serial && !atomic_load(&scratch_held[i]) && scratch_buf[i].length >= scratch_bytes) {
                     scratch = scratch_buf[i];
                     scratch_slot = i;
                     break;
@@ -5840,7 +6003,7 @@ static NTSTATUS submit(void *p)
                 scratch = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
                 if (scratch) {
                     for (int i = 0; i < 32; i++) {
-                        if (!scratch_buf[i] || scratch_serial[i] <= done_serial) {
+                        if (!scratch_buf[i] || (scratch_serial[i] <= done_serial && !atomic_load(&scratch_held[i]))) {
                             scratch_buf[i] = scratch;
                             scratch_slot = i;
                             break;
@@ -5891,6 +6054,8 @@ static NTSTATUS submit(void *p)
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            // Its time is that of the dispatches of its number alone.
+            if (__builtin_expect(timed_cur != NULL, 0) && kind != K_BARRIER && TIMED_NUMBER(header) != timed_cur->number) { END_COMPUTE }
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -5898,8 +6063,12 @@ static NTSTATUS submit(void *p)
                 if (!records) { rect_expanded_next = 0; break; }
                 u64 off = ~0ull;
                 if (o[0] == 2) {
-                    COMPUTE
-                    if (direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1]) {
+                    // A marked one runs from clamped records, which tell its
+                    // thread groups later; the clamp is not in its time.
+                    int number = TIMED_NUMBER(header), clamped = clamped_at && clamped_at[k];
+                    if (timed_cur && !clamped) { END_COMPUTE }
+                    if (number < 0 || !clamped) { COMPUTE }
+                    if (number < 0 && direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1]) {
                         if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
                             END_COMPUTE
                             COMPUTE
@@ -6009,12 +6178,13 @@ static NTSTATUS submit(void *p)
                             // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
                             // buffer reads, not indirect dispatch fetches).
                             END_COMPUTE
-                            COMPUTE
+                            if (number < 0) { COMPUTE }
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
                     GPROF_SPLIT_COMPUTE(o[8]);
+                    TIME_COMPUTE(number);
                     COMPUTE
                     if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -6036,6 +6206,7 @@ static NTSTATUS submit(void *p)
                         [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                         cur_ctlab = 0;
                     }
+                    if (timed_cur) timed_note_indirect(timed, timed_cur, off, records);
                     for (u64 r = 0; r < records; r++)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
@@ -6100,6 +6271,7 @@ static NTSTATUS submit(void *p)
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
                 GPROF_SPLIT_COMPUTE(o[0]);
+                TIME_COMPUTE(TIMED_NUMBER(header));
                 COMPUTE
                 if (compute_dirty && (serial_compute == 2 || serial_compute == 3) && cur_cpipe && cur_cpipe != o[0]) {
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -6122,6 +6294,7 @@ static NTSTATUS submit(void *p)
                 }
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                if (timed_cur) timed_cur->groups += o[5] * o[6] * o[7];
                 GPROF_TAG(1);
                 GPROF_CPIPE(o[0]);
                 GPROF_DISP(1);
@@ -7778,6 +7951,8 @@ static NTSTATUS submit(void *p)
 #undef COMPUTE
 #undef BLIT
 #undef ACCEL
+#undef TIME_COMPUTE
+#undef TIMED_NUMBER
         if (!ok) {
             if (!sub_cb_committed) {
                 rfence_armed = saved_rfence_armed;
@@ -7785,6 +7960,7 @@ static NTSTATUS submit(void *p)
             }
             free(gprof_recs);
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
+            if (timed) atomic_store(&timed->busy, 0);
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
@@ -7827,6 +8003,8 @@ static NTSTATUS submit(void *p)
         }
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
+        int held_slot = timed && timed->indirects ? scratch_slot : -1;
+        if (held_slot >= 0) atomic_store(&scratch_held[held_slot], 1);
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
         if (depth_slot >= 0) depth_ring_serial[depth_slot] = serial;
@@ -7856,6 +8034,10 @@ static NTSTATUS submit(void *p)
             if (done.status == MTLCommandBufferStatusError) {
                 fail_serial(event, error_word, serial);
                 report_error(done, serial);
+            }
+            if (timed) {
+                timed_done(timed, done.status == MTLCommandBufferStatusCompleted, scratch, recs_heap ? gprof_sb : nil);
+                if (held_slot >= 0) atomic_store(&scratch_held[held_slot], 0);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
