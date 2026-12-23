@@ -54,7 +54,7 @@ fn next_wrap_id() -> u64 {
 }
 
 /// Wraps by their start.
-static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
+static WRAPS: PartLock<BTreeMap<usize, Wrap>> = PartLock::new(BTreeMap::new());
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -221,7 +221,7 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
 /// write-watch page protections split an `XMemVirtualAlloc` region into 64 KiB
 /// fragments.
 pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let map = WRAPS.read();
     let (&start, w) = map.range(..=at).next_back()?;
     let end = start.saturating_add(w.len);
     (at < end).then_some(end)
@@ -232,7 +232,7 @@ pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
 /// `None` where wraps hold all of it. Where a view of the range is cut short,
 /// this is the page a wrap must arrive on for the view to be made whole.
 pub(crate) fn first_gap(va: u64, len: u64) -> Option<u64> {
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let map = WRAPS.read();
     let end = va.saturating_add(len);
     let mut at = va;
     while at < end {
@@ -256,7 +256,7 @@ pub(crate) struct Neighbour {
 /// The nearest live wraps wholly below and wholly above `va` (diagnostics for
 /// views refused outside any wrap).
 pub(crate) fn wrap_neighbours(va: usize) -> (Option<Neighbour>, Option<Neighbour>) {
-    neighbours_in(&WRAPS.read().unwrap_or_else(|e| e.into_inner()), va)
+    neighbours_in(&WRAPS.read(), va)
 }
 
 fn neighbours_in(map: &BTreeMap<usize, Wrap>, va: usize) -> (Option<Neighbour>, Option<Neighbour>) {
@@ -372,7 +372,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     let buf = crate::shadow::buffer_holding(va, 1);
     let (lo_limit, hi_limit) = root_view_limits(va, buf, chunk);
     let va_u = va as usize;
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let map = WRAPS.read();
     let (&first, w) = match map.range(..=va_u).next_back() {
         Some((s, w)) if va_u - *s < w.len => (s, w),
         _ => {
@@ -925,7 +925,7 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
 /// shortcut: a span that has gone since something was written through it is
 /// not seen (one goes with the first of its wraps, or unused for long).
 pub(crate) fn doubled_in(va: u64, len: u64) -> bool {
-    let _map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let _map = WRAPS.read();
     let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
     let (va, end) = (va as usize, va.saturating_add(len) as usize);
     let lowest = va.saturating_sub(SPAN_MAX.load(Ordering::Relaxed) as usize);
@@ -967,7 +967,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle, hit.wrap_id);
         return Some((hit, is_single));
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let map = WRAPS.read();
     let place = find(&map, va as usize);
     let mut is_single = true;
     let mut own_buffer = false;
@@ -1237,7 +1237,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     // existing wrap, so it never needs `BUILDING.write()` (avoiding stalling
     // descriptor-heap sync and `queue::pump` during streaming bursts).
     {
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
@@ -1274,7 +1274,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     }
     loop {
         let _building = BUILDING.write();
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
@@ -1404,7 +1404,7 @@ fn wrap_fresh(at: usize, len: usize) -> bool {
     if len == 0 || at == 0 {
         return false;
     }
-    let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = WRAPS.write();
     if map.get(&at).is_some_and(|w| w.len == len) {
         return true;
     }
@@ -1477,7 +1477,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
     // Fast path: non-overlapping commit never invalidates existing wraps, so
     // skip `BUILDING.write()`.
     {
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
         }
@@ -1524,7 +1524,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
     }
     loop {
         let _building = BUILDING.write();
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
         }
@@ -2187,7 +2187,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     }
     let removed = {
         let _building = BUILDING.write();
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         super::rays::unmapped(at as u64, len as u64);
         remove_in(&mut map, at, len)
@@ -2224,7 +2224,7 @@ pub(crate) fn unwrap_freed(at: usize, len: usize) {
     }
     let (removed, inner) = {
         let _building = BUILDING.write();
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         let inner = map.range(at.saturating_add(1)..at.saturating_add(len)).count() as u64;
         super::rays::unmapped(at as u64, len as u64);
         (remove_in(&mut map, at, len), inner)
@@ -2258,7 +2258,7 @@ pub(crate) fn unwrap_stale(at: usize, len: usize) {
     }
     let removed = {
         let _building = BUILDING.write();
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         let stale = map
             .range(..at.saturating_add(len))
             .rev()
@@ -2344,7 +2344,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
     let removed = {
         let _building = BUILDING.write();
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         super::rays::unmapped(at as u64, len as u64);
         remove_in(&mut map, at, len)
@@ -2370,7 +2370,7 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     }
     let removed = {
         let _building = BUILDING.write();
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write();
         for &(at, end) in &intervals {
             super::rays::unmapped(at as u64, (end - at) as u64);
         }
@@ -2471,7 +2471,7 @@ fn most_of(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Option<(u32, u3
 /// (bytes wrapped now, wraps, wraps refused, ranges past their wrap,
 /// lookups outside every wrap) so far.
 pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
-    let wraps = WRAPS.read().unwrap_or_else(|e| e.into_inner()).len();
+    let wraps = WRAPS.read().len();
     (
         WRAPPED.load(Ordering::Relaxed),
         wraps,
@@ -2486,7 +2486,7 @@ pub(crate) fn range_unwrapped(lo: usize, hi: usize) -> bool {
     if lo >= hi {
         return true;
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let map = WRAPS.read();
     !has_overlap(&map, lo, hi - lo)
 }
 
@@ -2497,7 +2497,7 @@ pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
     if lo >= hi {
         return Vec::new();
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let map = WRAPS.read();
     let mut out: Vec<(usize, usize)> = Vec::new();
     let start_key = map
         .range(..=lo)
@@ -2522,7 +2522,7 @@ pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
 pub(crate) fn debug_stats() -> String {
     let (mut wo_c, mut wo_b, mut ws_c, mut ws_b) = (0u64, 0u64, 0u64, 0u64);
     {
-        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let map = WRAPS.read();
         for w in map.values() {
             if w.owned {
                 wo_c += 1;
