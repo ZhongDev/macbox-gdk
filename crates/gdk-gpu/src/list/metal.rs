@@ -2804,8 +2804,9 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
     true
 }
 
-/// Dispatches of no groups left out, and those of them that would have ended
-/// a render pass or run the clears that waited, since the last frame summary.
+/// Dispatches of no groups, and those of them that would have ended (or did,
+/// `MACBOX_EMPTY_DISPATCHES=1`) a render pass or run the clears that waited,
+/// since the last frame summary.
 static EMPTY_DISPATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// [`EMPTY_DISPATCHES`] since the last call.
@@ -2839,14 +2840,17 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             note(Did::Dropped, r.pipeline as This);
             return;
         };
-        // No groups: nothing runs, so the pass stays open and no barrier comes.
+        // No groups: nothing runs, so the pass stays open and no barrier comes
+        // (unless `MACBOX_EMPTY_DISPATCHES=1`).
         if groups.contains(&0) {
             EMPTY_DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
             if r.pass.is_some() || !r.pending_clears.is_empty() {
                 EMPTY_DISPATCHES[1].fetch_add(1, Ordering::Relaxed);
             }
-            note(Did::Ran, r.pipeline as This);
-            return;
+            if !crate::mac_switches::empty_dispatches() {
+                note(Did::Ran, r.pipeline as This);
+                return;
+            }
         }
         r.before_walk(p);
         r.flush_pending_clears();
@@ -6204,7 +6208,9 @@ mod tests {
     }
 
     /// A dispatch of no groups, counted in groups or in threads, records
-    /// nothing: the pass it comes in stays open.
+    /// nothing: the pass it comes in stays open. With
+    /// `MACBOX_EMPTY_DISPATCHES=1` it is recorded and ends the pass, as one
+    /// of a group does.
     #[test]
     fn a_dispatch_of_no_groups_leaves_the_pass_open() {
         use crate::pipeline::{ComputeHead, create_compute};
@@ -6247,12 +6253,16 @@ mod tests {
                 assert!(after[0] > before[0] && after[1] > before[1], "{empty:?}, flags {flags:#x}: counted");
             }
         }
-        for flags in [0, 0x20] {
-            look(&|r| r.pass = Some(key));
-            let words = look(&|_| ()).1;
-            dispatch_x(on.list, 1, 1, 1, flags);
-            let (open, now) = look(&|_| ());
-            assert!(!open && now > words, "flags {flags:#x}: one group ends the pass and is recorded");
+        for (groups, old) in [([1, 1, 1], false), ([4, 0, 1], true), ([0, 0, 0], true)] {
+            for flags in [0, 0x20] {
+                look(&|r| r.pass = Some(key));
+                let words = look(&|_| ()).1;
+                crate::mac_switches::EMPTY_DISPATCHES_HERE.set(old);
+                dispatch_x(on.list, groups[0], groups[1], groups[2], flags);
+                crate::mac_switches::EMPTY_DISPATCHES_HERE.set(false);
+                let (open, now) = look(&|_| ());
+                assert!(!open && now > words, "{groups:?}, flags {flags:#x}: it ends the pass and is recorded");
+            }
         }
         crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
     }

@@ -860,8 +860,8 @@ thread_local! {
     static WRAP_CACHE: std::cell::RefCell<WrapCache> = const { std::cell::RefCell::new(WrapCache::new()) };
 }
 
-/// Benchmark (`descriptor::span_bench`): spans that are buffers of
-/// their own are kept as well, as they were once.
+/// `MACBOX_OWN_SPAN_CACHE=1` for all threads, the benchmark's
+/// (`descriptor::span_bench`).
 #[cfg(test)]
 pub(crate) static KEEP_OWN_SPANS: AtomicBool = AtomicBool::new(false);
 
@@ -870,7 +870,7 @@ pub(crate) static KEEP_OWN_SPANS: AtomicBool = AtomicBool::new(false);
 /// spans that are slices of one buffer, whose addresses are the wraps' own. A
 /// span that is a buffer of its own is left out: it would answer for every
 /// range inside it, also one that a single wrap holds, at its own address and
-/// not the wrap's (see [`doubled_in`]).
+/// not the wrap's (see [`doubled_in`]), as with `MACBOX_OWN_SPAN_CACHE=1`.
 /// Caller MUST hold `BUILDING.read` for the entire lifetime of this guard
 /// (drop this guard before dropping `BUILDING.read`).
 pub(crate) struct WrapCacheGuard;
@@ -991,6 +991,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         }
         other => other,
     };
+    let own_buffer = own_buffer && !crate::mac_switches::own_span_cache();
     #[cfg(test)]
     let own_buffer = own_buffer && !KEEP_OWN_SPANS.load(Ordering::Relaxed);
     if let Some(p) = found {
@@ -2876,7 +2877,8 @@ mod tests {
 
     /// While the guard is up, a range over two wraps used to leave its span in
     /// the cache, and every range inside one of the wraps then got the span's
-    /// GPU address, or the wrap's, by which was asked for first.
+    /// GPU address, or the wrap's, by which was asked for first. With
+    /// `MACBOX_OWN_SPAN_CACHE=1` they still do.
     #[test]
     fn a_range_in_one_wrap_keeps_its_address_after_one_over_two() {
         let name = "a_range_in_one_wrap_keeps_its_address_after_one_over_two";
@@ -2905,6 +2907,17 @@ mod tests {
                     assert_eq!((now.handle, now.gpu, now.wrap_id), (alone.handle, alone.gpu, alone.wrap_id), "at {at:#x}");
                 }
             }
+        }
+        {
+            let _building = BUILDING.read();
+            let _cache = WrapCacheGuard::enter();
+            crate::mac_switches::OWN_SPAN_CACHE_HERE.set(true);
+            let over = translate((base + PAGE - 0x100) as u64, 0x200).expect("a span");
+            for at in [0, PAGE] {
+                let now = translate((base + at + 0x100) as u64, 64).expect("an address");
+                assert_eq!((now.handle, now.gpu), (over.handle, over.gpu + at as u64 + 0x200 - PAGE as u64), "as before, at {at:#x}");
+            }
+            crate::mac_switches::OWN_SPAN_CACHE_HERE.set(false);
         }
         unwrap(base, 2 * PAGE);
         // SAFETY: ours, no longer used.

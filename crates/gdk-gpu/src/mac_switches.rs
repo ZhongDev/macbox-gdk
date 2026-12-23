@@ -69,6 +69,55 @@ pub(crate) fn stream_reuse() -> bool {
     })
 }
 
+/// Whether a compute dispatch of no groups is recorded like any other, as
+/// before (`MACBOX_EMPTY_DISPATCHES=1`): it ends the render pass it comes in,
+/// runs the clears that wait and can bring a barrier, all for no work. By
+/// default it is left out (`crate::list::metal`). Not a translation switch.
+#[cfg(windows)]
+pub(crate) fn empty_dispatches() -> bool {
+    #[cfg(test)]
+    if EMPTY_DISPATCHES_HERE.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_EMPTY_DISPATCHES").ok().as_deref().map(str::trim), false);
+        if on {
+            tracing::info!("MACBOX_EMPTY_DISPATCHES=1: compute dispatches of no groups are recorded, and end the pass they come in");
+        }
+        on
+    })
+}
+
+/// Whether the threads' address caches keep spans that are buffers of their
+/// own too, as before (`MACBOX_OWN_SPAN_CACHE=1`): after a range over two
+/// wraps, one inside a single wrap then gets the span's GPU address and not
+/// the wrap's (`crate::metal::memory::WrapCacheGuard`). Not a translation
+/// switch.
+#[cfg(windows)]
+pub(crate) fn own_span_cache() -> bool {
+    #[cfg(test)]
+    if OWN_SPAN_CACHE_HERE.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_OWN_SPAN_CACHE").ok().as_deref().map(str::trim), false);
+        if on {
+            tracing::info!("MACBOX_OWN_SPAN_CACHE=1: a range in one wrap of title memory may get the address of a span over two");
+        }
+        on
+    })
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// [`empty_dispatches`] is on for lists this thread records.
+    pub(crate) static EMPTY_DISPATCHES_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`own_span_cache`] is on for the addresses this thread looks up.
+    pub(crate) static OWN_SPAN_CACHE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether what recording threads share is in parts (`crate::parts`): by
 /// default. `MACBOX_SPLIT_LOCKS=0`: one lock for all threads, as before.
 /// Not a translation switch.
