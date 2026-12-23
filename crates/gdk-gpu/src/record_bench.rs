@@ -39,7 +39,6 @@
 
 use std::cell::Cell;
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::list_bench::*;
@@ -510,53 +509,64 @@ fn new_thread(n: u32, s: &Shared, staging: u64, rtv: u64, dsv: u64) -> Thread {
     t
 }
 
-/// The addresses a recorded list names, found again.
+/// The addresses a recorded list names, found again: as submissions do, and
+/// by a list of them all, as they did.
 fn named_again(list: This, tick: f64) {
     let segments = crate::list::metal::segments(list);
-    let segment = segments
+    let stream = &segments
         .iter()
         .max_by_key(|s| s.stream.commands())
-        .expect("a recorded list");
-    let addresses = AtomicU64::new(0);
-    println!("naming a list's addresses again at submission (us a list, median and best of 2000)");
+        .expect("a recorded list")
+        .stream;
+    const TIMES: usize = 4000;
+    let asked = Cell::new(0u64);
+    println!(
+        "naming a list's addresses again at submission (us a list, medians of {TIMES} in turn)"
+    );
+    println!("  {:>8} {:>8}", "by list", "as it is");
     for (name, one_in) in [
         ("nothing moved", u64::MAX),
         ("one address in 100 moved", 100),
         ("all moved", 1),
     ] {
-        let mut took = Vec::new();
-        for _ in 0..2000 {
-            let asked = Cell::new(0u64);
+        let mut took = [const { Vec::new() }; 2];
+        for n in 0..2 * TIMES {
+            let in_place = (n + n / 2) % 2;
+            asked.set(0);
+            let resolve = |va: u64, len: u64, root: bool| {
+                asked.set(asked.get() + 1);
+                let mut place = if root {
+                    memory::resolve_root_view(va)
+                } else {
+                    memory::resolve(va, len)
+                };
+                if asked.get().is_multiple_of(one_in) {
+                    // As if in another buffer now.
+                    (place.0, place.2, place.3) = (place.0 ^ 8, place.2 + 64, place.3 + 64);
+                }
+                place
+            };
             let _building = memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _cache = memory::WrapCacheGuard::enter();
             let a = stamp();
             let (found, pins) = memory::collecting(|| {
-                segment.stream.resolved(|va, len, root| {
-                    asked.set(asked.get() + 1);
-                    let mut place = if root {
-                        memory::resolve_root_view(va)
-                    } else {
-                        memory::resolve(va, len)
-                    };
-                    if asked.get().is_multiple_of(one_in) {
-                        // As if in another buffer now.
-                        (place.0, place.2, place.3) = (place.0 ^ 8, place.2 + 64, place.3 + 64);
-                    }
-                    place
-                })
+                if in_place == 1 {
+                    stream.resolved(resolve)
+                } else {
+                    stream.resolved_by_list(resolve)
+                }
             });
-            took.push((stamp() - a) as f64 * tick / 1e3);
+            took[in_place].push((stamp() - a) as f64 * tick / 1e3);
             assert_eq!(found.is_some(), one_in <= asked.get(), "{name}");
             drop((found, pins));
-            addresses.store(asked.get(), Relaxed);
         }
-        let best = took.iter().copied().fold(f64::MAX, f64::min);
-        println!("  {:8.1} {best:8.1}  {name}", median(took));
+        let [before, now] = took.map(median);
+        println!("  {before:8.1} {now:8.1}  {name}");
     }
     println!(
         "  ({} commands, {} addresses)",
-        segment.stream.commands(),
-        addresses.load(Relaxed)
+        stream.commands(),
+        asked.get()
     );
 }
 

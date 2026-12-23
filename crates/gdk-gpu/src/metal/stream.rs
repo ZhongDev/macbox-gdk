@@ -214,6 +214,51 @@ pub(crate) struct Fixup {
     pub(crate) fix: Fix,
 }
 
+/// Where a title address is: its buffer, the offset in it, the offset in its
+/// wrap or span, its GPU address, and its page-table pair's id.
+pub(crate) type Place = (Handle, u64, u64, u64, Option<u32>);
+
+impl Fixup {
+    /// Where its address is now. A root view's index and offset name the same
+    /// address one after the other: it is looked up once (`last_root`).
+    #[inline]
+    fn resolved(&self, last_root: &mut Option<(u64, Place)>, resolve: &impl Fn(u64, u64, bool) -> Place) -> Place {
+        if !matches!(self.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. }) {
+            return resolve(self.va, self.len, false);
+        }
+        match *last_root {
+            Some((va, place)) if va == self.va => place,
+            _ => {
+                let place = resolve(self.va, self.len, true);
+                *last_root = Some((self.va, place));
+                place
+            }
+        }
+    }
+
+    /// Writes `now` where it goes in a copy of the stream.
+    #[inline]
+    fn write(&self, (handle, offset, wrap_offset, gpu, id): Place, words: &mut [u64], bytes: &mut [u128]) {
+        let mut at = |unit: usize, byte: usize| {
+            // SAFETY: inside the unit run the command kept, as in `Stream::holds`.
+            unsafe { bytes.as_mut_ptr().cast::<u8>().add(unit * 16 + byte) }
+        };
+        match self.fix {
+            Fix::Place { handle: h, offset: o } => (words[h], words[o]) = (handle, offset),
+            Fix::Gpu { word } => words[word] = gpu,
+            // SAFETY: as above.
+            Fix::Bytes { unit, byte } => unsafe { at(unit, byte).cast::<u64>().write_unaligned(gpu) },
+            Fix::PairIndex { unit, byte, first, uav } => {
+                let value = super::pages::pair_index_of(first, id) + u32::from(uav);
+                // SAFETY: as above.
+                unsafe { at(unit, byte).cast::<u32>().write_unaligned(value) }
+            }
+            // SAFETY: as above.
+            Fix::WrapOffset { unit, byte } => unsafe { at(unit, byte).cast::<u32>().write_unaligned(wrap_offset as u32) },
+        }
+    }
+}
+
 /// A recorded stream.
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -889,81 +934,72 @@ impl Stream {
     }
 
     /// The stream as it runs now: when a title address it names resolves
-    /// elsewhere than recorded (`resolve`: `(va, len, root_view)` -> buffer,
-    /// buffer offset, offset within its wrap/span, GPU address, and page-table
-    /// pair id), its words and argument bytes with every one written in, the
+    /// elsewhere than recorded (`resolve`: `(va, len, root_view)` -> [`Place`]),
+    /// its words and argument bytes with every one written in, the
     /// argument addresses sealed to those bytes; `None` when nothing moved.
     /// Valid while the returned bytes live.
-    pub(crate) fn resolved(&self, resolve: impl Fn(u64, u64, bool) -> (Handle, u64, u64, u64, Option<u32>)) -> Option<(Vec<u64>, Vec<u128>)> {
-        if self.fixups.is_empty() {
-            return None;
-        }
-        let read_u64 = |bytes: &[u128], unit: usize, byte: usize| -> u64 {
-            // SAFETY: inside the unit run the command kept (8 bytes at a
-            // root parameter's offset).
-            unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u64>().read_unaligned() }
-        };
-        let read_u32 = |bytes: &[u128], unit: usize, byte: usize| -> u32 {
-            // SAFETY: inside the unit run the command kept (4 bytes at a
-            // root constant's offset).
-            unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().read_unaligned() }
-        };
-        let mut last_root: Option<(u64, (Handle, u64, u64, u64, Option<u32>))> = None;
-        let now: Vec<(Handle, u64, u64, u64, Option<u32>)> = self
-            .fixups
-            .iter()
-            .map(|f| {
-                if matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. }) {
-                    if let Some((va, res)) = last_root
-                        && va == f.va
-                    {
-                        return res;
-                    }
-                    let res = resolve(f.va, f.len, true);
-                    last_root = Some((f.va, res));
-                    res
-                } else {
-                    resolve(f.va, f.len, false)
-                }
-            })
-            .collect();
-        let moved = self.fixups.iter().zip(&now).any(|(f, &(handle, offset, wrap_offset, gpu, id))| match f.fix {
-            Fix::Place { handle: h, offset: o } => self.words[h] != handle || self.words[o] != offset,
-            Fix::Gpu { word } => self.words[word] != gpu,
-            Fix::Bytes { unit, byte } => read_u64(&self.bytes, unit, byte) != gpu,
-            Fix::PairIndex { unit, byte, first, uav } => {
-                read_u32(&self.bytes, unit, byte) != super::pages::pair_index_of(first, id) + u32::from(uav)
+    ///
+    /// Every address is resolved, in order, whether one moved or not: what
+    /// it is in is pinned by that (`super::memory::collecting`). Nothing is
+    /// copied before the first that moved.
+    pub(crate) fn resolved(&self, resolve: impl Fn(u64, u64, bool) -> Place) -> Option<(Vec<u64>, Vec<u128>)> {
+        let mut last_root = None;
+        let mut copy: Option<(Vec<u64>, Vec<u128>)> = None;
+        for f in &self.fixups {
+            let now = f.resolved(&mut last_root, &resolve);
+            if copy.is_none() && self.holds(f, now) {
+                continue;
             }
-            Fix::WrapOffset { unit, byte } => read_u32(&self.bytes, unit, byte) != wrap_offset as u32,
-        });
-        if !moved {
+            // From here on every one is written, as recorded or not.
+            let (words, bytes) = copy.get_or_insert_with(|| (self.words.clone(), self.bytes.clone()));
+            f.write(now, words, bytes);
+        }
+        copy.map(|(words, bytes)| self.seal_copy(words, bytes))
+    }
+
+    /// Tests only: [`Stream::resolved`] by a list of where all of them are
+    /// now, as it was, to compare with.
+    #[cfg(test)]
+    pub(crate) fn resolved_by_list(&self, resolve: impl Fn(u64, u64, bool) -> Place) -> Option<(Vec<u64>, Vec<u128>)> {
+        let mut last_root = None;
+        let now: Vec<Place> = self.fixups.iter().map(|f| f.resolved(&mut last_root, &resolve)).collect();
+        if self.fixups.iter().zip(&now).all(|(f, &now)| self.holds(f, now)) {
             return None;
         }
         let (mut words, mut bytes) = (self.words.clone(), self.bytes.clone());
-        for (f, &(handle, offset, wrap_offset, gpu, id)) in self.fixups.iter().zip(&now) {
-            match f.fix {
-                Fix::Place { handle: h, offset: o } => (words[h], words[o]) = (handle, offset),
-                Fix::Gpu { word } => words[word] = gpu,
-                // SAFETY: as in `read_u64`.
-                Fix::Bytes { unit, byte } => unsafe {
-                    bytes.as_mut_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u64>().write_unaligned(gpu);
-                },
-                // SAFETY: as in `read_u32`.
-                Fix::PairIndex { unit, byte, first, uav } => unsafe {
-                    let value = super::pages::pair_index_of(first, id) + u32::from(uav);
-                    bytes.as_mut_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().write_unaligned(value);
-                },
-                // SAFETY: as in `read_u32`.
-                Fix::WrapOffset { unit, byte } => unsafe {
-                    bytes.as_mut_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().write_unaligned(wrap_offset as u32);
-                },
-            }
+        for (f, &now) in self.fixups.iter().zip(&now) {
+            f.write(now, &mut words, &mut bytes);
         }
+        Some(self.seal_copy(words, bytes))
+    }
+
+    /// Whether the stream has `now` where `f` says, as recorded.
+    fn holds(&self, f: &Fixup, (handle, offset, wrap_offset, gpu, id): Place) -> bool {
+        // SAFETY: inside the unit run the command kept (8 bytes at a root
+        // parameter's offset, 4 at a root constant's).
+        let at = |unit: usize, byte: usize| unsafe { self.bytes.as_ptr().cast::<u8>().add(unit * 16 + byte) };
+        match f.fix {
+            Fix::Place { handle: h, offset: o } => self.words[h] == handle && self.words[o] == offset,
+            Fix::Gpu { word } => self.words[word] == gpu,
+            // SAFETY: as above.
+            Fix::Bytes { unit, byte } => unsafe { at(unit, byte).cast::<u64>().read_unaligned() == gpu },
+            // SAFETY: as above.
+            Fix::PairIndex { unit, byte, first, uav } => unsafe {
+                at(unit, byte).cast::<u32>().read_unaligned() == super::pages::pair_index_of(first, id) + u32::from(uav)
+            },
+            // SAFETY: as above.
+            Fix::WrapOffset { unit, byte } => unsafe { at(unit, byte).cast::<u32>().read_unaligned() == wrap_offset as u32 },
+        }
+    }
+
+    /// `words` and `bytes`, copies of the stream's, with the argument
+    /// addresses of `bytes`.
+    fn seal_copy(&self, mut words: Vec<u64>, bytes: Vec<u128>) -> (Vec<u64>, Vec<u128>) {
         let base = bytes.as_ptr() as u64;
         for &(word, at) in &self.patches {
             words[word] = base + at as u64 * 16;
         }
-        Some((words, bytes))
+        (words, bytes)
     }
 
     /// The words as they are: sealed once [`Stream::sealed`] ran and nothing
@@ -1057,6 +1093,60 @@ mod tests {
         let pair = unsafe { bytes.as_ptr().cast::<u32>().read_unaligned() };
         let offset = unsafe { bytes.as_ptr().cast::<u32>().add(1).read_unaligned() };
         assert_eq!((pair, offset), (119, 0x80));
+    }
+
+    /// Whatever moves, first, last or in between, the copy is the one made
+    /// from a list of all, every address is asked once and in the same order,
+    /// and nothing is copied if nothing moved.
+    #[test]
+    fn addresses_resolved_in_place_give_what_a_list_of_them_gave() {
+        let mut s = Stream::default();
+        let place = |va: u64| (va + 1, va + 2, va + 3, va << 8, Some(va as u32));
+        let mut args = [0u8; 32];
+        for (n, va) in (0..4u64).map(|n| (n, 0x1000 * (n + 1))) {
+            let (own, root) = (va + 0x10, va + 0x20);
+            s.copy((place(va).0, place(va).1), (place(own).0, place(own).1), 32);
+            s.fix_place(0, 1, va, 32);
+            s.fix_place(2, 3, own, 32);
+            args[..8].copy_from_slice(&place(own).3.to_le_bytes());
+            args[8..12].copy_from_slice(&(super::super::pages::pair_index_of(100, place(root).4) + 1).to_le_bytes());
+            args[12..16].copy_from_slice(&(place(root).2 as u32).to_le_bytes());
+            args[16..20].copy_from_slice(&(place(va).2 as u32).to_le_bytes());
+            s.dispatch(9 + n, [64, 1, 1], (3, 4), &args, [1, 1, 1]);
+            s.fix_bytes(&[
+                ArgFix::Gpu { byte: 0, va: own, len: 4 },
+                ArgFix::PairIndex { byte: 8, va: root, first: 100, uav: true },
+                ArgFix::WrapOffset { byte: 12, va: root },
+                ArgFix::WrapOffset { byte: 16, va },
+            ]);
+        }
+        // Without the argument bytes' own address, which no two copies share.
+        let plain = |copy: Option<(Vec<u64>, Vec<u128>)>| {
+            copy.map(|(mut words, bytes)| {
+                for &(word, at) in &s.patches {
+                    assert_eq!(words[word], bytes.as_ptr() as u64 + at as u64 * 16);
+                    words[word] = 0;
+                }
+                (words, bytes)
+            })
+        };
+        let addresses: Vec<u64> = (1..=4).flat_map(|n| [0, 0x10, 0x20].map(|k| 0x1000 * n + k)).collect();
+        // Nothing, each alone, then more and more of them.
+        let one = (0..addresses.len()).map(|k| vec![addresses[k]]);
+        let many = (1..=addresses.len()).map(|n| addresses[addresses.len() - n..].to_vec());
+        for gone in std::iter::once(Vec::new()).chain(one).chain(many) {
+            let asked = [const { std::cell::RefCell::new(Vec::new()) }; 2];
+            let resolve = |list: usize, va: u64, root: bool| {
+                asked[list].borrow_mut().push((va, root));
+                place(if gone.contains(&va) { va + 0x77_0000 } else { va })
+            };
+            let now = plain(s.resolved(|va, _, root| resolve(0, va, root)));
+            let before = plain(s.resolved_by_list(|va, _, root| resolve(1, va, root)));
+            assert_eq!(now.is_some(), !gone.is_empty(), "{gone:x?}");
+            assert!(now == before, "{gone:x?}");
+            assert_eq!(asked[0], asked[1], "{gone:x?}");
+            assert_eq!(asked[0].borrow().len(), 4 * 5, "a root view's address is asked once");
+        }
     }
 
     #[test]
