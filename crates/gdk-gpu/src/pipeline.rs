@@ -2178,6 +2178,8 @@ mod loader_lock_tests;
 mod panic_tests;
 #[cfg(all(test, windows))]
 mod thread_dispatch_tests;
+#[cfg(all(test, windows))]
+pub(crate) use make::refused_uses_alone;
 /// For the builder's tests elsewhere (`crate::list::metal`).
 #[cfg(all(test, windows))]
 pub(crate) use {builder::test_lock as builder_test_lock, thread_dispatch_tests::texel_per_thread_container};

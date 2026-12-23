@@ -497,6 +497,14 @@ pub(crate) fn take_refused_uses() -> [u64; 2] {
     REFUSED_USES.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
 }
 
+/// Tests that take the counts of refused uses, one at a time: a take empties
+/// them for all.
+#[cfg(test)]
+pub(crate) fn refused_uses_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Compute pipelines started at creation (all so far), and of those first
 /// used since the last call, made by their first use and not (for the frame
 /// summary).
@@ -1294,6 +1302,7 @@ mod tests {
         let (pending, left_out) = (new("compute", None, false, false), new("compute", None, true, true));
         assert!(left_out.skipped_shader.is_some());
         // (Tests with Metal lists may count beside this one.)
+        let _alone = refused_uses_alone();
         let _ = take_refused_uses();
         for p in [&pending, &left_out] {
             note_refused(p);

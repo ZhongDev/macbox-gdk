@@ -6313,6 +6313,8 @@ mod tests {
     fn dispatches_of_a_refused_pipeline_are_counted() {
         use crate::pipeline::{ComputeHead, create_compute};
         let Some((_, on)) = TestList::new("dispatches_of_a_refused_pipeline_are_counted") else { return };
+        // The builder's tests drop dispatches too.
+        let _alone = (crate::pipeline::builder_test_lock(), crate::pipeline::refused_uses_alone());
         #[repr(C)]
         struct ComputeDesc {
             root: This,
