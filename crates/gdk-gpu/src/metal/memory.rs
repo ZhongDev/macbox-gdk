@@ -14,12 +14,13 @@
 //! memory at addresses they compute find its wrap through the page table
 //! (`super::pages`), which wraps enter as they come and go.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use super::Handle;
+use crate::parts::{self, Apart, ShortHash};
 
 /// One wrapped range.
 #[derive(Debug)]
@@ -1624,13 +1625,8 @@ const GRAVE_FRAMES: u64 = 4;
 /// Releases `handle` once no list may still name it ([`GRAVE`]).
 pub(crate) fn bury(handle: super::Handle) {
     // Named by a recorded segment or in-flight submission: released once none does.
-    {
-        let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let state = state.get_or_insert_with(PinState::default);
-        if state.counts.contains_key(&handle) {
-            state.buried.insert(handle);
-            return;
-        }
+    if PINNED.bury(handle) {
+        return;
     }
     GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Gone::Object(handle)));
 }
@@ -1651,25 +1647,72 @@ pub(crate) fn bury_memory(at: *mut u8) {
     GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Gone::Memory(at as usize)));
 }
 
-/// Objects lists or in-flight submissions still name, under one lock so
-/// `bury`, `Pins::drop` and `release` cannot race between pin counts and the
-/// buried set.
-#[derive(Default)]
+/// Objects lists or in-flight submissions still name, and those of them that
+/// are to be released once none does. One lock over both for a handle, so
+/// that `bury`, `Pins::drop` and `release` cannot race between its count and
+/// whether it is buried; in parts by handle, because threads that record at
+/// once pin a wrap for every buffer a list names. Nobody holds two parts.
+struct Pinned([Apart<Mutex<PinState>>; 64]);
+
 struct PinState {
-    counts: std::collections::HashMap<super::Handle, u32>,
-    buried: std::collections::HashSet<super::Handle>,
+    counts: HashMap<super::Handle, u32, ShortHash>,
+    buried: HashSet<super::Handle, ShortHash>,
 }
 
-static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
+static PINNED: Pinned = Pinned::new();
+
+impl Pinned {
+    const fn new() -> Self {
+        Self(
+            [const {
+                Apart(Mutex::new(PinState {
+                    counts: HashMap::with_hasher(ShortHash::new()),
+                    buried: HashSet::with_hasher(ShortHash::new()),
+                }))
+            }; 64],
+        )
+    }
+
+    fn part(&self, handle: super::Handle) -> std::sync::MutexGuard<'_, PinState> {
+        self.0[parts::of_key(handle, self.0.len())].0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pin(&self, handle: super::Handle) {
+        *self.part(handle).counts.entry(handle).or_default() += 1;
+    }
+
+    /// Lets one pin go; true if `handle` was buried and this was its last.
+    fn unpin(&self, handle: super::Handle) -> bool {
+        let mut state = self.part(handle);
+        let Some(n) = state.counts.get_mut(&handle) else { return false };
+        *n -= 1;
+        if *n > 0 {
+            return false;
+        }
+        state.counts.remove(&handle);
+        state.buried.remove(&handle)
+    }
+
+    /// True if `handle` is pinned: [`Pinned::unpin`] then says when its last
+    /// pin goes. Else it is the caller's to release.
+    fn bury(&self, handle: super::Handle) -> bool {
+        let mut state = self.part(handle);
+        let pinned = state.counts.contains_key(&handle);
+        if pinned {
+            state.buried.insert(handle);
+        }
+        pinned
+    }
+}
 
 /// The objects one recorded segment or in-flight submission names (wraps
 /// and spans), each pinned once until dropped.
 #[derive(Default)]
 pub(crate) struct Pins {
-    handles: std::collections::HashSet<super::Handle>,
+    handles: HashSet<super::Handle, ShortHash>,
     /// Unique `wrap_id`s of every wrap/span translated into this segment,
     /// checked against [`REMOVED_RING`] in [`segment_valid`].
-    wrap_ids: std::collections::HashSet<u64>,
+    wrap_ids: HashSet<u64, ShortHash>,
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,
@@ -1702,22 +1745,7 @@ impl Pins {
 }
 
 fn unpin_handles(handles: impl IntoIterator<Item = super::Handle>) {
-    let mut to_grave = Vec::new();
-    {
-        let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let state = state.get_or_insert_with(PinState::default);
-        for h in handles {
-            if let Some(n) = state.counts.get_mut(&h) {
-                *n -= 1;
-                if *n == 0 {
-                    state.counts.remove(&h);
-                    if state.buried.remove(&h) {
-                        to_grave.push(h);
-                    }
-                }
-            }
-        }
-    }
+    let to_grave: Vec<_> = handles.into_iter().filter(|&h| PINNED.unpin(h)).collect();
     if to_grave.is_empty() {
         return;
     }
@@ -1750,7 +1778,7 @@ pub(crate) fn collecting<R>(f: impl FnOnce() -> R) -> (R, Pins) {
 }
 
 /// Runs `f`, pinning wraps and spans `translate` finds directly into `pins`
-/// so handles already pinned by the current segment skip `PIN_STATE` entirely.
+/// so handles already pinned by the current segment skip [`PINNED`] entirely.
 pub(crate) fn collecting_into<R>(pins: &mut Pins, f: impl FnOnce() -> R) -> R {
     struct Guard<'a> {
         dst: &'a mut Pins,
@@ -1792,9 +1820,7 @@ fn collect(handle: super::Handle, wrap_id: u64) {
                 pins.wrap_ids.insert(wrap_id);
             }
             if pins.handles.insert(handle) {
-                let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                let state = state.get_or_insert_with(PinState::default);
-                *state.counts.entry(handle).or_default() += 1;
+                PINNED.pin(handle);
             }
         }
     });
@@ -1958,18 +1984,7 @@ fn release(m: &super::Metal, gone: Vec<Gone>) {
     }
     // Never release a handle that is still pinned; move it to `buried` so
     // it returns to the grave once its last pin drops.
-    if !objects.is_empty() {
-        let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let state = state.get_or_insert_with(PinState::default);
-        objects.retain(|&h| {
-            if state.counts.contains_key(&h) {
-                state.buried.insert(h);
-                false
-            } else {
-                true
-            }
-        });
-    }
+    objects.retain(|&h| !PINNED.bury(h));
     for handle in objects {
         m.release(handle);
     }
@@ -2559,6 +2574,59 @@ mod tests {
         assert_eq!((handles(out), left), (vec![2], 2));
         let (out, left) = take_finished(&mut grave, 100, 8);
         assert_eq!((handles(out), left), (vec![3, 4], 0));
+    }
+
+    /// Eight threads pin and let go of the same few handles while one buries
+    /// them: each is given back once, by whoever let its last pin go or by
+    /// who buried it with none left, and never while it is pinned.
+    #[test]
+    fn a_pinned_handle_is_given_back_once_after_its_last_pin() {
+        use std::sync::atomic::AtomicU32;
+        const HANDLES: usize = 32;
+        for round in 0..50u64 {
+            let pinned = Pinned::new();
+            let handle = |k: usize| 0x6000_0000_0000 + round * 0x10_0000 + k as u64 * 0x140;
+            let held: Vec<AtomicU32> = (0..HANDLES).map(|_| AtomicU32::new(0)).collect();
+            let back: Vec<AtomicU32> = (0..HANDLES).map(|_| AtomicU32::new(0)).collect();
+            let give = |k: usize| {
+                assert_eq!(held[k].load(Ordering::SeqCst), 0, "given back while pinned");
+                back[k].fetch_add(1, Ordering::SeqCst);
+            };
+            // A list's own pin keeps each from going before all have started.
+            (0..HANDLES).for_each(|k| pinned.pin(handle(k)));
+            let start = std::sync::Barrier::new(9);
+            std::thread::scope(|s| {
+                for t in 0..8 {
+                    let (pinned, held, start, give) = (&pinned, &held, &start, &give);
+                    s.spawn(move || {
+                        (0..HANDLES).for_each(|k| pinned.pin(handle(k)));
+                        (0..HANDLES).for_each(|k| _ = held[k].fetch_add(1, Ordering::SeqCst));
+                        start.wait();
+                        for n in 0..HANDLES * 8 {
+                            // One more pin and its end, of what this thread has pinned.
+                            let k = (n * 7 + t) % HANDLES;
+                            pinned.pin(handle(k));
+                            assert!(!pinned.unpin(handle(k)), "not the last pin");
+                        }
+                        for k in 0..HANDLES {
+                            held[k].fetch_sub(1, Ordering::SeqCst);
+                            if pinned.unpin(handle(k)) {
+                                give(k);
+                            }
+                        }
+                    });
+                }
+                start.wait();
+                for k in 0..HANDLES {
+                    if pinned.unpin(handle(k)) || !pinned.bury(handle(k)) {
+                        give(k);
+                    }
+                }
+            });
+            assert!(back.iter().all(|b| b.load(Ordering::SeqCst) == 1), "round {round}: {back:?}");
+            let left = |p: &PinState| p.counts.len() + p.buried.len();
+            assert_eq!(pinned.0.iter().map(|p| left(&p.0.lock().unwrap())).sum::<usize>(), 0);
+        }
     }
 
     /// `waiting` things released in slices of 32, a millisecond each: how

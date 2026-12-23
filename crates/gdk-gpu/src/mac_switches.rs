@@ -55,6 +55,20 @@ pub(crate) fn keep_unmapped_texels() -> bool {
     })
 }
 
+/// Whether what recording threads share is in parts (`crate::parts`): by
+/// default. `MACBOX_SPLIT_LOCKS=0`: one lock for all threads, as before.
+/// Not a translation switch.
+pub(crate) fn split_locks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_SPLIT_LOCKS").ok().as_deref(), true);
+        if !on {
+            tracing::info!("MACBOX_SPLIT_LOCKS=0: threads that record at once share one lock each time, not one in parts");
+        }
+        on
+    })
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`gdk_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default

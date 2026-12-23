@@ -6,7 +6,7 @@
 //! One, two, four and eight threads make the same call over and over, each on
 //! views, slots and memory of its own, so that they meet only at what all
 //! share: `SHADER_HEAPS`, `BUILDING`, `VIEWS`, `SHAPE_TABLE`, `WRAPS` and
-//! `PIN_STATE`, and the counts beside them. Then the same with a thread that
+//! `PINNED`, and the counts beside them. Then the same with a thread that
 //! maps and unmaps a piece of memory 200 times a second, as the logs of a
 //! title that streams have it (500 to 1,100 wraps come or go in 5 s), and
 //! names a texture no view named before 1,000 times a second. A call that
@@ -26,7 +26,6 @@
 //! shown. Less than a minute.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -36,6 +35,7 @@ use crate::list_bench::{
     texture,
 };
 use crate::metal::memory;
+use crate::parts::{Apart, ShortHash};
 
 const THREADS: [usize; 4] = [1, 2, 4, 8];
 const MOST: usize = 8;
@@ -233,30 +233,7 @@ impl World {
     }
 }
 
-/// A line of the processor's cache, or two (it reads them in pairs).
-#[repr(align(128))]
-struct Apart<T>(T);
-
 const PARTS: usize = 32;
-
-/// A hash of one multiplication.
-#[derive(Default)]
-struct Short(u64);
-
-impl Hasher for Short {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-    fn write_u64(&mut self, n: u64) {
-        let h = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0 = h ^ h >> 32;
-    }
-}
 
 type Rows<'a> = Vec<(&'a str, usize, Box<dyn Fn(usize, usize) + Sync + 'a>)>;
 
@@ -391,7 +368,7 @@ fn recording_locks() {
     let count = Apart(AtomicUsize::new(0));
     let counts: Vec<Apart<AtomicUsize>> = (0..PARTS).map(|_| Apart(AtomicUsize::new(0))).collect();
     let slow: Mutex<HashMap<u64, u32>> = Mutex::default();
-    type Pins = HashMap<u64, u32, BuildHasherDefault<Short>>;
+    type Pins = HashMap<u64, u32, ShortHash>;
     let quick: Mutex<Pins> = Mutex::default();
     let split: Vec<Apart<Mutex<Pins>>> = (0..64).map(|_| Apart(Mutex::default())).collect();
     // As many as the wraps a frame's lists name, each named by two threads.

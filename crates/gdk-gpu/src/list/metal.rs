@@ -564,7 +564,7 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
         r.cache_grow_epoch = grow_epoch;
     }
     // Pin directly into `r.current.pins` so wraps already pinned by this
-    // segment never touch `PIN_STATE` again.
+    // segment never touch `PINNED` again.
     let mut pins = std::mem::take(&mut r.current.pins);
     crate::metal::memory::collecting_into(&mut pins, || f(&mut *r));
     r.current.pins = pins;

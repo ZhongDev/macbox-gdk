@@ -197,6 +197,10 @@ mod mac_switches;
 #[cfg(any(windows, test))]
 mod marks;
 mod memory_kinds;
+// What recording threads share, in parts; plain std, so its tests run
+// everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod parts;
 mod sync_census;
 mod switch;
 #[cfg(windows)]
