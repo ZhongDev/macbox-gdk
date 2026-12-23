@@ -179,12 +179,23 @@ pub(super) struct World {
 impl World {
     /// In several wraps: a node can lie across two.
     pub(super) fn new(m: &'static Metal, bytes: usize) -> World {
+        World::over(m, bytes, true)
+    }
+
+    /// Of memory that is in no buffer, and so in no page table by itself.
+    fn unnamed(m: &'static Metal, bytes: usize) -> World {
+        World::over(m, bytes, false)
+    }
+
+    fn over(m: &'static Metal, bytes: usize, named: bool) -> World {
         let memory = std::mem::ManuallyDrop::new(Memory::new(bytes.next_multiple_of(1 << 16)));
         let mut at = 0;
         while at < memory.len {
             let len = (memory.len - at).min(if at == 0 { 1 << 16 } else { 4 << 20 });
             memory::wrap(memory.at as usize + at, len);
-            pages::name_buffer(memory.at as u64 + at as u64, len as u64);
+            if named {
+                pages::name_buffer(memory.at as u64 + at as u64, len as u64);
+            }
             at += len;
         }
         let bytes = pages::PAIR_ENTRIES as usize * size_of::<Entry>();
@@ -685,6 +696,110 @@ fn the_ray_data_is_as_the_walks_read_it() {
     let zeros = unsafe { std::slice::from_raw_parts((r.headers.cpu + ZEROS_AT) as *const u32, MOST_INSTANCES as usize) };
     assert_eq!(r.header(31)[1].load(Ordering::Relaxed), r.headers.gpu + ZEROS_AT as u64);
     assert!(zeros.iter().all(|&z| z == 0));
+}
+
+/// Trees in memory of no buffer, which only their own naming (as
+/// `list::metal` does it before a build) lets the GPU read: the end of one
+/// lies in the window after that of its start, more pages on than the least
+/// it could take. One such tree cost every top level it was in.
+#[test]
+fn a_tree_over_the_end_of_a_window_is_read_whole() {
+    let Some(m) = bridge("a_tree_over_the_end_of_a_window_is_read_whole") else { return };
+    const WINDOW: usize = 4 << 20;
+    let r = small(m, SMALL);
+    let mut rng = Rng(77);
+    let mut w = World::unnamed(m, 3 * WINDOW);
+    let of = model(&mut rng, 3000, false);
+    let ask = |dest| Ask::Bottom { dest, triangles: of.triangles };
+    // The least it takes ends at the window's end.
+    let end = (w.memory.at as usize).next_multiple_of(WINDOW) + WINDOW;
+    let base = (end - of.triangles as usize * 40) as u64 & !0xFF;
+    assert!(base + of.words.len() as u64 * 4 > end as u64 + (1 << 16), "it ends pages past the window");
+    w.write(base, &of.words);
+    let on: Vec<_> = (0..5).map(|i| Instance::of(&of, base, placed(&mut rng, 12.0), i)).collect();
+    let words = top(&on, &mut rng);
+    w.used = 0;
+    let at = w.put(&words);
+    let asks = [ask(base), Ask::Top { dest: at, instances: 5 }];
+    for a in asks {
+        assert!(a.most_bytes() >= if a.dest() == base { of.words.len() } else { words.len() } as u64 * 4);
+        pages::name_tree(a.dest(), a.most_bytes());
+    }
+    w.build(&r, &asks);
+    let now = r.counts();
+    assert_eq!((now.bottoms, now.bottoms_invalid, now.tops, now.tops_invalid), (1, 0, 1, 0), "{now:?}");
+    let to = rays(&mut rng, 2000, 12.0);
+    w.same(&r, at, &to, &w.walks(at, &to));
+}
+
+/// What the log says of a place no kernel could read: the tree and node, how
+/// far on it lies, and what the page tables lack there; each once. A top
+/// level that is not valid for a tree's sake says that it is the tree.
+#[test]
+fn a_place_that_cannot_be_read_is_told_once() {
+    let Some(m) = bridge("a_place_that_cannot_be_read_is_told_once") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(5);
+    let mut w = World::new(m, 2 << 20);
+    let (of, asks) = models(&mut w, &mut rng, &[40, 200]);
+    let on: Vec<_> = (0..6).map(|i| Instance::of(&of[i % 2].0, of[i % 2].1, placed(&mut rng, 5.0), i as u32)).collect();
+    let good = top(&on, &mut rng);
+    let at = w.put(&good);
+    let ask = Ask::Top { dest: at, instances: 6 };
+    // What a frame says is what the kernels had said by the one before.
+    let told = || {
+        let mut s = r.state();
+        assert_eq!(r.misses(&mut s), [""; 0], "too early");
+        r.misses(&mut s)
+    };
+    w.build(&r, &[&asks[..], &[ask]].concat());
+    assert_eq!(told(), [""; 0]);
+    // A child 4 GiB on, where nothing of these tests is.
+    let (m0, base) = &of[1];
+    let root = (m0.root as usize >> 3) * 16;
+    let mut words = m0.words.clone();
+    words[root] = 0x1FFF_FF05;
+    w.write(*base, &words);
+    w.build(&r, &[&asks[..], &[ask]].concat());
+    let said = told();
+    assert_eq!(said.len(), 1, "{said:?}");
+    for part in [
+        "a node of a bottom level: node 0x1fffff05, type 5, at",
+        &format!("{} bytes from the start of the tree at {base:#x}", 0x1FFF_FF00u64 << 3),
+        &format!("a bottom level of up to {} triangles", m0.triangles),
+        "not named",
+    ] {
+        assert!(said[0].contains(part), "{part}: {said:?}");
+    }
+    let now = r.counts();
+    assert_eq!((now.of_bad, now.of_bad_last), (3, 1 << 4), "three instances of it: {now:?}");
+    assert!(now.line().contains("instances of trees not valid themselves 3, the last of which: unnamed page 1;"), "{}", now.line());
+    // The same again, and an instance node nowhere.
+    let mut high = good.clone();
+    let mut first = (good[12] as usize >> 3) * 16;
+    while let Some(k) = (0..4).find(|&k| good[first + k] != NONE && good[first + k] & 6 == 4) {
+        first = ((good[first + k] & LEAF_POINTER) as usize >> 3) * 16;
+    }
+    let slot = (0..4).find(|&k| good[first + k] != NONE).expect("an instance");
+    high[first + slot] = 0x1FFF_FE06;
+    w.write(at, &high);
+    w.build(&r, &[&asks[..], &[ask]].concat());
+    let said = told();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("a node of a top level: node 0x1ffffe06, type 6") && said[0].contains("a top level of 6 instances"), "{said:?}");
+    // More than are kept between two frames, and still each is counted.
+    let before = r.word(Book::STATS + 48 * 4).load(Ordering::Relaxed);
+    w.build(&r, &[asks[1], ask]);
+    for _ in 0..20 {
+        w.build(&r, &[asks[1]]);
+    }
+    assert!(r.word(Book::STATS + 48 * 4).load(Ordering::Relaxed) - before > MISSES);
+    assert_eq!(told(), [""; 0], "both were told");
+    // Room again for the next.
+    words[root] = 0x1FFF_0005;
+    w.write(*base, &words);
+    w.build(&r, &[asks[1]]);
+    assert_eq!(told().len(), 1);
 }
 
 /// Each reason a structure is not valid, then what makes it so again.

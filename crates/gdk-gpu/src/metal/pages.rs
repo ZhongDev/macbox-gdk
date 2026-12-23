@@ -434,13 +434,62 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     }
 }
 
-/// [`name_holding`] for all of `[address, address + len)`: memory in no
-/// buffer is named in windows, and a large structure lies over several.
-pub(crate) fn name_all(address: u64, len: u64) {
-    let last = address.saturating_add(len.max(1) - 1);
-    for at in (address..last).step_by(WINDOW as usize).chain([last]) {
-        name_holding(at, 1);
+/// Pages named for ray-tracing structures ([`name_tree`]), as [`COVERED`].
+static TREES: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+/// A ray-tracing structure lies at `address`, of at most `len` bytes: each of
+/// its pages is named, for the run. Walks follow its pointers, so
+/// [`name_holding`] is not enough: that names the window or buffer of one
+/// address, and a structure can begin near the end of either, or lie in a
+/// buffer the title releases while the structure stands.
+pub(crate) fn name_tree(address: u64, len: u64) {
+    if address < 0x10000 || address >= TOP {
+        return;
     }
+    name_holding(address, 1);
+    let bits = TREES.get_or_init(|| (0..COVERED_WORDS).map(|_| AtomicU64::new(0)).collect());
+    let mut held = None;
+    for (page, _) in pages(address, len.max(1)) {
+        let (word, bit) = (&bits[page as usize >> 6], 1u64 << (page & 63));
+        if word.load(Ordering::Acquire) & bit != 0 {
+            continue;
+        }
+        let o = held.get_or_insert_with(owners);
+        // Under the lock, and marked once it is so.
+        if word.load(Ordering::Acquire) & bit == 0 {
+            o.cover(page << PAGE_SHIFT, 1, 1);
+            word.fetch_or(bit, Ordering::Release);
+        }
+    }
+}
+
+/// What the tables say of `address` now, for the log: whether its page is
+/// named, whether a wrap holds it, and how far the nearest named pages are.
+pub(crate) fn describe(address: u64) -> String {
+    if address >= TOP {
+        return "past any title memory".to_owned();
+    }
+    let page = address >> PAGE_SHIFT;
+    let held = {
+        let mut o = owners();
+        let owner = o.entry(page, false).map_or(0, |entry| o.owner(entry));
+        (owner != 0).then_some(owner >> 32)
+    };
+    let held = match held {
+        None => "no Metal buffer holds it".to_owned(),
+        Some(bytes) if bytes < 1 << PAGE_SHIFT => format!("a Metal buffer holds {bytes} bytes of its page"),
+        Some(_) => "a Metal buffer holds it".to_owned(),
+    };
+    if is_page_covered(address) {
+        return format!("its page is named, {held}");
+    }
+    const FAR: u64 = 4096;
+    let near = |to: &dyn Fn(u64) -> Option<u64>| {
+        let at = (1..=FAR).find(|&k| to(k).is_some_and(|p| is_page_covered(p << PAGE_SHIFT)));
+        at.map_or("none near".to_owned(), |k| format!("{k} pages"))
+    };
+    let (below, above) = (near(&|k| page.checked_sub(k)), near(&|k| Some(page + k).filter(|p| *p < TOP >> PAGE_SHIFT)));
+    format!("its page is not named, {held}; nearest named page below: {below}, above: {above}")
 }
 
 /// One bit per 1 MiB below 2^40: the wide loose window starting there is named.
@@ -769,18 +818,34 @@ mod tests {
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
     }
 
-    /// Every window a structure in loose memory lies over is named, not only
-    /// the one it starts in; and none for its size where that is not known.
+    /// Every page a structure lies over is named, not only the window or
+    /// buffer it starts in, and stays so when a buffer over it goes.
     #[test]
-    fn a_large_structure_has_all_its_windows_named() {
+    fn a_structure_has_all_its_pages_named() {
         // As above: addresses of this test alone.
         let at = 0x77_623f_ff00u64;
         let named = |a: u64| owners().covered_at(a);
-        name_all(at, 0);
+        name_tree(at, 0);
         assert!(named(at) && !named(at + 0x100));
-        name_all(at, 0x40_0202);
-        assert!(named(at + 0x100) && named(0x77_627f_ffff) && named(0x77_6280_0000), "its last byte is in a third window");
-        assert!(!named(0x77_62c0_0000));
+        name_tree(at, 0x40_0202);
+        assert!((0x77_6240_0000..=0x77_6280_0000).step_by(1 << 16).all(named), "to the page of its last byte");
+        assert!(!named(0x77_6281_0000), "and no further");
+        // Two buffers over its ends, and nothing between them.
+        let at = 0x77_7000_0000u64;
+        name_buffer(at, 0x1_0000);
+        name_buffer(at + 0x5_0000, 0x1_0000);
+        name_tree(at, 0x6_0000);
+        assert!((0..6).all(|k| named(at + (k << 16))));
+        buffer_released(at, 0x1_0000);
+        buffer_released(at + 0x5_0000, 0x1_0000);
+        assert!((0..6).all(|k| named(at + (k << 16))), "the structure still stands there");
+        assert!(!named(at + 0x6_0000));
+        assert_eq!(
+            describe(at + 0x7_0000),
+            "its page is not named, no Metal buffer holds it; nearest named page below: 2 pages, above: none near"
+        );
+        assert_eq!(describe(at), "its page is named, no Metal buffer holds it");
+        assert_eq!(describe(TOP), "past any title memory");
     }
 
     /// A page's entry passing between two wraps is seen as one or the other,

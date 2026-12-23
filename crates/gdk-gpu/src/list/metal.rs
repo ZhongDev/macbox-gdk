@@ -683,7 +683,7 @@ impl Recording {
         self.barrier_all();
         for ask in &asks {
             if !matches!(ask, Ask::Forget { .. }) {
-                crate::metal::pages::name_all(ask.dest(), ask.least());
+                crate::metal::pages::name_tree(ask.dest(), ask.most_bytes());
                 crate::rays::note_place(ask.dest());
             }
         }

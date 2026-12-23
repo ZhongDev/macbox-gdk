@@ -51,6 +51,7 @@ const _: () = {
     assert!(AT_LIMIT == 0 && AT_TOPS == 64 && TOP_BYTES == 32 && ROW_BYTES == 32 && RAY_TOPS == 16);
     assert!(LEAF_POINTER == 0x1FFF_FFFF && LEAF_PAIR == 1 << 31 && ROOT_POINTER == 0x3FFF_FFFF);
     assert!(gdk_formats::pagetable::LEVEL1 == 4096 && gdk_formats::pagetable::BLOCK == 4096 && size_of::<Entry>() == 24);
+    assert!(size_of::<Miss>() == 32 && MISSES == 16);
     assert!(size_of::<Args>() == 208 && size_of::<Job>() == 48 && size_of::<Rec>() == 48 && size_of::<Forget>() == 16);
 };
 
@@ -72,16 +73,24 @@ impl Ask {
         }
     }
 
-    /// The least bytes a tree of as many triangles or instances takes: a
-    /// node of 64 for two triangles, or 128 for an instance, and one of 64
-    /// for every four of those.
-    pub(crate) fn least(self) -> u64 {
+    /// The most bytes from its start that the kernels follow a tree of as
+    /// many triangles or instances to: as many box nodes (128) as leaves (64
+    /// for a triangle, 128 for an instance), with the room for more of each
+    /// that a build has. The walks read all of it, so all of it is named: a
+    /// tree of which a part is not costs every top level it is in.
+    pub(crate) fn most_bytes(self) -> u64 {
         match self {
-            Ask::Bottom { triangles, .. } => u64::from(triangles.min(MOST_TRIANGLES)) * 40,
-            Ask::Top { instances, .. } => u64::from(instances.min(MOST_INSTANCES)) * 144,
+            Ask::Bottom { triangles, .. } => (u64::from(triangles.min(MOST_TRIANGLES)) + 128) * (128 + 64),
+            Ask::Top { instances, .. } => u64::from(top_nodes(instances)) * (128 + 128),
             Ask::Forget { .. } => 0,
         }
     }
+}
+
+/// The most instance nodes, and box nodes, of a top level that are followed:
+/// an instance may be split into several.
+fn top_nodes(instances: u32) -> u32 {
+    (4 * instances.min(MOST_INSTANCES) + 1024).min(4 * MOST_INSTANCES)
 }
 
 /// Why a structure is not valid, by bit of `why` in the kernels.
@@ -196,6 +205,47 @@ struct Rec {
     pad: u32,
 }
 
+/// A place in title memory a kernel could not read, for the log.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Miss {
+    /// Its number, from 1.
+    number: u32,
+    /// Index into [`READING`].
+    reading: u32,
+    /// Index into [`LACK`].
+    lack: u32,
+    /// The tree's address / 256.
+    base: u32,
+    /// The node's pointer in the tree, or all bits for its header.
+    node: u32,
+    low: u32,
+    high: u32,
+    /// The instance's node in the top level that names the tree, if that is
+    /// what was read from.
+    row: u32,
+}
+
+/// What a [`Miss`] was found reading.
+const READING: [&str; 5] = [
+    "a bottom level's header or root",
+    "a node of a bottom level",
+    "a top level's header or root",
+    "a node of a top level",
+    "the root of a bottom level that was read whole before, for a top level",
+];
+/// Why it could not be read, when it was.
+const LACK: [&str; 5] = [
+    "it can be read by now",
+    "the address is past any title memory",
+    "nothing in the 256 MiB around it is known",
+    "its page was not named, or no Metal buffer held it",
+    "the Metal buffer of its page does not reach it",
+];
+/// Misses kept between two frames, and told in a run.
+const MISSES: u32 = 16;
+const MOST_TOLD: usize = 64;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Forget {
@@ -223,9 +273,13 @@ impl Book {
     /// Counts: of bottom levels at 0 (valid, not, by reason), of top levels
     /// at 20, triangles at 40, inverted matrices at 41, top levels struck at
     /// 42, instances of trees not known at 43 and the last one's address /
-    /// 256 at 44.
+    /// 256 at 44, instances of trees that are known and not valid at 45 and
+    /// the reasons of the last one's at 46, places that could not be read at
+    /// 48 and how many of those the CPU has seen at 49.
     const STATS: usize = Self::OWNERS + RAY_TOPS as usize * 16;
-    const BYTES: usize = Self::STATS + 256;
+    /// The places that could not be read ([`Miss`]), in turn.
+    const MISSES: usize = Self::STATS + 256;
+    const BYTES: usize = Self::MISSES + MISSES as usize * size_of::<Miss>();
 }
 
 const _: () = assert!(Book::NAMES_EACH == 2048 * 4);
@@ -494,6 +548,9 @@ struct State {
     combed: bool,
     /// Command buffers that had ended in an error at the last frame.
     errors: u64,
+    /// Misses there were at the last frame, and those told: tree and page.
+    missed: u32,
+    told: BTreeSet<(u32, u64)>,
     logged: Counts,
     counts: Counts,
 }
@@ -561,6 +618,11 @@ pub(crate) struct Counts {
     /// Instances of trees not known, and what became of the last one's.
     pub(crate) unknown: u32,
     pub(crate) unknown_last: &'static str,
+    /// Instances of trees known not to be valid, each of which costs its top
+    /// level for the tree's own reasons, and those of the last one's (bits
+    /// of [`WHY`]).
+    pub(crate) of_bad: u32,
+    pub(crate) of_bad_last: u32,
     pub(crate) evicted: u32,
     /// Now: structures standing, their bytes, the bytes of those waiting to
     /// go, and of ray data in use.
@@ -582,8 +644,15 @@ impl Counts {
             0 => String::new(),
             n => format!("instances of trees not known {n}, the last of which {}; ", self.unknown_last),
         };
+        let bad = match self.of_bad {
+            0 => String::new(),
+            n => {
+                let why = std::array::from_fn::<_, { WHY.len() }, _>(|i| self.of_bad_last >> i & 1);
+                format!("instances of trees not valid themselves {n}, the last of which: {}; ", crate::rays::by_reason(&WHY, &why))
+            }
+        };
         format!(
-            "bottom levels valid {}, {}; top levels valid {}, {}, given up {} as a tree of theirs changed; {unknown}\
+            "bottom levels valid {}, {}; top levels valid {}, {}, given up {} as a tree of theirs changed; {unknown}{bad}\
              not taken: too large {}, odd address {}, no room {}; forgotten {}, evicted {}; standing {}+{}, {} MiB",
             self.bottoms,
             not(self.bottoms_invalid, &self.bottoms_not),
@@ -1134,8 +1203,7 @@ impl Rays {
                     }
                     self.top(s, dest, instances, &mut forgets).map(|(k, generation, object)| {
                         s.serial = s.serial.wrapping_add(1).max(1);
-                        let nodes = (4 * instances + 1024).min(4 * MOST_INSTANCES);
-                        tops.push((dest, k, generation, s.serial, nodes, object));
+                        tops.push((dest, k, generation, s.serial, top_nodes(instances), object));
                     })
                 }
                 Ask::Forget { .. } => None,
@@ -1316,6 +1384,9 @@ impl Rays {
             s.pending.extend(s.tops.keys().map(|&d| (d, Gone::Lost)));
         }
         self.let_go(s);
+        for text in self.misses(s) {
+            tracing::info!("metal rays: {text}");
+        }
         let bytes = s.bytes;
         // An ask found no room: of whatever kind, some goes.
         let full = std::mem::take(&mut s.starved);
@@ -1351,6 +1422,58 @@ impl Rays {
         if s.frame.is_multiple_of(LOG_FRAMES) {
             self.log(s);
         }
+    }
+
+    /// What the kernels could not read, as they said by the last frame (what
+    /// they say now may be half written): each tree and page once a run.
+    fn misses(&self, s: &mut State) -> Vec<String> {
+        let stat = |i: usize| self.word(Book::STATS + i * 4);
+        let (from, to) = (stat(49).load(Ordering::Relaxed), s.missed);
+        s.missed = stat(48).load(Ordering::Relaxed);
+        let mut out = Vec::new();
+        if from == to {
+            return out;
+        }
+        for n in (from..to).take(MISSES as usize) {
+            let at = Book::MISSES + (n % MISSES) as usize * size_of::<Miss>();
+            let [number, reading, lack, base, node, low, high, row] =
+                std::array::from_fn(|i| self.word(at + 4 * i).load(Ordering::Relaxed));
+            let m = Miss { number, reading, lack, base, node, low, high, row };
+            // One of a later turn, which found its place taken.
+            if m.number != n + 1 || s.told.len() >= MOST_TOLD {
+                continue;
+            }
+            let address = u64::from(m.low) | u64::from(m.high) << 32;
+            if s.told.insert((m.base, address >> 16)) {
+                out.push(self.tell(s, m, address));
+            }
+        }
+        stat(49).store(to, Ordering::Release);
+        out
+    }
+
+    fn tell(&self, s: &State, m: Miss, address: u64) -> String {
+        let tree = u64::from(m.base) << 8;
+        let asked = match (s.bottoms.get(&tree), s.tops.get(&tree)) {
+            (_, Some(t)) => Some(Ask::Top { dest: tree, instances: t.instances }),
+            (Some(b), _) => Some(Ask::Bottom { dest: tree, triangles: b.triangles }),
+            _ => None,
+        };
+        let size = match asked {
+            Some(Ask::Top { instances, .. }) => format!("a top level of {instances} instances"),
+            Some(Ask::Bottom { triangles, .. }) => format!("a bottom level of up to {triangles} triangles"),
+            _ => "no tree known now".to_owned(),
+        };
+        let node = if m.node == u32::MAX { "its header".to_owned() } else { format!("node {:#x}, type {}", m.node, m.node & 7) };
+        let row = if m.row == u32::MAX { String::new() } else { format!(", named by instance node {:#x} of a top level", m.row) };
+        format!(
+            "could not read {}: {node}{row}, at {address:#x}, {} bytes from the start of the tree at {tree:#x} ({size}, named for {} bytes): {}; now {}",
+            READING.get(m.reading as usize).unwrap_or(&"?"),
+            address.wrapping_sub(tree) as i64,
+            asked.map_or(0, Ask::most_bytes),
+            LACK.get(m.lack as usize).unwrap_or(&"?"),
+            super::pages::describe(address),
+        )
     }
 
     /// Frees retired structures nothing can name any more.
@@ -1404,6 +1527,8 @@ impl Rays {
                     Some(b) => b.gone.map_or("was never taken", Gone::text),
                 },
             },
+            of_bad: stat(45),
+            of_bad_last: stat(46),
             inverted: stat(41),
             struck: stat(42),
             standing: s.standing.len() as u32,
@@ -1433,6 +1558,7 @@ impl Rays {
             tops_struck = since(now.struck, was.struck),
             tops_invalid = format_args!("{} ({})", since(now.tops_invalid, was.tops_invalid), by_reason(&now.tops_not, &was.tops_not)),
             too_many = since(now.too_many, was.too_many),
+            instances_of_bad_trees = since(now.of_bad, was.of_bad),
             no_room = since(now.no_room, was.no_room),
             odd_asks = since(now.odd_asks, was.odd_asks),
             forgotten = since(now.forgotten, was.forgotten),
