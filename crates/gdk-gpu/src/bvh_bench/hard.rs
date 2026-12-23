@@ -55,6 +55,12 @@ struct Case {
     /// The matrix to the node of the instances `more`, by this: the boxes of
     /// the title's tree stay as they were.
     shrunk: Option<f32>,
+    /// In so many of the city's bottom levels the second half of the triangle
+    /// nodes is still another model's, at the same offsets, while Metal
+    /// builds: what the kernels read where the title's builder wrote a tree
+    /// through another buffer over the same memory and the GPU has not
+    /// written its caches back (`metal::memory::translate_in_wrap`).
+    old: Option<usize>,
 }
 
 fn pairs(q: &[Quad]) -> Vec<Leaf> {
@@ -203,6 +209,11 @@ fn cases(m: &Models, city: &[Instance], rng: &mut Rng) -> Vec<Case> {
         ("g4 torn: 100 corners within 1e12", 100, 1e12),
     ] {
         put(name, Vec::new(), Case { torn: Some((count, within)), ..d() });
+    }
+
+    // (i) The same from an older tree at the same address.
+    for (name, count) in [("i old triangles in 2 trees", 2), ("i old triangles in 10 trees", 10), ("i old triangles in 50 trees", 50)] {
+        put(name, Vec::new(), Case { old: Some(count), ..d() });
     }
 
     // (h) A matrix that makes the instance huge, in a small box of the tree.
@@ -355,6 +366,19 @@ fn hardware_walks_of_hard_scenes() {
                 let at = (of.base - address(memory)) as usize / 4 + 32 + 16 * node;
                 memory[at + 3..at + 6].fill_with(|| rng.within(-within, within).to_bits());
             }
+        }
+        while torn.len() < case.old.unwrap_or(0) {
+            let (model, other) = (rng.next() as usize % own, rng.next() as usize % own);
+            let (a, b) = (&s.models[model], &s.models[other]);
+            // The triangle nodes come first, the box nodes after them.
+            let end = 32 + 16 * (a.triangles.len() / 2);
+            let half = (32 + end) / 2 & !31;
+            if model == other || b.bytes / 4 < end {
+                continue;
+            }
+            torn.insert(model);
+            let [to, from] = [a, b].map(|m| (m.base - address(memory)) as usize / 4);
+            memory[to + half..to + end].copy_from_slice(&s.words[from + half..from + end]);
         }
         let again: Vec<Ask> = torn.iter().map(|&k| ask(&s, k)).collect();
         again.chunks(250).for_each(|a| _ = build(a));
