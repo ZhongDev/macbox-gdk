@@ -781,8 +781,7 @@ impl Lower<'_> {
             [l.s.m.select(c, neg, y, x), l.s.m.select(c, neg, x, y), z]
         };
         let d = perm(self, ray.dir);
-        let one = self.s.m.f32(1.0f32.to_bits());
-        let sz = self.s.m.bin(c, Bin::SDiv, one, d[2]);
+        let sz = self.rcp(d[2]);
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
         let sheared = |l: &mut Self, v: [V; 3]| -> [V; 3] {

@@ -422,7 +422,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                                 Bin::Sub => x.wrapping_sub(y),
                                 Bin::Mul => x.wrapping_mul(y),
                                 Bin::UDiv => x.checked_div(y).unwrap_or(0),
-                                Bin::SDiv => {
+                                Bin::SDiv | Bin::DivEstimate => {
                                     let (sx, sy) = (signed(w, x), signed(w, y));
                                     sx.checked_div(sy).unwrap_or(0) as u64
                                 }
@@ -454,7 +454,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                                 Bin::Add => x + y,
                                 Bin::Sub => x - y,
                                 Bin::Mul => x * y,
-                                Bin::SDiv => x / y,
+                                Bin::SDiv | Bin::DivEstimate => x / y,
                                 _ => f32::from_bits(hash(
                                     seed,
                                     &[3, *op as u64, x.to_bits().into(), y.to_bits().into()],

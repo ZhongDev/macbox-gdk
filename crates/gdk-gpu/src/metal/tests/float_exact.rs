@@ -71,15 +71,22 @@ fn rcp_rounded(a: u32) -> u32 {
 /// 3 for an even `w` where `rcp(w / 2)` is a step above `2 / w`. Here the
 /// converter's division on this GPU is measured against the correctly
 /// rounded reciprocal over about 2^20 divisors whose reciprocals are
-/// normal floats, and that rounding over every even width to 16384.
+/// normal floats, and that rounding over every even width to 16384. So is
+/// the short form of the reciprocal (`Options::short_rcp`).
 #[test]
 fn v_rcp_f32_is_the_correctly_rounded_reciprocal() {
     let name = "v_rcp_f32_is_the_correctly_rounded_reciprocal";
     let Some(m) = bridge(name) else { return };
+    for short_rcp in [false, true] {
+        rounds_reciprocals(m, name, Options { short_rcp, ..Options::default() });
+    }
+}
+
+fn rounds_reciprocals(m: &crate::metal::Metal, name: &str, options: Options) {
     let d = divisors();
     let cases: Vec<[u32; 4]> = d.iter().map(|&a| [a, 0, 0, 0]).collect();
     let body = vop3(V_RCP_F32, 0, v(1), 0, 0);
-    let Some((got, bytes)) = run(m, name, &body, &cases, Options::default()) else {
+    let Some((got, bytes)) = run(m, name, &body, &cases, options) else {
         return;
     };
     let mut off = Vec::new();
@@ -92,7 +99,8 @@ fn v_rcp_f32_is_the_correctly_rounded_reciprocal() {
         }
     }
     println!(
-        "v_rcp_f32 over {} divisors (DXIL {bytes} bytes): {} not correctly rounded, largest gap {gap} steps",
+        "v_rcp_f32 (short form {}) over {} divisors (DXIL {bytes} bytes): {} not correctly rounded, largest gap {gap} steps",
+        options.short_rcp,
         d.len(),
         off.len()
     );
@@ -116,7 +124,7 @@ fn v_rcp_f32_is_the_correctly_rounded_reciprocal() {
         vop3(V_CEIL_F32, 0, v(7), 0, 0),
     ]
     .concat();
-    let Some((ceils, _)) = run(m, name, &body, &cases, Options::default()) else {
+    let Some((ceils, _)) = run(m, name, &body, &cases, options) else {
         return;
     };
     let two = 2.0f32.to_bits();
@@ -141,6 +149,130 @@ fn v_rcp_f32_is_the_correctly_rounded_reciprocal() {
         wrong.is_empty(),
         "ceil(w * rcp(w / 2)) is not 2 for widths {wrong:?}"
     );
+}
+
+/// The body of a program whose lane `i` takes the floats with the bits
+/// `4096 i` to `4096 i + 4095`, one at a time, through `form` (from `v10`
+/// into `v11`; `v13` up are free) and leaves `h` of all the results in `v0`:
+/// `h = h * 0x9E3779B1 + result` for each. With an odd factor one result
+/// that differs always changes `h`; several cancel out once in 2^32.
+fn sweep(form: &[u32]) -> Vec<u32> {
+    let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| op << 25 | vdst << 17 | vsrc1 << 9 | src0;
+    let mut w = vec![
+        vop2(0x1A, 9, 128 + 12, 6), // v_lshlrev_b32 v9, 12, v6 (the lane)
+        0x7E00_0280,                // v_mov_b32 v0, 0
+        0x7E00_0200 | 12 << 17 | 255, // v_mov_b32 v12, 0x9E3779B1
+        0x9E37_79B1,
+        0xBE95_0380, // s_mov_b32 s21, 0
+    ];
+    let start = w.len();
+    w.push(vop2(0x25, 10, 21, 9)); // v_add_nc_u32 v10, s21, v9
+    w.extend_from_slice(form);
+    w.extend(vop3(0x169, 0, v(0), v(12), 0)); // v_mul_lo_u32 v0, v0, v12
+    w.push(vop2(0x25, 0, u32::from(v(11)), 0)); // v_add_nc_u32 v0, v11, v0
+    w.push(0x8015_8115); // s_add_u32 s21, s21, 1
+    w.extend([0xBF0A_FF15, 4096]); // s_cmp_lt_u32 s21, 4096
+    let back = start as i32 - (w.len() as i32 + 1);
+    w.push(0xBF85_0000 | back as u32 & 0xFFFF); // s_cbranch_scc1 start
+    w
+}
+
+/// The short form of a reciprocal (`gdk_shader`'s `lower::ops`,
+/// `Lower::rcp`: the GPU's estimate and one step from its error) gives the
+/// bits the division gives for each of the 2^32 floats, by itself and next
+/// to operations a compiler might fold it into. The compiler makes another
+/// estimate of a square root, and one instruction of a half's division:
+/// those keep the division (`bitcode::reciprocals`), whatever the title's
+/// own selects and signs put between.
+///
+/// This is what lets `MACBOX_RCP_EXACT_SHORT` be on for a GPU family
+/// (`mac_switches::SHORT_RCP_FAMILIES`): run it on a new one before adding
+/// it there. It also fails if a later converter or compiler rounds the
+/// products in between, or makes a worse estimate.
+#[test]
+fn the_short_reciprocal_is_the_division_for_every_float() {
+    let name = "the_short_reciprocal_is_the_division_for_every_float";
+    let Some(m) = bridge(name) else { return };
+    // VOP1 `op v<vdst>, v<src>`, and its VOP3 form with |src|, -|src| or a
+    // clamp.
+    let vop1 = |op: u32, vdst: u32, src: u8| vec![0x7E00_0000 | vdst << 17 | op << 9 | u32::from(v(src))];
+    let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| op << 25 | vdst << 17 | vsrc1 << 9 | src0;
+    let with = |vdst: u8, src: u8, first: u32, second: u32| {
+        let [a, b] = vop3(V_RCP_F32, vdst, v(src), 0, 0);
+        vec![a | first, b | second]
+    };
+    let (abs, clamp, neg) = (1 << 8, 1 << 15, 1 << 29);
+    let (rcp, iflag, sqrt, exp, from_u32, rcp16, widen) = (0x2A, 0x2B, 0x33, 0x25, 0x06, 0x54, 0x0B);
+    let mul = |src0: u8| vop3(V_MUL_F32, 11, v(src0), v(13), 0).to_vec();
+    let of = |op: u32| [vop1(op, 13, 10), vop1(rcp, 11, 13)].concat();
+    // v15 or v14 into v13, by a bit of x.
+    let either = [
+        vop2(0x1B, 13, 128 + 32, 10), // v_and_b32 v13, 32, v10
+        0x7C00_0000 | 0xC5 << 17 | 13 << 9 | 128, // v_cmp_ne_u32 vcc, 0, v13
+        vop2(0x01, 13, u32::from(v(14)), 15), // v_cndmask_b32 v13, v14, v15, vcc
+    ];
+    let roots = [
+        vop1(sqrt, 14, 10),
+        vec![vop2(0x08, 15, 255, 10), 3.0f32.to_bits()], // v_mul_f32 v15, 3.0, v10
+        vop1(sqrt, 15, 15),
+        either.to_vec(),
+        vop1(rcp, 11, 13),
+    ];
+    // The last five keep the division (the short form differs on some).
+    let forms: [(&str, Vec<u32>); 14] = [
+        ("rcp(x)", vop1(rcp, 11, 10)),
+        ("rcp(-|x|)", with(11, 10, abs, neg)),
+        ("clamp(rcp(x))", with(11, 10, clamp, 0)),
+        ("rcp(exp2(x))", of(exp)),
+        ("rcp(rcp(x))", of(rcp)),
+        ("x * rcp(x)", [vop1(rcp, 13, 10), mul(10)].concat()),
+        ("rcp(x) * rcp(x)", [vop1(rcp, 13, 10), mul(13)].concat()),
+        ("rcp_iflag(float(x))", [vop1(from_u32, 13, 10), vop1(iflag, 11, 13)].concat()),
+        ("rcp(-half)", [vop1(widen, 13, 10), with(11, 13, 0, neg)].concat()),
+        ("rcp(half)", of(widen)),
+        ("rcp_f16(x)", vop1(rcp16, 11, 10)),
+        ("rcp(sqrt(x))", of(sqrt)),
+        ("rcp(-sqrt(x))", [vop1(sqrt, 13, 10), with(11, 13, 0, neg)].concat()),
+        ("rcp(a ? sqrt(3 x) : sqrt(x))", roots.concat()),
+    ];
+    let cases = vec![[0u32; 4]; 1 << 20];
+    let mut wrong = Vec::new();
+    for (what, form) in &forms {
+        let body = sweep(form);
+        let start = std::time::Instant::now();
+        let of = |short_rcp| run(m, name, &body, &cases, Options { short_rcp, ..Options::default() });
+        let (Some((division, long)), Some((short, bytes))) = (of(false), of(true)) else {
+            return;
+        };
+        assert_ne!(long, bytes, "{what}: the same program twice");
+        let lanes: Vec<usize> = (0..cases.len()).filter(|&i| division[i] != short[i]).collect();
+        println!("{what}: {} of {} runs of 4096 floats differ ({:.2?})", lanes.len(), cases.len(), start.elapsed());
+        if let Some(first) = lanes.first() {
+            wrong.push(format!("{what}: {} runs of floats, the first from {:#010x}", lanes.len(), first << 12));
+        }
+        if *what != "rcp(x)" {
+            continue;
+        }
+        // The hash is of the reciprocals: 64 runs worked out here, of
+        // operands from 1 up.
+        for lane in (0x3F80_0000usize >> 12..).take(64) {
+            let h = (0..4096).fold(0u32, |h, k| {
+                h.wrapping_mul(0x9E37_79B1).wrapping_add(rcp_rounded((lane as u32) << 12 | k))
+            });
+            assert_eq!(short[lane], h, "the reciprocals of {:#010x} up", lane << 12);
+        }
+    }
+    // Constants, which the compiler works out itself, with denormals kept.
+    for x in [1, 0x007F_FFFF, 0x807F_FFFF, 0x3FFF_FFFF, 0x7F7F_FFFF, 0x7F80_0000] {
+        let body = [vop1(rcp, 0, 0)[0] & !0x1FF | 255, x];
+        let of = |short_rcp| run(m, name, &body, &cases[..32], Options { short_rcp, ..Options::default() });
+        if let (Some((division, _)), Some((short, _))) = (of(false), of(true))
+            && division != short
+        {
+            wrong.push(format!("rcp({x:#010x}), a constant: {:#010x}, not {:#010x}", short[0], division[0]));
+        }
+    }
+    assert!(wrong.is_empty(), "the short reciprocal is not the division on this GPU:\n{}", wrong.join("\n"));
 }
 
 /// Fused f16 multiply-adds whose f32 sum rounds onto (or across) an f16

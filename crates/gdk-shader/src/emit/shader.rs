@@ -711,6 +711,7 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        self.m.settle_reciprocals();
         // Mac: the clean-up passes, before anything is declared about the
         // code (from staged-copy's `finish_linked`); `uses` below then sees
         // what they left. Exact: the module computes the same values and

@@ -16,6 +16,8 @@ pub(crate) mod opt;
 /// (`lower::mem_cache`), and the check of what it reused.
 mod memory_keys;
 pub(crate) use memory_keys::PageKey;
+/// Mac: the short reciprocals that are plain divisions after all.
+mod reciprocals;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -94,6 +96,10 @@ pub(crate) enum Bin {
     And = 10,
     Or = 11,
     Xor = 12,
+    /// A float [`Bin::SDiv`] the host may take from its own estimate of the
+    /// divisor's reciprocal (LLVM's `arcp`): a step off in places
+    /// (`lower::ops`, `Lower::rcp`). Written with SDiv's code.
+    DivEstimate = 13,
 }
 
 /// `atomicrmw` operations.
@@ -1015,7 +1021,7 @@ impl Module {
                         };
                         return Self::slot_join(&[go(*x)?], &[op::CONST, amount, code]);
                     }
-                    Bin::UDiv | Bin::SDiv | Bin::URem => return None,
+                    Bin::UDiv | Bin::SDiv | Bin::URem | Bin::DivEstimate => return None,
                 };
                 Self::slot_join(&[go(*x)?, go(*y)?], &[code])
             }
@@ -1219,7 +1225,7 @@ impl Module {
                             Bin::And => a & b,
                             Bin::Or => a | b,
                             Bin::Xor => a ^ b,
-                            Bin::UDiv | Bin::SDiv | Bin::URem => return None,
+                            Bin::UDiv | Bin::SDiv | Bin::URem | Bin::DivEstimate => return None,
                         };
                         (n > 1 || matches!(op, Bin::And | Bin::Or | Bin::Xor)).then_some(cut(x, n))
                     })(),
@@ -1804,6 +1810,10 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    // The last field: fast-math flags, bit 4 allows a reciprocal.
+                    Op::Bin(Bin::DivEstimate, a, b) => {
+                        w.record(2, &[rel(*a), rel(*b), Bin::SDiv as u64, 1 << 4])
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),

@@ -560,13 +560,12 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
-                // On Apple GPUs the converter's division is the correctly rounded
-                // reciprocal (gdk-gpu's metal::tests::float_exact pins it), so a
-                // rounding of `w * rcp(w / 2)` gives 2.
+                // shortcut: the hardware reciprocal is approximate (1 ULP); this
+                // is the rounded quotient. On Apple GPUs both forms of it are
+                // correctly rounded (gdk-gpu's metal::tests::float_exact pins
+                // them), so a rounding of `w * rcp(w / 2)` gives 2.
                 let a = f(self, 0)?;
-                let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.rcp(a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"

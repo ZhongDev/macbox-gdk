@@ -285,8 +285,7 @@ impl<'a> Lower<'a> {
                 }
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
-                    let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
+                    self.rcp(a)
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;

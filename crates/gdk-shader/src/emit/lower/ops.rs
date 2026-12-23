@@ -193,6 +193,44 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, equal, tie, r)
     }
 
+    /// `1 / x`, rounded to nearest. A plain division is that on an Apple GPU,
+    /// whose compiler makes ten instructions of it. With [`Mac::short_rcp`],
+    /// four that give the same bits there: the hardware's estimate `r` (one
+    /// step off for a tenth of all operands), its error `e = 1 - x * r`, and
+    /// `r + r * e` where `e` is below 1 in size. For a zero, an infinity or
+    /// a NaN `e` is a NaN, and where the GPU flushes the reciprocal to zero
+    /// it is 1: `r` is the result then.
+    ///
+    /// Both FMads must reach the hardware fused, since `e` is lost in a
+    /// rounded product: they are not marked `dx.precise` (nothing here is),
+    /// which makes the converter split them. No rule promises that, nor how
+    /// good the estimate is. gdk-gpu's Metal test
+    /// `the_short_reciprocal_is_the_division_for_every_float` compares all
+    /// 2^32 operands, so a converter or a GPU that differs fails it.
+    ///
+    /// Of a square root the compiler makes its own, worse estimate, and of
+    /// a half the division is one instruction: those go back to the
+    /// division when the module is finished (`bitcode::reciprocals`).
+    ///
+    /// A constant keeps the division: the host's compiler works it out.
+    /// `abs(e)` is for one it finds later: worked out with denormals kept,
+    /// a denormal's reciprocal may be infinite and `e` minus infinity.
+    pub(super) fn rcp(&mut self, x: V) -> V {
+        let c = self.cur;
+        let one = self.s.m.f32(1.0f32.to_bits());
+        if !self.x.mac.short_rcp || matches!(x, V::Const(_)) || self.known.consts.contains_key(&x) {
+            return self.s.m.bin(c, Bin::SDiv, one, x);
+        }
+        let r = self.s.m.bin(c, Bin::DivEstimate, one, x);
+        let minus_zero = self.s.m.f32(0x8000_0000);
+        let minus_x = self.s.m.bin(c, Bin::Sub, minus_zero, x);
+        let e = self.fmad(minus_x, r, one);
+        let nearer = self.fmad(r, e, r);
+        let size = self.unary(6, e);
+        let small = self.s.m.cmp(c, pred::OLT, size, one);
+        self.s.m.select(c, small, nearer, r)
+    }
+
     pub(super) fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,

@@ -1372,6 +1372,15 @@ pub struct Options {
     /// `MACBOX_NATIVE_IMAGE_MINMAX`). For a host GPU that has them: Metal's
     /// from Apple family 9. The shader cache keys on it. Mac.
     pub native_image_minmax: bool,
+    /// `v_rcp_f32`, `v_rcp_iflag_f32`, `v_rcp_f16` and the reciprocal of a
+    /// ray's direction are the host's own estimate put right by one step
+    /// (`lower::ops`, `Lower::rcp`) instead of a division, which its
+    /// compiler makes ten instructions of where this is four. The same bits
+    /// for every operand on a GPU that passes
+    /// `the_short_reciprocal_is_the_division_for_every_float` (gdk-gpu's
+    /// Metal tests); not promised on another. The shader cache keys on it.
+    /// Mac.
+    pub short_rcp: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -2016,6 +2025,7 @@ fn emit_form_with(
             no_mask_join_dead: options.no_mask_join_dead,
             no_helper_waves: options.no_helper_waves,
             native_image_minmax: options.native_image_minmax,
+            short_rcp: options.short_rcp,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

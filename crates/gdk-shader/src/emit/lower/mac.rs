@@ -359,6 +359,9 @@ pub(crate) struct Mac {
     /// programs with no other 64-bit image atomic
     /// (`emit::Options::native_image_minmax`).
     pub native_image_minmax: bool,
+    /// A reciprocal is the host's estimate and one step to the rounded
+    /// result, not a division ([`Lower::rcp`], `emit::Options::short_rcp`).
+    pub short_rcp: bool,
 }
 
 thread_local! {

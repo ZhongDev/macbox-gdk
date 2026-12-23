@@ -69,6 +69,7 @@ const ORDER: Mac = Mac {
     no_mask_join_dead: false,
     no_helper_waves: false,
     native_image_minmax: false,
+    short_rcp: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

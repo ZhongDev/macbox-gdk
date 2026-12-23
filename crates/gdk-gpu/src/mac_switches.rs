@@ -1142,6 +1142,49 @@ fn native_image_minmax_is_for_apple_family_9_and_later() {
     }
 }
 
+/// Whether reciprocals are the GPU's estimate and one step to the rounded
+/// result instead of a division (`gdk_shader::emit::Options::short_rcp`):
+/// by default on the Metal backend on the GPU families whose every
+/// reciprocal was compared. `MACBOX_RCP_EXACT_SHORT=0`: divisions, as
+/// before.
+pub(crate) fn short_rcp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MACBOX_RCP_EXACT_SHORT").ok();
+        let on = short_rcp_of(value.as_deref(), metal_family());
+        if on {
+            tracing::info!("reciprocals are the short exact form (MACBOX_RCP_EXACT_SHORT=0: divisions)");
+        }
+        on
+    })
+}
+
+/// The Apple GPU families (1010 is family 10) on which
+/// `metal::tests::float_exact` has compared the short reciprocal with the
+/// division for all 2^32 floats. Add one after running
+/// `the_short_reciprocal_is_the_division_for_every_float` on it.
+const SHORT_RCP_FAMILIES: [u64; 1] = [1010];
+
+/// [`short_rcp`], from the setting and the Apple GPU family.
+fn short_rcp_of(value: Option<&str>, family: u64) -> bool {
+    SHORT_RCP_FAMILIES.contains(&family) && setting(value.map(str::trim), true)
+}
+
+#[test]
+fn the_short_reciprocal_is_for_the_families_it_was_compared_on() {
+    for (value, family, on) in [
+        (None, 1010, true),
+        (Some("1"), 1010, true),
+        (Some("0"), 1010, false),
+        (None, 1009, false),
+        (Some("1"), 1009, false),
+        (Some("1"), 1011, false),
+        (Some("1"), 0, false),
+    ] {
+        assert_eq!(short_rcp_of(value, family), on, "{value:?}, family {family}");
+    }
+}
+
 /// The Metal device's Apple GPU family (1010 is family 10), 0 without the
 /// Metal backend.
 fn metal_family() -> u64 {
