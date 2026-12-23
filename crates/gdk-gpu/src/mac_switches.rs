@@ -1275,13 +1275,13 @@ pub(crate) fn hw_rays_flush() -> bool {
 
 /// With [`hw_rays`]: triangles outside their tree's root box are left out,
 /// and a tree with many is built again (`crate::metal::rays`): by default.
-/// `MACBOX_HW_RAYS_GUARD=0`: every triangle is built as it was read.
-pub(crate) fn hw_rays_guard() -> bool {
+/// `MACBOX_HW_RAYS_ROOT_BOX=0`: every triangle is built as it was read.
+pub(crate) fn hw_rays_root_box() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HW_RAYS_GUARD").ok().as_deref().map(str::trim), true);
+        let on = setting(std::env::var("MACBOX_HW_RAYS_ROOT_BOX").ok().as_deref().map(str::trim), true);
         if !on {
-            tracing::info!("MACBOX_HW_RAYS_GUARD=0: triangles outside their tree's root box are built like any other");
+            tracing::info!("MACBOX_HW_RAYS_ROOT_BOX=0: triangles outside their tree's root box are built like any other");
         }
         on
     })

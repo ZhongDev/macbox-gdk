@@ -852,8 +852,8 @@ pub(crate) struct Rays {
     /// The caches are pushed out before trees with a second buffer are read
     /// (`MACBOX_HW_RAYS_FLUSH`).
     flush: bool,
-    /// Corners are held against the root box (`MACBOX_HW_RAYS_GUARD`).
-    guard: bool,
+    /// Corners are held against the root box (`MACBOX_HW_RAYS_ROOT_BOX`).
+    root_box: bool,
     /// Such trees are looked at before, after and later
     /// (`MACBOX_METAL_STATS=2`).
     looks: bool,
@@ -1029,7 +1029,7 @@ impl Rays {
                 ..Default::default()
             }),
             flush: crate::mac_switches::hw_rays_flush(),
-            guard: crate::mac_switches::hw_rays_guard(),
+            root_box: crate::mac_switches::hw_rays_root_box(),
             looks: crate::pipeline::profile_id::on(),
         };
         // SAFETY: inside the ray data, which nothing else has yet.
@@ -1205,7 +1205,7 @@ impl Rays {
             return None;
         };
         b.triangles = triangles;
-        if self.guard {
+        if self.root_box {
             flags |= GUARD;
         }
         if flags & AGAIN != 0 || b.strayed.is_some_and(|f| frame.wrapping_sub(f) < STRAYED) {

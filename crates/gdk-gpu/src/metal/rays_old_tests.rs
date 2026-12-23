@@ -176,7 +176,7 @@ fn a_tree_written_through_another_buffer_is_read_as_written() {
         let c = r.counts();
         assert_eq!((c.old.flushes - flushes, c.bottoms_invalid), (120, 0), "{c:?}");
         // To compare with: not a rule, but what the GPU does.
-        let without = with(m, ROOM, |r| (r.flush, r.guard) = (false, false));
+        let without = with(m, ROOM, |r| (r.flush, r.root_box) = (false, false));
         println!("{by:?}: read wrong without it {} of 40", t.builds(&without, by, 0, 40));
         assert_eq!(without.counts().old.flushes, 0);
     }
@@ -188,7 +188,7 @@ fn a_tree_written_through_another_buffer_is_read_as_written() {
 fn a_tree_half_in_the_caches_is_read_as_written() {
     let Some(m) = bridge("a_tree_half_in_the_caches_is_read_as_written") else { return };
     let r = small(m, ROOM);
-    let without = with(m, ROOM, |r| (r.flush, r.guard) = (false, false));
+    let without = with(m, ROOM, |r| (r.flush, r.root_box) = (false, false));
     for swap in [false, true] {
         let t = Spanned::new(m, swap);
         for kib in [3328, 3584, 3840, 4096, 4224] {
@@ -252,7 +252,7 @@ fn a_triangle_outside_its_trees_root_box_is_left_out() {
             w.write(at, &words);
         }
         // Not to be held against the box: nothing is left out.
-        let without = with(m, SMALL, |r| r.guard = false);
+        let without = with(m, SMALL, |r| r.root_box = false);
         w.build(&without, &asks);
         assert_eq!(without.counts().old.outside, [[0; 2]; 2]);
     }
