@@ -23,30 +23,36 @@ fn mode() -> UpscaleMode {
     *MODE.get_or_init(|| mode_for(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref()))
 }
 
-/// Upscale flag bit 20: MetalFX temporal scaling takes a constant 1.0
-/// exposure texture instead of its auto exposure where the title asked for
-/// auto or passed no exposure texture.
-const UNIT_EXPOSURE: u64 = 1 << 20;
+/// Upscale flag bits 32 to 63: the exposure (`f32` bits) MetalFX temporal
+/// scaling is held at instead of its auto exposure where the title asked for
+/// auto or passed no exposure texture; 0: auto.
+const HELD_EXPOSURE: u32 = 32;
 
-/// [`unit_exposure`]'s rule: `unit` turns it on; anything else is `auto`.
-fn unit_exposure_for(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("unit")
+/// [`held_exposure`]'s rule: `unit` is 1, a number above 0 is itself, 0.01 to
+/// 100; anything else is `auto`.
+fn held_exposure_for(value: Option<&str>) -> Option<f32> {
+    let value = value?.trim();
+    if value == "unit" {
+        return Some(1.0);
+    }
+    value.parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).map(|v| v.clamp(0.01, 100.0))
 }
 
-/// `MACBOX_METALFX_EXPOSURE=unit`: a fixed exposure of 1.0 for MetalFX
+/// `MACBOX_METALFX_EXPOSURE=unit|<number>`: a fixed exposure for MetalFX
 /// temporal scaling. Auto exposure reduces the whole colour input to one
 /// value, so a single +Inf or NaN texel can black out a whole frame; with a
 /// fixed exposure the damage stays at that texel. Opt-in: a fixed exposure
 /// does not follow the scene, which can show as ghosting or flicker on
-/// bright HDR content, so the default stays `auto`.
-fn unit_exposure() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = unit_exposure_for(std::env::var("MACBOX_METALFX_EXPOSURE").ok().as_deref());
-        if on {
-            tracing::info!("MACBOX_METALFX_EXPOSURE=unit: MetalFX temporal scaling uses a fixed exposure of 1.0 instead of auto");
+/// bright HDR content, so the default stays `auto`. The brightness at which
+/// history holds on moves with the number: below 1 it does for brighter light.
+fn held_exposure() -> Option<f32> {
+    static HELD: OnceLock<Option<f32>> = OnceLock::new();
+    *HELD.get_or_init(|| {
+        let held = held_exposure_for(std::env::var("MACBOX_METALFX_EXPOSURE").ok().as_deref());
+        if let Some(held) = held {
+            tracing::info!(held, "MACBOX_METALFX_EXPOSURE: MetalFX temporal scaling uses a fixed exposure instead of auto");
         }
-        on
+        held
     })
 }
 
@@ -305,7 +311,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             | (u64::from(reset) << 16)
             | (u64::from(sharpen) << 17)
             | ((m as u64) << 18)
-            | if unit_exposure() { UNIT_EXPOSURE } else { 0 };
+            | (u64::from(held_exposure().map_or(0, f32::to_bits)) << HELD_EXPOSURE);
         let udesc = gdk_gpu::external::TemporalUpscale {
             color: d.resources[0].resource.cast(),
             depth: d.resources[1].resource.cast(),
@@ -341,7 +347,7 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{UNIT_EXPOSURE, UpscaleMode, jitter_offset, jitter_phases, mode_for, ratio_for, render_size, scale_for, selected_for, unit_exposure_for};
+    use super::{UpscaleMode, held_exposure_for, jitter_offset, jitter_phases, mode_for, ratio_for, render_size, scale_for, selected_for};
 
     const TABLE: [f32; 5] = [1.0, 1.5, 1.7, 2.0, 3.0];
 
@@ -390,18 +396,16 @@ mod tests {
         assert_eq!(scale_for(Some("0.2")), 0.35);
     }
 
-    /// The exposure switch is `auto` unless set to `unit`, and its flag sits
-    /// above the reset, sharpen and mode bits (16 to 19).
+    /// The exposure switch is `auto` unless set to `unit` or a number, which
+    /// is kept between 0.01 and 100.
     #[test]
-    fn the_exposure_switch_is_auto_unless_unit() {
-        assert!(!unit_exposure_for(None));
-        assert!(!unit_exposure_for(Some("")));
-        assert!(!unit_exposure_for(Some("auto")));
-        assert!(!unit_exposure_for(Some("1")));
-        assert!(unit_exposure_for(Some("unit")));
-        assert!(unit_exposure_for(Some(" unit ")));
-        assert_eq!(UNIT_EXPOSURE, 1 << 20);
-        assert_eq!(UNIT_EXPOSURE & (0xffff | (1 << 16) | (1 << 17) | (3 << 18)), 0);
+    fn the_exposure_switch_is_auto_unless_unit_or_a_number() {
+        for auto in [None, Some(""), Some("auto"), Some("0"), Some("-1"), Some("NaN"), Some("inf"), Some("1,5")] {
+            assert_eq!(held_exposure_for(auto), None, "{auto:?}");
+        }
+        for (value, held) in [("unit", 1.0), (" unit ", 1.0), ("1", 1.0), (" 0.03 ", 0.03), ("0.001", 0.01), ("1e6", 100.0)] {
+            assert_eq!(held_exposure_for(Some(value)), Some(held), "{value}");
+        }
     }
 
     #[test]

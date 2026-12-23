@@ -329,6 +329,15 @@ static void check_pack(void)
         run_texels(exposure, one, 1, 1, MTLPixelFormatR16Float, 2, &got);
         CHECK(got == exposures[i][1], "exposure %08x became %04x, not %04x", exposures[i][0], got, exposures[i][1]);
     }
+    // An exposure held at a number (MACBOX_METALFX_EXPOSURE) in halves, as the
+    // GPU writes it; the last rounds up into the next power of two.
+    const float held[] = { 0.01f, 0.03f, 0.3333f, 1, 1.5f, 65.53f, 100, 0.99999f };
+    for (size_t i = 0; i < sizeof(held) / sizeof(*held); i++) {
+        float one[4] = { held[i] };
+        uint16_t got = 0;
+        run_texels(exposure, one, 1, 1, MTLPixelFormatR16Float, 2, &got);
+        CHECK(got == half_bits(held[i]), "%g is %04x, not %04x", held[i], got, half_bits(held[i]));
+    }
     free(in);
     free(out);
 }

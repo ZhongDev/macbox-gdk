@@ -4383,7 +4383,7 @@ static id<MTLTexture> mfx_out;
 static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
-static id<MTLTexture> mfx_unit_exp;
+static id<MTLTexture> mfx_held_exp;
 
 // MetalFX temporal upscaling needs a process with a valid code signature.
 // Without one the Neural Engine refuses to compile the scaler's model. After
@@ -4451,14 +4451,29 @@ static id<MTLTexture> ensure_mfx_exp(void)
     return mfx_exp;
 }
 
-// A 1x1 R16Float exposure texture holding 1.0, for MACBOX_METALFX_EXPOSURE=unit
-// (upscale flag bit 20). MetalFX's auto exposure reduces the whole colour input
-// to one value, so a single +Inf or NaN texel can black out the whole upscaled
-// frame; a fixed exposure keeps the damage to that texel. nil if it cannot be
-// made, in which case the caller keeps auto exposure.
-static id<MTLTexture> ensure_mfx_unit_exp(void)
+// The binary16 bits of `v`, a number within its normal range.
+static uint16_t half_bits(float v)
 {
-    if (mfx_unit_exp) return mfx_unit_exp;
+    int e;
+    float m = frexpf(v, &e); // 0.5 to 1; a mantissa that rounds up to 1024 carries into the exponent
+    return (uint16_t)(((uint32_t)(e + 14) << 10) + (uint32_t)lrintf((2.0f * m - 1.0f) * 1024.0f));
+}
+
+// A 1x1 R16Float exposure texture holding `value`, for MACBOX_METALFX_EXPOSURE
+// (upscale flag bits 32 to 63). MetalFX's auto exposure reduces the whole colour
+// input to one value, so a single +Inf or NaN texel can black out the whole
+// upscaled frame; a fixed exposure keeps the damage to that texel. One value a
+// run (only tests change it, once the GPU is done with the last). nil if it
+// cannot be made, in which case the caller keeps auto exposure.
+static id<MTLTexture> ensure_mfx_held_exp(float value)
+{
+    static uint16_t holds;
+    uint16_t half = half_bits(value);
+    if (mfx_held_exp) {
+        if (holds != half) [mfx_held_exp replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&half bytesPerRow:2];
+        holds = half;
+        return mfx_held_exp;
+    }
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
                                                                                  width:1 height:1 mipmapped:NO];
     d.storageMode = MTLStorageModeShared;
@@ -4466,11 +4481,11 @@ static id<MTLTexture> ensure_mfx_unit_exp(void)
     d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> t = [device newTextureWithDescriptor:d];
     if (!t) return nil;
-    uint16_t one = 0x3c00u; // 1.0 in binary16
-    [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
+    [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&half bytesPerRow:2];
     make_resident(t);
-    mfx_unit_exp = t;
-    return mfx_unit_exp;
+    holds = half;
+    mfx_held_exp = t;
+    return mfx_held_exp;
 }
 
 struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, z0, _pad; };
@@ -7136,11 +7151,12 @@ static NTSTATUS submit(void *p)
                     && mfx_temporal_allowed()) {
                     // Auto exposure when the title asks for it or passes no exposure
                     // texture (FidelityFX ignores a texture under its auto flag, so it
-                    // may be stale). Bit 20 (MACBOX_METALFX_EXPOSURE=unit) swaps auto
-                    // for a constant 1.0 texture; a title's own texture is used as before.
+                    // may be stale). Bits 32 to 63 (MACBOX_METALFX_EXPOSURE) swap auto
+                    // for a constant texture; a title's own texture is used as before.
                     int title_wants_auto = ((uflags & 0x20ull) != 0) || !exp_tex;
-                    id<MTLTexture> unit_exp = (title_wants_auto && (uflags & (1ull << 20)) != 0) ? ensure_mfx_unit_exp() : nil;
-                    int auto_exp = title_wants_auto && !unit_exp;
+                    float held = as_float(uflags >> 32);
+                    id<MTLTexture> held_exp = title_wants_auto && held >= 0.01f && held <= 100.0f ? ensure_mfx_held_exp(held) : nil;
+                    int auto_exp = title_wants_auto && !held_exp;
                     int disp_mv = (uflags & 0x2ull) != 0;
                     int jit_mv = (uflags & 0x4ull) != 0;
                     int dyn_res = ((uflags & 0x40ull) != 0) || in_w != color_view.width || in_h != color_view.height;
@@ -7195,10 +7211,10 @@ static NTSTATUS submit(void *p)
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;
-                            fprintf(stderr, "macbox_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d unit_exp=%d dyn=%d)\n",
+                            fprintf(stderr, "macbox_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d held_exp=%g dyn=%d)\n",
                                     (unsigned long)want.in_w, (unsigned long)want.in_h, (unsigned long)want.out_w, (unsigned long)want.out_h,
                                     (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt, (unsigned long)want.motion_fmt,
-                                    (unsigned long)want.reactive_fmt, auto_exp, unit_exp != nil, dyn_res);
+                                    (unsigned long)want.reactive_fmt, auto_exp, held_exp ? held : 0.0f, dyn_res);
                         } else {
                             fprintf(stderr, "macbox_metal: MetalFX temporal scaler unsupported for cfmt=%lu dfmt=%lu mfmt=%lu %lux%lu->%lux%lu; falling back\n",
                                     (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt, (unsigned long)want.motion_fmt,
@@ -7221,7 +7237,7 @@ static NTSTATUS submit(void *p)
                         if (!cb_retain) cb_retain = [NSMutableArray new];
                         id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain) : nil;
                         if (out_tex) {
-                            id<MTLTexture> exp_r16 = unit_exp;
+                            id<MTLTexture> exp_r16 = held_exp;
                             if (!title_wants_auto && exp_tex) {
                                 if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
                                     exp_r16 = exp_tex;

@@ -2824,14 +2824,14 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
     }
 }
 
-/// `MACBOX_METALFX_EXPOSURE=unit` (upscale flag bit 20): a gray 0.5 frame
-/// with one +Inf texel keeps its gray through MetalFX with the unit exposure
-/// texture. Without the bit (auto exposure, which the frame's +Inf can black
-/// out) only completion without GPU errors is checked: what auto exposure
-/// makes of it is MetalFX's and can change between macOS releases.
+/// `MACBOX_METALFX_EXPOSURE` (upscale flag bits 32 to 63): a gray 0.5 frame
+/// with one +Inf texel keeps its gray through MetalFX with the exposure held,
+/// at 1 or another number. Without them (auto exposure, which the frame's +Inf
+/// can black out) only completion without GPU errors is checked: what auto
+/// exposure makes of it is MetalFX's and can change between macOS releases.
 #[test]
-fn temporal_upscale_unit_exposure_survives_inf_texel() {
-    let Some(m) = bridge("temporal_upscale_unit_exposure_survives_inf_texel") else { return };
+fn temporal_upscale_held_exposure_survives_inf_texel() {
+    let Some(m) = bridge("temporal_upscale_held_exposure_survives_inf_texel") else { return };
     let (in_w, in_h) = (64u32, 64u32);
     let (out_w, out_h) = (128u32, 128u32);
     let color = m.texture(TextureArgs {
@@ -2868,11 +2868,11 @@ fn temporal_upscale_unit_exposure_survives_inf_texel() {
         let scale = f32::exp2(((w >> 27) as i32 - 24) as f32);
         [(w & 0x1ff) as f32 * scale, ((w >> 9) & 0x1ff) as f32 * scale, ((w >> 18) & 0x1ff) as f32 * scale]
     };
-    // HDR, inverted depth, auto exposure asked for, reset; then bit 20 or not.
-    for unit in [true, false] {
+    // HDR, inverted depth, auto exposure asked for, reset; then held or not.
+    for held in [1.0f32, 0.03, 100.0, 0.0] {
         let errors_before = m.errors();
         let mut commands = Stream::default();
-        let flags = 0x01u64 | 0x08 | 0x20 | (1 << 16) | (u64::from(unit) << 20);
+        let flags = 0x01u64 | 0x08 | 0x20 | (1 << 16) | (u64::from(held.to_bits()) << 32);
         commands.temporal_upscale(
             color.handle,
             depth.handle,
@@ -2890,14 +2890,14 @@ fn temporal_upscale_unit_exposure_survives_inf_texel() {
             flags,
         );
         let serial = m.submit(&mut commands).expect("submit +Inf temporal upscale");
-        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "+Inf temporal upscale timed out (unit={unit})");
-        assert_eq!(m.errors(), errors_before, "MetalFX temporal upscale of a +Inf frame made GPU errors (unit={unit})");
-        if unit {
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "+Inf temporal upscale timed out (held at {held})");
+        assert_eq!(m.errors(), errors_before, "MetalFX temporal upscale of a +Inf frame made GPU errors (held at {held})");
+        if held > 0.0 {
             let mut packed = vec![0u32; (out_w * out_h) as usize];
             m.texture_region(dst.handle, false, (out_w, out_h), packed.as_mut_ptr().cast(), (out_w * 4) as usize);
             let center = unpack(packed[(64 * out_w + 64) as usize]);
             for c in center {
-                assert!((c - 0.5).abs() < 0.1, "unit exposure: the +Inf texel blacked out the frame, center={center:?}");
+                assert!((c - 0.5).abs() < 0.1, "exposure held at {held}: the +Inf texel blacked out the frame, center={center:?}");
             }
         }
     }
