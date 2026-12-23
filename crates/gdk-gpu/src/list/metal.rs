@@ -1861,6 +1861,10 @@ impl Recording {
         if stages.len() < n_stages {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
+        let stand_in = self.stand_in(p);
+        if p.conservative {
+            CONSERVATIVE_DRAWS[usize::from(stand_in.is_none())].fetch_add(1, Ordering::Relaxed);
+        }
         let mut ok_stages = true;
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
@@ -1868,7 +1872,7 @@ impl Recording {
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if p.geometry.is_some() || stand_in.is_some() => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -1938,11 +1942,15 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, p.depth)) {
-            s.render_pipeline(p.handle, p.depth);
-            self.pass_rpipe = Some((p.handle, p.depth));
+        let handle = stand_in.map_or(p.handle, |p| p.handle);
+        if self.pass_rpipe != Some((handle, p.depth)) {
+            s.render_pipeline(handle, p.depth);
+            self.pass_rpipe = Some((handle, p.depth));
         }
-        let r = p.raster;
+        let mut r = p.raster;
+        if stand_in.is_some() {
+            r.cull = 0;
+        }
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
         if self.pass_raster != Some(rkey) {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
@@ -2015,6 +2023,11 @@ impl Recording {
             s.args(*stage, heaps, args);
             s.fix_bytes(fixes);
         }
+        if stand_in.is_some() {
+            let [width, height] = self.viewports.first().map_or([1.0; 2], |v| [v[2], v[3]]);
+            let pixel = gdk_shader::emit::conservative_constants(width, height).map(u32::to_le_bytes);
+            s.args(RenderStage::Mesh, (0, 0), pixel.as_flattened());
+        }
         self.stage_args = stages;
         Some(p)
     }
@@ -2028,6 +2041,15 @@ static QUAD_DRAWS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// [`QUAD_DRAWS`] since the last call.
 pub(crate) fn take_quad_draws() -> [u64; 3] {
     QUAD_DRAWS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// mac: draws of pipelines that ask for conservative rasterization, through
+/// what stands in for it and plainly.
+static CONSERVATIVE_DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`CONSERVATIVE_DRAWS`] since the last call.
+pub(crate) fn take_conservative_draws() -> [u64; 2] {
+    CONSERVATIVE_DRAWS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
 }
 
 /// Whether a stage of `p` stores to memory, a view or a root view.
@@ -2155,6 +2177,8 @@ fn smallest(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
 /// The console's rectangle lists: three corners each, the fourth added by
 /// the pipeline's geometry program.
 const RECTANGLE_LIST: u32 = 17;
+/// `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST`.
+const TRIANGLE_LIST: u32 = 4;
 
 /// `D3D_PRIMITIVE_TOPOLOGY` as `MTLPrimitiveType`. The console's triangle
 /// fans, line loops, quads and quad strips are drawn as triangle lists, as
@@ -2429,13 +2453,25 @@ impl Recording {
     /// direct draw by [`Recording::drop_rect_list`], an indirect one as
     /// indirect).
     fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
-        let sizes = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.geometry);
-        match (self.topology, sizes) {
-            (RECTANGLE_LIST, None) => Err(()),
-            (RECTANGLE_LIST, Some(s)) => Ok(Some(s)),
-            (t, Some(s)) if primitive(t) == Some(3) => Ok(Some(s)),
-            _ => Ok(None),
+        match crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| self.geometry_sizes(p)) {
+            None if self.topology == RECTANGLE_LIST => Err(()),
+            sizes => Ok(sizes),
         }
+    }
+
+    /// The draw sizes of `p`'s geometry program, for a draw that goes
+    /// through one.
+    fn geometry_sizes(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<crate::metal::stream::GeometrySizes> {
+        match self.stand_in(p) {
+            Some(s) => Some(s.threads),
+            None => p.geometry.filter(|_| self.topology == RECTANGLE_LIST || primitive(self.topology) == Some(3)),
+        }
+    }
+
+    /// What draws in `p`'s place, as its state asks for conservative
+    /// rasterization: for triangle lists only. The others are drawn plainly.
+    fn stand_in(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<crate::metal::RenderPipeline> {
+        p.stand_in.filter(|_| self.topology == TRIANGLE_LIST)
     }
 
     /// A direct draw of a rectangle list whose pipeline has neither a
@@ -2475,8 +2511,8 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if r.bind_draw().is_some() {
-            match geometry {
+        if let Some(p) = r.bind_draw() {
+            match r.geometry_sizes(p) {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
             }
@@ -2518,8 +2554,8 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
         let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
-        if r.bind_draw().is_some() {
-            match geometry {
+        if let Some(p) = r.bind_draw() {
+            match r.geometry_sizes(p) {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
                 Some(sizes) => {
@@ -3407,6 +3443,7 @@ impl Recording {
             _ => None,
         };
         let Some(p) = self.bind_draw() else { return true };
+        let geometry = geometry.and_then(|_| self.geometry_sizes(p));
         let what = match (kind, geometry, primitive, index) {
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
@@ -7480,6 +7517,151 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    /// A pipeline that asks for conservative rasterization, drawn through a
+    /// list: triangle lists, plain, indexed and indirect, get every cell of a
+    /// grid their triangles touch and no other; a triangle strip is drawn
+    /// plainly, as is everything by pipelines whose pixel program is not the
+    /// same all over a triangle or that do not ask. Each draw is counted.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn triangle_lists_drawn_conservatively_get_every_cell_they_touch() {
+        use crate::conservative_bench::{GRIDS, PS, Triangle, VS, scenes, tally, words};
+        use crate::pipeline::{Shader, Translated, host::GraphicsState, object_for_test};
+        use gdk_shader::emit::{HostShader, UserData};
+        use windows::Win32::Graphics::Direct3D12::*;
+        const PS_DEPTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-conservative-depth.dxil"));
+        let name = "triangle_lists_drawn_conservatively_get_every_cell_they_touch";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let list_at = list.list;
+        let shader = |stage, hw, dxil: &[u8]| {
+            let constant = |index| UserData { index, slot: 0, root: RootType::Constants, dword: index };
+            let host = HostShader {
+                stage: hw,
+                dxil: dxil.to_vec(),
+                user_data: (0..4).map(constant).collect(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: vec![1],
+                root_uavs: vec![2],
+                root_srv_bytes: Vec::new(),
+                memory: false,
+                memory_writes: false,
+                view_addresses: false,
+                heap: false,
+                heap_writes: false,
+                view_marks: false,
+                host_reads: Default::default(),
+            };
+            Shader::for_test(stage, Translated { host, used: Vec::new() })
+        };
+        let pipeline = |pixel, conservative| {
+            let mut g = GraphicsState::default();
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g.samples.Count = 1;
+            g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+            g.rasterizer.DepthClipEnable = true.into();
+            g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE(conservative);
+            let stages = vec![shader("vertex", gdk_shader::HwStage::Vs, VS), shader("pixel", gdk_shader::HwStage::Ps, pixel)];
+            let p = object_for_test(stages, g);
+            let made = (0..1000).find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                crate::pipeline::metal_pipeline(p)
+            });
+            (p, made.expect("the pipeline"))
+        };
+        let (asks, made) = pipeline(PS, 1);
+        assert!(made.conservative && made.stand_in.is_some());
+        let (depth, made) = pipeline(PS_DEPTH, 1);
+        assert!(made.conservative && made.stand_in.is_none(), "a pixel program that reads its depth");
+        let (plain, made) = pipeline(PS, 0);
+        assert!(!made.conservative && made.stand_in.is_none());
+
+        // Corners at 0, then as they are and in a second buffer the other way
+        // round, with indices that undo it; the cells' marks; a draw's
+        // record and an indexed one's.
+        let grid = GRIDS[0];
+        let scene: Vec<Triangle> = scenes(96).into_iter().next().expect("small boxes").1;
+        let count = scene.len() as u32 * 3;
+        let corners: Vec<[f32; 4]> = scene.concat();
+        let turned: Vec<[f32; 4]> = corners.iter().rev().copied().collect();
+        let buffers = [(); 4].map(|_| {
+            let b = test_buffer(1 << 16);
+            let (at, len) = buffer_bytes(b).expect("buffer memory");
+            crate::metal::memory::wrap(at as usize, len as usize);
+            (b, at)
+        });
+        let [(_, forth), (_, back), (_, marks), (other, others)] = buffers;
+        // SAFETY: our own buffers, large enough, written while nothing runs.
+        unsafe {
+            std::ptr::copy_nonoverlapping(corners.as_ptr(), forth.cast(), corners.len());
+            std::ptr::copy_nonoverlapping(turned.as_ptr(), back.cast(), turned.len());
+            for i in 0..count {
+                others.cast::<u32>().add(1024 + i as usize).write(count - 1 - i);
+            }
+            others.cast::<[u32; 4]>().write([count, 1, 0, 0]);
+            others.add(64).cast::<[u32; 5]>().write([count, 1, 0, 0, 0]);
+        }
+        let marks_len = scene.len() * words(grid);
+        let run = |p: This, topology_kind: u32, corners: *mut u8, draw_it: &dyn Fn()| -> (Vec<Vec<u32>>, [u64; 2]) {
+            // SAFETY: as above.
+            unsafe { std::ptr::write_bytes(marks, 0, marks_len * 4) };
+            take_conservative_draws();
+            with_state(list_at, |r| *r = Recording::default());
+            set_pipeline(list_at, p);
+            topology(list_at, topology_kind);
+            let v = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: grid.0 as f32, Height: grid.1 as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+            viewports(list_at, 1, &v);
+            scissors(list_at, 1, &RECT { left: 0, top: 0, right: grid.0 as i32, bottom: grid.1 as i32 });
+            graphics_constants(list_at, 0, 4, [grid.0, words(grid) as u32, 0, 0].as_ptr(), 0);
+            graphics_view(list_at, 1, corners as u64);
+            graphics_view(list_at, 2, marks as u64);
+            draw_it();
+            list.run(m);
+            // SAFETY: as above; the GPU is done.
+            let cells = unsafe { std::slice::from_raw_parts(marks.cast::<u32>(), marks_len) };
+            let mut cells: Vec<_> = cells.chunks(words(grid)).map(<[u32]>::to_vec).collect();
+            // A triangle is numbered by its corners' indices.
+            if corners == back {
+                cells.reverse();
+            }
+            (cells, take_conservative_draws())
+        };
+        let index = IndexView { address: others as u64 + 4096, size: count * 4, format: 42 };
+        let null = std::ptr::null();
+        let direct = || draw(list_at, count, 1, 0, 0);
+        let indexed = || {
+            index_buffer(list_at, &index);
+            draw_indexed(list_at, count, 1, 0, 0, 0);
+        };
+        let indirect = || execute_indirect(list_at, crate::signature::test_signature(16, 0), 1, other, 0, null, 0);
+        let indirect_indexed = || {
+            index_buffer(list_at, &index);
+            execute_indirect(list_at, crate::signature::test_signature(20, 1), 1, other, 64, null, 0);
+        };
+        let whole = tally(&scene, &run(asks, TRIANGLE_LIST, forth, &direct).0, grid, true);
+        assert!(whole.touched > 0);
+        let ways: [(&str, *mut u8, &dyn Fn()); 4] =
+            [("direct", forth, &direct), ("indexed", back, &indexed), ("indirect", forth, &indirect), ("indexed indirect", back, &indirect_indexed)];
+        for (way, corners, draw_it) in ways {
+            let (cells, draws) = run(asks, TRIANGLE_LIST, corners, draw_it);
+            let got = tally(&scene, &cells, grid, true);
+            assert_eq!((got.missed, got.extra, draws), (0, 0, [1, 0]), "{way}: {got:?}");
+            let (cells, draws) = run(plain, TRIANGLE_LIST, corners, draw_it);
+            let got = tally(&scene, &cells, grid, true);
+            assert!(got.missed > 0 && got.extra == 0, "{way}, plainly: {got:?}");
+            assert_eq!(draws, [0, 0], "{way}: it does not ask");
+        }
+        let strip = |p| run(p, 5, forth, &direct);
+        let ((asked, draws), (not, _)) = (strip(asks), strip(plain));
+        assert_eq!(draws, [0, 1], "a strip is drawn plainly");
+        assert!(asked == not, "a strip is drawn as without");
+        assert_eq!(run(depth, TRIANGLE_LIST, forth, &direct).1, [0, 1]);
+        for p in [asks, depth, plain] {
+            crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
+        }
     }
 
     /// A rectangle list drawn with a triangle-type pipeline that has an

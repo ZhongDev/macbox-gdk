@@ -87,6 +87,10 @@
 //!   vertex shader's outputs completes each rectangle with its fourth
 //!   corner opposite the right angle ([`right_angle`]), as the console's
 //!   hardware does.
+//! * **Conservative rasterization** ([`conservative_gs`]): on hosts without
+//!   it, a geometry shader made from a vertex shader's outputs draws a shape
+//!   over every pixel each triangle touches, for pixel programs that run the
+//!   same over it ([`same_over_a_box`]).
 //! * **Non-provoking vertex values** : a pixel program's reads of
 //!   P10 and P20 (`v_interp_mov_f32`) are flat inputs of their own
 //!   ([`VERTEX_DELTAS`]), which a geometry shader made from the vertex
@@ -343,10 +347,12 @@ mod mask_flag_tests;
 mod mask_join_tests;
 #[cfg(test)]
 mod scalar_pack_tests;
+mod conservative;
 mod deltas;
 mod quad_ps;
 mod ray_sites;
 mod rect;
+pub use conservative::{Cull, conservative_constants, conservative_gs, same_over_a_box};
 pub use container::sign as sign_container;
 pub use quad_ps::quad_mask_ps;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};

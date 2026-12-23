@@ -764,6 +764,9 @@ impl Metal {
                 // mac (`crate::quad_mask`): masked draws with the form that
                 // discards, drawn whole while it is not made, skipped.
                 quad_draws = ?crate::list::metal::take_quad_draws(),
+                // Draws that ask for conservative rasterization: through what
+                // stands in for it, and plainly.
+                conservative_draws = ?crate::list::metal::take_conservative_draws(),
                 clear_passes_saved = crate::clear_merge::take_saved(),
                 rect_clears = crate::list::metal::take_rect_clears(),
                 empty_dispatches = ?crate::list::metal::take_empty_dispatches(),

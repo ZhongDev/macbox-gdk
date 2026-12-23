@@ -13,6 +13,12 @@
 //! shader as a mesh program. Quads are drawn as triangle lists, as on the
 //! D3D12 path.
 //!
+//! Conservative rasterization, which Apple's GPUs have not, is dropped (said
+//! once for each pipeline) unless `MACBOX_CONSERVATIVE_GRID=1`: then triangle
+//! lists of pipelines without targets whose pixel program runs the same all
+//! over a triangle go through a geometry shader too, which draws a shape over
+//! every pixel the triangle touches (`gdk_shader::emit::conservative_gs`).
+//!
 //! Input layouts are Metal's vertex fetch (`metal-bridge.sh`): each element
 //! by its semantic, the title's slot at buffer 6 + slot, strides with each
 //! draw's buffers. A rectangle list drawn with an input layout is expanded
@@ -30,7 +36,7 @@ use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
 use super::layout::{Layout, layout};
 use crate::metal::format::{self, mtl};
 use crate::metal::stream::GeometrySizes;
-use crate::metal::{DepthArgs, Handle, Program, RenderTargets, VertexInput, blend_word};
+use crate::metal::{DepthArgs, Handle, Program, RenderPipeline, RenderTargets, VertexInput, blend_word};
 
 /// What a draw sets besides the pipeline: `MTLCullMode`, `MTLWinding`,
 /// `MTLTriangleFillMode`, depth bias, slope and clamp, `MTLDepthClipMode`.
@@ -75,6 +81,13 @@ pub(crate) struct MetalPipeline {
     /// A pipeline with a geometry program: its draw sizes. Its vertex
     /// program's arguments go to the object stage.
     pub(crate) geometry: Option<GeometrySizes>,
+    /// Its state asks for conservative rasterization, which Apple's GPUs
+    /// have not.
+    pub(crate) conservative: bool,
+    /// The pipeline that stands in for that in triangle lists
+    /// ([`conservative_stand_in`]). It leaves out the faces the state culls
+    /// itself, and its vertex program's arguments go to the object stage.
+    pub(crate) stand_in: Option<RenderPipeline>,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -199,7 +212,7 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        for h in [self.handle, self.depth, self.stand_in.map_or(0, |p| p.handle)] {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -446,6 +459,8 @@ impl MetalPipeline {
                     layout,
                     stages,
                     geometry: None,
+                    conservative: false,
+                    stand_in: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -514,6 +529,25 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
+        let conservative = g.rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        let mut stand_in = None;
+        if conservative {
+            let made = match conservative_refusal(g, &targets, &host) {
+                Some(why) => Err(why.to_owned()),
+                None if !crate::mac_switches::conservative_grid() => {
+                    Err("MACBOX_CONSERVATIVE_GRID=1 would, for its triangle lists".to_owned())
+                }
+                None => conservative_stand_in(m, &targets, &raster, &host[0].0.dxil, &containers),
+            };
+            // What a run is asked first: whether the title does this at all.
+            tracing::info!(
+                honoured = made.is_ok(),
+                why_not = made.as_ref().err().map_or("", String::as_str),
+                ?shaders,
+                "metal: a pipeline asks for conservative rasterization"
+            );
+            stand_in = made.ok();
+        }
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
@@ -529,6 +563,8 @@ impl MetalPipeline {
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
+            conservative,
+            stand_in,
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -537,6 +573,62 @@ impl MetalPipeline {
             atomics64,
         }))
     }
+}
+
+/// Why triangle lists of this conservatively rasterized pipeline cannot be
+/// drawn as `gdk_shader::emit::conservative_gs` draws them (`None`: they
+/// can). By the pipeline's state and what its programs declare alone.
+fn conservative_refusal(
+    g: &GraphicsState,
+    targets: &RenderTargets,
+    host: &[(&gdk_shader::emit::HostShader, Visibility)],
+) -> Option<&'static str> {
+    let &[(_, Visibility::Vertex), (ps, Visibility::Pixel)] = host else {
+        return Some("not a vertex and a pixel program");
+    };
+    if targets.colors.iter().any(|&c| c != 0) || targets.depth != 0 || targets.stencil != 0 {
+        return Some("it draws into targets");
+    }
+    if !g.inputs.is_empty() {
+        return Some("an input layout");
+    }
+    if g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
+        return Some("not of the triangle type");
+    }
+    if g.rasterizer.FillMode == D3D12_FILL_MODE_WIREFRAME {
+        return Some("wireframe");
+    }
+    if gdk_shader::emit::needs_vertex_deltas(&ps.dxil) {
+        return Some("non-provoking vertex values");
+    }
+    gdk_shader::emit::same_over_a_box(&ps.dxil)
+}
+
+/// The pipeline that draws every pixel a triangle touches, for the vertex
+/// program `vertex`; `containers` are its and the pixel program's, with
+/// their root signatures.
+fn conservative_stand_in(
+    m: &crate::metal::Metal,
+    targets: &RenderTargets,
+    raster: &Raster,
+    vertex: &[u8],
+    containers: &[Vec<u8>],
+) -> Result<RenderPipeline, String> {
+    use gdk_shader::emit::Cull;
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout};
+    let cull = [Cull::None, Cull::Front, Cull::Back][raster.cull as usize];
+    let geometry = gdk_shader::emit::conservative_gs(vertex, cull, raster.winding != 0, raster.clip == 0).map_err(|e| e.to_string())?;
+    // The size of a pixel, set with each draw.
+    let constants = Param {
+        kind: ParamKind::Constants { dwords: 4 },
+        register: 0,
+        space: gdk_shader::emit::USER_DATA_SPACE,
+        visibility: Visibility::All,
+    };
+    let root = RootLayout { params: vec![constants], samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let geometry = with_root_signature(&geometry, &root.serialize())?;
+    let program = Program::Geometry { vertex: &containers[0], geometry: &geometry };
+    m.render_pipeline(program, Some(&containers[1]), targets, &[])
 }
 
 /// `MACBOX_METAL_BOUNDS_SHADERS=<hash>,...` or `*`: compute shaders that keep

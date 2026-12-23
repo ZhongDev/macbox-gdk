@@ -566,6 +566,23 @@ pub(crate) fn no_fast_min_max() -> bool {
     })
 }
 
+/// Whether triangle lists of pipelines that ask for conservative
+/// rasterization, which Apple's GPUs have not, draw every pixel a triangle
+/// touches through a geometry program
+/// (`crate::pipeline::metal`): only with `MACBOX_CONSERVATIVE_GRID=1`. Always
+/// in tests.
+pub(crate) fn conservative_grid() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    cfg!(test)
+        || *ON.get_or_init(|| {
+            let on = setting(std::env::var("MACBOX_CONSERVATIVE_GRID").ok().as_deref(), false);
+            if on {
+                tracing::info!("MACBOX_CONSERVATIVE_GRID=1: conservatively rasterized triangle lists without targets draw every pixel they touch");
+            }
+            on
+        })
+}
+
 /// macOS port (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out
 /// lane-dependent inputs (the inline sources 251-254

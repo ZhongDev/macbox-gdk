@@ -9,6 +9,9 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 
 use super::*;
 
+// Conservative rasterization's stand-in against an exact answer.
+#[cfg(macbox_dxc_metal)]
+mod conservative;
 #[cfg(macbox_dxc_metal)]
 mod gpu_produced_indirect;
 // mac: HDR10 output's present pass (`crate::hdr`).

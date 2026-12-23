@@ -1305,6 +1305,15 @@ fn hand_out(
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
+/// A graphics pipeline of shaders translated already.
+#[cfg(all(test, windows, macbox_dxc_metal))]
+pub(crate) fn object_for_test(shaders: Vec<Arc<Shader>>, graphics: host::GraphicsState) -> This {
+    let mut out = std::ptr::null();
+    let made = hand_out(shaders, Some(Box::new(graphics)), &[], &crate::resource::PAGEABLE_IIDS[0], &mut out);
+    assert_eq!(made, crate::object::S_OK);
+    out
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_graphics(
     _: This,

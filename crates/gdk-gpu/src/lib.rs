@@ -284,6 +284,11 @@ mod heap_bench;
 // (ignored by default).
 #[cfg(all(windows, test, macbox_dxc_metal))]
 mod usage_bench;
+// mac: counts the cells of a grid that conservative rasterization's stand-in
+// and the plain rasterizer give triangles, and times both (ignored by
+// default); its tests are `metal::tests::conservative`.
+#[cfg(all(windows, test, macbox_dxc_metal))]
+mod conservative_bench;
 // Whether the host opens heaps over process memory (ignored by default).
 #[cfg(all(windows, test))]
 mod inplace_probe;
