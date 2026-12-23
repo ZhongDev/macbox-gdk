@@ -2359,6 +2359,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         let range = |k: usize, uav: bool| Some((0u8, Some((Arc::as_ptr(&copies[k]) as usize, at + 0x1000 * k as u64, 0x100, uav))));
         let (viewed, other) = (Viewed::with_batch(true, true), Viewed::with_batch(true, true));
         viewed.set_seen(3, view(0, false));
+        let _alone = crate::census_fast::counting_alone();
         let _ = crate::census_fast::take_held(1.0);
         {
             let pass = viewed.pass();

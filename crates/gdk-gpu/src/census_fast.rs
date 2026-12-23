@@ -253,6 +253,13 @@ pub(crate) fn at_once() {
     HELD[2].fetch_add(1, Relaxed);
 }
 
+/// Tests that take the counts, one at a time: a take empties them for all.
+#[cfg(test)]
+pub(crate) fn counting_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The counts since the last call, each divided by `frames`: updates held,
 /// lock takes for them, census lock takes saved (one a held update before),
 /// updates entered at once beside a pass.
@@ -799,6 +806,7 @@ mod tests {
     #[test]
     fn the_held_counts_say_how_many_lock_takes_were_saved() {
         // Other tests hold and enter too: only what this one adds is looked at.
+        let _alone = counting_alone();
         let _ = take_held(1.0);
         let mut hold = Hold::new(9);
         for k in 0..600u32 {

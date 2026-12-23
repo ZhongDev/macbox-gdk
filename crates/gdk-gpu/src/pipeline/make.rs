@@ -1268,10 +1268,13 @@ mod tests {
         let counted = || {
             WAITING.load(Ordering::Relaxed) != 0 || broken.iter().any(|p| p.prewarm_waiting.load(Ordering::Relaxed))
         };
-        while counted() && started.elapsed() < Duration::from_secs(30) {
+        // (Asked again after the loop, one of theirs may count by then.)
+        let mut counts = counted();
+        while counts && started.elapsed() < Duration::from_secs(30) {
             std::thread::yield_now();
+            counts = counted();
         }
-        assert!(!counted(), "a pipeline still counts as waiting");
+        assert!(!counts, "a pipeline still counts as waiting");
     }
 
     /// A use of a refused pipeline is counted by its kind each time; one of

@@ -3338,6 +3338,9 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), vec![1, 2, 3, 4]);
         assert_eq!(waits(Why::Value), settles, "no settle");
         // verify2: the plain finish; the wait counted as one met ahead.
+        // (The fifth is still left when the sixth comes: our idle thread, let
+        // go, finishes it first on a busy machine.)
+        IDLE_HELD.store(true, Relaxed);
         crate::host::lander::FORCED.store(5, Relaxed);
         let _ = relay::verify_ahead_count();
         let fifth = relay_list(host, a.as_ptr() as usize, vec![5; 4096], Some(&words[2]), 100, &order, 5);
@@ -4061,6 +4064,9 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(300));
                         landed.store(1, Release);
                     });
+                } else if n == 1 && slots == 0 {
+                    // The third finds it in the air on a busy machine too.
+                    list.defer_after(|| std::thread::sleep(Duration::from_millis(100)));
                 }
                 list.close();
                 let giving = Instant::now();
@@ -4711,7 +4717,11 @@ mod tests {
         // In the air: on memory no copy holds no wait, title memory as in the
         // plain order; on the copy, or with the table not found, a wait for
         // the landing, counted.
-        let src = [0x5au8; 64];
+        // (The source on such memory too: this thread's stack may lie where a
+        // copy another test left holds, and a read there waits as well.)
+        let src = q + PAGE;
+        // SAFETY: our pool, 64 bytes inside.
+        unsafe { std::ptr::write_bytes(src as *mut u8, 0x5a, 64) };
         for texture in [true, false] {
             let why = if texture { Why::Texture } else { Why::Copy };
             for (at, known, waits_for_it) in [(q + 0x100, true, false), (p + 2 * PAGE, true, true), (q + 0x100, false, true)] {
@@ -4729,9 +4739,9 @@ mod tests {
                 if texture {
                     relay::textures([(at, 64)].into_iter());
                 } else {
-                    relay::title_copy(at, src.as_ptr() as usize, 64, false);
+                    relay::title_copy(at, src, 64, false);
                     // SAFETY: our pools, 64 bytes inside.
-                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), at as *mut u8, 64) };
+                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, at as *mut u8, 64) };
                 }
                 let waited = started.elapsed() >= Duration::from_millis(100);
                 let counted = waits(why) > before;
@@ -4740,7 +4750,7 @@ mod tests {
                 if !texture {
                     // SAFETY: as above.
                     let now = unsafe { std::slice::from_raw_parts(at as *const u8, 64) };
-                    assert_eq!(now, &src[..], "title memory as in the plain order");
+                    assert_eq!(now, [0x5a; 64], "title memory as in the plain order");
                 }
             }
         }

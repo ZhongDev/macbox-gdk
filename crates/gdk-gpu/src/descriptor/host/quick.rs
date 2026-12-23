@@ -455,6 +455,7 @@ mod tests {
         held.viewed = Arc::new(crate::bindless::Viewed::with_batch(true, true));
         let all: Vec<u32> = (0..SLOTS).collect();
         let census = |heap: &HostHeap| all.iter().map(|&i| heap.viewed.range_at(i)).collect::<Vec<_>>();
+        let _alone = crate::census_fast::counting_alone();
         let _ = crate::census_fast::take_held(1.0);
         for round in 0..3 {
             match round {
