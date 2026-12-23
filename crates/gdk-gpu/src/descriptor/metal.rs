@@ -613,6 +613,12 @@ impl MetalHeap {
         self.memory.as_ref().map(|(t, _, _)| t.first())
     }
 
+    /// The GPU address slot `index`'s entry names (0: none, or a texture's).
+    pub(crate) fn entry_gpu(&self, index: u32) -> u64 {
+        // SAFETY: inside our entries.
+        if index < self.count { unsafe { (&raw const (*self.entries.add(index as usize)).gpu).read_volatile() } } else { 0 }
+    }
+
     /// The Metal buffer of its entries, to bind at buffer 0 or 1.
     pub(crate) fn handle(&self) -> Handle {
         self.handle

@@ -286,6 +286,8 @@ pub(crate) struct Stream {
     last_barrier: bool,
     /// Whether it gave its memory on and has just what it needs ([`Stream::finish`]).
     trimmed: bool,
+    /// Barriers recorded (`super::two_addresses`).
+    pub(crate) barriers: u32,
 }
 
 /// What a stream is recorded in.
@@ -408,6 +410,7 @@ impl Stream {
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.begin();
         self.last_barrier = matches!(kind, Kind::Barrier);
+        self.barriers += u32::from(self.last_barrier);
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
         self.words.push(kind as u64 | len << 16);
@@ -483,6 +486,7 @@ impl Stream {
         if !self.last_barrier {
             self.begin();
             self.last_barrier = true;
+            self.barriers += 1;
             self.last_op = self.words.len() + 1;
             self.words.push(Self::BARRIER_NO_INDIRECT_WORD);
             self.commands += 1;

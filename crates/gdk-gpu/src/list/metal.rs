@@ -198,6 +198,8 @@ pub(crate) struct Segment {
     /// do not force re-resolution.
     pub(crate) unmap_epoch: u64,
     pub(crate) grow_epoch: u64,
+    /// `MACBOX_METAL_STATS=2`: the memory its programs name, and where.
+    pub(crate) addresses: crate::metal::two_addresses::Log,
 }
 
 impl Segment {
@@ -330,6 +332,8 @@ pub(crate) struct Recording {
     /// Segments closed before the current one (cut at waits), in order.
     done: Vec<Arc<Segment>>,
     current: Segment,
+    /// `MACBOX_METAL_STATS=2`: what `current`'s programs named so far.
+    notes: Option<Box<crate::metal::two_addresses::Notes>>,
     /// The root views the last [`Recording::arguments`] put in its bytes.
     arg_fixes: ArgFixes,
     pipeline: usize,
@@ -1120,6 +1124,9 @@ impl Recording {
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
         segment.stream.finish();
+        if let Some(notes) = self.notes.as_mut() {
+            segment.addresses = notes.take();
+        }
         segment.stream.sealed();
         self.done.push(Arc::new(segment));
     }
@@ -1237,7 +1244,7 @@ impl Recording {
     /// reused by the caller to avoid per-draw/dispatch heap allocations).
     fn arguments_into(
         &mut self,
-        p: &crate::pipeline::metal::MetalPipeline,
+        p: &'static crate::pipeline::metal::MetalPipeline,
         stage: usize,
         compute: bool,
         out: &mut Vec<u8>,
@@ -1536,7 +1543,81 @@ impl Recording {
                 }
             }
         }
+        if crate::metal::two_addresses::looking() {
+            self.note_addresses(p, stage, compute, out, arg_fixes);
+        }
         true
+    }
+
+    /// Notes the title memory a stage of `p` names, whose root arguments are
+    /// `arguments` with the addresses `fixes` lists: root views, and the
+    /// buffers its tables view (`crate::metal::two_addresses`).
+    fn note_addresses(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, stage: usize, compute: bool, arguments: &[u8], fixes: &ArgFixes) {
+        use crate::descriptor::View;
+        use crate::metal::stream::ArgFix;
+        use crate::metal::two_addresses::{By, unseen_write};
+        use gdk_shader::native::ResourceType;
+        let shader = &p.stages[stage].0;
+        let Some(translated) = shader.translated() else { return };
+        let (host, program) = (&translated.host, shader.hash.as_str());
+        let mut notes = self.notes.take().unwrap_or_default();
+        notes.at(self.current.stream.barriers);
+        let roots_i = usize::from(compute);
+        // A root view's end is not known: its buffer's.
+        let rest = |va: u64| crate::shadow::buffer_holding(va, 1).map_or(1 << 20, |(start, len)| start + len - va);
+        for fix in fixes {
+            let (va, len, gpu, writes) = match *fix {
+                ArgFix::Gpu { byte, va, len } => {
+                    let gpu = arguments.get(byte..byte + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+                    let here = |slot: usize| matches!(self.roots[roots_i].get(slot), Some(&Root::View(address)) if address == va);
+                    let writes = p.layout.stages[stage].root_uavs.iter().any(|&(slot, _)| here(usize::from(slot)));
+                    (va, len, gpu, writes)
+                }
+                ArgFix::PairIndex { va, uav, .. } => {
+                    let Some(place) = self.translate_root_view_cached(va) else { continue };
+                    (va, rest(va).min(place.left as u64), place.gpu, uav)
+                }
+                ArgFix::WrapOffset { .. } => continue,
+            };
+            if writes || notes.new_read(va) {
+                notes.touch(By::Root, (va, len, gpu), writes, false, program);
+            }
+        }
+        for u in translated.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
+            let Some(&Root::Table(table)) = self.roots[roots_i].get(usize::from(u.slot)) else { continue };
+            let slot = table + u64::from(u.table_offset_dwords) * 4;
+            let Some((start, _, step, twin)) = self.heap_spans[0].filter(|&(start, end, ..)| slot >= start && slot < end) else { continue };
+            let writes = u.kind == ResourceType::Uav;
+            if !writes && !notes.new_read(slot) {
+                continue;
+            }
+            let Some(view) = crate::descriptor::view(slot) else { continue };
+            let range = match *view {
+                View::Constant(va, size) => Some((va, u64::from(size))),
+                _ => crate::descriptor::host::buffer_range(&view),
+            };
+            if let Some((va, len)) = range {
+                notes.touch(By::View, (va, len, twin.entry_gpu(((slot - start) / step) as u32)), writes, true, program);
+            }
+        }
+        for (by, reads, writes) in [(By::Table, host.memory, host.memory_writes), (By::Heap, host.heap, host.heap_writes)] {
+            if reads && notes.new_read(program.as_ptr() as u64 ^ by as u64) {
+                notes.unseen(by, program);
+            }
+            if writes {
+                unseen_write(by);
+            }
+        }
+        self.notes = Some(notes);
+    }
+
+    /// Notes that an indirect call of the pipeline reads the `len` bytes at
+    /// `va`, at `gpu`.
+    fn note_indirect(&mut self, va: u64, len: u64, gpu: u64) {
+        let program = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.stages.first()).map_or("", |(s, _)| s.hash.as_str());
+        let notes = self.notes.get_or_insert_default();
+        notes.at(self.current.stream.barriers);
+        notes.touch(crate::metal::two_addresses::By::Indirect, (va, len, gpu), false, true, program);
     }
 
     fn root_view_value(&self, dword: u32, place: Option<crate::metal::memory::Place>) -> Option<u32> {
@@ -3275,6 +3356,13 @@ impl Recording {
                 None => return why(IndirectDrop::Count),
             },
         };
+        if crate::metal::two_addresses::looking() {
+            for (va, len) in std::iter::once((records_va, len)).chain(count_va.map(|va| (va, 4))) {
+                if let Some(p) = self.translate_cached(va, len) {
+                    self.note_indirect(va, len, p.gpu);
+                }
+            }
+        }
         // Resolved again at submission: the records (operands 1 and 2) and
         // the count (5 and 6).
         let fix_indirect = |s: &mut crate::metal::Stream| {
@@ -7519,23 +7607,14 @@ mod tests {
         m.release(buf.handle);
     }
 
-    /// A pipeline that asks for conservative rasterization, drawn through a
-    /// list: triangle lists, plain, indexed and indirect, get every cell of a
-    /// grid their triangles touch and no other; a triangle strip is drawn
-    /// plainly, as is everything by pipelines whose pixel program is not the
-    /// same all over a triangle or that do not ask. Each draw is counted.
+    /// A pipeline of `crate::conservative_bench`'s vertex program and `pixel`,
+    /// whose tables are said to hold `used`.
     #[cfg(macbox_dxc_metal)]
-    #[test]
-    fn triangle_lists_drawn_conservatively_get_every_cell_they_touch() {
-        use crate::conservative_bench::{GRIDS, PS, Triangle, VS, scenes, tally, words};
+    fn grid_pipeline(pixel: &[u8], conservative: i32, used: Vec<gdk_shader::UsedResource>) -> (This, &'static crate::pipeline::metal::MetalPipeline) {
         use crate::pipeline::{Shader, Translated, host::GraphicsState, object_for_test};
         use gdk_shader::emit::{HostShader, UserData};
         use windows::Win32::Graphics::Direct3D12::*;
-        const PS_DEPTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-conservative-depth.dxil"));
-        let name = "triangle_lists_drawn_conservatively_get_every_cell_they_touch";
-        let Some((m, list)) = TestList::new(name) else { return };
-        let list_at = list.list;
-        let shader = |stage, hw, dxil: &[u8]| {
+        let shader = |stage, hw, dxil: &[u8], used| {
             let constant = |index| UserData { index, slot: 0, root: RootType::Constants, dword: index };
             let host = HostShader {
                 stage: hw,
@@ -7555,28 +7634,42 @@ mod tests {
                 view_marks: false,
                 host_reads: Default::default(),
             };
-            Shader::for_test(stage, Translated { host, used: Vec::new() })
+            Shader::for_test(stage, Translated { host, used })
         };
-        let pipeline = |pixel, conservative| {
-            let mut g = GraphicsState::default();
-            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            g.samples.Count = 1;
-            g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
-            g.rasterizer.DepthClipEnable = true.into();
-            g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE(conservative);
-            let stages = vec![shader("vertex", gdk_shader::HwStage::Vs, VS), shader("pixel", gdk_shader::HwStage::Ps, pixel)];
-            let p = object_for_test(stages, g);
-            let made = (0..1000).find_map(|_| {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                crate::pipeline::metal_pipeline(p)
-            });
-            (p, made.expect("the pipeline"))
-        };
-        let (asks, made) = pipeline(PS, 1);
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.samples.Count = 1;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.rasterizer.DepthClipEnable = true.into();
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE(conservative);
+        let vertex = shader("vertex", gdk_shader::HwStage::Vs, crate::conservative_bench::VS, Vec::new());
+        let p = object_for_test(vec![vertex, shader("pixel", gdk_shader::HwStage::Ps, pixel, used)], g);
+        let made = (0..1000).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            crate::pipeline::metal_pipeline(p)
+        });
+        (p, made.expect("the pipeline"))
+    }
+
+    /// A pipeline that asks for conservative rasterization, drawn through a
+    /// list: triangle lists, plain, indexed and indirect, get every cell of a
+    /// grid their triangles touch and no other; a triangle strip is drawn
+    /// plainly, as is everything by pipelines whose pixel program is not the
+    /// same all over a triangle or that do not ask. Each draw is counted.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn triangle_lists_drawn_conservatively_get_every_cell_they_touch() {
+        use crate::conservative_bench::{GRIDS, PS, Triangle, scenes, tally, words};
+        use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+        const PS_DEPTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-conservative-depth.dxil"));
+        let name = "triangle_lists_drawn_conservatively_get_every_cell_they_touch";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let list_at = list.list;
+        let (asks, made) = grid_pipeline(PS, 1, Vec::new());
         assert!(made.conservative && made.stand_in.is_some());
-        let (depth, made) = pipeline(PS_DEPTH, 1);
+        let (depth, made) = grid_pipeline(PS_DEPTH, 1, Vec::new());
         assert!(made.conservative && made.stand_in.is_none(), "a pixel program that reads its depth");
-        let (plain, made) = pipeline(PS, 0);
+        let (plain, made) = grid_pipeline(PS, 0, Vec::new());
         assert!(!made.conservative && made.stand_in.is_none());
 
         // Corners at 0, then as they are and in a second buffer the other way
@@ -7660,6 +7753,122 @@ mod tests {
         assert!(asked == not, "a strip is drawn as without");
         assert_eq!(run(depth, TRIANGLE_LIST, forth, &direct).1, [0, 1]);
         for p in [asks, depth, plain] {
+            crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
+        }
+    }
+
+    /// `MACBOX_METAL_STATS=2` counts what programs read at another GPU
+    /// address than one before may have written: through a view, a root view
+    /// and as indirect arguments, whether the writer's range is known or not,
+    /// and nothing where all of it has one address.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn reads_at_another_address_than_the_write_are_counted() {
+        use crate::conservative_bench::PS;
+        use crate::metal::two_addresses::{FORCED, take_line, tests::counted};
+        use gdk_shader::native::{ResourceType, UsedResource};
+        let Some((m, list)) = TestList::new("reads_at_another_address_than_the_write_are_counted") else { return };
+        let list = list.list;
+        let table = |kind, at: u32| {
+            vec![UsedResource { kind, root: RootType::Table, table_offset_dwords: at * 8, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 3 }]
+        };
+        let (writer, reader) = (grid_pipeline(PS, 0, table(ResourceType::Uav, 0)).0, grid_pipeline(PS, 0, table(ResourceType::Srv, 1)).0);
+
+        // Memory in two wraps, and other memory in one.
+        const HALF: usize = 1 << 16;
+        let (doubled, other) = (test_buffer(2 * HALF as u64), test_buffer(HALF as u64));
+        let [at, single] = [doubled, other].map(|b| buffer_bytes(b).expect("buffer memory").0 as u64);
+        crate::metal::memory::wrap(at as usize, HALF);
+        crate::metal::memory::wrap(at as usize + HALF, HALF);
+        crate::metal::memory::wrap(single as usize, HALF);
+        let upper = at + HALF as u64;
+        assert_eq!(crate::metal::memory::translate(upper - 256, 512).map(|p| p.left >= 512), Some(true), "a span over both");
+        assert!(crate::metal::memory::doubled_in(upper, 16), "it is a buffer of its own");
+
+        let null = std::ptr::null();
+        let desc: [u32; 8] = [0, 4, 1, 0, 0, 0, 0, 0]; // four views, shader visible
+        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
+        let mut views = null;
+        assert_eq!(crate::descriptor::create_heap(null, desc.as_ptr().cast(), &iid, &mut views), crate::object::S_OK);
+        let slots = crate::descriptor::heap(views).metal_span().expect("its slots").0;
+        // Structured views of words, `first` on.
+        let view_of = |unordered: bool, resource: This, first: u32, words: u32| {
+            if unordered {
+                crate::descriptor::create_uav(null, resource, null, &[0, 1, first, 0, words, 4, 0, 0, 0, 0], slots);
+            } else {
+                crate::descriptor::create_srv(null, resource, &[0, 1, 0x1688, 0, first, 0, words, 4, 0, 0], slots + 32);
+            }
+        };
+        let quarter = HALF as u32 / 4;
+
+        FORCED.set(true);
+        // A draw that writes, a barrier (or none), and one that reads.
+        let record = |write: (This, u64), read: u64, records: Option<(This, u64)>, ordered: bool| {
+            with_state(list, |r| *r = Recording::default());
+            heaps(list, 1, &views);
+            topology(list, TRIANGLE_LIST);
+            graphics_constants(list, 0, 4, [1, 1, 0, 0].as_ptr(), 0);
+            graphics_table(list, 3, slots);
+            for (p, uav, srv) in [(write.0, write.1, single), (reader, single, read)] {
+                set_pipeline(list, p);
+                graphics_view(list, 1, srv);
+                graphics_view(list, 2, uav);
+                match records.filter(|_| p == reader) {
+                    Some((resource, offset)) => execute_indirect(list, crate::signature::test_signature(16, 0), 1, resource, offset, null, 0),
+                    None => draw(list, 3, 1, 0, 0),
+                }
+                if ordered {
+                    with(list, |r| {
+                        r.barrier_all();
+                    });
+                }
+            }
+            assert_eq!(close(list), crate::object::S_OK);
+            let segments = segments(list);
+            counted(&segments.iter().map(|s| &s.addresses).collect::<Vec<_>>())
+        };
+        let none = [[0; 2]; 3];
+
+        // A view over both wraps is written, one in the upper wrap read.
+        view_of(true, doubled, quarter - 64, 128);
+        view_of(false, doubled, quarter, 64);
+        let (met, writes, unseen) = record((writer, single), single, None, true);
+        assert_eq!((met, writes, unseen), ([[0, 0], [1, 0], [0, 0]], 1, [0, 0]), "by a view");
+        assert_eq!(record((writer, single), single, None, false).0, none, "without a barrier");
+        // As it is submitted: the same.
+        let queue = 0x5000 as This;
+        take_line();
+        record((writer, single), single, None, true);
+        crate::metal::queue::execute(queue, &[list]);
+        let line = take_line();
+        assert!(line.contains("looked_at=1 writes=1.0 read_elsewhere(sure+maybe)[root=0.0+0.0 view=1.0+0.0 indirect=0.0+0.0]"), "{line}");
+        crate::metal::queue::flush_submits();
+        let token = crate::metal::queue::pending_token();
+        assert!((0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            crate::metal::queue::token_finished(token)
+        }));
+
+        // Its records, and a root view.
+        view_of(false, other, 0, 64);
+        assert_eq!(record((writer, single), single, Some((doubled, HALF as u64 + 128)), true).0, [[0, 0], [0, 0], [1, 0]], "as indirect arguments");
+        assert_eq!(record((writer, single), upper, None, true).0, [[0, 1], [0, 0], [0, 0]], "by a root view, whose end is a guess");
+        // Written by a root view.
+        assert_eq!(record((reader, at), single, Some((doubled, HALF as u64 + 128)), true).0, [[0, 0], [0, 0], [0, 1]], "after a root view");
+        // Clean: read where it was written, and beside it.
+        view_of(false, doubled, quarter - 64, 128);
+        assert_eq!(record((writer, single), single, None, true).0, none, "at the same address");
+        view_of(false, doubled, quarter + 64, 64);
+        assert_eq!(record((writer, single), single, None, true).0, none, "beside it");
+        // Written in memory with one address: not even a write.
+        view_of(true, other, 0, 64);
+        view_of(false, other, 0, 64);
+        assert_eq!(record((writer, single), single, None, true), (none, 0, [0, 0]), "one address");
+        FORCED.set(false);
+
+        crate::metal::memory::unwrap(at as usize, 0);
+        assert_eq!(m.errors(), 0);
+        for p in [writer, reader] {
             crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
         }
     }

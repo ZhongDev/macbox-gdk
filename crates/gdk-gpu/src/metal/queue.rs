@@ -482,6 +482,10 @@ fn pump(s: &mut State) -> u32 {
         let mut o = Owed::default();
         let mut any_commands = false;
         let mut pending_barrier = false;
+        let looks = super::two_addresses::on();
+        if looks {
+            super::two_addresses::submitting(items.iter().map(|(segment, _)| &segment.addresses));
+        }
         // Hold `BUILDING.read` across `move_epoch` / address resolution AND
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
@@ -551,6 +555,9 @@ fn pump(s: &mut State) -> u32 {
             o.pending_ids.push(pid);
         }
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o, asked: Asked::lists() });
+        if looks {
+            super::two_addresses::sent(pending_token());
+        }
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`

@@ -18,6 +18,8 @@ pub(crate) mod rays_guard;
 pub(crate) mod snap;
 pub(crate) mod stream;
 pub(crate) mod texture;
+// mac: reads at another GPU address than the write (`MACBOX_METAL_STATS=2`).
+pub(crate) mod two_addresses;
 #[cfg(test)]
 mod tests;
 
@@ -803,6 +805,9 @@ impl Metal {
                     watch = %crate::watch::frame_line(frames),
                     "metal cpu breakdown"
                 );
+                if two_addresses::on() {
+                    tracing::info!(frame, "{}", two_addresses::take_line());
+                }
                 tracing::info!(frame, "{}", p.times.line());
                 for line in crate::gpu_gaps::take_lines(frames, crate::pipeline::profile_id::on()) {
                     tracing::info!(frame, "metal: {line}");
