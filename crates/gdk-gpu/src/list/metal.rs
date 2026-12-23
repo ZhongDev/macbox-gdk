@@ -723,10 +723,13 @@ impl Recording {
     /// so it takes the barrier too; a pass's fragments always wait for what
     /// was recorded before it.
     ///
+    /// Without `both` ([`crate::mac_switches::native_image_minmax`]) every
+    /// program is of one kind, and nothing is recorded.
+    ///
     /// Not kept apart: two stages of one pipeline that differ in kind, and
     /// work on two queues with no fence between.
-    fn order_atomics64(&mut self, kind: Option<Atomics64>, compute: bool) {
-        let Some(kind) = kind else { return };
+    fn order_atomics64(&mut self, kind: Option<Atomics64>, compute: bool, both: bool) {
+        let Some(kind) = kind.filter(|_| both) else { return };
         let last = self.atomics64.replace(kind);
         if last == Some(kind) || last.is_none() && !compute {
             return;
@@ -1934,7 +1937,7 @@ impl Recording {
             return None;
         };
         let p = self.quad_form(p)?;
-        self.order_atomics64(p.atomics64, false);
+        self.order_atomics64(p.atomics64, false, crate::mac_switches::native_image_minmax());
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -2847,7 +2850,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.before_walk(p);
         r.flush_pending_clears();
         r.end_pass();
-        r.order_atomics64(p.atomics64, true);
+        r.order_atomics64(p.atomics64, true, crate::mac_switches::native_image_minmax());
         r.thread_counts = threads;
         r.pending_twin_uses.clear();
         let heaps = r.heap_handles();
@@ -3385,7 +3388,7 @@ impl Recording {
             self.before_walk(p);
             self.flush_pending_clears();
             self.end_pass();
-            self.order_atomics64(p.atomics64, true);
+            self.order_atomics64(p.atomics64, true, crate::mac_switches::native_image_minmax());
             // Group counts come from the records: user data reads 0, every lane.
             self.thread_counts = [0; 3];
             self.pending_twin_uses.clear();
@@ -4869,7 +4872,7 @@ mod tests {
         use Atomics64::{Locked, Native};
         const END: u64 = crate::metal::stream::Kind::EndPass as u64 | 1 << 16;
         const BARRIER: u64 = Stream::BARRIER_WORD;
-        let recorded = |calls: &[(Option<Atomics64>, bool)]| {
+        let recorded_with = |both: bool, calls: &[(Option<Atomics64>, bool)]| {
             let mut r = Recording::default();
             for &(kind, compute) in calls {
                 if compute {
@@ -4877,13 +4880,14 @@ mod tests {
                 } else {
                     r.pass = Some(PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) });
                 }
-                r.order_atomics64(kind, compute);
+                r.order_atomics64(kind, compute, both);
                 // The draw or the dispatch itself.
                 r.current.stream.blend_color([0.0; 4]);
             }
             let words = r.current.stream.words();
             words.iter().filter(|&&w| w == END || w == BARRIER).copied().collect::<Vec<_>>()
         };
+        let recorded = |calls: &[_]| recorded_with(true, calls);
         take_atomics64_turns();
         // Draws, in one pass while the kind stays.
         assert_eq!(recorded(&[(Some(Native), false), (None, false), (Some(Native), false)]), []);
@@ -4895,6 +4899,9 @@ mod tests {
         assert_eq!(take_atomics64_turns(), 0);
         assert_eq!(recorded(&[(Some(Locked), true), (Some(Native), true), (Some(Locked), false)]), [BARRIER, BARRIER, END, BARRIER]);
         assert_eq!(take_atomics64_turns(), 2);
+        // With only locks there are no two kinds, so a list's first dispatch
+        // waits for nothing either (`MACBOX_NATIVE_IMAGE_MINMAX=0`).
+        assert_eq!(recorded_with(false, &[(Some(Locked), true), (Some(Locked), true), (Some(Locked), false)]), []);
     }
 
     /// Enhanced barriers record what `ResourceBarrier` with no barriers
