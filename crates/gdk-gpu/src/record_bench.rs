@@ -35,7 +35,9 @@
 //! frame named again in 0.2 ms (0.8 in the upper quartile).
 //!
 //! `RECORD_BENCH_ROUNDS` (100) frames of each way, `RECORD_BENCH_DRAWS` (300)
-//! draws a list. Less than a minute.
+//! draws a list. Less than a minute. `MACBOX_SPLIT_LOCKS=0` and
+//! `MACBOX_STREAM_REUSE=0` go back to one lock for all threads each time, and
+//! to new memory for each list; both show most with four and eight threads.
 
 use std::cell::Cell;
 use std::sync::Barrier;

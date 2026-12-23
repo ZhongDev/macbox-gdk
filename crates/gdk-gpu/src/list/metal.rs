@@ -1119,6 +1119,7 @@ impl Recording {
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
+        segment.stream.finish();
         segment.stream.sealed();
         self.done.push(Arc::new(segment));
     }

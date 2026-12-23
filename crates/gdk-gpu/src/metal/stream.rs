@@ -9,6 +9,8 @@
 //! addresses are written into the commands when the stream is sealed, so
 //! the area may grow while recording.
 
+use std::sync::Mutex;
+
 /// Command kinds; tools/macos/metal-bridge.sh has the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -282,9 +284,120 @@ pub(crate) struct Stream {
     last_kept: usize,
     /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
     last_barrier: bool,
+    /// Whether it gave its memory on and has just what it needs ([`Stream::finish`]).
+    trimmed: bool,
+}
+
+/// What a stream is recorded in.
+#[derive(Default)]
+struct Room {
+    words: Vec<u64>,
+    bytes: Vec<u128>,
+    patches: Vec<(usize, usize)>,
+    fixups: Vec<Fixup>,
+}
+
+impl Room {
+    fn size(&self) -> usize {
+        self.words.capacity() * size_of::<u64>()
+            + self.bytes.capacity() * size_of::<u128>()
+            + self.patches.capacity() * size_of::<(usize, usize)>()
+            + self.fixups.capacity() * size_of::<Fixup>()
+    }
+}
+
+/// The memory of streams that went, for the next ones, and its bytes in all.
+/// A list's stream has some ten to hundreds of KB. Grown there from nothing
+/// it moves over and over to memory the system has to find and clear first,
+/// where threads that record at once wait for each other: with eight of them
+/// that was half and more of a draw whose tables had not changed.
+struct Spares(Mutex<(Vec<Room>, usize)>);
+
+static SPARES: Spares = Spares(Mutex::new((Vec::new(), 0)));
+
+impl Spares {
+    /// The most kept in all, and of one stream: a frame's streams, but not a
+    /// load screen's for ever.
+    const MOST: usize = 32 << 20;
+    const MOST_OF_ONE: usize = 4 << 20;
+
+    /// The last to come, whose memory the processor's caches may still have.
+    fn take(&self) -> Option<Room> {
+        let mut spares = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let room = spares.0.pop()?;
+        spares.1 -= room.size();
+        Some(room)
+    }
+
+    fn keep(&self, mut room: Room) {
+        let size = room.size();
+        if size > Self::MOST_OF_ONE {
+            return;
+        }
+        room.words.clear();
+        room.bytes.clear();
+        room.patches.clear();
+        room.fixups.clear();
+        let mut spares = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.1 + size <= Self::MOST {
+            spares.1 += size;
+            spares.0.push(room);
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if self.words.capacity() >= Self::SHORT && !self.trimmed && crate::mac_switches::stream_reuse() {
+            SPARES.keep(self.take_room());
+        }
+    }
 }
 
 impl Stream {
+    /// Words from which on a stream's memory is worth another's while.
+    const SHORT: usize = 512;
+
+    fn take_room(&mut self) -> Room {
+        Room {
+            words: std::mem::take(&mut self.words),
+            bytes: std::mem::take(&mut self.bytes),
+            patches: std::mem::take(&mut self.patches),
+            fixups: std::mem::take(&mut self.fixups),
+        }
+    }
+
+    /// Before anything is recorded: memory a stream had before, if there is some.
+    fn begin(&mut self) {
+        if self.words.capacity() == 0 && self.bytes.is_empty() {
+            self.find_room();
+        }
+    }
+
+    #[cold]
+    fn find_room(&mut self) {
+        if !crate::mac_switches::stream_reuse() {
+            return;
+        }
+        let room = SPARES.take().unwrap_or_else(|| Room { words: Vec::with_capacity(Self::SHORT), ..Room::default() });
+        (self.words, self.bytes, self.patches, self.fixups) = (room.words, room.bytes, room.patches, room.fixups);
+    }
+
+    /// Nothing more is recorded. A stream that left most of its memory empty
+    /// gives it on and keeps what it holds in memory of that size: most lists
+    /// are short, and a title may keep one for long.
+    pub(crate) fn finish(&mut self) {
+        let has = self.words.capacity();
+        if has < Self::SHORT || self.words.len() * 2 > has || !crate::mac_switches::stream_reuse() {
+            return;
+        }
+        let room = self.take_room();
+        (self.words, self.bytes) = (room.words.clone(), room.bytes.clone());
+        (self.patches, self.fixups) = (room.patches.clone(), room.fixups.clone());
+        self.trimmed = true;
+        SPARES.keep(room);
+    }
+
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
     /// Header flag on `Kind::Barrier`: texture-only barrier that cannot
@@ -293,6 +406,7 @@ impl Stream {
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
+        self.begin();
         self.last_barrier = matches!(kind, Kind::Barrier);
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
@@ -303,6 +417,7 @@ impl Stream {
 
     /// Copies `arguments` into the stream's bytes; their place, for a patch.
     fn keep(&mut self, arguments: &[u8]) -> usize {
+        self.begin();
         let at = self.bytes.len();
         self.last_kept = at;
         let (whole, tail) = arguments.as_chunks::<16>();
@@ -366,6 +481,7 @@ impl Stream {
     /// indirect argument buffers are unaffected so clamp batches may span it.
     pub(crate) fn barrier_no_indirect(&mut self) {
         if !self.last_barrier {
+            self.begin();
             self.last_barrier = true;
             self.last_op = self.words.len() + 1;
             self.words.push(Self::BARRIER_NO_INDIRECT_WORD);
@@ -1040,6 +1156,76 @@ mod tests {
             assert!(kept[len..].iter().all(|&b| b == 0), "{len}: the padding");
             assert!(s.bytes[..at].iter().all(|&unit| unit == u128::MAX), "{len}: what was there");
         }
+    }
+
+    /// `n` commands that name `of`, each in every part of the stream.
+    fn some(n: u64, of: u64) -> Stream {
+        let mut s = Stream::default();
+        for i in 0..n {
+            s.copy((of, i), (of + 1, i * 16), 32);
+            s.fix_place(0, 1, of << 20 | i, 32);
+            s.dispatch(of, [i, 1, 1], (3, 4), &vec![(of + i) as u8; 8 + i as usize % 60], [1, 1, 1]);
+            s.fix_bytes(&[ArgFix::Gpu { byte: 0, va: i, len: of }]);
+        }
+        s
+    }
+
+    fn held(s: &Stream) -> (Vec<u64>, Vec<u128>, Vec<(usize, usize)>, String) {
+        (s.words.clone(), s.bytes.clone(), s.patches.clone(), format!("{:?}", s.fixups))
+    }
+
+    /// A stream holds what was recorded in it and nothing else, in whosever
+    /// memory, also once its own went on to another.
+    #[test]
+    fn streams_that_pass_their_memory_on_hold_only_their_own() {
+        let kinds: [(u64, u64); 3] = [(2000, 7), (3, 9), (300, 11)];
+        let expected = kinds.map(|(n, of)| held(&some(n, of)));
+        for ((n, of), (words, bytes, patches, _)) in kinds.iter().zip(&expected) {
+            let units: u64 = (0..*n).map(|i| (8 + i % 60).div_ceil(16)).sum();
+            assert_eq!((patches.len() as u64, bytes.len() as u64), (*n, units), "{of}");
+            assert_eq!((words[1], bytes[0] as u8), (*of, *of as u8));
+        }
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let expected = &expected;
+                scope.spawn(move || {
+                    let mut kept = std::collections::VecDeque::new();
+                    for round in 0..60 {
+                        let kind = (round * 5 + t) % 3;
+                        let mut s = some(kinds[kind].0, kinds[kind].1);
+                        if round % 2 == 0 {
+                            s.finish();
+                            let (has, needs) = (s.words.capacity(), s.words.len());
+                            assert!(has < Stream::SHORT || has < needs * 2, "{has} words of memory for {needs}");
+                        }
+                        assert!(held(&s) == expected[kind], "round {round}");
+                        kept.push_back((s, kind));
+                        if kept.len() > 3 {
+                            let (s, kind) = kept.pop_front().unwrap();
+                            assert!(held(&s) == expected[kind], "round {round}: one kept");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn memory_kept_for_streams_is_empty_and_bounded() {
+        let spares = Spares(Mutex::new((Vec::new(), 0)));
+        assert!(spares.take().is_none());
+        let room = |words: usize| Room { words: vec![1; words], bytes: vec![2; 9], ..Room::default() };
+        spares.keep(room(1000));
+        spares.keep(room(Spares::MOST_OF_ONE / 8));
+        let found = spares.take().expect("the first");
+        assert_eq!((found.words.len(), found.bytes.len()), (0, 0));
+        assert!(found.words.capacity() >= 1000 && found.bytes.capacity() >= 9);
+        assert!(spares.take().is_none(), "one as large as that goes");
+        assert_eq!(spares.0.lock().unwrap().1, 0);
+        (0..100).for_each(|_| spares.keep(room(1 << 17)));
+        let (kept, size) = &*spares.0.lock().unwrap();
+        assert_eq!(*size, kept.iter().map(Room::size).sum::<usize>());
+        assert_eq!(kept.len(), Spares::MOST / room(1 << 17).size());
     }
 
     #[test]

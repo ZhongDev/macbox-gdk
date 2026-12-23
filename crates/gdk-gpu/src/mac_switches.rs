@@ -55,6 +55,20 @@ pub(crate) fn keep_unmapped_texels() -> bool {
     })
 }
 
+/// Whether the memory a list was recorded in goes on to the next
+/// (`crate::metal::stream`): by default. `MACBOX_STREAM_REUSE=0`: each
+/// recording grows its own from nothing, as before. Not a translation switch.
+pub(crate) fn stream_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_STREAM_REUSE").ok().as_deref(), true);
+        if !on {
+            tracing::info!("MACBOX_STREAM_REUSE=0: each list recorded grows its command stream from nothing");
+        }
+        on
+    })
+}
+
 /// Whether what recording threads share is in parts (`crate::parts`): by
 /// default. `MACBOX_SPLIT_LOCKS=0`: one lock for all threads, as before.
 /// Not a translation switch.
