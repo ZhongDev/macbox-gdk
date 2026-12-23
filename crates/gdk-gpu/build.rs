@@ -71,6 +71,14 @@ fn main() {
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);
     }
+    println!("cargo:rerun-if-changed=src/metal/usage-bench.hlsl");
+    for (profile, entry, dst) in [
+        ("vs_6_6", "vs_main", "metal-usage-bench-vs.dxil"),
+        ("ps_6_6", "ps_main", "metal-usage-bench-ps.dxil"),
+        ("cs_6_6", "cs_main", "metal-usage-bench-cs.dxil"),
+    ] {
+        compile(profile, entry, std::path::Path::new("src/metal/usage-bench.hlsl"), dst);
+    }
     println!("cargo:rerun-if-changed=src/metal/lod-bias-test.hlsl");
     for (entry, dst) in [("ps_heap", "metal-lod-bias-heap.dxil"), ("ps_static", "metal-lod-bias-static.dxil")] {
         compile("ps_6_6", entry, std::path::Path::new("src/metal/lod-bias-test.hlsl"), dst);

@@ -268,6 +268,10 @@ mod atomics64_bench;
 // (ignored by default).
 #[cfg(all(windows, test))]
 mod heap_bench;
+// mac: times drawing into and reading render targets by their texture usage
+// (ignored by default).
+#[cfg(all(windows, test, macbox_dxc_metal))]
+mod usage_bench;
 // Whether the host opens heaps over process memory (ignored by default).
 #[cfg(all(windows, test))]
 mod inplace_probe;

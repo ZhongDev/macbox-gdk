@@ -399,6 +399,14 @@ impl Metal {
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
     }
 
+    /// [`Metal::texture`] and the bytes Metal gave it.
+    #[cfg(all(test, macbox_dxc_metal))]
+    pub(crate) fn texture_and_bytes(&self, mut desc: TextureArgs) -> Option<(Object, u64)> {
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Texture, &mut desc) };
+        (desc.ok != 0).then_some((Object { handle: desc.handle, resource_id: desc.resource_id }, desc.bytes))
+    }
+
     /// A view of a texture (another format, type, levels, slices or
     /// channel order).
     /// A typed buffer view: `width` texels of Metal pixel format `format`

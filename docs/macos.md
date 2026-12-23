@@ -281,6 +281,10 @@ tools/macos/test-metal.sh --release -p gdk-gpu --lib heap_bench -- --ignored --n
 # Benchmark of a descriptor heap sync whose views lie over two wraps of title memory (idle machine)
 tools/macos/test-metal.sh --release -p gdk-gpu --lib span_bench -- --ignored --nocapture
 
+# Benchmark of render targets with and without the format-view and shader-write usages,
+# which may cost lossless compression: draw time, read time and size (idle machine)
+tools/macos/test-metal.sh --release -p gdk-gpu --lib usage_bench -- --ignored --nocapture
+
 # The bridge's MACBOX_METAL_STATS report (no Wine needed)
 tools/macos/test-metal-stats.sh
 

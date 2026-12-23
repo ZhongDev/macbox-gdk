@@ -406,6 +406,9 @@ pub(crate) struct TextureArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+    /// `MTLResource.allocatedSize` (`crate::usage_bench`).
+    #[cfg_attr(not(all(test, macbox_dxc_metal)), allow(dead_code))]
+    pub(crate) bytes: u64,
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,

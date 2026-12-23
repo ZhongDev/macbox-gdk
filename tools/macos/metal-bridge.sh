@@ -8499,7 +8499,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
-struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
+struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id, bytes; };
 
 static NTSTATUS make_texture(void *p)
 {
@@ -8556,6 +8556,7 @@ static NTSTATUS make_texture(void *p)
             atomic_fetch_add(&res_stex_cnt, 1);
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);
         }
+        a->bytes = (u64)t.allocatedSize;
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
