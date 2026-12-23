@@ -237,7 +237,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
-One change of the shader translation on by default has no switch: code that runs in every lane for a while (`s_or_saveexec` with -1, up to where the saved mask is restored) is translated only where both words of its lane masks and the lane each value comes from are known, and a program it refuses for that says `a whole-wave section step the simulation does not follow` in the log. It only leaves out answers that were wrong before, so to compare with the old way, build without the commit `f50e5761`.
+One change of the shader translation on by default has no switch: code that runs in every lane for a while (`s_or_saveexec` with -1, up to where the saved mask is restored) is translated only where both words of its lane masks and the lane each value comes from are known, and a program it refuses for that says `a whole-wave section step the simulation does not follow` in the log. What it leaves out was a wrong answer before, or one that was right only where a value happens to be the same in every lane; no program is known to need one. To compare with the old way, build without the commit `f50e5761`.
 
 ## Unattended Test Runs
 
