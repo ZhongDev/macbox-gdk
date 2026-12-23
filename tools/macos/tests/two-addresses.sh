@@ -13,14 +13,17 @@
 # What it does not model: a title. It runs natively, one range at a time, and
 # nothing else on the queue: with more work between the two, more of the range
 # has left the caches by itself. The second table has another queue at work
-# that touches next to no memory, so that the GPU never comes to rest.
+# that touches next to no memory, so that the GPU hardly ever comes to rest;
+# the last line says for how much of the time that queue had work.
 #
-# What it gave on an M5 Max with macOS 27.2: every barrier, fence and event of
-# Metal 3 leaves nearly all words old, and so do 2.6 ms of other work. None is
-# old once the GPU has waited for a shared event (about 0.13 ms, and it splits
-# the command buffer), after a copy of 16 MiB (0.03 to 0.1 ms; 8 MiB left a
-# few old in some runs), after a wait of the CPU, and behind Metal 4's
-# barrier for resource aliases.
+# What it gave on an M5 Max with macOS 27.2, in 500 rounds a column of each
+# table, the other queue at work 99.5% of the time: every barrier, fence and
+# event of Metal 3 leaves most words old, 54 to 100% by the size, and so do
+# 2.6 ms of other work. None is old once the GPU has waited for a shared event,
+# whether it had other work or not (0.14 to 0.23 ms from idle, 0.05 to 0.07 ms
+# beside other work, and it splits the command buffer), after a copy of 16 MiB
+# (0.03 to 0.07 ms; 8 MiB left a few old in 4 of 6000 rounds), after a wait of
+# the CPU, and behind Metal 4's barrier for resource aliases.
 #
 # How to read it: the share of words that were still the old ones, and in how
 # many rounds there was any; "read before" also reads the range at the second
@@ -217,7 +220,9 @@ static void round4(enum way way, uint32_t round, size_t words, int read_before)
 }
 
 // Keeps a queue of its own at work, on few threads, until `resting` is set.
-static _Atomic int resting, spinning;
+static _Atomic int resting, spinning, ran;
+// When its work began and last ended, and how long it had none between, in s.
+static double began, ended, none;
 static void keep_busy(id<MTLCommandQueue> q, id<MTLBuffer> to)
 {
     id<MTLCommandBuffer> c = [q commandBuffer];
@@ -225,8 +230,13 @@ static void keep_busy(id<MTLCommandQueue> q, id<MTLBuffer> to)
     work_long(e, to);
     [e endEncoding];
     [c addCompletedHandler:^(id<MTLCommandBuffer> d) {
-        (void)d;
         if (!resting) keep_busy(q, to);
+        @synchronized (q) {
+            if (!began) began = ended = d.GPUStartTime;
+            if (d.GPUStartTime > ended) none += d.GPUStartTime - ended;
+            if (d.GPUEndTime > ended) ended = d.GPUEndTime;
+        }
+        ran++;
         spinning--;
     }];
     spinning++;
@@ -281,7 +291,11 @@ int main(int argc, char **argv)
             for (int s = 0; s < 3; s++) printf("%15zu KiB%21s", sizes[s] >> 10, "read before");
             printf("\n");
             id<MTLCommandQueue> beside = [device newCommandQueue];
-            for (int i = 0; busy && i < 3; i++) keep_busy(beside, [device newBufferWithLength:4096 options:options]);
+            resting = 0;
+            // They all write one buffer, tracked, so they run one after the
+            // other: when one ends, the next is there already.
+            id<MTLBuffer> its = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            for (int i = 0; busy && i < 3; i++) keep_busy(beside, its);
             for (int way = 0; way < WAYS; way++) {
                 if ((way == STAGES && !stages) || (way >= METAL4_DEVICE && !(queue4 && allocator4 && done4))) {
                     printf("%-46s  not on this Mac\n", NAMES[way]);
@@ -317,6 +331,7 @@ int main(int argc, char **argv)
             }
             resting = 1;
             while (spinning) usleep(1000);
+            if (busy) printf("the other queue ran %d command buffers and was at work %.1f%% of the time\n", ran, 100 * (1 - none / (ended - began)));
         }
         free(us);
     }
