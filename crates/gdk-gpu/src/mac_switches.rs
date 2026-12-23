@@ -1153,8 +1153,9 @@ pub(crate) fn no_helper_waves() -> bool {
 /// 64-bit image atomic (`gdk_shader::emit::Options::native_image_minmax`),
 /// and R32G32_UINT textures are made for them
 /// (`crate::metal::texture::atomic_usage`): by default on the Metal backend
-/// from Apple GPU family 9, the first that has them.
-/// `MACBOX_NATIVE_IMAGE_MINMAX=0`: under locks, as before.
+/// on the GPU families they were compared on, with
+/// `MACBOX_NATIVE_IMAGE_MINMAX=1` from Apple GPU family 9, the first that
+/// has them. `MACBOX_NATIVE_IMAGE_MINMAX=0`: under locks, as before.
 pub(crate) fn native_image_minmax() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1167,19 +1168,31 @@ pub(crate) fn native_image_minmax() -> bool {
     })
 }
 
+/// The Apple GPU families (1010 is family 10) on which
+/// `metal::tests::wide_atomics` has compared Metal's 64-bit texture atomics
+/// with the locks, also through a view of a texture made without the usage
+/// Metal asks for (`crate::metal::texture::note_atomic_view`): that they are
+/// exact there is only seen, not promised. Add one after running those tests
+/// on it.
+const NATIVE_IMAGE_MINMAX_FAMILIES: [u64; 1] = [1010];
+
 /// [`native_image_minmax`], from the setting and the Apple GPU family
 /// (1009 is family 9; 0 without the Metal backend).
 fn native_image_minmax_of(value: Option<&str>, family: u64) -> bool {
-    family >= 1009 && setting(value.map(str::trim), true)
+    family >= 1009 && setting(value.map(str::trim), NATIVE_IMAGE_MINMAX_FAMILIES.contains(&family))
 }
 
 #[test]
-fn native_image_minmax_is_for_apple_family_9_and_later() {
+fn native_image_minmax_is_for_the_families_it_was_compared_on_unless_asked_for() {
     for (value, family, on) in [
-        (None, 1009, true),
         (None, 1010, true),
         (Some("1"), 1010, true),
         (Some("0"), 1010, false),
+        // Not compared: before the list, and after it.
+        (None, 1009, false),
+        (None, 1011, false),
+        (Some("1"), 1009, true),
+        (Some("1"), 1011, true),
         (None, 1008, false),
         (Some("1"), 1007, false),
         (Some("1"), 0, false),

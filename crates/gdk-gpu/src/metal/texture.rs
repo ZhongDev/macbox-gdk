@@ -3326,7 +3326,7 @@ mod tests {
         assert_eq!(atomic_usage(r32, R32_FLOAT, R32_FLOAT, 1, written), 0, "Metal asserts on R32Float");
         assert_eq!(atomic_usage(r32, R32_UINT, RGB9E5_FLOAT, 1, written), 0, "RGB9E5 kept as R32Uint");
         assert_eq!(atomic_usage(rg32, RG32_UINT, RG32_UINT, 1, written), SHADER_ATOMIC);
-        assert_eq!(atomic_usage(r32, RG32_UINT, RG32_UINT, 1, written), 0, "MACBOX_NATIVE_IMAGE_MINMAX=0, or before Apple family 9");
+        assert_eq!(atomic_usage(r32, RG32_UINT, RG32_UINT, 1, written), 0, "64-bit atomics under locks (`mac_switches::native_image_minmax`)");
         assert_eq!(atomic_usage(rg32, RG32_UINT, RG32_UINT, 4, written), 0, "multisampled");
         assert_eq!(atomic_usage(rg32, RG32_UINT, RG32_UINT, 1, 1 | 0x10), 0, "not written by shaders");
         for format in [RG32_SINT, RG32_FLOAT, RGBA16_UINT] {
