@@ -480,7 +480,7 @@ fn flat_out(world: &World, tick: f64, rounds: usize) {
         "in it",
         "back",
         "waits",
-        "stripe",
+        "stripes",
         "slept %",
         "held",
         "faults/ms",
@@ -590,6 +590,10 @@ fn flat_out(world: &World, tick: f64, rounds: usize) {
         }
     }
     SPIN.store(0, Relaxed);
+    println!(
+        "  (waits: a writer's for both locks. stripes: everybody's for stripes' locks, the taking thread's too, in whole us a write.\n   \
+         The threads write in the same few stripes, so most of the wait here is for those; the title waits mostly for the guard lock, as in part 4.)"
+    );
 }
 
 /// The made-up frame. More visits than faults: some find their page open.
