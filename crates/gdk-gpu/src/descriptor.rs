@@ -281,19 +281,23 @@ fn mirror(handle: u64, remade: Option<&View>) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::metal::on() {
-        match heap.metal.get() {
-            None => pending.push(index),
-            Some(twin) => {
-                drop(pending);
-                if let Some(twin) = twin {
-                    twin.mirror(index, handle, remade.is_some());
-                }
-            }
+    let metal = crate::metal::on();
+    // A twin that is there has all that waited. Only while it is made does
+    // `pending` say whether it still takes this slot.
+    if metal && heap.metal.get().is_none() {
+        let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if heap.metal.get().is_none() {
+            pending.push(index);
+            return;
+        }
+    }
+    if metal {
+        if let Some(twin) = heap.metal_made() {
+            twin.mirror(index, handle, remade.is_some());
         }
         return;
     }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
         Some(host) => {
@@ -1257,7 +1261,7 @@ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// entries; records written as entries and named whole
 /// (`MACBOX_VIEW_INLINE`). Always counted, so that both sides of an A/B
 /// show them: a free lock costs one try, as before.
-static VIEWS_METER: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static VIEWS_METER: crate::parts::Counts<7> = crate::parts::Counts::new();
 const READ_WAITS: usize = 0;
 const WRITE_WAITS: usize = 2;
 const NEW_ENTRIES: usize = 4;
@@ -1265,7 +1269,7 @@ const AS_ENTRIES: usize = 5;
 const NAMED_WHOLE: usize = 6;
 
 fn meter(at: usize, n: u64) {
-    VIEWS_METER[at].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    VIEWS_METER.add(at, n);
 }
 
 /// [`VIEWS`] shared; a wait for it is counted.
@@ -1304,9 +1308,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// size and growth, the records named whole, and the waits for its lock.
 #[cfg(windows)]
 pub(crate) fn log_views(frames: f64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let [read, read_ns, write, write_ns, new, entries, whole] =
-        std::array::from_fn(|i| VIEWS_METER[i].swap(0, Relaxed) as f64 / frames);
+    let [read, read_ns, write, write_ns, new, entries, whole] = VIEWS_METER.take().map(|n| n as f64 / frames);
     let (len, free, constants, placed, bytes) = {
         let views = views_read();
         let (mut constants, mut placed) = (0usize, 0usize);

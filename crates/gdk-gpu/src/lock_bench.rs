@@ -133,6 +133,11 @@ impl World {
             .collect();
         for (k, &p) in made.iter().enumerate() {
             crate::descriptor::create_srv(device, p as _, &srv, pictures + k as u64 * VIEW);
+            // Rendered, say: a view of one that waits for its upload goes
+            // another way.
+            crate::metal::texture::texture(p as _)
+                .expect("made")
+                .gpu_wrote();
         }
         // Views of these are the writer's.
         let textures = (0..32)

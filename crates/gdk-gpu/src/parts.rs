@@ -7,7 +7,7 @@
 use std::cell::{Cell, UnsafeCell};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -267,6 +267,24 @@ impl Drop for Once {
     }
 }
 
+/// `N` counts that threads add to at every call, each in its own part.
+pub(crate) struct Counts<const N: usize>([Apart<[AtomicU64; N]>; PARTS]);
+
+impl<const N: usize> Counts<N> {
+    pub(crate) const fn new() -> Self {
+        Self([const { Apart([const { AtomicU64::new(0) }; N]) }; PARTS])
+    }
+
+    pub(crate) fn add(&self, which: usize, n: u64) {
+        self.0[part()].0[which].fetch_add(n, Relaxed);
+    }
+
+    /// What was added since the last call.
+    pub(crate) fn take(&self) -> [u64; N] {
+        std::array::from_fn(|which| self.0.iter().map(|p| p.0[which].swap(0, Relaxed)).sum())
+    }
+}
+
 /// How many threads have each part.
 struct Seats(Mutex<[u32; PARTS]>);
 
@@ -463,6 +481,34 @@ mod tests {
             *lock.write() += 1;
         }
         assert_eq!(*lock.read(), 3);
+    }
+
+    #[test]
+    fn counts_lose_nothing_to_who_takes_them() {
+        let counts = Counts::<2>::new();
+        let mut taken = [0; 2];
+        std::thread::scope(|s| {
+            let adds: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..5000).for_each(|n| {
+                            counts.add(0, 1);
+                            counts.add(1, n);
+                        })
+                    })
+                })
+                .collect();
+            while adds.iter().any(|a| !a.is_finished()) {
+                let some = counts.take();
+                (0..2).for_each(|i| taken[i] += some[i]);
+            }
+        });
+        let rest = counts.take();
+        assert_eq!(
+            [taken[0] + rest[0], taken[1] + rest[1]],
+            [40_000, 8 * 12_497_500]
+        );
+        assert_eq!(counts.take(), [0; 2]);
     }
 
     /// Threads have parts of their own while there are enough, and share them

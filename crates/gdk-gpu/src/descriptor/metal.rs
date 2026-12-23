@@ -3812,6 +3812,70 @@ mod tests {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// A title writes views of a heap on other threads while the first list
+    /// that binds it makes its Metal twin: each is in the twin after, whether
+    /// it was found there already, waited for the twin or came to one made.
+    #[test]
+    fn views_written_while_the_twin_is_made_are_in_it() {
+        use super::super::{heap, record};
+        const EACH: u32 = 2000;
+        const THREADS: u32 = 4;
+        if !crate::metal::on() || crate::metal::metal().is_none() {
+            println!("SKIPPED views_written_while_the_twin_is_made_are_in_it: no Metal bridge");
+            return;
+        }
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let base = crate::metal::memory::translate(at, 1).expect("wrapped").gpu;
+        for _ in 0..4 {
+            let (h, start, _) = crate::list_bench::heap(0, EACH * THREADS, true);
+            let (title, written) = (heap(h), std::sync::atomic::AtomicU32::new(0));
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let written = &written;
+                    s.spawn(move || {
+                        for i in (0..EACH).map(|i| i * THREADS + t) {
+                            let to = View::Constant(at + u64::from(i % 256) * 256, 256);
+                            record(start + u64::from(i) * 32, to);
+                            written.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+                while written.load(Ordering::Relaxed) < EACH {
+                    std::hint::spin_loop();
+                }
+                title.metal().expect("the twin");
+            });
+            let twin = title.metal_made().expect("the twin");
+            for i in 0..EACH * THREADS {
+                // SAFETY: inside the entries.
+                let gpu = unsafe { twin.entries.add(i as usize).read() }.gpu;
+                assert_eq!(gpu, base + u64::from(i % 256) * 256, "slot {i}");
+            }
+            crate::object::release(h);
+        }
+        // One that comes while it is made, and whose slot was read before:
+        // it waits, and then finds the twin.
+        let (h, start, _) = crate::list_bench::heap(0, 8, true);
+        let title = heap(h);
+        std::thread::scope(|s| {
+            let making = title.pending.lock().unwrap();
+            let writer = s.spawn(|| record(start + 5 * 32, View::Constant(at + 0x300, 256)));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!writer.is_finished(), "it waits for the twin");
+            assert!(title.metal.set(MetalHeap::new(false, 8)).is_ok());
+            drop(making);
+        });
+        // SAFETY: inside the entries.
+        let gpu = unsafe { title.metal_made().expect("the twin").entries.add(5).read() }.gpu;
+        assert_eq!(gpu, base + 0x300);
+        crate::object::release(h);
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn a_placed_buffer_view_of_no_width_is_the_range_of_the_view() {
         if crate::metal::metal().is_none() {
