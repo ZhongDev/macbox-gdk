@@ -518,6 +518,11 @@ fn guarded(m: &Metal, heap: u64, native: &NativeProgram, [off, auto]: [&Program;
     };
     let (first, ..) = frames(100, &|t| t == 0);
     let (slow, took, line) = frames(100, &|t| t == 1);
+    if told() != 1 {
+        // The structures were made right already (`MACBOX_HW_RAYS_ROOT_BOX=0`: they are not).
+        println!("  guard: asks after {first} frames, not held in the {slow} after that ({:.0} ms, {line})", took.as_secs_f64() * 1e3);
+        return;
+    }
     println!("  guard: asks after {first} frames, held after {slow} more ({:.0} ms, {line})", took.as_secs_f64() * 1e3);
     let (_, took, line) = frames(300, &|_| false);
     println!("  guard: 300 frames after that in {:.0} ms: {line}", took.as_secs_f64() * 1e3);
