@@ -200,8 +200,8 @@ pub(super) struct Kept {
     /// [`uav_order::analyze`] of the program with the lowering's barriers,
     /// which the program and the lockstep plan alone decide ([`Lower::new`]).
     pub(super) uav_order: std::cell::OnceCell<Option<uav_order::Order>>,
-    /// [`Lower::dead_on_edge`] by block, predecessor and register.
-    pub(super) dead: std::cell::RefCell<Map<(usize, usize, Reg), bool>>,
+    /// [`Lower::dead_on_edge`] by block, predecessor, register and visits.
+    pub(super) dead: std::cell::RefCell<Map<(usize, usize, Reg, usize), bool>>,
     /// Per scalar load, the first resource descriptor (in
     /// [`Resources::descriptors`] order) one of whose leaves is a dword of
     /// it, and that leaf's first dword ([`Lower::descriptor_data`]).

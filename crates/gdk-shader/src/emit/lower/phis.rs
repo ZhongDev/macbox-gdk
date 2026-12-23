@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The visits a block [`Lower::dead_on_edge`] takes for a value, and for a
+/// lane mask: these are in the ray walks, whose loops take more.
+pub(super) const DATA_VISITS: usize = 4;
+pub(super) const MASK_VISITS: usize = 8;
+
 impl<'a> Lower<'a> {
     /// Whether no lane entering IR block `b` from its `n`th predecessor
     /// reads what `reg` holds there before something overwrites it. The
@@ -15,18 +20,22 @@ impl<'a> Lower<'a> {
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
     ///
-    /// The program alone decides it: kept across retries.
-    fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
-        if let Some(&dead) = self.kept.dead.borrow().get(&(b, n, reg)) {
+    /// Not shown after `visits` visits for each block of the program (and
+    /// 64 more), it counts as read. The program and that limit alone decide
+    /// it: kept across retries by both, or what one limit could not show
+    /// would answer for another.
+    pub(super) fn dead_on_edge(&self, b: usize, n: usize, reg: Reg, visits: usize) -> bool {
+        let key = (b, n, reg, visits);
+        if let Some(&dead) = self.kept.dead.borrow().get(&key) {
             return dead;
         }
-        let dead = self.dead_on_edge_walk(b, n, reg);
-        self.kept.dead.borrow_mut().insert((b, n, reg), dead);
+        let dead = self.dead_on_edge_walk(b, n, reg, visits);
+        self.kept.dead.borrow_mut().insert(key, dead);
         dead
     }
 
     /// [`Self::dead_on_edge`], worked out.
-    fn dead_on_edge_walk(&self, b: usize, n: usize, reg: Reg) -> bool {
+    fn dead_on_edge_walk(&self, b: usize, n: usize, reg: Reg, most: usize) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
@@ -67,7 +76,7 @@ impl<'a> Lower<'a> {
             }
             at.insert(key, env.clone());
             visits += 1;
-            if visits > 4 * p.blocks.len() + 64 {
+            if visits > most * p.blocks.len() + 64 {
                 return false;
             }
             for (i, inst) in block.insts.iter().enumerate() {
@@ -562,7 +571,7 @@ impl<'a> Lower<'a> {
                     // No lane from this edge reads it, or no lane comes
                     // along it at all: any value will do.
                     _ if read
-                        && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg)) =>
+                        && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg, DATA_VISITS)) =>
                     {
                         if bit {
                             self.s.m.bool(false)
@@ -629,6 +638,16 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        // Data in a register that is a mask on another path,
+                        // which no lane from this edge reads before it is
+                        // overwritten: any bit will do. Only a mask of one
+                        // word: of a wave64's two, this shows one unread.
+                        None if !self.x.native.wave64
+                            && !self.x.mac.no_mask_join_dead
+                            && self.dead_on_edge(b, n, phi.reg, MASK_VISITS) =>
+                        {
+                            self.s.m.bool(false)
+                        }
                         None => return Err(unsupported(offset, UNTRACKED)),
                     },
                 };

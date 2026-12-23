@@ -36,6 +36,7 @@ const V_CNDMASK_B32: u16 = 0x101;
 const V_READLANE_B32: u16 = 0x360;
 const V_WRITELANE_B32: u16 = 0x361;
 const S_CBRANCH_SCC1: u8 = 5;
+const S_CBRANCH_EXECZ: u8 = 8;
 /// `s_add_u32 s4, s4, 1`, `s_cmp_lt_u32 s4, 4`, `s_cmp_eq_u32 s4, 1`.
 const S4_PLUS_1: u32 = sop2(0x00, 4, 4, 0x81);
 const S4_BELOW_4: u32 = 0xBF0A_8404;
@@ -100,12 +101,86 @@ fn branched(source: u8) -> Vec<u32> {
     w
 }
 
+/// A wave32 program (one group of 64 threads) whose `s6` holds the mask of
+/// the even threads, and where threads below 32 go, a number instead. Those
+/// store the number and set the flag `v1` to `flag`; where it is 0, a lane
+/// stores its bit of the mask. With a flag of -1 no lane reads the number as
+/// a mask. The first wave goes the one way, the second the other, so what
+/// the console stores is 146 and then 1 for an even thread, 0 for an odd.
+fn a_number_in_the_masks_register(flag: u16) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(V16_IS_32_TIMES_V0);
+    w.push(vop2(7, V_AND_B32, k(1), 0)); // v_and_b32 v7, 1, v0
+    w.extend(vop3(6, V_CMP_EQ_U32, k(0), v(7), 0)); // v_cmp_eq_u32 s6, 0, v7
+    w.push(vop1(1, V_MOV_B32, k(0))); // v_mov_b32 v1, 0
+    w.push(vop1(3, V_MOV_B32, k(0))); // v_mov_b32 v3, 0
+    w.extend([
+        0x7D88_00A0,                 // v_cmp_gt_u32 vcc_lo, 32, v0
+        sop1(8, 0x3C, 106),          // s_and_saveexec_b32 s8, vcc_lo
+        branch(S_CBRANCH_EXECZ, 3),  // s_cbranch_execz over the three
+        0xB006_0092,                 // s_movk_i32 s6, 146
+        vop1(3, V_MOV_B32, 6),       // v_mov_b32 v3, s6
+        vop1(1, V_MOV_B32, flag),    // v_mov_b32 v1, <flag>
+        sop1(126, S_MOV_B32, 8),     // s_mov_b32 exec_lo, s8
+        0x7D84_0280,                 // v_cmp_eq_u32 vcc_lo, 0, v1
+        sop1(10, 0x3C, 106),         // s_and_saveexec_b32 s10, vcc_lo
+        branch(S_CBRANCH_EXECZ, 2),  // s_cbranch_execz over the next
+    ]);
+    w.extend(vop3(3, V_CNDMASK_B32, k(0), k(1), 6)); // v_cndmask_b32 v3, 0, 1, s6
+    w.push(sop1(126, S_MOV_B32, 10)); // s_mov_b32 exec_lo, s10
+    w.extend(store(3, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`a_number_in_the_masks_register`] in wave64: the same, the mask in
+/// `s[6:7]` and the number in both.
+fn a_number_in_the_masks_registers_in_wave64() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(V16_IS_32_TIMES_V0);
+    w.push(vop2(7, V_AND_B32, k(1), 0)); // v_and_b32 v7, 1, v0
+    w.extend(vop3(6, V_CMP_EQ_U32, k(0), v(7), 0)); // v_cmp_eq_u32 s[6:7], 0, v7
+    w.push(vop1(1, V_MOV_B32, k(0))); // v_mov_b32 v1, 0
+    w.push(vop1(3, V_MOV_B32, k(0))); // v_mov_b32 v3, 0
+    w.extend([
+        0x7D88_00A0,                 // v_cmp_gt_u32 vcc, 32, v0
+        sop1(8, 0x24, 106),          // s_and_saveexec_b64 s[8:9], vcc
+        branch(S_CBRANCH_EXECZ, 3),  // s_cbranch_execz over the three
+        0xB006_0092,                 // s_movk_i32 s6, 146
+        0xB007_0092,                 // s_movk_i32 s7, 146
+        vop1(1, V_MOV_B32, 193),     // v_mov_b32 v1, -1
+        sop1(126, S_MOV_B64, 8),     // s_mov_b64 exec, s[8:9]
+        0x7D84_0280,                 // v_cmp_eq_u32 vcc, 0, v1
+        sop1(10, 0x24, 106),         // s_and_saveexec_b64 s[10:11], vcc
+        branch(S_CBRANCH_EXECZ, 2),  // s_cbranch_execz over the next
+    ]);
+    w.extend(vop3(3, V_CNDMASK_B32, k(0), k(1), 6)); // v_cndmask_b32 v3, 0, 1, s[6:7]
+    w.push(sop1(126, S_MOV_B64, 10)); // s_mov_b64 exec, s[10:11]
+    w.extend(store(3, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// `words` as a wave32 program of one group of 64.
+fn native32(words: &[u32]) -> NativeProgram {
+    NativeProgram { wave64: false, ..native(words, 64, 0) }
+}
+
 /// `native` lowered for a host of 32-lane waves (`host_wave32`) or of 64,
 /// with half-local reads (`reads`) or without.
 pub(super) fn lowered(
     native: &NativeProgram,
     host_wave32: bool,
     reads: bool,
+) -> Result<lower::Lowered, crate::ShaderError> {
+    lowered_with(native, host_wave32, reads, Default::default())
+}
+
+fn lowered_with(
+    native: &NativeProgram,
+    host_wave32: bool,
+    reads: bool,
+    mac: lower::Mac,
 ) -> Result<lower::Lowered, crate::ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
@@ -128,7 +203,7 @@ pub(super) fn lowered(
         bias_as_gradients: false,
         narrow_waves: false,
         halves_local: lower::HalvesLocal { reads, lds: false },
-        mac: Default::default(),
+        mac,
         host_wave32,
     })
 }
@@ -182,6 +257,21 @@ fn the_test_programs_are_what_their_comments_say() {
         ),
         (branched(8), &["0x50: s_mov_b64 s[2:3], s[8:9]"]),
     ];
+    let narrow = listing(&a_number_in_the_masks_register(193), false);
+    for want in [
+        "v_cmp_eq_u32 s6, 0, v7",
+        "v_cmp_gt_u32 vcc_lo, 32, v0\n",
+        "s_and_saveexec_b32 s8, vcc_lo\n0x34: s_cbranch_execz label_0044\n0x38: s_movk_i32 s6, 0x0092",
+        "v_mov_b32 v3, s6\n0x40: v_mov_b32 v1, -1\n0x44: s_mov_b32 exec_lo, s8",
+        "v_cmp_eq_u32 vcc_lo, 0, v1\n0x4c: s_and_saveexec_b32 s10, vcc_lo\n0x50: s_cbranch_execz label_005C",
+        "v_cndmask_b32 v3, 0, 1, s6\n0x5c: s_mov_b32 exec_lo, s10",
+    ] {
+        assert!(narrow.contains(want), "{want:?} not in:\n{narrow}");
+    }
+    let wide = listing(&a_number_in_the_masks_registers_in_wave64(), true);
+    for want in ["s_and_saveexec_b64 s[8:9], vcc", "s_movk_i32 s7, 0x0092", "v_cndmask_b32 v3, 0, 1, s[6:7]", "s_mov_b64 exec, s[10:11]"] {
+        assert!(wide.contains(want), "{want:?} not in:\n{wide}");
+    }
     for (words, wants) in programs {
         let all = listing(&words, true);
         for want in wants {
@@ -233,10 +323,45 @@ fn a_join_of_its_own_on_the_way_back_stays_refused() {
     }
 }
 
+/// A number a mask's register holds on one path translates where no lane
+/// that took that path reads it as a mask. It stays refused where one may,
+/// and in wave64, whose masks are two words.
+#[test]
+fn a_mask_joined_with_a_number_no_lane_reads_is_joined() {
+    for host_wave32 in [false, true] {
+        lowered(&native32(&a_number_in_the_masks_register(193)), host_wave32, false).expect("no lane reads the number");
+        let read = native32(&a_number_in_the_masks_register(k(0)));
+        let wide = native(&a_number_in_the_masks_registers_in_wave64(), 64, 0);
+        for (what, native) in [("read as a mask", read), ("wave64", wide)] {
+            let why = lowered(&native, host_wave32, false).err().unwrap_or_else(|| panic!("{what}: translated"));
+            assert!(why.to_string().contains("a lane-mask join of an untracked mask"), "{what}: {why}");
+        }
+    }
+}
+
+/// `MACBOX_MASK_JOIN_DEAD=0` refuses it, as before.
+#[test]
+fn a_mask_join_is_refused_as_before_with_the_switch() {
+    let native = native32(&a_number_in_the_masks_register(193));
+    let before = lower::Mac { no_mask_join_dead: true, ..Default::default() };
+    assert!(lowered(&native, true, false).is_ok());
+    assert!(lowered_with(&native, true, false, before).is_err());
+}
+
 #[cfg(windows)]
 mod gpu {
-    use super::super::halves_local_tests::gpu::differences_with;
+    use super::super::halves_local_tests::gpu::{differences_of, differences_with};
     use super::*;
+
+    /// The lanes that kept the mask have their own bits of it, those with
+    /// the number the number, on every hardware adapter.
+    #[test]
+    fn a_mask_joined_with_a_number_is_the_consoles_on_every_gpu() {
+        let want: Vec<u32> = (0..64u32).map(|l| if l < 32 { 146 } else { 1 - l % 2 }).collect();
+        let made = lowered(&native32(&a_number_in_the_masks_register(193)), true, false).expect("translates");
+        let failed = differences_of("a number in a mask's register", made, 1, &want);
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
 
     /// In halves, on every hardware adapter, each thread of the group of
     /// 64 has the console's sum: 4 where its id is even (in the mask in

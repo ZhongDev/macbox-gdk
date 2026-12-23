@@ -1331,6 +1331,12 @@ pub struct Options {
     /// every operand. For an A/B (`MACBOX_CLASS_CONST=0`); the
     /// shader cache keys on it. Mac, after srt54558's fork.
     pub no_class_runs: bool,
+    /// A lane mask of a wave32 program joined with a number refuses the
+    /// program, as before (`MACBOX_MASK_JOIN_DEAD=0`). By default the join
+    /// takes any mask on the number's path where no lane that comes along it
+    /// reads the register before it is overwritten (`lower::phis`). The
+    /// shader cache keys on it. Mac.
+    pub no_mask_join_dead: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1972,6 +1978,7 @@ fn emit_form_with(
             quad_mask: options.quad_mask,
             mesh_keeps_maxima: options.mesh_keeps_maxima,
             no_class_runs: options.no_class_runs,
+            no_mask_join_dead: options.no_mask_join_dead,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

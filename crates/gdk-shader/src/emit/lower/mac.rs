@@ -348,6 +348,9 @@ pub(crate) struct Mac {
     /// `v_cmp_class_f32` with a constant mask works the class out as with
     /// any other, as before (`emit::Options::no_class_runs`).
     pub no_class_runs: bool,
+    /// A lane mask joined with a number no lane reads as one refuses the
+    /// program, as before (`emit::Options::no_mask_join_dead`).
+    pub no_mask_join_dead: bool,
 }
 
 thread_local! {

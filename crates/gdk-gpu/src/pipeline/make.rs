@@ -70,6 +70,9 @@ pub(crate) struct Pending {
     /// Uses skipped while it was being made, and the frame of the first.
     skips: AtomicU64,
     first_skip_frame: AtomicU64,
+    /// Whether a use of it was dropped because it is refused
+    /// ([`note_refused`]).
+    refused_use: AtomicBool,
     /// Started at creation by [`prewarms`], and whether it still counts in
     /// [`PREWARM_WAITING`] (queued, not made, no use waiting for it; also a
     /// quad mask form, [`begin_unwaited`]).
@@ -123,6 +126,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             skips: AtomicU64::new(0),
             first_skip_frame: AtomicU64::new(u64::MAX),
+            refused_use: AtomicBool::new(false),
             prewarmed: AtomicBool::new(false),
             prewarm_waiting: AtomicBool::new(false),
             #[cfg(test)]
@@ -450,6 +454,9 @@ static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// Those of them with a compute pipeline.
 static COMPUTE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
+/// Draws and dispatches dropped because their Metal pipeline is refused.
+static REFUSED_USES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Waits past the budget ([`wait_lasting`]) that ended with the pipeline
 /// made, that ran out (or had no time left), and the microseconds they took.
 static LASTING: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -468,6 +475,26 @@ pub(crate) fn take_pending_skips() -> u64 {
 /// call (for the frame summary).
 pub(crate) fn take_compute_skips() -> u64 {
     COMPUTE_SKIPS.swap(0, Ordering::Relaxed)
+}
+
+/// mac: a draw or dispatch with `p` was dropped. Counted if that is because
+/// its Metal pipeline is refused, not if it is still being made
+/// ([`Pending::skipped`]) or left out on purpose; the first with each
+/// pipeline names its shaders, whose own warning says why.
+pub(crate) fn note_refused(p: &Pending) {
+    if p.skipped_shader.is_some() || !matches!(p.metal.get(), Some(None)) {
+        return;
+    }
+    REFUSED_USES[usize::from(p.graphics.is_none())].fetch_add(1, Ordering::Relaxed);
+    if !p.refused_use.swap(true, Ordering::Relaxed) {
+        tracing::info!(shaders = ?p.shaders, frame = crate::frame::current(), "a refused pipeline is used; its draws or dispatches are dropped");
+    }
+}
+
+/// `[draws, dispatches]` dropped because their pipeline is refused, since
+/// the last call (for the frame summary).
+pub(crate) fn take_refused_uses() -> [u64; 2] {
+    REFUSED_USES.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
 }
 
 /// Compute pipelines started at creation (all so far), and of those first
@@ -1220,6 +1247,36 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(!counted(), "a pipeline still counts as waiting");
+    }
+
+    /// A use of a refused pipeline is counted by its kind each time; one of
+    /// one being made or left out on purpose is not.
+    #[test]
+    fn uses_of_refused_pipelines_are_counted() {
+        let new = |stage, graphics, refused: bool, skip: bool| {
+            let shader = Shader::new(stage, b"no shader");
+            let skip: Vec<String> = skip.then(|| shader.hash.clone()).into_iter().collect();
+            let p = Pending::new(vec![Arc::new(shader)], graphics, &skip);
+            if refused {
+                let _ = p.metal.set(None);
+            }
+            p
+        };
+        let (compute, graphics) = (new("compute", None, true, false), new("vertex", Some(Box::default()), true, false));
+        let (pending, left_out) = (new("compute", None, false, false), new("compute", None, true, true));
+        assert!(left_out.skipped_shader.is_some());
+        // (Tests with Metal lists may count beside this one.)
+        let _ = take_refused_uses();
+        for p in [&pending, &left_out] {
+            note_refused(p);
+            assert!(!p.refused_use.load(Ordering::Relaxed));
+        }
+        for p in [&compute, &compute, &graphics] {
+            note_refused(p);
+            assert!(p.refused_use.load(Ordering::Relaxed));
+        }
+        let [draws, dispatches] = take_refused_uses();
+        assert!(draws >= 1 && dispatches >= 2, "{draws} {dispatches}");
     }
 
     /// Only on Metal, with the switch on, a compute pipeline of one shader

@@ -604,7 +604,18 @@ pub(super) mod gpu {
         per_lane: usize,
         want: &[u32],
     ) -> Vec<String> {
-        let shader = shader(lowered_with(words, 64, lds_bytes, true, local).expect("in halves"));
+        let lowered = lowered_with(words, 64, lds_bytes, true, local).expect("in halves");
+        differences_of(what, lowered, per_lane, want)
+    }
+
+    /// [`differences`] for a program already lowered.
+    pub(in super::super) fn differences_of(
+        what: &str,
+        lowered: lower::Lowered,
+        per_lane: usize,
+        want: &[u32],
+    ) -> Vec<String> {
+        let shader = shader(lowered);
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),
             View::Buffer {
@@ -646,7 +657,7 @@ pub(super) mod gpu {
                 .filter(|(_, (got, want))| got[..per_lane] != **want)
                 .map(|(l, (got, want))| {
                     format!(
-                        "{label}: lane {l}: {:?}, each half on its own {want:?}",
+                        "{label}: lane {l}: {:?}, not {want:?}",
                         &got[..per_lane]
                     )
                 })

@@ -753,6 +753,8 @@ impl Metal {
                 rect_clears = crate::list::metal::take_rect_clears(),
                 skipped = crate::pipeline::take_pending_skips(),
                 skipped_compute = crate::pipeline::take_compute_skips(),
+                // Draws and dispatches of pipelines that were refused.
+                refused_uses = ?crate::pipeline::take_refused_uses(),
                 lasting_waits = ?crate::pipeline::take_lasting_waits(),
                 prewarm = ?crate::pipeline::take_prewarms(),
                 gpu_errors = self.errors(),

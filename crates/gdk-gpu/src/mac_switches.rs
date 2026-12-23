@@ -1073,6 +1073,21 @@ pub(crate) fn no_class_runs() -> bool {
     })
 }
 
+/// Whether a wave32 lane mask joined with a number refuses the program
+/// (`gdk_shader::emit::Options::no_mask_join_dead`), as before:
+/// `MACBOX_MASK_JOIN_DEAD=0`. By default it translates where no lane reads
+/// the number as a mask.
+pub(crate) fn no_mask_join_dead() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = !setting(std::env::var("MACBOX_MASK_JOIN_DEAD").ok().as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_MASK_JOIN_DEAD=0: programs that join a lane mask with a number are refused, as before");
+        }
+        off
+    })
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdk_shader::emit::Options::wide_loads`): bit 64 of
 /// `MACBOX_SHADER_OPT`, as in 64bitMango 759c4d6b and

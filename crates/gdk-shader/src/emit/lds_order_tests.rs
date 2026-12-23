@@ -66,6 +66,7 @@ const ORDER: Mac = Mac {
     quad_mask: false,
     mesh_keeps_maxima: false,
     no_class_runs: false,
+    no_mask_join_dead: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

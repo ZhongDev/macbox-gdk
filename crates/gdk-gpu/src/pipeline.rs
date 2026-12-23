@@ -979,6 +979,20 @@ pub(crate) fn metal_counted<'a>(this: This) -> Option<(&'a metal::MetalPipeline,
     p.map(|p| (p, form.group))
 }
 
+/// mac: a draw or dispatch with the title pipeline was dropped: counted if
+/// its Metal pipeline is refused (`make::note_refused`). `threads`: a
+/// dispatch counted in threads, which has a form of its own.
+#[cfg(windows)]
+pub(crate) fn note_refused(this: This, threads: bool) {
+    if this.is_null() {
+        return;
+    }
+    match threads.then(|| thread_form(this)).flatten() {
+        Some(form) => make::note_refused(&form.pending),
+        None => make::note_refused(&pipeline(this).host),
+    }
+}
+
 /// The host GPU ended a submission before it finished: under
 /// `MACBOX_BVH_BUILDER=1` the builder stops if it ran this frame or the
 /// last (`builder::submission_lost`).
@@ -1046,6 +1060,13 @@ pub(crate) fn queries_refused() -> u64 {
 #[cfg(windows)]
 pub(crate) fn take_compute_skips() -> u64 {
     make::take_compute_skips()
+}
+
+/// `[draws, dispatches]` dropped since the last call because their Metal
+/// pipeline is refused ([`note_refused`]).
+#[cfg(windows)]
+pub(crate) fn take_refused_uses() -> [u64; 2] {
+    make::take_refused_uses()
 }
 
 /// Compute pipelines started at their creation (`MACBOX_PREWARM_COMPUTE`)

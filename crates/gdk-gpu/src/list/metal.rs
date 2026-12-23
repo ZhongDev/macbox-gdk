@@ -1814,7 +1814,10 @@ impl Recording {
         &mut self,
         expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute) else {
+            crate::pipeline::note_refused(self.pipeline as This, false);
+            return None;
+        };
         let p = self.quad_form(p)?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -2653,6 +2656,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         // Flag 0x20: counted in threads, not groups (as `draw::State::dispatch_x`).
         if flags & 0x20 != 0 {
             let Some((p, group)) = crate::pipeline::metal_counted(r.pipeline as This) else {
+                crate::pipeline::note_refused(r.pipeline as This, true);
                 note(Did::Dropped, r.pipeline as This);
                 return;
             };
@@ -2664,6 +2668,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
         else {
+            crate::pipeline::note_refused(r.pipeline as This, false);
             note(Did::Dropped, r.pipeline as This);
             return;
         };
@@ -3193,6 +3198,7 @@ impl Recording {
         }
         if kind == 2 {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
+                crate::pipeline::note_refused(self.pipeline as This, false);
                 note(Did::Dropped, self.pipeline as This);
                 return true;
             };
@@ -5973,6 +5979,45 @@ mod tests {
         (homeless.copy)(1, 0, 0x600, 0x500, 0);
         r.close();
         assert_eq!(seam::recorded()[0].2, [Ask::Forget { dest: 0x600 }]);
+    }
+
+    /// Every way to dispatch with a compute pipeline that is refused counts
+    /// for the frame summary, and one that is made does not.
+    #[test]
+    fn dispatches_of_a_refused_pipeline_are_counted() {
+        use crate::pipeline::{ComputeHead, create_compute};
+        let Some((_, on)) = TestList::new("dispatches_of_a_refused_pipeline_are_counted") else { return };
+        #[repr(C)]
+        struct ComputeDesc {
+            root: This,
+            code: *const u8,
+            size: usize,
+        }
+        let null = std::ptr::null();
+        let compute = |code: &[u8]| {
+            let desc = ComputeDesc { root: null, code: code.as_ptr(), size: code.len() };
+            let mut p = null;
+            let made = create_compute(null, std::ptr::from_ref(&desc).cast::<ComputeHead>(), &crate::resource::PAGEABLE_IIDS[0], &mut p);
+            assert_eq!(made, crate::object::S_OK);
+            p
+        };
+        let (runs, refused) = (compute(&crate::pipeline::texel_per_thread_container()), compute(&[0xC7u8; 64]));
+        let made = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            crate::pipeline::metal_pipeline(runs).is_some()
+        });
+        assert!(made && crate::pipeline::metal_pipeline(refused).is_none());
+        let records = test_buffer(1 << 16);
+        let (memory, len) = buffer_bytes(records).expect("buffer memory");
+        crate::metal::memory::wrap(memory as usize, len as usize);
+        let signature = crate::signature::test_signature(12, 2);
+        for (pipeline, want) in [(runs, [0, 0]), (refused, [0, 2])] {
+            crate::pipeline::take_refused_uses();
+            set_pipeline(on.list, pipeline);
+            dispatch(on.list, 1, 1, 1);
+            execute_indirect(on.list, signature, 1, records, 0, null, 0);
+            assert_eq!(crate::pipeline::take_refused_uses(), want);
+        }
     }
 
     /// The title's builder through its tapped exports, on a list: each call's

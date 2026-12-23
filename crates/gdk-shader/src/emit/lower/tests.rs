@@ -1234,6 +1234,71 @@ fn a_mask_joined_with_data_needs_a_uniform_join() {
     lowers(&words, 1 << 7).expect("a uniform loop's mask join");
 }
 
+/// What [`super::Lower::dead_on_edge`] could not show within one limit does
+/// not answer for a higher one, nor the other way round.
+#[test]
+fn a_dead_edge_is_kept_by_the_visits_it_was_given() {
+    let mov = |to: u32, from: u32| 0xBE80_0300 | to << 16 | from; // s_mov_b32
+    // s20 to s35 are 0 before a loop and move down one in each round, s35
+    // from s0: one more of them is unknown after each round, so each round
+    // is followed again. s6 is stale all the way and overwritten after it.
+    let mut words: Vec<u32> = (20..36).map(|r| mov(r, 128)).collect();
+    let header = words.len();
+    words.extend((20..35).map(|r| mov(r, r + 1)));
+    words.push(mov(35, 0));
+    for k in 1..4 {
+        // s_cmp_eq_u32 s0, k; s_cbranch_scc1 +1; s_nop 0
+        words.extend([0xBF06_8000 | k << 8, 0xBF85_0001, 0xBF80_0000]);
+    }
+    words.push(0xBF06_8014); // s_cmp_eq_u32 s20, 0
+    let back = (header as i64 - words.len() as i64 - 1) as u16;
+    words.extend([0xBF85_0000 | u32::from(back), mov(6, 128), S_ENDPGM]); // s_cbranch_scc1 header
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, 4).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        host_wave32: false,
+        narrow_waves: false,
+        halves_local: Default::default(),
+        mac: Default::default(),
+        view_marks: false,
+    };
+    let at = p.blocks.iter().position(|b| b.offset == 4 * header).expect("the loop's block");
+    let entry = p.blocks[at].preds.iter().position(|&q| q < at).expect("the way in");
+    let kept = super::exchange::Kept::default();
+    let lower = super::Lower::new(&parts, None, &kept, None);
+    let dead = |visits| lower.dead_on_edge(at, entry, ir::Reg::S(6), visits);
+    use super::phis::{DATA_VISITS, MASK_VISITS};
+    for _ in 0..2 {
+        assert!(!dead(DATA_VISITS), "shown within {DATA_VISITS} visits a block");
+        assert!(dead(MASK_VISITS), "not shown within {MASK_VISITS} visits a block");
+    }
+}
+
 #[test]
 fn a_scalar_result_needs_no_exec() {
     // s6 is 0 where every lane skips and the saved EXEC where some run:
