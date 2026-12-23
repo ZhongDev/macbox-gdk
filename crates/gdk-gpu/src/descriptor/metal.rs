@@ -448,6 +448,16 @@ unsafe impl Send for MetalHeap {}
 // SAFETY: as above.
 unsafe impl Sync for MetalHeap {}
 
+/// `n` zeros, asked for as zeroed memory: a page of it takes none until it is
+/// touched. Written one by one, a heap of two million slots, most of them never
+/// used, took 16 MiB for each table.
+fn zeros(n: usize) -> Box<[AtomicU64]> {
+    const { assert!(align_of::<AtomicU64>() == align_of::<u64>() && size_of::<AtomicU64>() == size_of::<u64>()) };
+    let words: *mut [u64] = Box::into_raw(vec![0; n].into_boxed_slice());
+    // SAFETY: just let go of, and an `AtomicU64` is laid out as a `u64`.
+    unsafe { Box::from_raw(words as *mut [AtomicU64]) }
+}
+
 /// Tests: descriptors of a view heap whose pairs just reach the slot of the
 /// ray data, which none is written to then (it is their null pair's), and
 /// are all below the null views, so that every wrap can be found.
@@ -482,9 +492,7 @@ impl MetalHeap {
             unsafe { VirtualFree(entries.cast(), 0, MEM_RELEASE) };
             return None;
         };
-        let keys = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_wraps = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_nulls = (0..count).map(|_| AtomicU64::new(0)).collect();
+        let [keys, slot_wraps, slot_nulls] = [(); 3].map(|()| zeros(count as usize));
         let chunks = (count as usize).div_ceil(1 << WRAP_CHUNK_SHIFT);
         let chunk_seen = (0..chunks).map(|_| [const { AtomicU64::new(0) }; 8]).collect();
         // Every entry a null one to begin with: the title's unwritten slots
@@ -3476,6 +3484,28 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A heap's table of slots takes memory where something was written.
+    #[test]
+    fn an_unused_slot_table_takes_no_memory() {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let resident = || {
+            let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            // SAFETY: a counter struct of its size, for this process.
+            assert_ne!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) }, 0);
+            c.WorkingSetSize
+        };
+        let n = 32 << 20;
+        let before = resident();
+        let table = zeros(n);
+        let took = resident().saturating_sub(before);
+        assert!(took < n, "{took} bytes for {} never touched", 8 * n);
+        assert_eq!((table.len(), table[n - 1].load(Ordering::Relaxed)), (n, 0));
+        table[n / 2].store(7, Ordering::Relaxed);
+        assert_eq!([n / 2 - 1, n / 2, n / 2 + 1].map(|i| table[i].load(Ordering::Relaxed)), [0, 7, 0]);
+        assert!(zeros(0).is_empty());
+    }
 
     #[cfg(macbox_dxc_metal)]
     const TYPED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-typed.dxil"));
