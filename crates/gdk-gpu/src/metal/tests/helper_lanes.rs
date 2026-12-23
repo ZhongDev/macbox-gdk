@@ -8,7 +8,7 @@
 
 use super::{DRAW_VS, Duration, Stream, bridge};
 use crate::metal::format::mtl;
-use crate::metal::{Metal, Program, RenderTargets, TextureArgs, blend_word, stream};
+use crate::metal::{Metal, Object, Program, RenderPipeline, RenderTargets, TextureArgs, blend_word, stream};
 use gdk_shader::emit::root::{Visibility, with_root_signature};
 use gdk_shader::emit::{self, Options};
 use gdk_shader::native::StageIo;
@@ -43,7 +43,7 @@ const fn vop3(op: u32, dst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
 
 /// What picks one value for all the lanes in EXEC.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Pick {
+pub(crate) enum Pick {
     /// `v_readfirstlane_b32`.
     First,
     /// `v_readlane_b32` of EXEC's lowest lane.
@@ -175,33 +175,52 @@ fn translated(mut w: Vec<u32>, options: Options) -> emit::HostShader {
     emit::emit_with(&c, &native, &ir, &st, &io, &res, options).expect("translates")
 }
 
-/// What pixels (0, 0) and (2, 0), of two quads side by side, read of their
-/// quads' four lanes, with the first `size` pixels across and down of a 4x4
-/// target drawn. `None` without the converter.
-fn drawn(m: &Metal, ps: &emit::HostShader, size: [u32; 2]) -> Option<[[u8; 4]; 2]> {
+/// The pipeline that draws a triangle over the whole of an RGBA8 target with
+/// `ps`. `None` without the converter.
+pub(crate) fn pipeline(m: &Metal, ps: &emit::HostShader) -> Option<RenderPipeline> {
     let layout = crate::pipeline::layout::layout(&[(ps, Visibility::Pixel)], false, true);
     let vs = with_root_signature(DRAW_VS, &layout.root.for_stage(Visibility::Vertex).serialize()).unwrap();
     let pixel = with_root_signature(&ps.dxil, &layout.root.for_stage(Visibility::Pixel).serialize()).unwrap();
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
     targets.colors[0] = mtl::RGBA8_UNORM;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
-    let p = match m.render_pipeline(Program::Vertex(&vs), Some(&pixel), &targets, &[]) {
-        Ok(p) => p,
-        Err(e) if e.contains("MACBOX_MSC_LIB") => return None,
+    match m.render_pipeline(Program::Vertex(&vs), Some(&pixel), &targets, &[]) {
+        Ok(p) => Some(p),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => None,
         Err(e) => panic!("pipeline: {e}"),
-    };
-    let t = m
-        .texture(TextureArgs { kind: 2, format: mtl::RGBA8_UNORM, width: 4, height: 4, usage: 1 | 4, storage: 0, ..Default::default() })
-        .expect("target");
-    let mut s = Stream::default();
-    let attachment = stream::Attachment { texture: t.handle, load: 1, ..Default::default() };
-    s.pass(&[(attachment, [0.0; 4])], None, None, (4, 4), 1, 1);
+    }
+}
+
+/// An RGBA8 target.
+pub(crate) fn target(m: &Metal, (width, height): (u32, u32)) -> Object {
+    let (width, height) = (width.into(), height.into());
+    m.texture(TextureArgs { kind: 2, format: mtl::RGBA8_UNORM, width, height, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target")
+}
+
+/// Draws the triangle once in each of `parts` (x, y, width, height) of a
+/// target.
+pub(crate) fn draw(s: &mut Stream, p: &RenderPipeline, target: &Object, (width, height): (u32, u32), parts: &[[u32; 4]]) {
+    let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+    s.pass(&[(attachment, [0.0; 4])], None, None, (width, height), 1, 1);
     s.render_pipeline(p.handle, 0);
     s.raster(0, 0, 0, [0.0; 3], 0);
-    s.viewports(&[[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]);
-    s.scissors(&[[0, 0, size[0], size[1]]]);
-    s.draw(3, 0, 3, 1, 0);
+    s.viewports(&[[0.0, 0.0, width as f32, height as f32, 0.0, 1.0]]);
+    for part in parts {
+        s.scissors(&[*part]);
+        s.draw(3, 0, 3, 1, 0);
+    }
     s.end_pass();
+}
+
+/// What pixels (0, 0) and (2, 0), of two quads side by side, read of their
+/// quads' four lanes, with the first `size` pixels across and down of a 4x4
+/// target drawn. `None` without the converter.
+fn drawn(m: &Metal, ps: &emit::HostShader, size: [u32; 2]) -> Option<[[u8; 4]; 2]> {
+    let p = pipeline(m, ps)?;
+    let t = target(m, (4, 4));
+    let mut s = Stream::default();
+    draw(&mut s, &p, &t, (4, 4), &[[0, 0, size[0], size[1]]]);
     let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
     assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
@@ -210,6 +229,20 @@ fn drawn(m: &Metal, ps: &emit::HostShader, size: [u32; 2]) -> Option<[[u8; 4]; 2
     m.release(t.handle);
     m.release(p.handle);
     Some([0, 8].map(|at| std::array::from_fn(|lane| pixels[at + lane])))
+}
+
+/// The loop that serves the values of lanes `values` numbers apart one a
+/// round, `loops` times over, for `helper_bench`.
+pub(crate) fn serving(pick: Pick, values: u32, loops: u32, options: Options) -> emit::HostShader {
+    let mut w = start();
+    for n in 0..loops {
+        // v1 = (v7 >> log2 values) + n, so no loop is taken for another.
+        w.push(vop2(1, 0x16, k(values.trailing_zeros()), 7)); // v_lshrrev_b32 v1, .., v7
+        w.push(vop2(1, 0x25, k(n), 1)); // v_add_nc_u32 v1, n, v1
+        w.extend(served(pick));
+        w.push(sop1(EXEC, 0x03, 45)); // s_mov_b32 exec_lo, s45
+    }
+    translated(w, options)
 }
 
 /// Alone in its quad, the covered pixel is in one round and its helpers in

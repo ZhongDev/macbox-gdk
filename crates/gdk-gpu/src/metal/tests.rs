@@ -17,7 +17,7 @@ mod gpu_produced_indirect;
 // mac: HDR10 output's present pass (`crate::hdr`).
 mod hdr;
 #[cfg(macbox_dxc_metal)]
-mod helper_lanes;
+pub(crate) mod helper_lanes;
 #[cfg(macbox_dxc_metal)]
 mod image_atomics;
 #[cfg(macbox_dxc_metal)]

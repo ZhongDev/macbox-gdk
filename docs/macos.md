@@ -282,6 +282,10 @@ tools/macos/test-metal.sh --release -p gdk-gpu --lib bvh_bench -- --ignored --no
 # pass that drops unread old values (idle machine)
 tools/macos/test-metal.sh --release -p gdk-gpu --lib shading_bench -- --ignored --nocapture
 
+# What wave reductions and lane reads cost pixel programs, with and without the
+# helper lanes' own answer (idle machine)
+tools/macos/test-metal.sh --release -p gdk-gpu --lib helper_bench -- --ignored --nocapture
+
 # Benchmark of compute barriers, encoder changes and indirect dispatches (idle machine)
 tools/macos/test-metal.sh --release -p gdk-gpu --lib sync_bench -- --ignored --nocapture
 

@@ -268,6 +268,10 @@ mod bvh_bench;
 // translator (ignored by default).
 #[cfg(all(windows, test, macbox_dxc_metal))]
 mod shading_bench;
+// mac: times wave reductions and lane reads in pixel programs on the Metal
+// backend (ignored by default).
+#[cfg(all(windows, test, macbox_dxc_metal))]
+mod helper_bench;
 // mac: times barriers, encoder changes and indirect dispatches on the Metal
 // backend (ignored by default).
 #[cfg(all(windows, test, macbox_dxc_metal))]

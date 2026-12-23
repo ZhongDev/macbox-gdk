@@ -21,7 +21,7 @@ pub(crate) mod texture;
 // mac: reads at another GPU address than the write (`MACBOX_METAL_STATS=2`).
 pub(crate) mod two_addresses;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
