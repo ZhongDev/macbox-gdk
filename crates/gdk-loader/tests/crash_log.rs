@@ -15,6 +15,7 @@ const TEST_THROW_LOG: &str = "MACBOX_TEST_THROW_LOG";
 const TEST_TRACE_LOG: &str = "MACBOX_TEST_TRACE_LOG";
 const TEST_TRACE_CODE: &str = "MACBOX_TEST_TRACE_CODE";
 const TEST_GONE_LOG: &str = "MACBOX_TEST_GONE_STDERR_LOG";
+const TEST_PRINT_LOG: &str = "MACBOX_TEST_FAULT_IN_PRINT_LOG";
 
 #[test]
 fn first_chance_breakpoint_logging() {
@@ -174,6 +175,64 @@ fn an_unhandled_fault_is_logged_when_stderr_is_gone() {
     );
     assert!(report.contains("(write 0x8: "), "{report}");
     assert!(!report.contains("panic on thread"), "{report}");
+}
+
+/// A thread that faults inside a print of its own has std's stderr borrowed,
+/// and a report printed through std panicked there: the record was lost. std
+/// asks `GetStdHandle` for the handle inside each write, so a breakpoint put
+/// at its start stops the thread there.
+#[test]
+fn a_fault_inside_a_print_is_reported() {
+    use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+
+    static AT: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+    static BYTE: AtomicU8 = AtomicU8::new(0);
+
+    /// Ahead of MacBox's handler, which asks for the handle too.
+    unsafe extern "system" fn take_it_out(_: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the byte the test wrote, on a page it left writable.
+        unsafe { AT.load(Ordering::Relaxed).write_volatile(BYTE.load(Ordering::Relaxed)) };
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    if let Some(log) = std::env::var_os(TEST_PRINT_LOG) {
+        use std::io::Write;
+        gdk_loader::log_crashes_to(PathBuf::from(log));
+        gdk_loader::report_crashes();
+        // SAFETY: one byte of a function's code, on a page made writable; no
+        // other thread prints.
+        unsafe {
+            let at = GetProcAddress(GetModuleHandleA(c"kernel32".as_ptr().cast()), c"GetStdHandle".as_ptr().cast())
+                .expect("exported") as *mut u8;
+            let mut old = 0;
+            assert_ne!(VirtualProtect(at.cast(), 1, PAGE_EXECUTE_READWRITE, &mut old), 0);
+            AT.store(at, Ordering::Relaxed);
+            BYTE.store(at.read_volatile(), Ordering::Relaxed);
+            assert!(!AddVectoredExceptionHandler(1, Some(take_it_out)).is_null());
+            at.write_volatile(0xcc);
+        }
+        let _ = std::io::stderr().write_all(b"the interrupted print\n");
+        unreachable!("nobody handles the breakpoint");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("print.log");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_fault_inside_a_print_is_reported", "--nocapture"])
+        .env(TEST_PRINT_LOG, &log)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the breakpoint ends the process: {stderr}");
+    let report = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!report.contains("panic on thread"), "{report}\n{stderr}");
+    for text in [&*report, &*stderr] {
+        assert!(text.contains("unhandled exception 0x80000003 at "), "{report}\n{stderr}");
+    }
+    assert!(stderr.contains("first-chance exception 0x80000003 at "), "{stderr}");
+    assert!(!stderr.contains("the interrupted print"), "{stderr}");
 }
 
 /// `throw;` with no exception active raises a C++ exception whose

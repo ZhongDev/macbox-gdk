@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    INVALID_HANDLE_VALUE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -145,6 +146,22 @@ pub fn log_crash(text: &str) {
 pub(crate) fn say(text: &str) {
     use std::io::Write;
     let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
+/// [`say`] for a thread in an exception: to the handle itself, in one write.
+/// A thread that faulted inside a print of its own still has std's stderr
+/// borrowed, and std panics when it is asked for again; one that waits for its
+/// lock could wait for ever. Lines may land inside another thread's.
+fn say_in_fault(text: &str) {
+    use std::io::Write;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    let handle = std::io::stderr().as_raw_handle();
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    // SAFETY: the process's stderr handle, which is not closed here.
+    let stderr = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+    let _ = (&*stderr).write_all(text.as_bytes());
 }
 
 /// `text` as [`log_crash`] records it: then the host and the title's last
@@ -1102,7 +1119,7 @@ fn stacks_at_crash(why: &'static str) {
             path.display()
         );
         append_to_log(&text);
-        say(&text);
+        say_in_fault(&text);
     }
 }
 
@@ -1128,7 +1145,7 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     if let Some(line) = unsafe { crate::crash_dump::write(info, comment) } {
         let line = format!("{line}\n");
         append_to_log(&line);
-        say(&line);
+        say_in_fault(&line);
     }
 }
 
@@ -1291,7 +1308,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
         let at = text.len();
         text.push_str(&l);
         text.push('\n');
-        say(&text[at..]);
+        say_in_fault(&text[at..]);
     };
     line(format!(
         "MacBox: {what} {:#010x} at {}{detail}",
@@ -1328,7 +1345,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
     }
     if to_file {
         let end = report_end();
-        say(&end);
+        say_in_fault(&end);
         text.push_str(&end);
         append_to_log(&text);
     }
@@ -1354,7 +1371,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
         if to_file {
             append_to_log(&text);
         }
-        say(&text);
+        say_in_fault(&text);
     }
     // Last: the longest to write, and what the records above need not wait for.
     if let Some(trace) = trace {
@@ -1364,16 +1381,16 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, mem
             locate(at)
         );
         match write_memory_trace(&trace, &header, record, context) {
-            Ok(Some(path)) => say(&format!("  memory trace saved to {}\n", path.display())),
+            Ok(Some(path)) => say_in_fault(&format!("  memory trace saved to {}\n", path.display())),
             Ok(None) => {}
-            Err(error) => say(&format!("  saving the memory trace failed: {error}\n")),
+            Err(error) => say_in_fault(&format!("  saving the memory trace failed: {error}\n")),
         }
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
         let bytes = read_guarded(*address, *len);
         let saved = std::fs::write(file, &bytes);
-        say(&format!(
+        say_in_fault(&format!(
             "  saved {address:#x}+{:#x} of +{len:#x} to {} ({saved:?})\n",
             bytes.len(),
             file.display()
