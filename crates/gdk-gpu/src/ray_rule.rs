@@ -3,7 +3,7 @@
 //! times and passes on what the rule says; there is no clock and no GPU here.
 //!
 //! A program is timed without queries before it asks any, and again now and
-//! then. Where queries take more than twice as long two frames in a row it
+//! then. Where queries take more than twice as long in two of eight frames it
 //! goes to its own walk, and all others with it where they take more than
 //! four times as long, or are slow in several programs: they walk the same
 //! structures. Then new software times say whether it was the queries. If
@@ -51,8 +51,13 @@ const RECENT: usize = 8;
 /// more in ms.
 const SLOW: f64 = 2.0;
 const SLOW_MS: f64 = 0.5;
-/// So many slow frames in a row are a blow-up.
+/// So many slow frames of the last 8 are a blow-up: it need not be there in
+/// every frame, as where a top level is refused every other time. So are as
+/// many of the last 32 that are very slow.
 const SLOW_FRAMES: u32 = 2;
+const LATELY: u32 = 0xFF;
+const VERY: f64 = 10.0;
+const VERY_MS: f64 = 5.0;
 /// From this on all programs are held, not the one alone: they walk the same
 /// structures.
 const BLOWN: f64 = 4.0;
@@ -112,8 +117,10 @@ pub(crate) struct Program {
     asking: VecDeque<Time>,
     /// Clean times since `since`.
     fresh: usize,
-    /// Slow ones in a row; those of them in a trial.
+    /// The slow ones of the last 32 since then, a bit each, the last lowest;
+    /// the very slow ones.
     slow: u32,
+    very: u32,
     look_at: u64,
     look_gap: u64,
     lost: u32,
@@ -134,6 +141,7 @@ impl Program {
             asking: VecDeque::new(),
             fresh: 0,
             slow: 0,
+            very: 0,
             look_at: 0,
             look_gap: LOOK,
             lost: 0,
@@ -145,10 +153,19 @@ impl Program {
 
     /// Tells it `told` from frame `now` on.
     fn tell(&mut self, told: Told, now: u64) {
-        (self.told, self.since, self.fresh, self.slow) = (told, now, 0, 0);
+        (self.told, self.since, self.fresh) = (told, now, 0);
+        (self.slow, self.very) = (0, 0);
         if told != Told::Held {
             self.asking.clear();
         }
+    }
+
+    fn slow_lately(&self) -> bool {
+        self.slow & LATELY != 0
+    }
+
+    fn blown(&self) -> bool {
+        (self.slow & LATELY).count_ones() >= SLOW_FRAMES || self.very.count_ones() >= SLOW_FRAMES
     }
 
     /// What `groups` thread groups take in software, by the times kept: the
@@ -378,14 +395,14 @@ impl Rule {
                 (h.step, h.since) = (Step::Try(Told::Tried), now);
             }
             Step::Try(told) => {
-                if h.who.keys().any(|k| self.programs[k].slow >= SLOW_FRAMES) {
+                if h.who.keys().any(|k| self.programs[k].blown()) {
                     for (k, t) in &mut h.who {
                         *t = self.programs[k].asking.back().copied().unwrap_or(*t);
                     }
                     self.again(now, h);
                     return true;
                 }
-                if !late && h.who.keys().any(|k| fresh(self, k) < TRIAL) {
+                if !late && h.who.keys().any(|k| fresh(self, k) < TRIAL || self.programs[k].slow_lately()) {
                     return true;
                 }
                 if told == Told::Tried {
@@ -406,7 +423,7 @@ impl Rule {
             }
             Step::Scout(k) => {
                 let p = &self.programs[&k];
-                if !late && (p.fresh < TRIAL || p.slow != 0) {
+                if !late && (p.fresh < TRIAL || p.slow_lately()) {
                     return true;
                 }
                 if let Some(&t) = p.asking.back() {
@@ -510,8 +527,10 @@ fn take(p: &mut Program, t: Time, now: u64) -> bool {
         p.look_at = p.look_at.min(now);
         return false;
     };
-    p.slow = if t.ms > times * most && t.ms > most + more { p.slow + 1 } else { 0 };
-    p.told == Told::Free && p.slow >= SLOW_FRAMES
+    let slow = t.ms > times * most && t.ms > most + more;
+    p.slow = p.slow << 1 | u32::from(slow);
+    p.very = p.very << 1 | u32::from(slow && t.ms > VERY * most && t.ms > most + VERY_MS);
+    p.told == Told::Free && slow && p.blown()
 }
 
 /// After a look: whether the program lost, and what it took as it asked.

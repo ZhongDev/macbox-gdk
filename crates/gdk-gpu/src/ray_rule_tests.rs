@@ -128,6 +128,36 @@ fn a_blow_up_ends_within_a_few_frames() {
     }
 }
 
+/// Queries are slow in some frames only, as where the top level is refused in
+/// the others: held as soon as the second of them is known.
+#[test]
+fn a_blow_up_of_some_frames_only_ends_too() {
+    for (every, times) in [(2, 50.0), (3, 50.0), (4, 50.0), (7, 50.0), (2, 300.0), (3, 7.0), (12, 50.0), (30, 50.0)] {
+        let mut g = Gpu::new(3);
+        g.frames(400, &ten(), 0.1);
+        let (before, ms) = (g.notes.len(), g.ms);
+        let slow = by(&ten(), times);
+        let at = |n: usize| if n.is_multiple_of(every) { slow.clone() } else { ten() };
+        let n = (0..300).find(|&n| {
+            g.frame(&at(n), 0.1);
+            (0..10).all(|k| g.told(k) == Told::Held)
+        });
+        let n = n.expect("held");
+        // The second slow frame's time comes late. (One more where a program
+        // was being looked at.)
+        assert!(n <= 2 * every + 3, "1 of {every} frames {times} times as slow: {n} frames");
+        (n + 1..300).for_each(|n| g.frame(&at(n), 0.1));
+        assert_eq!(g.notes[before].1.what, What::Slow);
+        assert!(g.said(What::Confirmed) >= 1 && g.said(What::Loses) == 0, "{every} {times}: {:?}", &g.notes[before..]);
+        let asks = slow.iter().map(|c| c.1).sum::<f64>();
+        let soft = 300.0 * ten().iter().map(|c| c.2).sum::<f64>();
+        let whole = (g.ms - ms - soft).max(0.0) / asks;
+        // A rare one may be missed when it is tried again.
+        assert!(whole < 8.0, "1 of {every} frames {times} times as slow: {whole:.1} of them in 300 frames");
+        println!("1 of {every} frames {times} times as slow: held from frame {n} on, {whole:.1} slow frames in all");
+    }
+}
+
 /// One program's queries alone are slow, by far: the others walk the same
 /// structures and are held too. Not by far: that one only.
 #[test]
