@@ -98,7 +98,8 @@ if [[ -x $PREFIX/bin/wine ]]; then
       -e '^dlls/ntdll/loader\.c$' -e '^dlls/ntdll/ntdll_misc\.h$' \
       -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' -e '^dlls/mmdevapi/spatialaudio\.c$' \
       -e '^dlls/dbghelp/dwarf\.c$' -e '^dlls/setupapi/devinst\.c$' \
-      -e '^dlls/win32u/sysparams\.c$' -e '^dlls/winemac\.drv/display\.c$' || true))
+      -e '^dlls/win32u/sysparams\.c$' -e '^dlls/winemac\.drv/display\.c$' \
+      -e '^dlls/winemac\.drv/window\.c$' || true))
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 

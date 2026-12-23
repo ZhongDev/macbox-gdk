@@ -1,0 +1,38 @@
+winemac: place the full-screen black bars from the window's own corner.
+
+A window that covers its display while its window rect is not its visible
+rect gets black bars over everything but the window rect. The bars are
+drawn in the content view, which starts at the visible rect's corner, but
+the window rect was handed over in the virtual screen's coordinates. The
+two agree only on a display at the virtual screen's origin. On one placed
+to the left of the main display the opening lands outside the view, and the
+bars cover the picture.
+
+The visible rect's corner is now taken off first. On a display at the
+origin nothing changes.
+
+After sahib453/WinMac (b4a1973, by Denis), written anew.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1727,7 +1727,15 @@
+ 
+     if (fullscreen || fullscreen != data->fullscreen)
+     {
+-        CGRect rect = (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible)) ? cgrect_from_rect(data->rects.window) : CGRectZero;
++        CGRect rect = CGRectZero;
++
++        if (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible))
++        {
++            /* macbox-gdk: the bars are drawn in the content view, which starts at the visible rect. */
++            rect = cgrect_from_rect(data->rects.window);
++            rect.origin.x -= data->rects.visible.left;
++            rect.origin.y -= data->rects.visible.top;
++        }
+         macdrv_set_window_mask(data->cocoa_window, rect);
+         data->fullscreen = fullscreen;
+     }
