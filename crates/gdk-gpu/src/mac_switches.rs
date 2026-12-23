@@ -618,19 +618,26 @@ pub(crate) fn no_fast_min_max() -> bool {
 /// Whether triangle lists of pipelines that ask for conservative
 /// rasterization, which Apple's GPUs have not, draw every pixel a triangle
 /// touches through a geometry program
-/// (`crate::pipeline::metal`): only with `MACBOX_CONSERVATIVE_GRID=1`. Always
-/// in tests.
+/// (`crate::pipeline::metal`): only with `MACBOX_CONSERVATIVE_GRID=1`.
 pub(crate) fn conservative_grid() -> bool {
+    #[cfg(test)]
+    if CONSERVATIVE_GRID.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    cfg!(test)
-        || *ON.get_or_init(|| {
-            let on = setting(std::env::var("MACBOX_CONSERVATIVE_GRID").ok().as_deref(), false);
-            if on {
-                tracing::info!("MACBOX_CONSERVATIVE_GRID=1: conservatively rasterized triangle lists without targets draw every pixel they touch");
-            }
-            on
-        })
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_CONSERVATIVE_GRID").ok().as_deref(), false);
+        if on {
+            tracing::info!("MACBOX_CONSERVATIVE_GRID=1: conservatively rasterized triangle lists without targets draw every pixel they touch");
+        }
+        on
+    })
 }
+
+/// [`conservative_grid`] is on in every thread: pipelines are made by the
+/// workers. One test alone makes pipelines that ask for it, and sets this.
+#[cfg(test)]
+pub(crate) static CONSERVATIVE_GRID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// macOS port (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out

@@ -7674,6 +7674,8 @@ mod tests {
     /// grid their triangles touch and no other; a triangle strip is drawn
     /// plainly, as is everything by pipelines whose pixel program is not the
     /// same all over a triangle or that do not ask. Each draw is counted.
+    /// Without `MACBOX_CONSERVATIVE_GRID=1`, which is what a player has, one
+    /// that asks is drawn plainly too, and counted as such.
     #[cfg(macbox_dxc_metal)]
     #[test]
     fn triangle_lists_drawn_conservatively_get_every_cell_they_touch() {
@@ -7683,10 +7685,14 @@ mod tests {
         let name = "triangle_lists_drawn_conservatively_get_every_cell_they_touch";
         let Some((m, list)) = TestList::new(name) else { return };
         let list_at = list.list;
+        let (unheard, made) = grid_pipeline(PS, 1, Vec::new());
+        assert!(made.conservative && made.stand_in.is_none(), "without the switch");
+        crate::mac_switches::CONSERVATIVE_GRID.store(true, Ordering::Relaxed);
         let (asks, made) = grid_pipeline(PS, 1, Vec::new());
         assert!(made.conservative && made.stand_in.is_some());
         let (depth, made) = grid_pipeline(PS_DEPTH, 1, Vec::new());
         assert!(made.conservative && made.stand_in.is_none(), "a pixel program that reads its depth");
+        crate::mac_switches::CONSERVATIVE_GRID.store(false, Ordering::Relaxed);
         let (plain, made) = grid_pipeline(PS, 0, Vec::new());
         assert!(!made.conservative && made.stand_in.is_none());
 
@@ -7764,13 +7770,16 @@ mod tests {
             let got = tally(&scene, &cells, grid, true);
             assert!(got.missed > 0 && got.extra == 0, "{way}, plainly: {got:?}");
             assert_eq!(draws, [0, 0], "{way}: it does not ask");
+            let (same, draws) = run(unheard, TRIANGLE_LIST, corners, draw_it);
+            assert!(same == cells, "{way}: without the switch it is drawn plainly");
+            assert_eq!(draws, [0, 1], "{way}: and counted");
         }
         let strip = |p| run(p, 5, forth, &direct);
         let ((asked, draws), (not, _)) = (strip(asks), strip(plain));
         assert_eq!(draws, [0, 1], "a strip is drawn plainly");
         assert!(asked == not, "a strip is drawn as without");
         assert_eq!(run(depth, TRIANGLE_LIST, forth, &direct).1, [0, 1]);
-        for p in [asks, depth, plain] {
+        for p in [unheard, asks, depth, plain] {
             crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
         }
     }
