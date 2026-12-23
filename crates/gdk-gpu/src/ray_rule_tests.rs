@@ -301,6 +301,31 @@ fn a_program_that_stops_holds_nothing_up() {
     let n = g.until(&some, 0.05, |g| (0..5).all(|k| g.told(k) == Told::Free));
     assert!(n < 200, "{n} frames");
     assert_eq!(g.rule.holds.len(), 0);
+    // And of the only one there is.
+    let mut g = Gpu::new(3);
+    g.frames(100, &ten()[..1].to_vec(), 0.05);
+    g.frames(3, &vec![(0, 50.0, 1.0, 8000)], 0.05);
+    let n = g.until(&Vec::new(), 0.05, |g| g.said(What::Gone) == 1);
+    assert!(n < 40 && g.told(0) == Told::Free, "{n} frames");
+}
+
+/// A program that runs only every so many frames, 25 times slower with
+/// queries: its software time is waited for.
+#[test]
+fn a_program_that_runs_now_and_then_is_held_too() {
+    for every in [2, 12, 16, 20, 32, 50] {
+        let mut g = Gpu::new(3);
+        let one = vec![(5, 50.0, 2.0, 8000)];
+        let mut slow = 0;
+        for n in 0..4000 {
+            let runs = n % every == 0;
+            slow += usize::from(runs && g.told(5) == Told::Free);
+            g.frame(&if runs { one.clone() } else { Vec::new() }, 0.05);
+        }
+        println!("every {every} frames: slow in {slow} of {} runs", 4000 / every);
+        assert!(slow <= 4, "every {every} frames: slow in {slow} of {} runs", 4000 / every);
+        assert_eq!((g.said(What::FalseAlarm), g.said(What::Gone)), (0, 0));
+    }
 }
 
 /// Times of frames in which what a program was told changed are not taken

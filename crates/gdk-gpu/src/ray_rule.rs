@@ -85,6 +85,10 @@ const CALM: u64 = 600;
 /// not run any more.
 const TRIAL: usize = 3;
 const PATIENCE: u64 = 30;
+/// For one that runs only now and then, as many frames as this many of its
+/// runs take, if those are no more than so many frames apart.
+const RUNS: u64 = 3;
+const RARE: u64 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Doing {
@@ -111,8 +115,9 @@ pub(crate) struct Program {
     pub(crate) doing: Doing,
     /// The first frame submitted under `told`.
     since: u64,
-    /// The last frame it ran in.
+    /// The last frame it ran in, and how many after the one before.
     seen: u64,
+    every: u64,
     soft: VecDeque<Time>,
     asking: VecDeque<Time>,
     /// Clean times since `since`.
@@ -137,6 +142,7 @@ impl Program {
             doing: Doing::New,
             since: 0,
             seen: 0,
+            every: 1,
             soft: VecDeque::new(),
             asking: VecDeque::new(),
             fresh: 0,
@@ -166,6 +172,19 @@ impl Program {
 
     fn blown(&self) -> bool {
         (self.slow & LATELY).count_ones() >= SLOW_FRAMES || self.very.count_ones() >= SLOW_FRAMES
+    }
+
+    /// As [`Self::tell`], for a look at its software time: the slow frames
+    /// before that still count after it.
+    fn tell_for_look(&mut self, told: Told, now: u64) {
+        let was = (self.slow, self.very);
+        self.tell(told, now);
+        (self.slow, self.very) = was;
+    }
+
+    /// How many frames are waited for times of it.
+    fn patience(&self) -> u64 {
+        PATIENCE.max(RUNS * self.every.min(RARE))
     }
 
     /// What `groups` thread groups take in software, by the times kept: the
@@ -234,6 +253,8 @@ pub(crate) enum What {
     Slow,
     Confirmed,
     FalseAlarm,
+    /// None of the slow ones has run since.
+    Gone,
     StillSlow,
     Loses,
     Released,
@@ -266,6 +287,9 @@ impl Rule {
             for &(k, t) in times {
                 if t.groups != 0 {
                     let p = self.programs.entry(k).or_insert_with(Program::new);
+                    if p.seen != 0 {
+                        p.every = frame.saturating_sub(p.seen);
+                    }
                     p.seen = *frame;
                     if *frame >= p.since && take(p, t, now) {
                         blown.insert(k, t);
@@ -355,7 +379,7 @@ impl Rule {
 
     /// Takes hold `h` a step on, if it is time; false once it is over.
     fn step(&mut self, now: u64, h: &mut Hold) -> bool {
-        let late = now.saturating_sub(h.since) > PATIENCE;
+        let late = now.saturating_sub(h.since) > h.who.keys().map(|k| self.programs[k].patience()).max().unwrap_or(PATIENCE);
         let fresh = |r: &Rule, k: &usize| r.programs[k].fresh;
         match h.step {
             Step::Check => {
@@ -367,14 +391,15 @@ impl Rule {
                 let slow = |k: &usize, t: &Time| {
                     let p = &self.programs[k];
                     let since = p.soft.iter().rev().take(p.fresh).copied().collect();
-                    p.fresh >= ENOUGH && cost(&since, t.groups).is_some_and(|(_, mean)| {
+                    cost(&since, t.groups).is_some_and(|(_, mean)| {
                         let soft = mean * t.groups as f64;
                         t.ms > STILL * soft && t.ms > soft + STILL_MS
                     })
                 };
                 let (is, not): (BTreeMap<_, _>, BTreeMap<_, _>) = h.who.iter().map(|(&k, &t)| (k, t)).partition(|(k, t)| slow(k, t));
                 if is.is_empty() {
-                    self.release(now, h, What::FalseAlarm, &not);
+                    let ran = not.keys().any(|k| fresh(self, k) != 0);
+                    self.release(now, h, if ran { What::FalseAlarm } else { What::Gone }, &not);
                     return false;
                 }
                 h.rest = match h.all {
@@ -477,7 +502,7 @@ impl Rule {
             self.note(What::First, &first, first.len(), 0);
         }
         if let Some((&k, p)) = self.programs.iter_mut().find(|(_, p)| p.doing == Doing::Look) {
-            if p.fresh < ENOUGH && now.saturating_sub(p.since) <= PATIENCE {
+            if p.fresh < ENOUGH && now.saturating_sub(p.since) <= p.patience() {
                 return;
             }
             let loses = looked(p);
@@ -496,14 +521,14 @@ impl Rule {
                 return;
             }
             p.look_at = now + p.look_gap;
-            p.tell(Told::Free, now);
+            p.tell_for_look(Told::Free, now);
             return;
         }
         // Of those that run at all, the one that has waited longest.
         let due = |p: &Program| p.doing == Doing::Asks && p.look_at <= now && p.seen + RECENT as u64 >= now;
         if let Some((_, p)) = self.programs.iter_mut().filter(|(_, p)| due(p)).min_by_key(|(_, p)| p.look_at) {
             p.doing = Doing::Look;
-            p.tell(Told::Held, now);
+            p.tell_for_look(Told::Held, now);
         }
     }
 }

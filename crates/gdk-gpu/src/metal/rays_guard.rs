@@ -274,6 +274,7 @@ fn said(n: &Note) -> String {
         What::Slow => format!("slow with queries, {} programs held: {who}", n.programs),
         What::Confirmed => format!("it was the queries, tried again in {frames} frames: {who}"),
         What::FalseAlarm => format!("software is as slow, {} programs let go after {frames} frames: {who}", n.programs),
+        What::Gone => format!("not run since, {} programs let go after {frames} frames: {who}", n.programs),
         What::StillSlow => format!("tried and still slow, held for {frames} frames more: {who}"),
         What::Loses => format!("slower with queries each time, held for {frames} frames: {who}"),
         What::Released => format!("tried and not slow, {} programs let go after {frames} frames: {who}", n.programs),
