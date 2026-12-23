@@ -14,7 +14,7 @@ use std::process::Command;
 
 use super::*;
 use crate::rays::scene::{Instance, Leaf, Part, Rng, Scene, V3, add, apply, meet, placed};
-use crate::rays::{AT_HELD, AT_TOPS, LEAF_POINTER, RAY_DATA, RAY_FIRST, SCORES, TOP_BYTES};
+use crate::rays::{AT_HELD, AT_TOPS, HELD, LEAF_POINTER, RAY_DATA, RAY_FIRST, SCORES, TOP_BYTES, TRIED, TRIED_MORE};
 
 #[cfg(test)]
 mod speed;
@@ -92,7 +92,11 @@ struct Ray {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Data {
     Whole,
-    /// The host holds every program back.
+    /// The host holds every program back, but for the groups that keep
+    /// trying, or one in 8.
+    Tried,
+    TriedMore,
+    /// All of it.
     Held,
     /// Every entry is being changed: no root pointer.
     Invalid,
@@ -329,9 +333,13 @@ fn run_with(
             if r.data == Data::Invalid {
                 (0..r.known.len()).for_each(|k| data[(AT_TOPS as usize + TOP_BYTES as usize * k) / 4 + 2] = 0);
             }
-            if r.data == Data::Held {
-                data[AT_HELD as usize / 4..][..SCORES as usize].fill(1);
-            }
+            let held = match r.data {
+                Data::Held => HELD,
+                Data::Tried => TRIED,
+                Data::TriedMore => TRIED_MORE,
+                _ => 0,
+            };
+            data[AT_HELD as usize / 4..][..SCORES as usize].fill(held);
             let rays = put(&data);
             let rays = buffer(&mut script, 0, rays);
             let heap = buffer(&mut script, HEAP_VIEWS as usize * 24, (0, 0));
@@ -348,7 +356,7 @@ fn run_with(
                 entry(k, "b", nulls, 0, 0);
                 entry(k + 1, "b", nulls, 0, 0);
             }
-            if matches!(r.data, Data::Whole | Data::Held | Data::Invalid) {
+            if matches!(r.data, Data::Whole | Data::Held | Data::Tried | Data::TriedMore | Data::Invalid) {
                 entry(RAY_DATA, "b", rays, 0, 4 * data.len());
             } else if r.data == Data::Other {
                 entry(RAY_DATA, "b", memory[1], most * 32, BEHIND);
@@ -1160,13 +1168,24 @@ fn a_program_held_back_asks_no_query() {
         .collect();
     let runs: Vec<Run> = (0..programs.len())
         .flat_map(|program| {
-            [Data::Whole, Data::Held].map(|data| Run { program, rays: &r, tops: [0, 0], flags: EVERY | refuse(1), walks: 1, known: &[0], data, times: 5, by_mesh: false })
+            [Data::Whole, Data::Held, Data::Tried, Data::TriedMore].map(|data| Run { program, rays: &r, tops: [0, 0], flags: EVERY | refuse(1), walks: 1, known: &[0], data, times: 5, by_mesh: false })
         })
         .collect();
-    for (n, x) in run("held", &s, &programs, &runs).chunks(4).enumerate() {
-        let [off, _, free, held] = x else { unreachable!() };
+    for (n, x) in run("held", &s, &programs, &runs).chunks(8).enumerate() {
+        let [off, _, _, _, free, held, tried, more] = x else { unreachable!() };
         assert!(held.out == off.out, "program {n}: held back it is not as without queries");
         assert!(free.out != off.out, "program {n}: it asks queries where it may");
+        // The fourth dword is the steps, which a query makes fewer.
+        for (tried, one_in) in [(tried, 128), (more, 8)] {
+            let asked = tried.out.chunks(32).zip(off.out.chunks(32)).filter(|(a, b)| a != b).count();
+            println!("program {n}: {asked} of {} thread groups tried", r.len() / 32);
+            let about = r.len() / 32 / one_in;
+            assert!((about / 2..about * 2).contains(&asked), "program {n}: {asked} thread groups tried");
+        }
+        let kind = [Kind::Plain, Kind::Two, Kind::Full][n];
+        let case = Case { name: "tried", rays: &r, tops: [0, 0], flags: EVERY | refuse(1), walks: 1, known: &[0], data: Data::Tried, program: kind, same: Same::Hits };
+        let d = compare(&s, &case, off, more);
+        assert!(d.astray == 0 && d.unexplained == 0 && d.distance == 0, "program {n}: {d:?}");
     }
 }
 

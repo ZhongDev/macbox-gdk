@@ -72,7 +72,7 @@
 //!   it: without [`crate::rays::MARK`] a lane asks and counts nothing;
 //! * the host can hold a program back ([`crate::rays::AT_HELD`]): it times
 //!   them, and sees what no score does, a query that is slow inside Metal.
-//!   Then no group asks.
+//!   Then no group asks, or a few that try.
 //!
 //! What the score does not see: a program with many values to hold through
 //! its walk pays for them at each step of a query. With 96 dwords held, near
@@ -86,15 +86,18 @@ use super::*;
 use crate::emit::{EmitInput, HostShader, Options, emit_form};
 use crate::structure::skipped::{self, Mask};
 use crate::rays::{
-    AT_HELD, AT_LIMIT, AT_MARK, AT_SCORES, AT_TALLIES, AT_TOPS, HwRays, LEAF_PAIR, LEAF_POINTER, MARK,
-    RAY_DATA, RAY_TOPS, ROW_BYTES, TALLY, TOP_BYTES, score_of,
+    AT_HELD, AT_LIMIT, AT_MARK, AT_SCORES, AT_TALLIES, AT_TOPS, HELD, HwRays, LEAF_PAIR, LEAF_POINTER, MARK,
+    RAY_DATA, RAY_TOPS, ROW_BYTES, TALLY, TOP_BYTES, TRIED_MORE, score_of,
 };
 
 // Read with one load.
 const _: () = assert!(AT_MARK == AT_LIMIT + 4);
 
-/// What stands for the score of a program the host holds back.
-const HELD: u32 = 1 << 31;
+/// What stands for the score where the host says something else: this and
+/// what it says ([`crate::rays::HELD`] and on).
+const TOLD: u32 = 1 << 31;
+/// One in so many asks where the host says [`TRIED_MORE`].
+const MORE: u32 = 8;
 
 /// The dwords of [`crate::rays::AT_TALLIES`].
 #[derive(Clone, Copy)]
@@ -617,8 +620,9 @@ impl Lower<'_> {
         let [limit, mark] = self.ray_data(&m, zero, AT_LIMIT);
         let [score] = self.ray_data(&m, at, AT_SCORES);
         let [held] = self.ray_data(&m, at, AT_HELD);
-        let (free, stop) = (self.is(pred::EQ, held, zero), self.k(HELD));
-        let score = self.s.m.select(e, free, score, stop);
+        let (free, told) = (self.is(pred::EQ, held, zero), self.k(TOLD));
+        let told = self.or2(told, held);
+        let score = self.s.m.select(e, free, score, told);
         // One value for the wave, whatever is added meanwhile.
         self.s.flags |= flags::WAVE_OPS;
         let t = self.s.t.i32;
@@ -639,20 +643,31 @@ impl Lower<'_> {
         let y = self.b2(Bin::LShr, x, by);
         let x = self.b2(Bin::Xor, x, y);
         let x = self.b2(Bin::Mul, x, k);
-        let by = self.k(32 - SAMPLED.trailing_zeros());
-        let x = self.b2(Bin::LShr, x, by);
-        let sampled = self.is(pred::EQ, x, zero);
+        let [sampled, more] = [SAMPLED, MORE].map(|n| {
+            let by = self.k(32 - n.trailing_zeros());
+            let x = self.b2(Bin::LShr, x, by);
+            self.is(pred::EQ, x, zero)
+        });
+        let k = self.k(TOLD + TRIED_MORE);
+        let tried = self.is(pred::EQ, score, k);
+        let more = self.and2(more, tried);
         let good = self.is(pred::SGE, score, zero);
         let on = self.or2(good, sampled);
+        let on = self.or2(on, more);
         // Nothing to ask, or the slot names something else.
         let some = self.is(pred::NE, limit, zero);
         let k = self.k(MARK);
         let ours = self.is(pred::EQ, mark, k);
         let some = self.and2(some, ours);
-        let free = self.is(pred::NE, score, stop);
-        let some = self.and2(some, free);
+        let k = self.k(TOLD + HELD);
+        let may = self.is(pred::NE, score, k);
         let on = self.and2(on, some);
+        let on = self.and2(on, may);
+        // No score is below this.
+        let k = self.k(TOLD + 0xFF);
+        let free = self.is(pred::SGT, score, k);
         let counts = self.and2(sampled, some);
+        let counts = self.and2(counts, free);
         let on = self.s.m.cast(e, Cast::ZExt, on, t);
         self.cur = back;
         let c = Choice { on, counts, score, data };

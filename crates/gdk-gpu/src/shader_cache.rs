@@ -519,7 +519,7 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     let key = if options.hw_rays != gdk_shader::rays::HwRays::Off {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"hw rays 5");
+        h.update(b"hw rays 7");
         h.update(&[options.hw_rays as u8, u8::from(options.hw_rays_mask)]);
         *h.finalize().as_bytes()
     } else {

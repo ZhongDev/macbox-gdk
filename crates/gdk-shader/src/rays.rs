@@ -72,11 +72,15 @@ pub const TOP_BYTES: u32 = 32;
 /// themselves ([`HwRays::Auto`]), 0 at first. The host leaves them alone.
 pub const AT_SCORES: u32 = 0x400;
 pub const SCORES: u32 = 256;
-/// Byte offset of a dword for each score that the host alone writes: a
-/// program that finds another number than 0 there ([`HwRays::Auto`]) reads
-/// its nodes in every thread group, those that keep trying too, and counts
-/// nothing.
+/// Byte offset of a dword for each score that the host alone writes, for
+/// programs that choose ([`HwRays::Auto`]). [`HELD`]: they read their nodes
+/// in every thread group, those that keep trying too. [`TRIED`]: those that
+/// keep trying ask, and no other, whatever the score; [`TRIED_MORE`]: one in
+/// 8. With any of these they count nothing. 0: they do as their score says.
 pub const AT_HELD: u32 = 0x800;
+pub const HELD: u32 = 1;
+pub const TRIED: u32 = 2;
+pub const TRIED_MORE: u32 = 3;
 /// Byte offset of [`TALLY`] dwords for each score, which the thread groups
 /// that write the score add to and the host reads: walks that asked a query,
 /// triangles they were given, triangles the query found that they were not
