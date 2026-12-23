@@ -1,0 +1,184 @@
+setupapi: guard the table of device nodes with a lock.
+
+setupapi keeps the id of every device it has handed out in one table for
+the process, and had no lock around it. The first id stored sets the
+table's size and only then allocates it, so a thread that looks an id up in
+between reads address 0; when the table grows, realloc moves it under its
+readers. A title and its XInput DLLs list devices from threads of their
+own, and the table is empty until the first device turns up, so the process
+can end in setupapi.dll with an access violation when a controller is
+connected.
+
+Every use of the table and of its size is now under a lock. Entries are
+never changed or freed, so an id read under it can be used afterwards.
+CM_Locate_DevNode looks an id up and checks its slot under one lock: the
+search gives the first free slot for an id that is not there, and another
+device could take that slot in between.
+
+After sahib453/WinMac (4e47bfa, by 2vv22mchg6-star), written anew.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/setupapi/devinst.c b/dlls/setupapi/devinst.c
+--- a/dlls/setupapi/devinst.c
++++ b/dlls/setupapi/devinst.c
+@@ -249,10 +249,16 @@
+     data->Reserved = (ULONG_PTR)iface;
+ }
+ 
++/* Several threads list devices at once: devinst_lock guards the table and its
++ * size. An id stays where it is once stored, so a pointer to one read under
++ * the lock is good after it. */
++static SRWLOCK devinst_lock = SRWLOCK_INIT;
+ static WCHAR **devinst_table;
+ static unsigned int devinst_table_size;
+ 
+-static DEVINST get_devinst_for_device_id(const WCHAR *id)
++/* The caller holds devinst_lock. Returns the slot after the last one in use
++ * when the id is not there. */
++static DEVINST find_devinst(const WCHAR *id)
+ {
+     unsigned int i;
+ 
+@@ -266,11 +272,24 @@
+     return i;
+ }
+ 
++/* The id of a device node, NULL if there is no such node. */
++static const WCHAR *get_devinst_id(DEVINST devnode)
++{
++    const WCHAR *id = NULL;
++
++    AcquireSRWLockShared(&devinst_lock);
++    if (devnode < devinst_table_size)
++        id = devinst_table[devnode];
++    ReleaseSRWLockShared(&devinst_lock);
++    return id;
++}
++
+ static DEVINST alloc_devinst_for_device_id(const WCHAR *id)
+ {
+     DEVINST ret;
+ 
+-    ret = get_devinst_for_device_id(id);
++    AcquireSRWLockExclusive(&devinst_lock);
++    ret = find_devinst(id);
+     if (ret == devinst_table_size)
+     {
+         if (devinst_table)
+@@ -287,6 +306,7 @@
+     }
+     if (!devinst_table[ret])
+         devinst_table[ret] = wcsdup(id);
++    ReleaseSRWLockExclusive(&devinst_lock);
+     return ret;
+ }
+ 
+@@ -902,9 +922,11 @@
+ 
+ static struct device *get_devnode_device(DEVINST devnode, HDEVINFO *set, SP_DEVINFO_DATA *data)
+ {
++    const WCHAR *id = get_devinst_id(devnode);
++
+     data->cbSize = sizeof(*data);
+     *set = NULL;
+-    if (devnode >= devinst_table_size || !devinst_table[devnode])
++    if (!id)
+     {
+         WARN("device node %lu not found\n", devnode);
+         return NULL;
+@@ -912,7 +934,7 @@
+ 
+     *set = SetupDiCreateDeviceInfoListExW(NULL, NULL, NULL, NULL);
+     if (*set == INVALID_HANDLE_VALUE) return NULL;
+-    if (!SetupDiOpenDeviceInfoW(*set, devinst_table[devnode], NULL, 0, data))
++    if (!SetupDiOpenDeviceInfoW(*set, id, NULL, 0, data))
+     {
+         SetupDiDestroyDeviceInfoList(*set);
+         *set = NULL;
+@@ -4552,12 +4574,14 @@
+  */
+ CONFIGRET WINAPI CM_Get_Device_IDA(DEVINST devnode, char *buffer, ULONG len, ULONG flags)
+ {
++    const WCHAR *id = get_devinst_id(devnode);
++
+     TRACE("%lu, %p, %lu, %#lx\n", devnode, buffer, len, flags);
+ 
+-    if (devnode >= devinst_table_size || !devinst_table[devnode])
++    if (!id)
+         return CR_NO_SUCH_DEVINST;
+ 
+-    WideCharToMultiByte(CP_ACP, 0, devinst_table[devnode], -1, buffer, len, 0, 0);
++    WideCharToMultiByte(CP_ACP, 0, id, -1, buffer, len, 0, 0);
+     TRACE("Returning %s\n", debugstr_a(buffer));
+     return CR_SUCCESS;
+ }
+@@ -4567,12 +4591,14 @@
+  */
+ CONFIGRET WINAPI CM_Get_Device_IDW(DEVINST devnode, WCHAR *buffer, ULONG len, ULONG flags)
+ {
++    const WCHAR *id = get_devinst_id(devnode);
++
+     TRACE("%lu, %p, %lu, %#lx\n", devnode, buffer, len, flags);
+ 
+-    if (devnode >= devinst_table_size || !devinst_table[devnode])
++    if (!id)
+         return CR_NO_SUCH_DEVINST;
+ 
+-    lstrcpynW(buffer, devinst_table[devnode], len);
++    lstrcpynW(buffer, id, len);
+     TRACE("Returning %s\n", debugstr_w(buffer));
+     return CR_SUCCESS;
+ }
+@@ -4582,12 +4608,14 @@
+  */
+ CONFIGRET WINAPI CM_Get_Device_ID_Size(ULONG *len, DEVINST devnode, ULONG flags)
+ {
++    const WCHAR *id = get_devinst_id(devnode);
++
+     TRACE("%p, %lu, %#lx\n", len, devnode, flags);
+ 
+-    if (devnode >= devinst_table_size || !devinst_table[devnode])
++    if (!id)
+         return CR_NO_SUCH_DEVINST;
+ 
+-    *len = lstrlenW(devinst_table[devnode]);
++    *len = lstrlenW(id);
+     return CR_SUCCESS;
+ }
+ 
+@@ -4644,6 +4672,7 @@
+ CONFIGRET WINAPI CM_Locate_DevNode_ExW(DEVINST *devinst, DEVINSTID_W device_id, ULONG flags, HMACHINE machine)
+ {
+     DEVINST ret;
++    BOOL found;
+ 
+     TRACE("%p %s %#lx %p.\n", devinst, debugstr_w(device_id), flags, machine);
+ 
+@@ -4661,15 +4690,18 @@
+     {
+         FIXME("NULL device_id unsupported.\n");
+         return CR_CALL_NOT_IMPLEMENTED;
+-    }
+-
+-    if ((ret = get_devinst_for_device_id(device_id)) < devinst_table_size && devinst_table[ret])
+-    {
+-        *devinst = ret;
+-        return CR_SUCCESS;
+     }
+ 
+-    return CR_NO_SUCH_DEVNODE;
++    /* Under one lock, or another device could take the free slot in between. */
++    AcquireSRWLockShared(&devinst_lock);
++    ret = find_devinst(device_id);
++    found = ret < devinst_table_size && devinst_table[ret];
++    ReleaseSRWLockShared(&devinst_lock);
++
++    if (!found)
++        return CR_NO_SUCH_DEVNODE;
++    *devinst = ret;
++    return CR_SUCCESS;
+ }
+ 
+ static CONFIGRET get_device_id_list(const WCHAR *filter, WCHAR *buffer, ULONG *len, ULONG flags)

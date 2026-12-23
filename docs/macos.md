@@ -7,7 +7,7 @@ MacBox GDK runs Xbox Series X|S (GDK) executables on Apple Silicon Macs under Ro
 Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 1. Installs required build tools via Homebrew (`rustup`, `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf`).
 2. Installs the pinned Rust toolchain and `x86_64-pc-windows-gnullvm` target.
-3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, skipping the WASAPI CoreAudio event timer for polling streams, following the macOS default audio output device on live device switches, also for a stream reopened on the default endpoint after one, applying a title's volumes to its own samples instead of the Mac's output device, stopping a spatial audio stream and its timer thread when a title releases it before the stream's objects, optionally letting a spatial audio update wait for room in a full buffer (`MACBOX_AUDIO_SPATIAL_WAIT`), and making `RtlWakeAddressSingle`/`RtlWakeAddressAll` finish with a waiter's queue entry before releasing it, so a waiter that returns on its own no longer has its stack written by the waker, and bounds-checking DWARF symbol names of 2000 bytes or more in `dbghelp.dll`, so `MiniDumpWriteDump` no longer crashes on `gdk-run.exe`'s long Rust names).
+3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, skipping the WASAPI CoreAudio event timer for polling streams, following the macOS default audio output device on live device switches, also for a stream reopened on the default endpoint after one, applying a title's volumes to its own samples instead of the Mac's output device, stopping a spatial audio stream and its timer thread when a title releases it before the stream's objects, optionally letting a spatial audio update wait for room in a full buffer (`MACBOX_AUDIO_SPATIAL_WAIT`), and making `RtlWakeAddressSingle`/`RtlWakeAddressAll` finish with a waiter's queue entry before releasing it, so a waiter that returns on its own no longer has its stack written by the waker, and bounds-checking DWARF symbol names of 2000 bytes or more in `dbghelp.dll`, so `MiniDumpWriteDump` no longer crashes on `gdk-run.exe`'s long Rust names, and a lock around `setupapi.dll`'s table of device nodes, so a controller that is connected while several threads list devices can no longer end the title).
 4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`: the newest one in this folder or `~/Downloads`, or the one `GPTK_DMG` names. To update, download a newer toolkit and run `./setup.sh` again: it replaces the installed version with a newer one (an older one only through `GPTK_DMG`). The first launch afterwards converts every shader again, because the Metal cache is kept per converter.
 5. Signs Wine's loader (`bin/wine` and `lib/wine/x86_64-unix/wine`) ad hoc, because MetalFX temporal upscaling needs a process with a valid code signature.
 6. Builds `gdk-run.exe`.
@@ -309,6 +309,14 @@ tools/macos/tests/wake-address-race.sh [SECONDS]
 ```
 
 It runs 20 seconds by default. Each round queues more than 256 waiters on one address, wakes a few of them spuriously while `RtlWakeAddressAll` alerts the first batch, and fails when any other waiter is never woken. A Wine without `ntdll-wake-address-race.patch` fails within a few rounds.
+
+To check that threads can list and add devices at the same time in `setupapi.dll`, run:
+
+```bash
+tools/macos/tests/setupapi-device-table.sh [PROCESSES]
+```
+
+Each of 24 processes starts 24 threads at once and then checks that every device kept a node of its own. Without `setupapi-devinst-lock.patch` about one process in three mixes devices up and a few end with an access violation.
 
 To check that `dbghelp.dll` loads a DWARF symbol name longer than its 2000-byte buffer and writes a minidump, run:
 

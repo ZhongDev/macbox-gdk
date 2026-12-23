@@ -47,7 +47,8 @@ for target in "$@"; do
   case "$target" in
     -j*) ;;
     server/wineserver|dlls/ntdll/ntdll.so|dlls/ntdll/x86_64-windows/ntdll.dll|\
-    dlls/dbghelp/x86_64-windows/dbghelp.dll|\
+    dlls/dbghelp/x86_64-windows/dbghelp.dll|dlls/mmdevapi/x86_64-windows/mmdevapi.dll|\
+    dlls/setupapi/x86_64-windows/setupapi.dll|\
     dlls/winebus.sys/winebus.so|dlls/winecoreaudio.drv/winecoreaudio.so)
       mkdir -p "$(dirname "$target")"
       printf 'rebuilt %s\n' "$target" > "$target" ;;
@@ -75,6 +76,7 @@ prefix="$tmp/upgrade/target/wine-cx"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winecoreaudio.so")" == 'rebuilt dlls/winecoreaudio.drv/winecoreaudio.so' ]] || fail "wrong CoreAudio driver installed"
 [[ "$(< "$prefix/lib/wine/x86_64-windows/ntdll.dll" 2> /dev/null)" == 'rebuilt dlls/ntdll/x86_64-windows/ntdll.dll' ]] || fail "existing Wine did not gain the patched ntdll.dll"
 [[ "$(< "$prefix/lib/wine/x86_64-windows/dbghelp.dll" 2> /dev/null)" == 'rebuilt dlls/dbghelp/x86_64-windows/dbghelp.dll' ]] || fail "existing Wine did not gain the patched dbghelp.dll"
+[[ "$(< "$prefix/lib/wine/x86_64-windows/setupapi.dll" 2> /dev/null)" == 'rebuilt dlls/setupapi/x86_64-windows/setupapi.dll' ]] || fail "existing Wine did not gain the patched setupapi.dll"
 cmp "$prefix/lib/libSDL2-2.0.0.dylib" "$tmp/upgrade/target/deps/lib/libSDL2-2.0.0.dylib"
 [[ "$(< "$prefix/lib/external/D3DMetal.framework/sentinel")" == 'keep D3DMetal' ]] || fail "D3DMetal changed"
 args="$tmp/upgrade/target/crossover/build/configure.args"
