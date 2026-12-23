@@ -83,8 +83,9 @@ pub const TRIED: u32 = 2;
 pub const TRIED_MORE: u32 = 3;
 /// Byte offset of [`TALLY`] dwords for each score, which the thread groups
 /// that write the score add to and the host reads: walks that asked a query,
-/// triangles they were given, triangles the query found that they were not
-/// given, and walks that went on in software for too many of those.
+/// triangles they were given beside the nearest, triangles the query found
+/// that they were not given, and walks that went on in software for too many
+/// of those.
 pub const AT_TALLIES: u32 = 0x1000;
 pub const TALLY: u32 = 4;
 /// Rows and leaf tables lie from here on, aligned to 256 bytes.

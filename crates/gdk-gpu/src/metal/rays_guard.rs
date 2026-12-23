@@ -305,7 +305,7 @@ pub(crate) fn lines() -> Vec<String> {
         };
         lines.push(format!(
             "{}: {state}; a frame with queries {asks}, in software {soft}, tried {tried}; score {score}; \
-             of {walks} walks looked at: triangles given {given}, left out {dropped}, walks over the limit {many}",
+             of {walks} walks looked at: triangles given beside the nearest {given}, left out {dropped}, walks over the limit {many}",
             name(k)
         ));
     }
