@@ -106,6 +106,8 @@ struct Title {
     zeros: u64,
     outs: Vec<u64>,
     recorded: Vec<Walk>,
+    /// Is given what the walks found before the frame is over.
+    found: Option<Box<dyn Fn(&[Vec<Found>])>>,
 }
 
 /// The most rays of one walk, and walks of one list.
@@ -222,7 +224,7 @@ impl Title {
         crate::metal::memory::wrap(memory as usize, len as usize);
         ours.push(buffer);
         let (record, signature) = ((buffer, memory), crate::signature::test_signature(12, 2));
-        let t = Title { w, allocator, list, views, builder, script, programs, ours, record, signature, hits, zeros, outs, recorded: Vec::new() };
+        let t = Title { w, allocator, list, views, builder, script, programs, ours, record, signature, hits, zeros, outs, recorded: Vec::new(), found: None };
         t.heap(0);
         Some(t)
     }
@@ -334,8 +336,10 @@ impl Title {
             assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
         }
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let found: Vec<_> = self.recorded.drain(..).map(|r| self.w.words(r.out, 8 * r.rays).as_chunks::<8>().0.to_vec()).collect();
+        self.found.iter().for_each(|f| f(&found));
         crate::rays::frame();
-        self.recorded.drain(..).map(|r| self.w.words(r.out, 8 * r.rays).as_chunks::<8>().0.to_vec()).collect()
+        found
     }
 
     fn finish(&mut self) -> Vec<Vec<Found>> {
@@ -592,6 +596,12 @@ fn layers_and_coplanar_triangles_are_all_looked_at() {
 /// queries meet a wall of 10,000 triangles that it refuses is sent to its own
 /// walk within a few frames, however its score stands, and finds what it
 /// finds there. It asks again some time after the wall is gone.
+///
+/// The GPU's times have in them what else it does, of other programs too, and
+/// what its clock is. So the rule is told times made from what the thread
+/// groups did, in place of the real ones, which must have come all the same.
+/// The least of those, which load does not make less, must say of the queries
+/// what the rule was told.
 #[test]
 fn a_program_slow_with_queries_is_held_within_a_few_frames() {
     use crate::metal::rays_guard;
@@ -614,8 +624,6 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
     t.finish();
     assert!(valid(super::rays().expect("the switch"), s.tops[0].base));
     let mut rng = Rng(3);
-    // So many that queries are slower by several of the rule's 0.5 ms, whatever
-    // the GPU's clock is: more than its other work here makes of it.
     let down: Vec<Ray> = (0..MOST_RAYS)
         .map(|_| Ray { origin: [rng.within(-2.0, 2.0), 1.0, rng.within(-3.0, 2.0)], far: 1000.0, dir: [rng.within(-0.01, 0.01), -1.0, rng.within(-0.01, 0.01)] })
         .collect();
@@ -623,8 +631,22 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
     let start = |flags| Start { tops: [(s.tops[0].base, s.tops[0].root); 2], flags, walks: 1 };
     t.walk((Kind::Masked, OFF), &rays, start(mask(2)));
     let off = t.finish().remove(0);
+    // Nanoseconds of a thread group in software, and of one whose queries meet
+    // the wall.
+    const SOFTWARE: u64 = 100;
+    const WALL: u64 = 30 * SOFTWARE;
+    t.found = Some(Box::new({
+        let off = off.clone();
+        move |found| {
+            let groups = found.iter().flat_map(|f| f.chunks(32).zip(off.chunks(32)));
+            let (asked, all) = groups.fold((0, 0), |(asked, all), (f, off)| (asked + u64::from(f != off), all + 1));
+            rays_guard::seam::takes(k, (asked * WALL + (all - asked) * SOFTWARE) / all);
+        }
+    }));
+    // The GPU's times, with queries and without.
+    let mut real = [Vec::new(), Vec::new()];
     // One frame: whether no thread group asked.
-    let frame = |t: &mut Title, n: usize| {
+    let mut frame = |t: &mut Title, n: usize| {
         // As good as one can be: what a score does not see.
         word(AT_SCORES).store(1 << 14, std::sync::atomic::Ordering::Relaxed);
         for _ in 0..2 {
@@ -632,7 +654,12 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
         }
         let found = t.finish();
         assert!(found.iter().all(|f| f.iter().zip(&off).all(|(a, b)| a[..3] == b[..3])), "frame {n}: other hits");
-        found.iter().all(|f| *f == off)
+        let software = found.iter().all(|f| *f == off);
+        let took = rays_guard::seam::real();
+        assert_eq!(took.iter().map(|t| t.0).sum::<u64>(), 2 * MOST_RAYS as u64 / 32, "frame {n}: {took:?}");
+        assert!(took.iter().all(|t| t.1 != 0), "frame {n}: {took:?}");
+        real[usize::from(software)].extend(took);
+        software
     };
     let software: Vec<bool> = (0..60).map(|n| frame(&mut t, n)).collect();
     println!("{}", software.iter().map(|s| if *s { 's' } else { 'q' }).collect::<String>());
@@ -647,15 +674,18 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
     assert!(queries <= 6, "{queries} slow frames");
     assert_eq!(held(), HELD);
 
-    // Below the wall a query meets one triangle.
+    // Below the wall a query meets one triangle: the rule is told no longer time
+    // for it than for software.
     let below: Vec<Ray> = down.iter().map(|r| Ray { origin: [r.origin[0], -150.0, r.origin[2]], ..*r }).collect();
     let below = t.put_rays(&below);
+    t.found = Some(Box::new(move |_| rays_guard::seam::takes(k, SOFTWARE)));
     let mut n = 0;
     while held() != 0 {
         t.walk((Kind::Masked, auto), &below, start(mask(2)));
         t.finish();
+        rays_guard::seam::real();
         n += 1;
-        assert!(n < 400, "it never asks again");
+        assert!(n < 100, "it does not ask again after its first rest");
     }
     println!("asks again after {n} frames");
 
@@ -663,6 +693,19 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
     rays_guard::seam::gave_up_on(k);
     t.finish();
     assert!(held() == HELD && rays_guard::seam::holds(k));
+
+    // At the wall again, by turns whatever the rule says, for more of the GPU's
+    // times: its clock makes four times of them, and may have been another for
+    // the few frames that asked.
+    for n in 60..68 {
+        for told in [HELD, 0] {
+            word(AT_HELD).store(told, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(frame(&mut t, n), told == HELD);
+        }
+    }
+    let [queries, software] = real.map(|of| of.iter().map(|t| t.1 as f64 / t.0 as f64).fold(f64::INFINITY, f64::min));
+    println!("a thread group takes {queries:.0} ns at least with queries, {software:.0} in software");
+    assert!(queries > crate::ray_rule::SLOW * software, "{queries} ns, {software} in software");
 }
 
 /// The builder's copy of what the same list has just written through one

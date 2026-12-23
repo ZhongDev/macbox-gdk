@@ -118,6 +118,42 @@ pub(crate) mod seam {
         guard().rule.programs.get(&(k as usize)).is_some_and(|p| p.doing == Doing::Hold)
     }
 
+    /// What the rule is told of a program instead of the GPU's times.
+    struct Told {
+        number: u64,
+        ns_a_group: u64,
+        /// The GPU's times: thread groups and nanoseconds of each encoder.
+        real: Vec<(u64, u64)>,
+    }
+    static TOLD: Mutex<Option<Told>> = Mutex::new(None);
+
+    /// From now on a thread group of program `k` takes `ns` for the rule,
+    /// whatever the GPU says: that has in it what else the GPU does. All else
+    /// is as ever: which dispatches are timed, for what frame, how many
+    /// thread groups they had.
+    pub(crate) fn takes(k: u32, ns: u64) {
+        let mut told = TOLD.lock().unwrap();
+        let real = told.take().map(|t| t.real).unwrap_or_default();
+        *told = Some(Told { number: k.into(), ns_a_group: ns, real });
+    }
+
+    /// The GPU's times of it since the last call: thread groups and
+    /// nanoseconds of each encoder.
+    pub(crate) fn real() -> Vec<(u64, u64)> {
+        TOLD.lock().unwrap().as_mut().map(|t| std::mem::take(&mut t.real)).unwrap_or_default()
+    }
+
+    /// The time the rule is told for one of the GPU's.
+    pub(super) fn time(number: u64, groups: u64, ns: u64) -> u64 {
+        match &mut *TOLD.lock().unwrap() {
+            Some(t) if t.number == number && ns != GAVE_UP_ON => {
+                t.real.push((groups, ns));
+                groups * t.ns_a_group
+            }
+            _ => ns,
+        }
+    }
+
     /// The times since the last lines, by what the program was told (free,
     /// held, tried): frames and thread groups.
     pub(crate) fn seen(k: u32) -> [(u32, u64); 3] {
@@ -202,6 +238,8 @@ impl Guard {
             match e.seq.load(Ordering::Acquire) {
                 seq if seq == self.read + 1 => {
                     let [tag, number, groups, ns] = [&e.tag, &e.number, &e.groups, &e.ns].map(|x| x.load(Ordering::Relaxed));
+                    #[cfg(test)]
+                    let ns = seam::time(number, groups, ns);
                     // How many thread groups a record asked for may not be known.
                     let (ms, groups) = if ns == GAVE_UP_ON { (f64::INFINITY, groups.max(1)) } else { (ns as f64 * 1e-6, groups) };
                     let t = self.sums.entry(tag).or_default().entry(number as usize).or_default();

@@ -52,7 +52,7 @@ const KEPT: usize = 6;
 const RECENT: usize = 8;
 /// A frame is slow at this many times what software would take, and so much
 /// more in ms.
-const SLOW: f64 = 2.0;
+pub(crate) const SLOW: f64 = 2.0;
 const SLOW_MS: f64 = 0.5;
 /// So many slow frames of the last 8 are a blow-up: it need not be there in
 /// every frame, as where a top level is refused every other time. So are as
