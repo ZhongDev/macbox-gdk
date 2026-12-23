@@ -104,6 +104,10 @@ fn native(soffset: u32) -> NativeProgram {
 
 /// The program's lowering with or without the setting, or why it stopped.
 fn lowered(native: &NativeProgram, code_table_loads: bool) -> Result<lower::Lowered, String> {
+    lowered_with(native, Mac { code_table_loads, ..Mac::default() })
+}
+
+fn lowered_with(native: &NativeProgram, mac: Mac) -> Result<lower::Lowered, String> {
     let (p, st) =
         range::build(&native.code, native.wave64, native.vgprs).map_err(|e| e.to_string())?;
     let st = st.map_err(|e| e.to_string())?;
@@ -128,10 +132,7 @@ fn lowered(native: &NativeProgram, code_table_loads: bool) -> Result<lower::Lowe
         host_wave32: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: Mac {
-            code_table_loads,
-            ..Mac::default()
-        },
+        mac,
     })
     .map_err(|e| e.to_string())
 }
@@ -170,20 +171,25 @@ fn a_buffer_load_of_the_code_table_needs_the_setting_and_is_counted() {
 
 /// On the host GPU (and WARP): lane `i` reads dword `i & 7` of the table,
 /// and the four past its 16 bytes read 0; from 8 bytes on, by SOFFSET, the
-/// last six do.
+/// last six do. As before (`Mac::no_code_table_soffset`) SOFFSET is not
+/// counted, and the two past the end by it read the code's last dword.
 #[cfg(windows)]
 #[test]
 fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
-    reads_on_the_gpu(&native(0), [11, 22, 33, 44, 0, 0, 0, 0]);
-    reads_on_the_gpu(&native(8), [33, 44, 0, 0, 0, 0, 0, 0]);
+    let counted = Mac { code_table_loads: true, ..Mac::default() };
+    let before = Mac { no_code_table_soffset: true, ..counted };
+    reads_on_the_gpu(&native(0), counted, [11, 22, 33, 44, 0, 0, 0, 0]);
+    reads_on_the_gpu(&native(0), before, [11, 22, 33, 44, 0, 0, 0, 0]);
+    reads_on_the_gpu(&native(8), counted, [33, 44, 0, 0, 0, 0, 0, 0]);
+    reads_on_the_gpu(&native(8), before, [33, 44, 44, 44, 0, 0, 0, 0]);
 }
 
 /// On the host GPU (and WARP), lane `i` of `program` stores `want[i & 7]`.
 #[cfg(windows)]
-fn reads_on_the_gpu(program: &NativeProgram, want: [u32; 8]) {
+fn reads_on_the_gpu(program: &NativeProgram, mac: Mac, want: [u32; 8]) {
     use super::host::{Dispatch, Host, Root, View};
     use super::{HostShader, validator};
-    let l = lowered(program, true).expect("translated with the setting");
+    let l = lowered_with(program, mac).expect("translated with the setting");
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,

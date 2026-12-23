@@ -980,6 +980,20 @@ pub(crate) fn code_table_loads() -> bool {
     })
 }
 
+/// Whether the range check of those loads leaves the scalar offset out, as
+/// before (`gdk_shader::emit::Options::no_code_table_soffset`):
+/// `MACBOX_CODE_TABLE_SOFFSET=0`. By default it counts.
+pub(crate) fn no_code_table_soffset() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = !setting(std::env::var("MACBOX_CODE_TABLE_SOFFSET").ok().as_deref().map(str::trim), true);
+        if off {
+            tracing::info!("MACBOX_CODE_TABLE_SOFFSET=0: buffer loads of the code's constant table are checked without their scalar offset, as before");
+        }
+        off
+    })
+}
+
 /// Whether title-memory accesses of more than a dword that cross onto the
 /// next 64 KiB page are left whole (`gdk_shader::emit::Options::no_page_split`):
 /// `MACBOX_PAGE_SPLIT=0`, macOS port. Split by default: the dwords on the

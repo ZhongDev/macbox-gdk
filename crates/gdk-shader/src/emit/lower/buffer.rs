@@ -306,6 +306,7 @@ impl Lower<'_> {
             let o = vaddr(self, u8::from(*idxen))?;
             off = self.s.m.bin(c, Bin::Add, off, o);
         }
+        let without_so = off;
         if !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
@@ -313,7 +314,8 @@ impl Lower<'_> {
             let so = self.operand(inst, soffset)?;
             off = self.s.m.bin(c, Bin::Add, off, so);
         }
-        let in_view = off;
+        // What a range check over the code's table covers.
+        let in_view = if self.x.mac.no_code_table_soffset { without_so } else { off };
         let src = self
             .descriptors
             .get(&(site, false))

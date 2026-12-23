@@ -260,6 +260,9 @@ pub(crate) struct Mac {
     /// its constant table reads the table (`lower::code_table`,
     /// `emit::Options::code_table_loads`), instead of a missing value.
     pub code_table_loads: bool,
+    /// Such a load's range check leaves SOFFSET out, as before
+    /// (`emit::Options::no_code_table_soffset`).
+    pub no_code_table_soffset: bool,
     /// An access of title memory of more than a dword whose bytes reach
     /// the next 64 KiB page is not split: its dwords there go through the
     /// first page's copy, past its end (`lower::pages`,

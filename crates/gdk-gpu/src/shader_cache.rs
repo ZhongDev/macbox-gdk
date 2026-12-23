@@ -585,6 +585,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And their range check without SOFFSET, as before
+    // (`MACBOX_CODE_TABLE_SOFFSET=0`); with it (the default), nothing.
+    let key = if options.code_table_loads && options.no_code_table_soffset {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no code table soffset");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And title-memory accesses across a page left whole
     // (`MACBOX_PAGE_SPLIT=0`); split (the default), nothing.
     let key = if options.no_page_split {
@@ -979,6 +989,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         // Per program (`host_shader_with`, `MACBOX_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
+        no_code_table_soffset: crate::mac_switches::no_code_table_soffset(),
         no_page_split: crate::mac_switches::no_page_split(),
         no_mem_cache: crate::mac_switches::no_mem_cache(),
         no_write_mark_elision: crate::mac_switches::no_write_mark_elision(),
@@ -1611,6 +1622,17 @@ mod tests {
         let on = gdk_shader::emit::Options { code_table_loads: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { code_table_loads: false, ..off }));
+    }
+
+    /// Their range check without SOFFSET (`Options::no_code_table_soffset`)
+    /// changes translations with such loads, so the cache keys on it there.
+    #[test]
+    fn the_cache_keys_on_no_code_table_soffset() {
+        let on = gdk_shader::emit::Options { code_table_loads: true, ..Default::default() };
+        let before = gdk_shader::emit::Options { no_code_table_soffset: true, ..on };
+        assert_ne!(translation_build(on), translation_build(before));
+        let without = |options| translation_build(gdk_shader::emit::Options { code_table_loads: false, ..options });
+        assert_eq!(without(on), without(before));
     }
 
     /// Title-memory accesses across a page left whole

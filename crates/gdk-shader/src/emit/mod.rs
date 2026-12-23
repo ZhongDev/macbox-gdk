@@ -1127,6 +1127,11 @@ pub struct Options {
     /// table (their display LUT of one value). The shader cache keys on
     /// it. Mac.
     pub code_table_loads: bool,
+    /// With [`Options::code_table_loads`]: the byte count is checked without
+    /// the scalar offset (SOFFSET), as before
+    /// (`MACBOX_CODE_TABLE_SOFFSET=0`). By default it counts. The shader
+    /// cache keys on it. Mac.
+    pub no_code_table_soffset: bool,
     /// An access of title memory of more than a dword (scalar and global
     /// loads and stores, root views read and written as title memory)
     /// whose bytes reach the next 64 KiB page is not split: its dwords
@@ -2023,6 +2028,7 @@ fn emit_form_with(
             no_float_norm: options.no_float_norm,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
+            no_code_table_soffset: options.no_code_table_soffset,
             no_page_split: options.no_page_split,
             no_mem_cache: options.no_mem_cache,
             no_write_mark_elision: options.no_write_mark_elision,
