@@ -2,6 +2,8 @@
 # Run the complete synthetic Metal suite and require hardware cases to execute.
 # With cargo test arguments, run those instead, in the same setup (a single
 # test, or the benchmark of crates/gdk-gpu/src/bvh_bench.rs).
+# Give wider sets of tests --test-threads=1 too, as below: several count what
+# the whole process did, and fail beside others that use the GPU.
 set -eu
 cd "$(dirname "$0")/../.."
 root=$PWD
