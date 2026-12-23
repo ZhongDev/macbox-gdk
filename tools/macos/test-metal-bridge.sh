@@ -798,7 +798,7 @@ int main(int argc, char **argv)
 OBJC
 
 # The bridge gives the temporal scaler only to a process with a signature.
-codesign -f -s - "$out/checks" 2> /dev/null
+codesign -f -s - "$out/checks" 2> /dev/null || { echo "test-metal-bridge: codesign failed" >&2; exit 1; }
 
 run() {
     name=$1
