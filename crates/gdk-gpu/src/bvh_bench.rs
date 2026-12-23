@@ -1103,4 +1103,60 @@ fn hardware_walks_of_a_synthetic_city() {
             );
         }
     }
+    point(EVERY);
+    camera(of);
+    timing_costs(m, heap.handle(), &programs[0][0], &programs[0][1]);
+}
+
+/// What taking GPU times (`crate::metal::rays_guard`) costs a frame: 1500
+/// small passes of `small`, a barrier between any two, and among them 16
+/// dispatches of `asks`, marked and not, in thread groups and by a record.
+fn timing_costs(m: &Metal, heap: u64, small: &Program, asks: &Program) {
+    // The bridge writes the times to where the tests' guard has them; nobody reads.
+    let record = m.new_buffer(1 << 16).expect("a buffer");
+    // SAFETY: shared memory of ours that no work uses yet.
+    unsafe { (record.cpu as *mut [u32; 3]).write_volatile([2048, 1, 1]) };
+    for (what, passes, indirect) in [("16 in 1500 passes", 1500, false), ("16 in 1500 passes, by a record", 1500, true), ("16 alone", 16, false), ("16 alone, by a record", 16, true)] {
+        let frame = |marked: bool| {
+            let mut s = Stream::default();
+            for n in 0..passes {
+                if n % (passes / 16) == passes / 32 && n / (passes / 16) < 16 {
+                    let p = asks;
+                    if indirect {
+                        let what = crate::metal::stream::Indirect::Dispatch { pipeline: p.pipeline.handle, threads: p.pipeline.threads, heaps: (heap, 0), arguments: &p.arguments };
+                        s.indirect(what, (record.handle, 0), 12, 1, None, 65535);
+                    } else {
+                        s.dispatch(p.pipeline.handle, p.pipeline.threads, (heap, 0), &p.arguments, [2048, 1, 1]);
+                    }
+                    if marked {
+                        s.time_last((n % 256) as u8);
+                    }
+                } else {
+                    s.dispatch(small.pipeline.handle, small.pipeline.threads, (heap, 0), &small.arguments, [8, 1, 1]);
+                }
+                s.barrier();
+            }
+            let words = s.sealed();
+            crate::metal::take_gpu_ns();
+            let since = Instant::now();
+            let serial = m.submit_words(words).expect("submit");
+            let cpu = since.elapsed().as_secs_f64() * 1e3;
+            assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+            (crate::metal::take_gpu_ns() as f64 / 1e6, cpu)
+        };
+        let mut times: [[Vec<f64>; 2]; 2] = Default::default();
+        for round in 0..400 {
+            for k in 0..2 {
+                let k = (k + round) % 2;
+                let (gpu, cpu) = frame(k == 1);
+                times[k][0].push(gpu);
+                times[k][1].push(cpu);
+            }
+        }
+        let [[gpu, cpu], [gpu_marked, cpu_marked]] = times.map(|t| t.map(|t| median(&t)));
+        println!(
+            "timing, {what}: GPU {:.3} ms ({:.3} to {:.3}), marked {:.3} ({:.3} to {:.3}): {:+.3} ms; encoding {:.3} ms, marked {:.3}: {:+.3} ms",
+            gpu[0], gpu[1], gpu[2], gpu_marked[0], gpu_marked[1], gpu_marked[2], gpu_marked[0] - gpu[0], cpu[0], cpu_marked[0], cpu_marked[0] - cpu[0]
+        );
+    }
 }

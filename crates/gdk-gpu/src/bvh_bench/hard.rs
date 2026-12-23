@@ -472,7 +472,64 @@ fn hardware_walks_of_hard_scenes() {
                 top_ms
             );
         }
+        if case.old.is_some_and(|n| n >= 10) {
+            of.copy_from_slice(&sets[0].1);
+            let native = if case.unproven { unreachable!() } else { &plain };
+            guarded(m, heap.handle(), native, [&programs[0], &programs[2]], out, || again.chunks(250).for_each(|a| _ = build(a)));
+        }
         again.chunks(250).for_each(|a| _ = build(a));
     }
     println!("{} s", since.elapsed().as_secs());
+}
+
+/// The guard (`crate::metal::rays_guard`) over the camera's rays: frames of
+/// one dispatch of `auto`, three of them on the way at a time as in a title.
+/// When it asks, when it is held, and with what hits against `off`; then
+/// `mend` makes the structures right, and when it asks again.
+fn guarded(m: &Metal, heap: u64, native: &NativeProgram, [off, auto]: [&Program; 2], out: &mut [u32], mend: impl FnOnce()) {
+    use crate::metal::rays_guard::{self, seam};
+    use gdk_shader::rays::AT_HELD;
+    let container = gdk_shader::native::compute_container(native);
+    let k = seam::guard_only(&container);
+    rays_guard::note_program("the walk", &container);
+    let told = || rays::choice_word(AT_HELD + 4 * k).expect("the ray data").load(std::sync::atomic::Ordering::Relaxed);
+    run(m, heap, off);
+    let plain = out[..8 * RAYS].to_vec();
+    let mut on_the_way = std::collections::VecDeque::new();
+    let mut frames = |n: usize, until: &dyn Fn(u32) -> bool| {
+        let (since, mut line) = (Instant::now(), String::new());
+        for f in 0..n {
+            if until(told()) {
+                return (f, since.elapsed(), line);
+            }
+            let mut s = Stream::default();
+            s.dispatch(auto.pipeline.handle, auto.pipeline.threads, (heap, 0), &auto.arguments, [RAYS as u32 / 32, 1, 1]);
+            s.time_last(k as u8);
+            let serial = m.submit(&mut s).expect("submit");
+            on_the_way.push_back(serial);
+            if on_the_way.len() == 3 {
+                let first = on_the_way.pop_front().expect("three");
+                assert!(m.wait(first, Duration::from_secs(20)) >= first, "the GPU did not finish");
+            }
+            seam::frame(m, serial);
+            line.push(['q', 's', 't', 'T'][told() as usize]);
+        }
+        (n, since.elapsed(), line)
+    };
+    let (first, ..) = frames(100, &|t| t == 0);
+    let (slow, took, line) = frames(100, &|t| t == 1);
+    println!("  guard: asks after {first} frames, held after {slow} more ({:.0} ms, {line})", took.as_secs_f64() * 1e3);
+    let (_, took, line) = frames(300, &|_| false);
+    println!("  guard: 300 frames after that in {:.0} ms: {line}", took.as_secs_f64() * 1e3);
+    rays_guard::lines().iter().for_each(|l| println!("  guard: {l}"));
+    // To where it is held for sure.
+    let (_, _, _) = frames(100, &|t| t == 1);
+    run(m, heap, auto);
+    let differ = out[..8 * RAYS].chunks_exact(8).zip(plain.chunks_exact(8)).filter(|(a, b)| a != b).count();
+    println!("  guard: {differ} of {RAYS} results of a held program are not software's");
+    assert_eq!(differ, 0);
+    mend();
+    let (again, ..) = frames(4000, &|t| t == 0);
+    let (_, took, line) = frames(60, &|_| false);
+    println!("  guard: structures right: asks after {again} frames; 60 frames then {:.0} ms: {line}", took.as_secs_f64() * 1e3);
 }
