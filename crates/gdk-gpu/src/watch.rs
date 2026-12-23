@@ -415,24 +415,27 @@ static DIAG: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 static TM_DIAG: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 static LAST_HEAP_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Per-caller `GUARDS` lock hold times (timed only when `MACBOX_METAL_STATS` is
-/// active): `[0]` = `(line << 1) | is_write`, `[1]` = total microseconds held.
-/// Fixed lock-free table so fault handlers never allocate.
-static GUARDS_HELD: [[AtomicU64; 2]; 32] = [const { [const { AtomicU64::new(0) }; 2] }; 32];
+/// active): `[0]` = `(line << 1) | is_write`, `[1]` = total nanoseconds held (a
+/// fault's hold is under a microsecond). Fixed lock-free table so fault
+/// handlers never allocate.
+static GUARDS_HELD: [[AtomicU64; 2]; 64] = [const { [const { AtomicU64::new(0) }; 2] }; 64];
 
+/// Called with the lock still held: letting it go wakes the thread asleep on
+/// it, which takes longer than most holds and holds nobody up.
 #[inline]
 fn record_guard_hold(line: u32, write: bool, since: Option<std::time::Instant>) {
     let Some(since) = since else {
         return;
     };
-    let us = since.elapsed().as_micros() as u64;
+    let took = since.elapsed();
     #[cfg(test)]
-    guard_bench::held(write, since.elapsed());
+    guard_bench::held(write, took);
     let key = (u64::from(line) << 1) | u64::from(write);
     if let Some(slot) = GUARDS_HELD.iter().find(|s| {
         let k = s[0].load(Ordering::Relaxed);
         k == key || (k == 0 && s[0].compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed).is_ok())
     }) {
-        slot[1].fetch_add(us, Ordering::Relaxed);
+        slot[1].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -634,8 +637,8 @@ pub(crate) fn frame_line(frames: f64) -> String {
             if k == 0 {
                 return None;
             }
-            let us = s[1].swap(0, Ordering::Relaxed);
-            (us > 0).then_some(((k >> 1) as u32, (k & 1) != 0, us as f64 / f / 1e3))
+            let ns = s[1].swap(0, Ordering::Relaxed);
+            (ns > 0).then_some(((k >> 1) as u32, (k & 1) != 0, ns as f64 / f / 1e6))
         })
         .collect();
     top_held.sort_by(|a, b| b.2.total_cmp(&a.2));
@@ -887,9 +890,9 @@ struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        record_guard_hold(self.hold_line, false, self.hold_since);
         drop(self.guard.take());
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        record_guard_hold(self.hold_line, false, self.hold_since);
     }
 }
 
@@ -962,7 +965,7 @@ impl std::ops::DerefMut for Held {
     }
 }
 
-/// Per line taking the guard lock: the line, microseconds held in all, the
+/// Per line taking the guard lock: the line, nanoseconds held in all, the
 /// longest hold (no allocation: the fault handler takes the lock).
 #[cfg(feature = "diagnostics")]
 static HELD: [[std::sync::atomic::AtomicU64; 3]; 16] =
@@ -970,22 +973,22 @@ static HELD: [[std::sync::atomic::AtomicU64; 3]; 16] =
 
 impl Drop for Held {
     fn drop(&mut self) {
-        drop(self.guard.take());
-        HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         record_guard_hold(self.hold_line, true, self.hold_since);
         #[cfg(feature = "diagnostics")]
         {
             use std::sync::atomic::Ordering::Relaxed;
-            let us = self.since.elapsed().as_micros() as u64;
+            let ns = self.since.elapsed().as_nanos() as u64;
             let line = u64::from(self.line);
             if let Some(slot) = HELD
                 .iter()
                 .find(|s| s[0].load(Relaxed) == line || s[0].compare_exchange(0, line, Relaxed, Relaxed).is_ok())
             {
-                slot[1].fetch_add(us, Relaxed);
-                slot[2].fetch_max(us, Relaxed);
+                slot[1].fetch_add(ns, Relaxed);
+                slot[2].fetch_max(ns, Relaxed);
             }
         }
+        drop(self.guard.take());
+        HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
@@ -997,7 +1000,7 @@ pub(crate) fn held_times() -> Vec<(u64, f64, f64)> {
     let mut out: Vec<(u64, f64, f64)> = HELD
         .iter()
         .filter(|s| s[0].load(Relaxed) != 0)
-        .map(|s| (s[0].load(Relaxed), s[1].swap(0, Relaxed) as f64 / 1e3, s[2].swap(0, Relaxed) as f64 / 1e3))
+        .map(|s| (s[0].load(Relaxed), s[1].swap(0, Relaxed) as f64 / 1e6, s[2].swap(0, Relaxed) as f64 / 1e6))
         .collect();
     out.sort_by(|a, b| b.1.total_cmp(&a.1));
     out
@@ -4423,6 +4426,42 @@ impl Drop for WritingRuns {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A hold of the guard lock is in the statistics by the time the next
+    /// thread has the lock, so without the time it takes to wake that thread,
+    /// and a hold of less than a microsecond counts too.
+    #[test]
+    fn a_hold_is_recorded_before_the_lock_is_let_go() {
+        use std::time::{Duration, Instant};
+        // Lines this file does not have.
+        let recorded = |line: u32| {
+            let key = u64::from(line) << 1 | 1;
+            GUARDS_HELD.iter().find(|s| s[0].load(Ordering::Relaxed) == key).map_or(0, |s| s[1].load(Ordering::Relaxed))
+        };
+        for round in 0..50u32 {
+            let line = 1_000_000;
+            let before = recorded(line);
+            let mut held = guards();
+            (held.hold_line, held.hold_since) = (line, Some(Instant::now()));
+            std::thread::scope(|s| {
+                let asleep = s.spawn(|| {
+                    let next = guards();
+                    let seen = recorded(line);
+                    drop(next);
+                    seen
+                });
+                std::thread::sleep(Duration::from_millis(1));
+                drop(held);
+                assert!(asleep.join().unwrap() - before >= 1_000_000, "round {round}: the hold before was not recorded yet");
+            });
+        }
+        // Holds of nothing: a look at the clock each, some of its ticks.
+        let line = 1_000_001;
+        for _ in 0..1000 {
+            record_guard_hold(line, true, Some(Instant::now()));
+        }
+        assert!(recorded(line) > 0, "short holds count for nothing");
+    }
 
     #[test]
     fn a_fault_under_the_guard_lock_does_not_hang() {
