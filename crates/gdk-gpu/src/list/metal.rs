@@ -2682,6 +2682,15 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
     true
 }
 
+/// Dispatches of no groups left out, and those of them that would have ended
+/// a render pass or run the clears that waited, since the last frame summary.
+static EMPTY_DISPATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`EMPTY_DISPATCHES`] since the last call.
+pub(crate) fn take_empty_dispatches() -> [u64; 2] {
+    EMPTY_DISPATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with_snap(this, "dispatch", |r| {
         if held_back(r.pipeline as This) {
@@ -2708,6 +2717,15 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             note(Did::Dropped, r.pipeline as This);
             return;
         };
+        // No groups: nothing runs, so the pass stays open and no barrier comes.
+        if groups.contains(&0) {
+            EMPTY_DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+            if r.pass.is_some() || !r.pending_clears.is_empty() {
+                EMPTY_DISPATCHES[1].fetch_add(1, Ordering::Relaxed);
+            }
+            note(Did::Ran, r.pipeline as This);
+            return;
+        }
         r.before_walk(p);
         r.flush_pending_clears();
         r.end_pass();
@@ -6049,6 +6067,60 @@ mod tests {
         }
         release(allocator);
         release(pipeline);
+    }
+
+    /// A dispatch of no groups, counted in groups or in threads, records
+    /// nothing: the pass it comes in stays open.
+    #[test]
+    fn a_dispatch_of_no_groups_leaves_the_pass_open() {
+        use crate::pipeline::{ComputeHead, create_compute};
+        let name = "a_dispatch_of_no_groups_leaves_the_pass_open";
+        let Some((_, on)) = TestList::new(name) else { return };
+        #[repr(C)]
+        struct ComputeDesc {
+            root: This,
+            code: *const u8,
+            size: usize,
+        }
+        let null = std::ptr::null();
+        let code = crate::pipeline::texel_per_thread_container();
+        let desc = ComputeDesc { root: null, code: code.as_ptr(), size: code.len() };
+        let mut p = null;
+        let made = create_compute(null, std::ptr::from_ref(&desc).cast::<ComputeHead>(), &crate::resource::PAGEABLE_IIDS[0], &mut p);
+        assert_eq!(made, crate::object::S_OK);
+        let ready = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            crate::pipeline::metal_pipeline(p).is_some() && crate::pipeline::metal_counted(p).is_some()
+        });
+        assert!(ready, "the pipeline in both its forms");
+        set_pipeline(on.list, p);
+        let key = PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) };
+        let look = |then: &dyn Fn(&mut Recording)| {
+            let mut found = (false, 0);
+            with_state(on.list, |r| {
+                found = (r.pass.is_some(), r.current.stream.words().len());
+                then(r);
+            });
+            found
+        };
+        look(&|r| r.pass = Some(key));
+        for empty in [[0, 1, 1], [4, 0, 1], [4, 4, 0]] {
+            for flags in [0, 0x20] {
+                let before = EMPTY_DISPATCHES.each_ref().map(|c| c.load(Ordering::Relaxed));
+                dispatch_x(on.list, empty[0], empty[1], empty[2], flags);
+                assert_eq!(look(&|_| ()), (true, 0), "{empty:?}, flags {flags:#x}: the pass open and nothing recorded");
+                let after = EMPTY_DISPATCHES.each_ref().map(|c| c.load(Ordering::Relaxed));
+                assert!(after[0] > before[0] && after[1] > before[1], "{empty:?}, flags {flags:#x}: counted");
+            }
+        }
+        for flags in [0, 0x20] {
+            look(&|r| r.pass = Some(key));
+            let words = look(&|_| ()).1;
+            dispatch_x(on.list, 1, 1, 1, flags);
+            let (open, now) = look(&|_| ());
+            assert!(!open && now > words, "flags {flags:#x}: one group ends the pass and is recorded");
+        }
+        crate::object::slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
     }
 
     /// Structure builds that wait are recorded outside any pass, after the

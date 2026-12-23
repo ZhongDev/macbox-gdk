@@ -755,6 +755,7 @@ impl Metal {
                 quad_draws = ?crate::list::metal::take_quad_draws(),
                 clear_passes_saved = crate::clear_merge::take_saved(),
                 rect_clears = crate::list::metal::take_rect_clears(),
+                empty_dispatches = ?crate::list::metal::take_empty_dispatches(),
                 skipped = crate::pipeline::take_pending_skips(),
                 skipped_compute = crate::pipeline::take_compute_skips(),
                 // Draws and dispatches of pipelines that were refused.
