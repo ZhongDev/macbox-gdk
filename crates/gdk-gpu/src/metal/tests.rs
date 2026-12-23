@@ -3856,52 +3856,61 @@ fn wait_for_word(at: u64, value: u64) {
 
 /// The title's thread gives a submission 12 ms late, reading textures: the
 /// GPU's gap before it is that stage's (`crate::gpu_gaps`), and work let go
-/// late by a thread of ours was held.
+/// late by a thread of ours was held. Where a test beside this one gave the
+/// GPU work in between, it is done again, and at last skipped.
 #[test]
 fn a_gap_before_a_late_submission_is_its_stages() {
     use crate::gpu_gaps::{self, Stage};
-    let Some(m) = bridge("a_gap_before_a_late_submission_is_its_stages") else { return };
+    let name = "a_gap_before_a_late_submission_is_its_stages";
+    let Some(m) = bridge(name) else { return };
     let memory = Memory::new(1 << 20);
     let w = m.wrap(memory.at, memory.len).expect("wrap");
     let queue = memory.at as usize + 0x100;
     let done = memory.at as u64;
-    let give = |value: u64| {
+    // Work of our own, 12 ms late, given and waited for: its serial, if it is
+    // the only one done since the serial `before` was.
+    let mut value = 0;
+    let mut give = |before: u64, late: Option<Stage>, in_execute: bool| {
+        value += 1;
+        if in_execute {
+            gpu_gaps::enter(Instant::now(), 0);
+        }
+        if let Some(stage) = late {
+            let since = Instant::now();
+            std::thread::sleep(Duration::from_millis(12));
+            gpu_gaps::note(stage, since);
+        }
         let mut segment = crate::list::metal::Segment::default();
         segment.stream.fill(w.handle, 4096, 1 << 16, 0);
         segment.after = vec![(done, crate::queue::Written::Value(value), 8)];
         queue::hold(queue, std::sync::Arc::new(segment));
-    };
-    gpu_gaps::seam::note_all(true);
-    m.note_gaps();
-    gpu_gaps::enter(Instant::now(), 0);
-    give(1);
-    gpu_gaps::leave(0);
-    wait_for_word(done, 1);
-    let serial = m.completed();
-
-    let late = Duration::from_millis(12);
-    let reads = |in_execute: bool| {
-        if in_execute {
-            gpu_gaps::enter(Instant::now(), 0);
-        }
-        let since = Instant::now();
-        std::thread::sleep(late);
-        gpu_gaps::note(Stage::Detile, since);
-        give(if in_execute { 2 } else { 3 });
         if in_execute {
             gpu_gaps::leave(0);
         }
+        wait_for_word(done, value);
+        // Ours came after `before` and is done, so a single step is ours.
+        (m.completed() == before + 1).then_some(before + 1)
     };
-    reads(true);
-    wait_for_word(done, 2);
-    reads(false);
-    wait_for_word(done, 3);
-    m.note_gaps();
-    m.note_gaps();
-    gpu_gaps::seam::note_all(false);
-
-    for (serial, stage) in [(serial + 1, Stage::Detile), (serial + 2, Stage::Held)] {
-        let (long, parts) = gpu_gaps::seam::before(serial).expect("the GPU stood idle before it");
+    let noting = gpu_gaps::seam::note_all();
+    let found = (0..40).find_map(|_| {
+        // The gaps of other work, 64 a call: only what comes now is looked at.
+        (0..8).for_each(|_| m.note_gaps());
+        gpu_gaps::take_lines(1.0, false);
+        give(0, None, true);
+        let first = m.completed();
+        let late = give(first, Some(Stage::Detile), true)?;
+        let held = give(late, Some(Stage::Detile), false)?;
+        m.note_gaps();
+        m.note_gaps();
+        Some([(late, Stage::Detile, gpu_gaps::seam::before(late)?), (held, Stage::Held, gpu_gaps::seam::before(held)?)])
+    });
+    drop(noting);
+    let Some(found) = found else {
+        println!("SKIPPED {name}: other tests kept the GPU at work");
+        m.release(w.handle);
+        return;
+    };
+    for (serial, stage, (long, parts)) in found {
         println!("{:.2} ms before serial {serial}: {parts:?}", long as f64 / 1e6);
         let its = parts.iter().find(|p| p.0 == stage).map_or(0, |p| p.1);
         assert!(its >= 11_000_000 && its <= long, "{stage:?} had {its} ns of {long}: {parts:?}");

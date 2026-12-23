@@ -506,6 +506,14 @@ pub(crate) fn take_lines(frames: f64, detail: bool) -> Vec<String> {
     lines
 }
 
+/// Tests: held by those that turn the notes on or read what was noted, as
+/// all threads write to one ring.
+#[cfg(test)]
+fn noting_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Tests: stages noted without the switch, and what came of them.
 #[cfg(all(windows, test))]
 pub(crate) mod seam {
@@ -513,8 +521,19 @@ pub(crate) mod seam {
 
     pub(super) static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    pub(crate) fn note_all(on: bool) {
-        NOTED.store(on, Relaxed);
+    /// While it lives, every thread notes its stages.
+    pub(crate) struct Noting(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    pub(crate) fn note_all() -> Noting {
+        let alone = noting_alone();
+        NOTED.store(true, Relaxed);
+        Noting(alone)
+    }
+
+    impl Drop for Noting {
+        fn drop(&mut self) {
+            NOTED.store(false, Relaxed);
+        }
     }
 
     /// The gap before submission `serial`: its length and what of it was
@@ -636,6 +655,8 @@ mod tests {
     /// From the ring to the report: spans noted here, a gap on another clock.
     #[test]
     fn a_report_names_the_stage() {
+        let _alone = noting_alone();
+        let read = WRITTEN.load(SeqCst);
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let took = Duration::from_millis;
@@ -645,7 +666,7 @@ mod tests {
         write(Stage::Encode, at(10), took(4), Asked { by: thread(), at: ns(at(9)) });
         let mut a = Account {
             spans: VecDeque::new(),
-            read: WRITTEN.load(SeqCst) - 2,
+            read,
             lost: 0,
             late: Vec::new(),
             gaps: 0,
