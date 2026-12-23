@@ -52,6 +52,14 @@ fn main() {
     let source = std::fs::read_to_string("src/metal/binding-test.hlsl").expect("read binding-test.hlsl");
     std::fs::write(&bare_source, format!("#define BARE 1\n{source}")).expect("write binding-test-bare.hlsl");
     compile("cs_6_6", "main", &bare_source, "metal-binding-bare.dxil");
+    // `sync_bench`'s programs, which differ in a constant.
+    println!("cargo:rerun-if-changed=src/metal/sync-bench.hlsl");
+    let source = std::fs::read_to_string("src/metal/sync-bench.hlsl").expect("read sync-bench.hlsl");
+    for k in 0..8 {
+        let variant = out_dir.join(format!("sync-bench-{k}.hlsl"));
+        std::fs::write(&variant, format!("#define VARIANT {k}\n{source}")).expect("write a sync-bench variant");
+        compile("cs_6_6", "main", &variant, &format!("metal-sync-bench-{k}.dxil"));
+    }
     println!("cargo:rerun-if-changed=src/metal/draw-test.hlsl");
     for (profile, entry, dst) in [
         ("vs_6_6", "vs_main", "metal-draw-vs.dxil"),

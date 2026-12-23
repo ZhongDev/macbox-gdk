@@ -259,6 +259,9 @@ tools/macos/test-metal.sh
 # translation settings (idle machine, no title running; about 2 minutes)
 tools/macos/test-metal.sh --release -p gdk-gpu --lib bvh_bench -- --ignored --nocapture
 
+# Benchmark of compute barriers, encoder changes and indirect dispatches (idle machine)
+tools/macos/test-metal.sh --release -p gdk-gpu --lib sync_bench -- --ignored --nocapture
+
 # The bridge's MACBOX_METAL_STATS report (no Wine needed)
 tools/macos/test-metal-stats.sh
 

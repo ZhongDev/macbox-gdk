@@ -244,6 +244,10 @@ mod widened;
 // default).
 #[cfg(all(windows, test))]
 mod bvh_bench;
+// mac: times barriers, encoder changes and indirect dispatches on the Metal
+// backend (ignored by default).
+#[cfg(all(windows, test, macbox_dxc_metal))]
+mod sync_bench;
 // Whether the host opens heaps over process memory (ignored by default).
 #[cfg(all(windows, test))]
 mod inplace_probe;
