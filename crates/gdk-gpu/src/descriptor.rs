@@ -209,7 +209,7 @@ const SHADER_VISIBLE: u32 = 1;
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap.
 #[cfg(windows)]
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: crate::parts::PartLock<Vec<Registration>> = crate::parts::PartLock::new(Vec::new());
 
 #[cfg(any(windows, test))]
 type Registration = (u64, u64, usize);
@@ -263,7 +263,7 @@ fn heap_at(heaps: &[Registration], handle: u64) -> Option<usize> {
 fn mirror(handle: u64, remade: Option<&View>) {
     #[cfg(feature = "diagnostics")]
     let waited = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MirrorWaitUs);
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     #[cfg(feature = "diagnostics")]
     drop(waited);
     let Some(at) = heap_at(&heaps, handle) else {
@@ -463,7 +463,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
     // mac: its time, on either path (`MACBOX_HEAP_SYNC_FAST`'s line).
     let _timed = crate::descriptor::host::sync_fast::Timed::start(ran.is_some());
     // Held throughout: a heap is not dropped while its slots are made.
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -770,7 +770,7 @@ fn sync_told(heap: &Heap, host: &host::HostHeap, start: u64, step: u64, ran: Opt
 /// switch), counted: 0 if no shader reads such a slot.
 #[cfg(windows)]
 pub(crate) fn count_past_record_reads(slots: &[u32]) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     let mut n = 0;
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -799,7 +799,7 @@ pub(crate) fn count_past_record_reads(slots: &[u32]) {
 /// registered, a slot past its title slots or of anything else.
 #[cfg(windows)]
 pub(crate) fn title_buffer_range(heap: usize, index: u32) -> Option<(u64, u64)> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if !heaps.iter().any(|&(_, _, at)| at == heap) {
         return None;
     }
@@ -818,7 +818,7 @@ pub(crate) fn title_buffer_range(heap: usize, index: u32) -> Option<(u64, u64)> 
 /// registered.
 #[cfg(windows)]
 pub(crate) fn title_stride_word(heap: usize, index: u32) -> Option<u32> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if !heaps.iter().any(|&(_, _, at)| at == heap) {
         return None;
     }
@@ -842,7 +842,7 @@ pub(crate) fn make_read(slots: &[u32]) {
         let mut kick_heaps: Vec<usize> = Vec::new();
         let mut sync_uavs: Vec<(usize, u32)> = Vec::new();
         {
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            let heaps = SHADER_HEAPS.read();
             for &(_, _, at) in heaps.iter() {
                 // SAFETY: registered heaps are live (removed when dropped).
                 let heap = unsafe { &*(at as *const Heap) };
@@ -889,7 +889,7 @@ pub(crate) fn make_read(slots: &[u32]) {
     // runs evict2, noevict1). They are never released, so they outlive it;
     // the lock is held only to look the slots up and to make the views.
     let (placed, at): (Vec<View>, Vec<u32>) = {
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let heaps = SHADER_HEAPS.read();
         heaps
             .iter()
             // SAFETY: registered heaps are live (removed when dropped).
@@ -915,7 +915,7 @@ pub(crate) fn make_read(slots: &[u32]) {
     crate::texture::in_parallel(crate::serial_clocks::Parallel::Slots, placed.len(), |i| {
         let _ = host::placed_texture(&placed[i]);
     });
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -967,7 +967,7 @@ pub(crate) fn kick_worker_heaps() {
     if !crate::heap_worker::on() {
         return;
     }
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     for &(_, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live under `SHADER_HEAPS`.
         let heap = unsafe { &*(at as *const Heap) };
@@ -988,7 +988,7 @@ pub(crate) fn kick_worker_heaps() {
 /// (`MACBOX_EVICT_HEAP_UAV`): from now on shaders write through heaps.
 #[cfg(windows)]
 pub(crate) fn remake_unordered() {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     let mut made = 0;
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -1004,7 +1004,7 @@ pub(crate) fn remake_unordered() {
 /// shader-visible view heaps view.
 #[cfg(windows)]
 pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     let mut textures = std::collections::HashSet::new();
     for &(_, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -1022,7 +1022,7 @@ pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
 /// made for the lists that recorded them.
 #[cfg(windows)]
 pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     for &(_, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -1036,7 +1036,7 @@ pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -1049,7 +1049,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 /// heap cannot be released; None if it is gone or has no host heap.
 #[cfg(windows)]
 pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) -> Option<R> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if !heaps.iter().any(|&(_, _, h)| h == heap) {
         return None;
     }
@@ -1063,7 +1063,7 @@ pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) ->
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut heaps = SHADER_HEAPS.write();
         unregister_heap(&mut heaps, at);
         // mac: its slots are told no more (`MACBOX_HEAP_REPORTS`).
         reports::let_go(self.start);
@@ -2123,7 +2123,7 @@ pub(crate) extern "system" fn create_heap(
     let result = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
     #[cfg(windows)]
     if visible && result == crate::object::S_OK {
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut heaps = SHADER_HEAPS.write();
         register_heap(&mut heaps, (start, start + size), at);
     }
     result
@@ -2766,7 +2766,7 @@ pub(crate) mod tests {
         let old = owner(desc, placement);
         let new = owner(desc, placement);
         {
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            let heaps = SHADER_HEAPS.read();
             assert_eq!(
                 heaps
                     .iter()
@@ -2784,6 +2784,32 @@ pub(crate) mod tests {
         drop(old);
         create_cbv(std::ptr::null(), &[0x2000, 1, 256, 0], address + 32);
         assert_eq!(heap(new.0).pending.lock().unwrap().as_slice(), [0, 1]);
+    }
+
+    /// Whoever found a heap in the registry may use it until they let go of
+    /// the registry: the title's last release of it waits for them.
+    #[cfg(windows)]
+    #[test]
+    fn a_heap_stays_while_another_thread_has_the_registry() {
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 4, flags: SHADER_VISIBLE, nodes: 0 };
+        let mut h = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let at = h as usize;
+        let known = |heaps: &[Registration]| heaps.iter().any(|&(_, _, heap)| heap == at);
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let heaps = SHADER_HEAPS.read();
+            assert!(known(&heaps));
+            s.spawn(|| {
+                release(at as This);
+                gone.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!gone.load(std::sync::atomic::Ordering::SeqCst), "freed under a reader");
+            assert!(known(&heaps));
+        });
+        assert!(gone.into_inner());
+        assert!(!known(&SHADER_HEAPS.read()));
     }
 
     /// A creation that does not hand out a heap must not retire an existing
@@ -2819,7 +2845,7 @@ pub(crate) mod tests {
             crate::object::S_FALSE
         );
         {
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            let heaps = SHADER_HEAPS.read();
             assert_eq!(heap_at(&heaps, address), Some(existing.0 as usize));
         }
         create_cbv(std::ptr::null(), &[0x3000, 1, 256, 0], address);
