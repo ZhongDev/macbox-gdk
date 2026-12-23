@@ -10,7 +10,7 @@ use crate::metal::texture::{SHADER_ATOMIC, kind};
 use crate::metal::{ComputePipeline, Metal, Program, RenderTargets, TextureArgs, ViewArgs, blend_word, stream};
 use gdk_shader::emit::root::{Visibility, with_root_signature};
 use gdk_shader::emit::{self, Options};
-use gdk_shader::native::StageIo;
+use gdk_shader::native::{ComputeIo, StageIo};
 use gdk_shader::{HwStage, NativeProgram};
 
 fn locks() -> Options {
@@ -238,6 +238,22 @@ fn pixel(op: u32, options: Options) -> emit::HostShader {
     translated(&native, &emit::target0_signature_container(), options)
 }
 
+/// A pipeline that draws a full-screen triangle with `ps`, and the layout of
+/// its root arguments; `None` without the converter.
+fn pixel_pipeline(m: &Metal, ps: &emit::HostShader) -> Option<(crate::metal::RenderPipeline, crate::pipeline::layout::Layout)> {
+    let layout = crate::pipeline::layout::layout(&[(ps, Visibility::Pixel)], false, true);
+    let vs = with_root_signature(DRAW_VS, &layout.root.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let program = with_root_signature(&ps.dxil, &layout.root.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = mtl::RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    match m.render_pipeline(Program::Vertex(&vs), Some(&program), &targets, &[]) {
+        Ok(p) => Some((p, layout)),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => None,
+        Err(e) => panic!("pipeline: {e}"),
+    }
+}
+
 /// In pixel programs too: draws over one pixel of a quad raise its texel to
 /// the largest of their values, and the quad's three helper lanes, whose
 /// values are larger, write nothing.
@@ -250,19 +266,9 @@ fn native_maxima_of_pixel_programs_leave_helper_lanes_out() {
         .expect("target");
     for (how, options) in [("native", native()), ("locks", locks())] {
         let ps = pixel(UMAX, options);
-        let layout = crate::pipeline::layout::layout(&[(&ps, Visibility::Pixel)], false, true);
-        let vs = with_root_signature(DRAW_VS, &layout.root.for_stage(Visibility::Vertex).serialize()).unwrap();
-        let program = with_root_signature(&ps.dxil, &layout.root.for_stage(Visibility::Pixel).serialize()).unwrap();
-        let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
-        targets.colors[0] = mtl::RGBA8_UNORM;
-        targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
-        let p = match m.render_pipeline(Program::Vertex(&vs), Some(&program), &targets, &[]) {
-            Ok(p) => p,
-            Err(e) if e.contains("MACBOX_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
-                return;
-            }
-            Err(e) => panic!("pipeline: {e}"),
+        let Some((p, layout)) = pixel_pipeline(m, &ps) else {
+            println!("SKIPPED {name}: no converter (MACBOX_MSC_LIB)");
+            return;
         };
         let target = Target::new(m, mtl::RG32_UINT, PLAIN | SHADER_ATOMIC, DIM_2D);
         // Texel 5; the largest value is neither the first nor the last.
@@ -287,4 +293,182 @@ fn native_maxima_of_pixel_programs_leave_helper_lanes_out() {
         m.release(p.handle);
     }
     m.release(color.handle);
+}
+
+/// A program that applies the image atomic `op` to one texel, whose
+/// coordinates are its first three root constants; the fourth is both dwords
+/// of the value. In compute, or (`ps`) for every pixel it is drawn over.
+fn at_constants(op: u32, dim: u32, options: Options, ps: bool) -> emit::HostShader {
+    let mov = |dst: u32, src: u32| 0x7E00_0000 | dst << 17 | 1 << 9 | src;
+    let mut w = DESCRIPTOR.to_vec();
+    w.extend([mov(3, 0), mov(4, 1), mov(5, 2), mov(6, 3), mov(7, 3)]); // v_mov_b32 v3, s0; v4, s1; v5, s2; v6, s3; v7, s3
+    w.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+    w.extend(image_atomic(op, dim));
+    let (stage, io, container) = if ps {
+        w.extend([0xF800_180F, 0x0303_0303]); // exp mrt0 v3, v3, v3, v3 done vm
+        let io = StageIo::Ps { inputs: vec![], input_addr: 0xF02, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] };
+        (HwStage::Ps, io, emit::target0_signature_container())
+    } else {
+        let empty = [*b"DXBC", [0; 4], [0; 4], [0; 4], [0; 4], [1, 0, 0, 0], [32, 0, 0, 0], [0; 4]].concat();
+        (HwStage::Cs, StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }), empty)
+    };
+    w.push(0xBF81_0000); // s_endpgm
+    let (layout, used) = roots();
+    let native = NativeProgram { stage, wave64: false, vgprs: 16, layout, used, io, code: w.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    translated(&native, &container, options)
+}
+
+/// Texels a view of `size` (width, height, slices or depth) has not: one or
+/// more past each end, far past it, and where a coordinate cut to 16 bits
+/// would be inside again.
+fn outside(size: [u32; 3]) -> Vec<[u32; 3]> {
+    let mut all = vec![size, [1 << 16; 3], [u32::MAX; 3]];
+    for (axis, n) in size.into_iter().enumerate() {
+        for past in [n, n + 1, 2 * n - 1, 2 * n, 1 << 14, 1 << 16, (1 << 16) + 1, 1 << 31, u32::MAX - 1, u32::MAX] {
+            for others in [0, 1] {
+                let mut at = [others; 3];
+                at[axis] = past;
+                all.push(at);
+            }
+        }
+    }
+    all
+}
+
+/// A title may rely on the console and D3D12 dropping what falls outside a
+/// view, as points past a target's edge, and on an empty descriptor taking
+/// everything. Metal's own atomics are given the coordinates as they are, and
+/// the converter checks none of them (`MACBOX_METAL_FAST_IR`), but the GPU
+/// does: maxima and minima that would win everywhere, at coordinates outside
+/// a view of a texture's second level (of an array its middle slices), or
+/// through an empty heap entry, change no texel of any level or slice, nor of
+/// the textures made before and after it, in compute and in pixel programs.
+/// Inside the view they change one. The same under the locks.
+#[test]
+fn atomics_outside_a_view_or_without_one_change_nothing() {
+    let name = "atomics_outside_a_view_or_without_one_change_nothing";
+    let Some(m) = capable(name) else { return };
+    const START: [u32; 2] = [9, 7];
+    let color = m
+        .texture(TextureArgs { kind: 2, format: mtl::RGBA8_UNORM, width: 4, height: 4, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("target");
+    let memory = [1 << 16, 1 << 20, 1 << 20].map(Memory::new);
+    let [heap, before, after] = memory.each_ref().map(|memory| m.wrap(memory.at, memory.len).expect("wrap").handle);
+    for w in memory[1].words().chunks_exact_mut(2) {
+        w.copy_from_slice(&START);
+    }
+    for (dim, format, usage) in [
+        (DIM_2D, mtl::RG32_UINT, PLAIN | SHADER_ATOMIC),
+        (DIM_2D_ARRAY, mtl::RG32_UINT, PLAIN | SHADER_ATOMIC),
+        (DIM_3D, mtl::RG32_UINT, PLAIN | SHADER_ATOMIC),
+        (DIM_2D, mtl::RGBA16_FLOAT, PLAIN),
+    ] {
+        let (kind, layers, depth, slices) = match dim {
+            DIM_2D_ARRAY => (kind::TWO_ARRAY, 4, 1, 1..3),
+            DIM_3D => (kind::THREE, 1, 8, 0..1),
+            _ => (kind::TWO, 1, 1, 0..1),
+        };
+        let textures = [0; 3].map(|_| {
+            m.texture(TextureArgs { kind, format, width: 64, height: 32, depth, layers, levels: 3, usage, storage: 2, ..Default::default() }).expect("texture").handle
+        });
+        let view = m
+            .texture_view(ViewArgs {
+                texture: textures[1],
+                format: mtl::RG32_UINT,
+                kind,
+                level: 1,
+                levels: 1,
+                slice: slices.start,
+                slices: slices.end - slices.start,
+                ..Default::default()
+            })
+            .expect("view");
+        let size = [32, 16, if dim == DIM_3D { 4 } else { (slices.end - slices.start) as u32 }];
+        // The last texel in it; and those outside, in 2D by the first two
+        // coordinates alone.
+        let last = size.map(|n| n - 1);
+        let mut out = outside(size);
+        out.retain(|t| dim != DIM_2D || t[0] >= size[0] || t[1] >= size[1]);
+        // Every level and slice of the three: its texture, level, slice,
+        // size, and where its texels are in the memory.
+        let mut parts = Vec::new();
+        let mut end = 0;
+        for (n, level, slice) in (0..3).flat_map(|n| (0..3).flat_map(move |level| (0..layers as u32).map(move |slice| (n, level, slice)))) {
+            let size = [64 >> level, 32 >> level, depth as u32 >> level].map(|n: u32| n.max(1));
+            parts.push((n, level, slice, size, end));
+            end += u64::from(size.iter().product::<u32>()) * 8;
+        }
+        assert!(end <= memory[2].len as u64);
+        for (how, options) in [("native", native()), ("locks", locks())] {
+            for (op, value, ps) in [(UMAX, u32::MAX, false), (UMAX, u32::MAX, true), (UMIN, 0, false), (UMIN, 0, true)] {
+                let sh = at_constants(op, dim, options, ps);
+                let made = if ps {
+                    pixel_pipeline(m, &sh).map(|(p, layout)| (p.handle, [0; 3], layout))
+                } else {
+                    let layout = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+                    let program = with_root_signature(&sh.dxil, &layout.root.serialize()).expect("container");
+                    match m.compute_pipeline(&program, false) {
+                        Ok(p) => Some((p.handle, p.threads, layout)),
+                        Err(e) if e.contains("MACBOX_MSC_LIB") => None,
+                        Err(e) => panic!("pipeline: {e}"),
+                    }
+                };
+                let Some((p, threads, layout)) = made else {
+                    println!("SKIPPED {name}: no converter (MACBOX_MSC_LIB)");
+                    return;
+                };
+                for (entry, texels, changes) in [(view.resource_id, &out[..], 0), (0, &[[0; 3], [1, 1, 0], last][..], 0), (view.resource_id, &[last][..], 1)] {
+                    // SAFETY: the heap holds well over an entry.
+                    unsafe { memory[0].at.cast::<Entry>().write(Entry { gpu: 0, view: entry, metadata: 0 }) };
+                    memory[2].words().fill(0);
+                    let mut s = Stream::default();
+                    for &(n, level, slice, size, at) in &parts {
+                        let row = u64::from(size[0]) * 8;
+                        s.upload(before, at, row, row * u64::from(size[1]), textures[n], level, slice, [0; 3], size);
+                    }
+                    s.barrier();
+                    if ps {
+                        let attachment = stream::Attachment { texture: color.handle, load: 1, ..Default::default() };
+                        s.pass(&[(attachment, [0.0; 4])], None, None, (4, 4), 1, 1);
+                        s.render_pipeline(p, 0);
+                        s.raster(0, 0, 0, [0.0; 3], 0);
+                        s.viewports(&[[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]);
+                        s.scissors(&[[0, 0, 4, 4]]);
+                    }
+                    for &[x, y, z] in texels {
+                        let constants = arguments(&sh, &layout, &Threads { texels: x, first: y, random: z, rising: value });
+                        if ps {
+                            s.args(stream::RenderStage::Fragment, (heap, 0), &constants);
+                            s.draw(3, 0, 3, 1, 0);
+                        } else {
+                            s.dispatch(p, threads, (heap, 0), &constants, [1, 1, 1]);
+                        }
+                    }
+                    if ps {
+                        s.end_pass();
+                    }
+                    s.barrier();
+                    for &(n, level, slice, size, at) in &parts {
+                        let row = u64::from(size[0]) * 8;
+                        s.download(textures[n], level, slice, [0; 3], size, after, at, row, row * u64::from(size[1]));
+                    }
+                    let what = format!("{how}, op {op:#x}, dim {dim}, format {format}, pixel program: {ps}, {} texels of view {entry:#x}", texels.len());
+                    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+                    assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "{what}: the GPU did not finish");
+                    assert_eq!(m.errors(), 0, "{what}: a command buffer ended in an error");
+                    let changed: Vec<usize> = memory[2].words()[..end as usize / 4].chunks_exact(2).enumerate().filter(|(_, w)| *w != START).map(|(i, _)| i).collect();
+                    let first = changed.first().map(|&i| (i, parts.iter().rfind(|part| part.4 as usize / 8 <= i)));
+                    assert_eq!(changed.len(), changes, "{what}: texels changed, the first {first:?}");
+                }
+                m.release(p);
+            }
+        }
+        for h in textures.into_iter().chain([view.handle]) {
+            m.release(h);
+        }
+    }
+    for h in [color.handle, heap, before, after] {
+        m.release(h);
+    }
+    assert_eq!(crate::metal::pages::take_locks_given_up(), 0);
 }

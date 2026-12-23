@@ -474,6 +474,9 @@ impl<'a> Lower<'a> {
                 // host device must support both (D3D12 options 9 and 11).
                 self.s.flags |= flags::INT64 | flags::ATOMIC64_TYPED | flags::ATOMIC64_HEAP;
             }
+            // The coordinates go as they are: what is outside the view, or
+            // meets an empty descriptor, the host drops (D3D12 says so; on
+            // Metal gdk-gpu's `metal::tests::wide_atomics` found it so).
             let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
             let at = self.begin_guarded(guard);
             let fences =
