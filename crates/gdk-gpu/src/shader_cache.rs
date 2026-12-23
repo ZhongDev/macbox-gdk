@@ -859,6 +859,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And the short test of the multiply where a zero wins (mac,
+    // `MACBOX_ZERO_MUL_SHORT=1`); without it, nothing.
+    let key = if options.short_zero_mul {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"short zero mul");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the pass that keeps no old register values nothing reads (mac,
     // `MACBOX_NEED_PASS=1`); without it, nothing.
     let key = if options.need_pass {
@@ -1008,6 +1018,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_helper_waves: crate::mac_switches::no_helper_waves(),
         native_image_minmax: atomic_locks() && crate::mac_switches::native_image_minmax(),
         short_rcp: crate::mac_switches::short_rcp(),
+        short_zero_mul: crate::mac_switches::short_zero_mul(),
         need_pass: crate::mac_switches::need_pass(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
@@ -2075,6 +2086,17 @@ mod tests {
     #[test]
     fn the_cache_keys_on_short_rcp() {
         let with = |short_rcp| translation_build(gdk_shader::emit::Options { short_rcp, ..Default::default() });
+        assert_ne!(with(true), with(false));
+    }
+
+    /// The short test of the multiply where a zero wins
+    /// (`Options::short_zero_mul`) changes translations, so the cache keys
+    /// on it.
+    #[test]
+    fn the_cache_keys_on_short_zero_mul() {
+        let with = |short_zero_mul| {
+            translation_build(gdk_shader::emit::Options { short_zero_mul, ..Default::default() })
+        };
         assert_ne!(with(true), with(false));
     }
 

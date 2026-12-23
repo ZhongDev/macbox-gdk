@@ -362,6 +362,10 @@ pub(crate) struct Mac {
     /// A reciprocal is the host's estimate and one step to the rounded
     /// result, not a division ([`Lower::rcp`], `emit::Options::short_rcp`).
     pub short_rcp: bool,
+    /// The multiply where a zero wins tests its operands with one minimum
+    /// and one compare ([`Lower::legacy_mul`],
+    /// `emit::Options::short_zero_mul`).
+    pub short_zero_mul: bool,
 }
 
 thread_local! {

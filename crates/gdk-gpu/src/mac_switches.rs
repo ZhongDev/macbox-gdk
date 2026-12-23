@@ -1185,6 +1185,22 @@ fn the_short_reciprocal_is_for_the_families_it_was_compared_on() {
     }
 }
 
+/// Whether the multiply where a zero wins (`v_mul_legacy_f32` and its add
+/// forms) tests its operands with a minimum and a compare instead of their
+/// exponent bits (`gdk_shader::emit::Options::short_zero_mul`):
+/// `MACBOX_ZERO_MUL_SHORT=1`, off by default: it saves little.
+pub(crate) fn short_zero_mul() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MACBOX_ZERO_MUL_SHORT").ok();
+        let on = setting(value.as_deref().map(str::trim), false);
+        if on {
+            tracing::info!("MACBOX_ZERO_MUL_SHORT=1: multiplies where a zero wins test for one with a minimum");
+        }
+        on
+    })
+}
+
 /// Whether translated modules get the pass that keeps no old register
 /// values nothing reads (`gdk_shader::emit::Options::need_pass`):
 /// `MACBOX_NEED_PASS=1`, off by default. Exact, but a longer translation,
