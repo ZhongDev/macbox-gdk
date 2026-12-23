@@ -918,12 +918,16 @@ pub(crate) fn translate_in_wrap(va: u64) -> Option<Place> {
 }
 
 /// Whether a span that is a buffer of its own ([`translate_in_wrap`]) covers
-/// `va`.
-pub(crate) fn doubled(va: u64) -> bool {
+/// any of the `len` bytes at `va`.
+///
+/// shortcut: a span that has gone since something was written through it is
+/// not seen (one goes with the first of its wraps, or unused for long).
+pub(crate) fn doubled_in(va: u64, len: u64) -> bool {
     let _map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-    let lowest = (va as usize).saturating_sub(SPAN_MAX.load(Ordering::Relaxed) as usize);
-    spans.range((lowest, 0)..=(va as usize, usize::MAX)).any(|(&(start, len), w)| w.owned && va as usize - start < len)
+    let (va, end) = (va as usize, va.saturating_add(len) as usize);
+    let lowest = va.saturating_sub(SPAN_MAX.load(Ordering::Relaxed) as usize);
+    spans.range((lowest, 0)..(end, 0)).any(|(&(start, len), w)| w.owned && start + len > va)
 }
 
 /// Like [`translate`], also reporting whether the returned `Place` is a single

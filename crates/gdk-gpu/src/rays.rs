@@ -418,16 +418,16 @@ static OUTSIDE: AtomicU64 = AtomicU64::new(0);
 /// read.
 static NOT_TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Structures recorded, and those at memory that a second buffer of Metal's
-/// covers too (`crate::metal::memory::doubled`): if the builder writes
-/// through that one, our kernels read what was there before, and the
+/// covers too, any of it (`crate::metal::memory::doubled_in`): if the builder
+/// writes through that one, our kernels read what was there before, and the
 /// structure is not valid or out of date.
 static PLACES: AtomicU64 = AtomicU64::new(0);
 static DOUBLED: AtomicU64 = AtomicU64::new(0);
 
-/// A structure at `dest` is recorded.
-pub(crate) fn note_place(dest: u64) {
+/// A structure of up to `bytes` at `dest` is recorded.
+pub(crate) fn note_place(dest: u64, bytes: u64) {
     PLACES.fetch_add(1, Ordering::Relaxed);
-    DOUBLED.fetch_add(crate::metal::memory::doubled(dest).into(), Ordering::Relaxed);
+    DOUBLED.fetch_add(crate::metal::memory::doubled_in(dest, bytes).into(), Ordering::Relaxed);
 }
 
 /// Dispatches of programs with a ray query, and those recorded while a valid

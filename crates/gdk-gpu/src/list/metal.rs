@@ -684,7 +684,7 @@ impl Recording {
         for ask in &asks {
             if !matches!(ask, Ask::Forget { .. }) {
                 crate::metal::pages::name_tree(ask.dest(), ask.most_bytes());
-                crate::rays::note_place(ask.dest());
+                crate::rays::note_place(ask.dest(), ask.most_bytes());
             }
         }
         // The bound view heap's page table, else that of ours that never goes.

@@ -1189,14 +1189,17 @@ fn memory_with_a_second_buffer_is_known() {
     let places = || [next - 16, next].map(|at| memory::translate_in_wrap(at).map(|p| (p.handle, p.offset, p.left)));
     let [Some(a), Some(b)] = places() else { panic!("both in a wrap") };
     assert!(a.0 != b.0 && a.1 == 0xFFF0 && a.2 == 16 && b.1 == 0, "{a:?} {b:?}");
-    assert!(![first, next].into_iter().any(memory::doubled));
+    let doubled = |at: u64| memory::doubled_in(at, 1);
+    assert!(![first, next].into_iter().any(doubled) && !memory::doubled_in(first, 1 << 20));
     let both = memory::translate(next - 16, 32).expect("a span");
     assert!(both.handle != a.0 && both.handle != b.0 && both.left >= 32);
-    assert!([first, next - 16, next, next + 16].into_iter().all(memory::doubled));
-    assert!(!memory::doubled(first - 1) && !memory::doubled(first + (1 << 20)));
+    assert!([first, next - 16, next, next + 16].into_iter().all(doubled));
+    assert!(!doubled(first - 1) && !doubled(first + (1 << 20)));
+    // The whole length counts, not only where it starts.
+    assert!(memory::doubled_in(first - 4096, 4097) && !memory::doubled_in(first - 4096, 4096));
     assert_eq!(places(), [Some(a), Some(b)], "as before");
     drop(w);
-    assert!(!memory::doubled(next) && memory::translate_in_wrap(next).is_none());
+    assert!(!doubled(next) && memory::translate_in_wrap(next).is_none());
     // Two views that are slices of one buffer have no other over them.
     let of = Memory::new(1 << 17);
     let (at, half) = (of.at as usize, 1 << 16);
@@ -1205,7 +1208,7 @@ fn memory_with_a_second_buffer_is_known() {
         memory::wrap_slice(at + k, half, whole.handle, k, whole.gpu + k as u64);
     }
     let across = memory::translate((at + half - 16) as u64, 32).expect("a span");
-    assert!(across.handle == whole.handle && across.left >= 32 && !memory::doubled((at + half) as u64));
+    assert!(across.handle == whole.handle && across.left >= 32 && !doubled((at + half) as u64));
     memory::unwrap(at, of.len);
     memory::bury(whole.handle);
 }
