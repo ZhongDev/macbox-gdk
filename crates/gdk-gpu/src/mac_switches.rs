@@ -1273,6 +1273,20 @@ pub(crate) fn hw_rays_flush() -> bool {
     })
 }
 
+/// With [`hw_rays`]: triangles outside their tree's root box are left out,
+/// and a tree with many is built again (`crate::metal::rays`): by default.
+/// `MACBOX_HW_RAYS_GUARD=0`: every triangle is built as it was read.
+pub(crate) fn hw_rays_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_HW_RAYS_GUARD").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_HW_RAYS_GUARD=0: triangles outside their tree's root box are built like any other");
+        }
+        on
+    })
+}
+
 /// Whether the steps of the IEEE f32 division sequence refuse a program,
 /// as before (`gdk_shader::emit::Options::no_ieee_div`):
 /// `MACBOX_IEEE_DIV=0`. By default they are lowered.

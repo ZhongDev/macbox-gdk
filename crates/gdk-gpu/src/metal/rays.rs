@@ -35,7 +35,10 @@
 //! buffer over its memory ([`super::memory::doubled_in`]), and the GPU shows
 //! that at the addresses the kernels read only once its caches have been
 //! pushed out: a large copy of ours does that before such a tree is read
-//! ([`FLUSH`]).
+//! ([`FLUSH`]). That goes by the size of the caches, so what was built is held
+//! against the tree too: a triangle outside the root's box is left out, and a
+//! tree with more than a few of those is not valid and is built again once the
+//! work of then is done ([`State::looks`]).
 //!
 //! shortcut: an older tree is found under a new one's address only by the
 //! nodes it was seen to have, and only the nearest one before it.
@@ -59,6 +62,7 @@ const _: () = {
     assert!(gdk_formats::pagetable::LEVEL1 == 4096 && gdk_formats::pagetable::BLOCK == 4096 && size_of::<Entry>() == 24);
     assert!(size_of::<Miss>() == 32 && MISSES == 16);
     assert!(size_of::<Args>() == 208 && size_of::<Job>() == 48 && size_of::<Rec>() == 48 && size_of::<Forget>() == 16);
+    assert!(Book::MISSES - Book::STATS == 512);
 };
 
 /// What the title's builder was asked for, once its dispatches are recorded.
@@ -100,10 +104,14 @@ fn top_nodes(instances: u32) -> u32 {
 }
 
 /// Why a structure is not valid, by bit of `why` in the kernels.
-pub(crate) const WHY: [&str; 10] =
-    ["unknown", "stale", "overflow", "levels", "unnamed page", "split mismatch", "matrix", "odd node", "evicted", "part of a tree"];
+pub(crate) const WHY: [&str; 11] = [
+    "unknown", "stale", "overflow", "levels", "unnamed page", "split mismatch", "matrix", "odd node", "evicted", "part of a tree",
+    "outside its root box",
+];
 const UNKNOWN: u32 = 1;
 const EVICTED: u32 = 1 << 8;
+/// The reason of a tree that is built again by us.
+const LOOK_AGAIN: u32 = 1 << 10;
 
 /// Bytes copied to push the GPU's caches out: each is read and written, so
 /// twice as much goes through them. On an M5 Max 8 MiB were enough, in a
@@ -112,6 +120,12 @@ const EVICTED: u32 = 1 << 8;
 /// nodes, with four times the copy too; and a new one without a copy had none
 /// in one run and 2 in 5 in another. Measured, not promised by Metal.
 const FLUSH: u64 = 32 << 20;
+/// Frames in which a tree that had triangles outside its root box and is
+/// built again by the title is taken as it is: one that is built every frame
+/// would never be valid.
+const STRAYED: u32 = 120;
+/// Frames a title has to build a top level again before we do.
+const TOP_AGAIN: u32 = 3;
 
 /// Bottom levels with a record, and bottom-level structures at once.
 const MOST_BOTTOMS: u32 = 65_536;
@@ -198,8 +212,16 @@ struct Job {
     rec: u32,
     structure: u32,
     serial: u32,
-    pad: u32,
+    flags: u32,
 }
+
+/// Of a [`Job`]'s flags: its memory has a second buffer; its corners are held
+/// against the root box; it is taken whatever falls out; it is built again by
+/// us.
+const DOUBLED: u32 = 1;
+const GUARD: u32 = 2;
+const TAKE: u32 = 4;
+const AGAIN: u32 = 8;
 
 /// What is known of a bottom level, written by the GPU.
 #[repr(C)]
@@ -216,7 +238,8 @@ struct Rec {
     why: u32,
     /// The end of its last node seen, in units of 64 bytes from its start.
     reach: u32,
-    pad: u32,
+    /// Its triangles outside the root box.
+    outside: u32,
 }
 
 /// A place in title memory a kernel could not read, for the log.
@@ -282,17 +305,23 @@ impl Book {
     /// A bit a structure for each entry of the ray data's top levels.
     const NAMES: usize = Self::STAMPS + MOST_BOTTOMS as usize * 4;
     const NAMES_EACH: usize = MOST_BOTTOMS as usize / 8;
-    /// For each of those: which generation may write it, which did, its reach.
+    /// For each of those: which generation may write it, which did, its reach,
+    /// why it was not valid.
     const OWNERS: usize = Self::NAMES + RAY_TOPS as usize * Self::NAMES_EACH;
     /// Counts: of bottom levels at 0 (valid, not, by reason), of top levels
     /// at 20, triangles at 40, inverted matrices at 41, top levels struck at
     /// 42, instances of trees not known at 43 and the last one's address /
     /// 256 at 44, instances of trees that are known and not valid at 45 and
     /// the reasons of the last one's at 46, places that could not be read at
-    /// 48 and how many of those the CPU has seen at 49.
+    /// 48 and how many of those the CPU has seen at 49. Triangles outside the
+    /// root box and trees that had them at 50, and at 52 of memory with a
+    /// second buffer; box nodes for a root that no walk gets past at 54; the
+    /// farthest coordinate outside (as bits), without and with a second
+    /// buffer, at 55. Trees built
+    /// again by us at 59, those then whole at 60.
     const STATS: usize = Self::OWNERS + RAY_TOPS as usize * 16;
     /// The places that could not be read ([`Miss`]), in turn.
-    const MISSES: usize = Self::STATS + 256;
+    const MISSES: usize = Self::STATS + 512;
     const BYTES: usize = Self::MISSES + MISSES as usize * size_of::<Miss>();
 }
 
@@ -515,6 +544,8 @@ struct Bottom {
     hold: Arc<()>,
     triangles: u32,
     live: Option<Arc<Structure>>,
+    /// The frame it was last seen to have triangles outside its root box in.
+    strayed: Option<u32>,
 }
 
 struct Top {
@@ -567,6 +598,17 @@ struct State {
     /// Misses there were at the last frame, and those told: tree and page.
     missed: u32,
     told: BTreeSet<(u32, u64)>,
+    /// Trees that are to be built again, and the work that has to end first:
+    /// what wrote them is then in memory.
+    looks: Vec<(u64, u64)>,
+    /// Those whose work is done, for the next recording.
+    again: Vec<Ask>,
+    /// Top levels that named one of them, and the frame it was built again in.
+    tops_again: Vec<(u64, u32)>,
+    /// Trees there were to build again at the last frame, and frames left in
+    /// which their records are looked for.
+    refused: u32,
+    seek: u32,
     flusher: Option<Arc<Buffer>>,
     logged: Counts,
     counts: Counts,
@@ -651,22 +693,46 @@ pub(crate) struct Counts {
     pub(crate) data_bytes: u64,
 }
 
-/// Trees that may have been read half old.
+/// Trees that may have been read half old, and what fell out of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Old {
     /// Trees read at memory with a second buffer, and how often the caches
     /// were pushed out for some.
     pub(crate) doubled: u32,
     pub(crate) flushes: u32,
+    /// Triangles outside their tree's root box and trees that had them: of
+    /// memory with one buffer, with a second.
+    pub(crate) outside: [[u32; 2]; 2],
+    /// The farthest coordinate of those, as bits.
+    pub(crate) farthest: [u32; 2],
+    /// Trees whose root has no box to go by.
+    pub(crate) no_box: u32,
+    /// Built again by us, and those that were whole then.
+    pub(crate) again: [u32; 2],
 }
 
 impl Old {
     fn since(&self, was: &Old) -> Old {
-        Old { doubled: self.doubled.wrapping_sub(was.doubled), flushes: self.flushes.wrapping_sub(was.flushes) }
+        let two = |a: [u32; 2], b: [u32; 2]| [0, 1].map(|i| a[i].wrapping_sub(b[i]));
+        Old {
+            doubled: self.doubled.wrapping_sub(was.doubled),
+            flushes: self.flushes.wrapping_sub(was.flushes),
+            outside: [0, 1].map(|i| two(self.outside[i], was.outside[i])),
+            farthest: self.farthest,
+            no_box: self.no_box.wrapping_sub(was.no_box),
+            again: two(self.again, was.again),
+        }
     }
 
     pub(crate) fn line(&self) -> String {
-        format!("trees at memory with a second Metal buffer {}, GPU caches pushed out for them {} times", self.doubled, self.flushes)
+        let [one, two] = self.outside;
+        let far = |i: usize| f32::from_bits(self.farthest[i]);
+        format!(
+            "trees at memory with a second Metal buffer {}, GPU caches pushed out for them {} times; \
+             triangles outside their tree's root box, left out: {} in {} trees with a second buffer (farthest coordinate {:.4e}), \
+             {} in {} others ({:.4e}); trees whose root has no box to go by {}; built again for that {}, whole then {}",
+            self.doubled, self.flushes, two[0], two[1], far(1), one[0], one[1], far(0), self.no_box, self.again[0], self.again[1],
+        )
     }
 }
 
@@ -720,6 +786,8 @@ pub(crate) struct Rays {
     /// The caches are pushed out before trees with a second buffer are read
     /// (`MACBOX_HW_RAYS_FLUSH`).
     flush: bool,
+    /// Corners are held against the root box (`MACBOX_HW_RAYS_GUARD`).
+    guard: bool,
 }
 
 static RAYS: OnceLock<Option<Rays>> = OnceLock::new();
@@ -811,7 +879,7 @@ pub(crate) fn record(stream: &mut Stream, keep: &mut Vec<Arc<Lease>>, tables: (u
 pub(crate) fn owes() -> bool {
     rays().is_some_and(|r| {
         let s = r.state();
-        !s.pending.is_empty() || !s.owed.is_empty()
+        !s.pending.is_empty() || !s.owed.is_empty() || !s.again.is_empty()
     })
 }
 
@@ -886,6 +954,7 @@ impl Rays {
                 ..Default::default()
             }),
             flush: crate::mac_switches::hw_rays_flush(),
+            guard: crate::mac_switches::hw_rays_guard(),
         };
         // SAFETY: inside the ray data, which nothing else has yet.
         unsafe { &*((r.data.cpu + AT_MARK as usize) as *const AtomicU32) }.store(MARK, Ordering::Relaxed);
@@ -1006,7 +1075,7 @@ impl Rays {
             let (at, _) = self.place(base)?;
             let rec = s.recs.take(MOST_BOTTOMS)?;
             self.pair(at).store(u64::from(base) | u64::from(rec) << 32, Ordering::Release);
-            s.bottoms.insert(dest, Bottom { gone: None, rec, hold: Arc::default(), triangles: 0, live: None });
+            s.bottoms.insert(dest, Bottom { gone: None, rec, hold: Arc::default(), triangles: 0, live: None, strayed: None });
         }
         s.bottoms.get_mut(&dest)
     }
@@ -1047,17 +1116,25 @@ impl Rays {
 
     /// The structure to build `dest`'s tree of at most `triangles` in: the
     /// one it has where that fits. `None`: there is no room, said in counts.
-    fn bottom(&self, s: &mut State, dest: u64, triangles: u32, holds: &mut Holds) -> Option<Job> {
+    /// `flags`: what is known of it ([`DOUBLED`], [`AGAIN`]).
+    fn bottom(&self, s: &mut State, dest: u64, triangles: u32, mut flags: u32, holds: &mut Holds) -> Option<Job> {
         if triangles > MOST_TRIANGLES {
             s.counts.too_many += 1;
             return None;
         }
         let most = (triangles + 64).next_multiple_of(64);
+        let frame = s.frame;
         let Some(b) = self.bottom_at(s, dest) else {
             (s.counts.no_room, s.starved) = (s.counts.no_room + 1, true);
             return None;
         };
         b.triangles = triangles;
+        if self.guard {
+            flags |= GUARD;
+        }
+        if flags & AGAIN != 0 || b.strayed.is_some_and(|f| frame.wrapping_sub(f) < STRAYED) {
+            flags |= TAKE;
+        }
         let (rec, hold) = (b.rec, b.hold.clone());
         let structure = match b.live.clone().filter(|l| l.most >= most && l.most / 4 <= most) {
             Some(fits) => fits,
@@ -1080,6 +1157,7 @@ impl Rays {
             rec,
             structure: structure.index,
             serial: structure.serial,
+            flags,
             ..Default::default()
         };
         holds.structures.push(structure);
@@ -1220,6 +1298,12 @@ impl Rays {
     }
 
     fn record(&self, stream: &mut Stream, keep: &mut Vec<Arc<Lease>>, tables: (u64, u64), asks: &[Ask]) {
+        // Trees to build again come first: a title's ask for the same is the
+        // later one. Without tables nothing can be read.
+        let mut all = if tables.0 == 0 { Vec::new() } else { std::mem::take(&mut self.state().again) };
+        let ours = all.len();
+        all.extend(asks);
+        let asks = &all[..];
         // Before our lock: the memory's own is held where memory is unmapped.
         let doubled: Vec<bool> = asks.iter().map(|a| super::memory::doubled_in(a.dest(), a.most_bytes())).collect();
         let mut state = self.state();
@@ -1242,6 +1326,10 @@ impl Rays {
             if last[&dest] != i {
                 continue;
             }
+            // It may have gone since, or have another over it.
+            if i < ours && (!(s.standing.contains(&dest) || s.tops.contains_key(&dest)) || self.over(s, dest).next().is_some()) {
+                continue;
+            }
             let odd = !dest.is_multiple_of(256) || dest == 0 || dest >> 40 != 0;
             if odd {
                 s.counts.odd_asks += 1;
@@ -1259,7 +1347,13 @@ impl Rays {
                     if s.tops.contains_key(&dest) {
                         self.forget(s, dest, Gone::Over, &mut forgets);
                     }
-                    self.bottom(s, dest, triangles, &mut holds).map(|job| bottoms.push(job))
+                    let flags = if doubled[i] { DOUBLED } else { 0 } | if i < ours { AGAIN } else { 0 };
+                    self.bottom(s, dest, triangles, flags, &mut holds).map(|job| {
+                        if i < ours {
+                            self.tops_of(s, job.structure);
+                        }
+                        bottoms.push(job);
+                    })
                 }
                 Ask::Top { instances, .. } => {
                     if s.standing.contains(&dest) {
@@ -1443,6 +1537,64 @@ impl Rays {
         keep.push(Arc::new(Lease { memory: Some((len, memory)), pool: self.pool.clone(), _holds: holds }));
     }
 
+    /// Top levels that name the structure of `index`, or were refused for a
+    /// tree that is built again now, are to be built again too.
+    fn tops_of(&self, s: &mut State, index: u32) {
+        let (word, bit) = (index as usize / 32 * 4, 1u32 << (index % 32));
+        for (&dest, t) in &s.tops {
+            let owner = |at: usize| self.word(Book::OWNERS + t.k as usize * 16 + at).load(Ordering::Relaxed);
+            let names = self.word(Book::NAMES + t.k as usize * Book::NAMES_EACH + word).load(Ordering::Relaxed) & bit != 0;
+            let its = names || (owner(4) == t.generation && owner(12) & LOOK_AGAIN != 0);
+            if its && !s.tops_again.iter().any(|(d, _)| *d == dest) {
+                s.tops_again.push((dest, s.frame));
+            }
+        }
+    }
+
+    /// Once a frame: which trees are to be built again.
+    fn look_again(&self, s: &mut State) {
+        let refused = self.stat(2 + 10);
+        // A count may be seen before the record it is of.
+        if std::mem::replace(&mut s.refused, refused) != refused {
+            s.seek = 3;
+        }
+        if s.seek != 0 {
+            s.seek -= 1;
+            let rec = |b: &Bottom, at: usize| self.rec_word(b.rec, at);
+            let bad = s.standing.iter().filter(|&&d| {
+                s.bottoms.get(&d).is_some_and(|b| {
+                    rec(b, std::mem::offset_of!(Rec, base)) == (d >> 8) as u32 && rec(b, std::mem::offset_of!(Rec, why)) & LOOK_AGAIN != 0
+                }) && !s.looks.iter().any(|l| l.1 == d)
+                    && !s.again.iter().any(|a| a.dest() == d)
+            });
+            // All that is on its way to the GPU now: what built it is of that.
+            let token = super::queue::pending_token();
+            let bad: Vec<_> = bad.map(|&d| (token, d)).collect();
+            for (_, d) in &bad {
+                if let Some(b) = s.bottoms.get_mut(d) {
+                    b.strayed = Some(s.frame);
+                }
+            }
+            s.looks.extend(bad);
+        }
+        let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut s.looks).into_iter().partition(|l| super::queue::token_finished(l.0));
+        s.looks = rest;
+        for (_, dest) in done {
+            let known = s.bottoms.get(&dest).filter(|b| b.live.is_some());
+            s.again.extend(known.map(|b| Ask::Bottom { dest, triangles: b.triangles }));
+        }
+        let frame = s.frame;
+        let (tops, again) = (&s.tops, &mut s.again);
+        s.tops_again.retain(|&(dest, since)| {
+            let Some(t) = tops.get(&dest).filter(|t| t.asked.wrapping_sub(since) as i32 <= 0) else { return false };
+            let wait = frame.wrapping_sub(since) < TOP_AGAIN;
+            if !wait {
+                again.push(Ask::Top { dest, instances: t.instances });
+            }
+            wait
+        });
+    }
+
     fn frame(&self) {
         let mut state = self.state();
         let s = &mut *state;
@@ -1455,6 +1607,7 @@ impl Rays {
             tracing::warn!(errors, "hardware rays: the GPU gave up on some work; top levels are walked in software until built again");
             s.pending.extend(s.tops.keys().map(|&d| (d, Gone::Lost)));
         }
+        self.look_again(s);
         self.let_go(s);
         for text in self.misses(s) {
             tracing::info!("metal rays: {text}");
@@ -1580,8 +1733,14 @@ impl Rays {
         s.retired = retired;
     }
 
+    /// Count `i` of the book.
+    fn stat(&self, i: usize) -> u32 {
+        self.word(Book::STATS + i * 4).load(Ordering::Relaxed)
+    }
+
     fn count(&self, s: &State) -> Counts {
-        let stat = |i: usize| self.word(Book::STATS + i * 4).load(Ordering::Relaxed);
+        let stat = |i: usize| self.stat(i);
+        let two = |i: usize| [stat(i), stat(i + 1)];
         Counts {
             bottoms: stat(0),
             bottoms_invalid: stat(1),
@@ -1608,6 +1767,13 @@ impl Rays {
             bytes: s.bytes + s.objects.iter().map(|o| o.bytes).sum::<u64>(),
             retired_bytes: s.retired.iter().map(|r| r.structure.bytes).sum(),
             data_bytes: s.space.as_ref().map_or(0, |f| u64::from(self.limits.data - f.left())),
+            old: Old {
+                outside: [two(50), two(52)],
+                no_box: stat(54),
+                farthest: two(55),
+                again: two(59),
+                ..s.counts.old
+            },
             ..s.counts
         }
     }
@@ -1672,7 +1838,7 @@ struct BatchRoom {
 impl BatchRoom {
     fn of(jobs: u32, slots: u32) -> BatchRoom {
         let counts = 256;
-        let queue = align(counts + u64::from(jobs) * 32);
+        let queue = align(counts + u64::from(jobs) * 64);
         let corners = align(queue + u64::from(slots) * 8);
         BatchRoom { counts, queue, corners, bytes: corners + u64::from(slots) * 36 }
     }

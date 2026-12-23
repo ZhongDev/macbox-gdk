@@ -1,4 +1,6 @@
-//! Trees that the GPU has written through another buffer over their memory.
+//! Trees that the GPU has written through another buffer over their memory,
+//! or that were only half there when they were read, and triangles outside
+//! their tree's root box.
 
 use super::*;
 
@@ -174,7 +176,7 @@ fn a_tree_written_through_another_buffer_is_read_as_written() {
         let c = r.counts();
         assert_eq!((c.old.flushes - flushes, c.bottoms_invalid), (120, 0), "{c:?}");
         // To compare with: not a rule, but what the GPU does.
-        let without = with(m, ROOM, |r| r.flush = false);
+        let without = with(m, ROOM, |r| (r.flush, r.guard) = (false, false));
         println!("{by:?}: read wrong without it {} of 40", t.builds(&without, by, 0, 40));
         assert_eq!(without.counts().old.flushes, 0);
     }
@@ -186,7 +188,7 @@ fn a_tree_written_through_another_buffer_is_read_as_written() {
 fn a_tree_half_in_the_caches_is_read_as_written() {
     let Some(m) = bridge("a_tree_half_in_the_caches_is_read_as_written") else { return };
     let r = small(m, ROOM);
-    let without = with(m, ROOM, |r| r.flush = false);
+    let without = with(m, ROOM, |r| (r.flush, r.guard) = (false, false));
     for swap in [false, true] {
         let t = Spanned::new(m, swap);
         for kib in [3328, 3584, 3840, 4096, 4224] {
@@ -195,4 +197,182 @@ fn a_tree_half_in_the_caches_is_read_as_written() {
         }
     }
     assert_eq!(r.counts().bottoms_invalid, 0);
+}
+
+/// Words of `m` whose triangle nodes `of` have the corner that every type of
+/// triangle has at `to`, and how many triangles they are.
+fn strayed(m: &Model, of: std::ops::Range<usize>, to: f32) -> (Vec<u32>, u32) {
+    let (mut words, mut n) = (m.words.clone(), 0);
+    let nodes: Vec<usize> = (32..words.len()).step_by(16).filter(|&at| words[at + 15] == 0x0909).collect();
+    for &at in &nodes[of] {
+        words[at + 6..at + 9].fill(to.to_bits());
+        n += 1 + u32::from(pairs_at(m, at));
+    }
+    (words, n)
+}
+
+/// Whether the triangle node at word `at` is pointed to as two triangles.
+fn pairs_at(m: &Model, at: usize) -> bool {
+    let p = (at as u32 * 4) >> 3;
+    let boxes = m.words.len() - 32;
+    let named = |ty: u32| (32..32 + boxes).step_by(16).filter(|&n| m.words[n + 15] != 0x0909).any(|n| m.words[n..n + 4].iter().any(|&c| c != NONE && c & LEAF_POINTER == p | ty));
+    named(0) && m.words[at + 12] & 0x80 != 0
+}
+
+/// A triangle with a corner far outside its tree's root box is left out and
+/// counted; everything else is hit as before. (The walk itself meets it only
+/// inside its leaf's box; to Metal it would be a box over all between.)
+#[test]
+fn a_triangle_outside_its_trees_root_box_is_left_out() {
+    let Some(m) = bridge("a_triangle_outside_its_trees_root_box_is_left_out") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(91);
+    let mut w = World::new(m, 2 << 20);
+    for halves in [false, true] {
+        let of = model(&mut rng, 700, halves);
+        let at = w.put(&of.words);
+        let on: Vec<_> = (0..6).map(|i| Instance::of(&of, at, placed(&mut rng, 5.0), i)).collect();
+        let top_at = w.put(&top(&on, &mut rng));
+        let asks = [Ask::Bottom { dest: at, triangles: of.triangles }, Ask::Top { dest: top_at, instances: 6 }];
+        let to = rays(&mut rng, 2000, 5.0);
+        for far in [30f32, 1e4, 1e20] {
+            let before = r.counts().old;
+            let (words, n) = strayed(&of, 5..7, far);
+            w.write(at, &words);
+            w.build(&r, &asks);
+            let c = r.counts();
+            let old = c.old.since(&before);
+            assert!(valid(&r, top_at) && c.bottoms_invalid == 0, "{c:?}");
+            assert_eq!(old.outside, [[n, 1], [0, 0]], "{halves} {far}");
+            assert!(f32::from_bits(old.farthest[0]) >= far && old.no_box == 0, "{old:?}");
+            // As a walk of the tree without it.
+            let (gone, _) = strayed(&of, 5..7, f32::NAN);
+            w.write(at, &gone);
+            w.same(&r, top_at, &to, &w.walks(top_at, &to));
+            w.write(at, &words);
+        }
+        // Not to be held against the box: nothing is left out.
+        let without = with(m, SMALL, |r| r.guard = false);
+        w.build(&without, &asks);
+        assert_eq!(without.counts().old.outside, [[0; 2]; 2]);
+    }
+    let old = r.counts().old;
+    println!("{}", old.line());
+}
+
+/// A child of the root that no walk enters, its box NaN or the wrong way
+/// round, adds nothing to the root's box and takes nothing from it; a root
+/// with no other is counted, and everything under it stays.
+#[test]
+fn a_root_box_that_is_none_takes_no_triangle_away() {
+    let Some(m) = bridge("a_root_box_that_is_none_takes_no_triangle_away") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(92);
+    let mut w = World::new(m, 1 << 20);
+    let of = model(&mut rng, 300, false);
+    let at = w.put(&of.words);
+    let ask = Ask::Bottom { dest: at, triangles: of.triangles };
+    let root = (of.root as usize >> 3) * 16;
+    let outside = |r: &Rays, of: &[u32]| {
+        let before = r.counts();
+        w.write(at, of);
+        w.build(r, &[ask]);
+        let now = r.counts();
+        let old = now.old.since(&before.old);
+        (now.bottoms - before.bottoms, old.outside[0], old.no_box)
+    };
+    assert_eq!(outside(&r, &of.words), (1, [0, 0], 0));
+    let slots: Vec<usize> = (0..4).filter(|&k| of.words[root + k] != NONE).collect();
+    assert_eq!(slots.len(), 4);
+    let nan = f32::NAN.to_bits();
+    for flip in [false, true] {
+        let mut words = of.words.clone();
+        for (i, &k) in slots.iter().enumerate() {
+            let its = &mut words[root + 4 + 6 * k..][..6];
+            if flip { its.rotate_left(3) } else { its[i % 6] = nan }
+        }
+        assert_eq!(outside(&r, &words), (1, [0, 0], 1), "no child is entered ({flip})");
+    }
+    // Endless boxes hold everything.
+    let mut words = of.words.clone();
+    for k in slots {
+        words[root + 4 + 6 * k..][..3].fill(f32::NEG_INFINITY.to_bits());
+        words[root + 7 + 6 * k..][..3].fill(f32::INFINITY.to_bits());
+    }
+    assert_eq!(outside(&r, &words), (1, [0, 0], 0));
+    // All in one plane, and in one point.
+    for keep in [1, 0] {
+        let mut words = of.words.clone();
+        for n in (32..words.len()).step_by(16) {
+            if words[n + 15] == 0x0909 {
+                (0..12).filter(|c| c % 3 >= keep).for_each(|c| words[n + c] = 7.7f32.to_bits());
+            }
+        }
+        for k in 0..4 {
+            (0..6).filter(|c| c % 3 >= keep).for_each(|c| words[root + 4 + 6 * k + c] = 7.7f32.to_bits());
+        }
+        // Type 2 and 3 have a corner over the flags, which stays as it was.
+        let fifth = (32..words.len()).step_by(16).any(|n| words[n + 15] == 0x0909 && words[n + 12] & 0x80 == 0);
+        let (valid, [_, trees], none) = outside(&r, &words);
+        assert!(none == 0 && (fifth || trees == 0) && valid <= 1, "flat in {} axes", 3 - keep);
+    }
+}
+
+/// A tree of which half was another's when it was read is refused, with the
+/// top level that names it, and both are built again once the work of then is
+/// done, whoever builds what.
+#[test]
+fn a_tree_read_half_old_is_built_again_and_right() {
+    let Some(m) = bridge("a_tree_read_half_old_is_built_again_and_right") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(93);
+    let mut w = World::new(m, 2 << 20);
+    let of = model(&mut rng, 700, false);
+    let at = w.put(&of.words);
+    let on: Vec<_> = (0..6).map(|i| Instance::of(&of, at, placed(&mut rng, 5.0), i)).collect();
+    let top_at = w.put(&top(&on, &mut rng));
+    let asks = [Ask::Bottom { dest: at, triangles: of.triangles }, Ask::Top { dest: top_at, instances: 6 }];
+    let to = rays(&mut rng, 2000, 5.0);
+    let want = w.walks(top_at, &to);
+    let bit = WHY.iter().position(|x| *x == "outside its root box").unwrap();
+    // As another tree's: a model three times as large.
+    let (torn, n) = strayed(&of, 100..400, 6.5);
+    w.write(at, &torn);
+    w.build(&r, &asks);
+    let c = r.counts();
+    assert!(!valid(&r, top_at));
+    assert_eq!((c.bottoms_not[bit], c.tops_not[bit], c.old.outside), (1, 1, [[n, 1], [0, 0]]), "{c:?}");
+    // The rest of it gets there; no one asks for it again.
+    w.write(at, &of.words);
+    let mut frames = 0;
+    while !valid(&r, top_at) {
+        frames += 1;
+        assert!(frames < 10, "{:?}", r.counts());
+        r.frame();
+        w.build(&r, &[]);
+    }
+    println!("right after {frames} frames");
+    w.same(&r, top_at, &to, &want);
+    assert_eq!(r.counts().old.again, [1, 1]);
+
+    // One of which that is the truth is taken as it is the second time, and
+    // while the title goes on building it.
+    let r = small(m, SMALL);
+    w.write(at, &torn);
+    for frame in 0..12 {
+        w.build(&r, &asks);
+        r.frame();
+        assert!(frame < 2 || valid(&r, top_at), "{frame}: {:?}", r.counts());
+    }
+    let c = r.counts();
+    assert!(c.bottoms_invalid <= 2 && c.old.again[1] == 0, "{c:?}");
+    // Built once and left alone.
+    let r = small(m, SMALL);
+    w.build(&r, &asks);
+    for _ in 0..10 {
+        r.frame();
+        w.build(&r, &[]);
+    }
+    let c = r.counts();
+    assert!(valid(&r, top_at) && c.old.again == [1, 0] && c.bottoms_invalid == 1, "{c:?}");
 }
