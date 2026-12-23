@@ -27,6 +27,10 @@ use crate::ray_rule::{Doing, Note, Rule, Time, Told, What};
 /// Entries of [`Times`] (`TIMED_ENTRIES` in tools/macos/metal-bridge.sh).
 const ENTRIES: usize = 1024;
 
+/// The time of an encoder in a command buffer that ended in an error
+/// (`TIMED_GAVE_UP` there): to the rule one without end.
+const GAVE_UP_ON: u64 = u64::MAX;
+
 /// One encoder's time.
 #[repr(C)]
 struct Entry {
@@ -97,6 +101,16 @@ pub(crate) mod seam {
     /// A frame of a test that submits by itself, up to serial `last`.
     pub(crate) fn frame(m: &crate::metal::Metal, last: u64) {
         guard().frame(last, |serial| m.completed() >= serial);
+    }
+
+    /// As the bridge says it of a dispatch submitted now. (None is at the GPU.)
+    pub(crate) fn gave_up_on(k: u32) {
+        let n = TIMES.written.load(Ordering::Acquire);
+        let e = &TIMES.entries[n as usize % ENTRIES];
+        for (to, x) in [(&e.tag, TIMES.tag.load(Ordering::SeqCst)), (&e.number, k.into()), (&e.groups, 0), (&e.ns, GAVE_UP_ON), (&e.seq, n + 1)] {
+            to.store(x, Ordering::Release);
+        }
+        TIMES.written.store(n + 1, Ordering::Release);
     }
 
     /// Whether it is in a hold of the rule's, not told so for a look.
@@ -188,8 +202,10 @@ impl Guard {
             match e.seq.load(Ordering::Acquire) {
                 seq if seq == self.read + 1 => {
                     let [tag, number, groups, ns] = [&e.tag, &e.number, &e.groups, &e.ns].map(|x| x.load(Ordering::Relaxed));
+                    // How many thread groups a record asked for may not be known.
+                    let (ms, groups) = if ns == GAVE_UP_ON { (f64::INFINITY, groups.max(1)) } else { (ns as f64 * 1e-6, groups) };
                     let t = self.sums.entry(tag).or_default().entry(number as usize).or_default();
-                    *t = Time { ms: t.ms + ns as f64 * 1e-6, groups: t.groups + groups };
+                    *t = Time { ms: t.ms + ms, groups: t.groups + groups };
                 }
                 // Not written to its end yet: next time.
                 seq if seq <= self.read => break,
@@ -265,6 +281,7 @@ fn said(n: &Note) -> String {
         .iter()
         .map(|&(k, ms, soft)| match n.what {
             What::First => format!("{} ({ms:.2} ms in software)", name(k)),
+            _ if ms.is_infinite() => format!("{} (the GPU gave up on it, or on what ran with it; {soft:.2} ms in software)", name(k)),
             _ => format!("{} ({ms:.2} ms, {soft:.2} ms in software)", name(k)),
         })
         .collect();

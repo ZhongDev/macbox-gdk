@@ -309,6 +309,34 @@ fn a_program_that_stops_holds_nothing_up() {
     assert!(n < 40 && g.told(0) == Told::Free, "{n} frames");
 }
 
+/// The GPU gives up on a command buffer: no program asks from the next frame
+/// on, and only some thread groups do after a while. Where software was at it,
+/// nothing changes.
+#[test]
+fn a_program_the_gpu_gave_up_on_is_held_at_once() {
+    let mut g = Gpu::new(3);
+    g.frames(400, &ten(), 0.05);
+    let mut costs = ten();
+    costs[4].1 = f64::INFINITY;
+    let before = g.notes.len();
+    let n = g.until(&costs, 0.05, |g| (0..10).all(|k| g.told(k) == Told::Held));
+    // One more where it is being looked at.
+    assert!(n <= 5 || n < 12 && g.notes.len() == before + 2, "{n} frames");
+    g.frames(1000, &costs, 0.05);
+    assert_eq!(g.notes[before..][..2].iter().map(|n| (n.1.what, n.1.frames)).collect::<Vec<_>>(), [(What::Slow, 0), (What::Confirmed, 60)]);
+    assert!(g.said(What::StillSlow) >= 3 && g.said(What::Released) == 0 && g.told(4) != Told::Free);
+    assert!(g.notes[before + 2..].iter().all(|n| n.1.who.iter().any(|w| w.0 == 4 && w.1.is_infinite())), "{:?}", g.notes);
+    g.until(&ten(), 0.05, |g| (0..10).all(|k| g.told(k) == Told::Free));
+    // What the log sums up stays a number.
+    assert!(g.rule.programs[&4].windows.iter().all(|w| w.ms.is_finite()));
+
+    let mut g = Gpu::new(3);
+    g.frames(400, &ten(), 0.05);
+    let costs: Costs = ten().iter().map(|&(k, a, s, groups)| (k, a, if k == 4 { f64::INFINITY } else { s }, groups)).collect();
+    g.frames(300, &costs, 0.05);
+    assert_eq!(g.said(What::Slow), 0);
+}
+
 /// A program that runs only every so many frames, 25 times slower with
 /// queries: its software time is waited for.
 #[test]

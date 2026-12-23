@@ -6,7 +6,7 @@
 //! then. Where queries take more than twice as long in two of eight frames it
 //! goes to its own walk, and all others with it where they take more than
 //! four times as long, or are slow in several programs: they walk the same
-//! structures. Then new software times say whether it was the queries. If
+//! structures. (At once where the GPU gave up on it.) Then new software times say whether it was the queries. If
 //! so, one thread group in 128 tries them again after a pause (a query 30
 //! times slower than software shows there), then one in 8 (3 times), then one
 //! whole program, then all; each time it is still slow the pause doubles. A
@@ -29,7 +29,8 @@ pub(crate) enum Told {
     TriedMore = TRIED_MORE,
 }
 
-/// The GPU time of a program's dispatches of one frame.
+/// The GPU time of a program's dispatches of one frame; without end where the
+/// GPU gave up on one.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Time {
     pub(crate) ms: f64,
@@ -355,7 +356,7 @@ impl Rule {
         let near = |h: &Hold| !h.all && h.step == Step::Check;
         let all = who.len() > 1
             || self.holds.iter().any(near)
-            || who.iter().any(|(k, t)| self.programs[k].software(t.groups).is_some_and(|(most, _)| t.ms > BLOWN * most));
+            || who.iter().any(|(k, t)| t.ms.is_infinite() || self.programs[k].software(t.groups).is_some_and(|(most, _)| t.ms > BLOWN * most));
         if all {
             for h in self.holds.extract_if(.., |h| !h.all) {
                 if near(&h) {
@@ -383,12 +384,15 @@ impl Rule {
         let fresh = |r: &Rule, k: &usize| r.programs[k].fresh;
         match h.step {
             Step::Check => {
-                if !late && h.who.keys().any(|k| fresh(self, k) < ENOUGH) {
+                if !late && h.who.iter().any(|(k, t)| t.ms.is_finite() && fresh(self, k) < ENOUGH) {
                     return true;
                 }
                 // Against the times since: the view may have changed, and
                 // the GPU's clock.
                 let slow = |k: &usize, t: &Time| {
+                    if t.ms.is_infinite() {
+                        return true;
+                    }
                     let p = &self.programs[k];
                     let since = p.soft.iter().rev().take(p.fresh).copied().collect();
                     cost(&since, t.groups).is_some_and(|(_, mean)| {
@@ -535,6 +539,14 @@ impl Rule {
 
 /// A clean time of a program: kept, and whether it makes a blow-up.
 fn take(p: &mut Program, t: Time, now: u64) -> bool {
+    if t.ms.is_infinite() {
+        // In software it was another's fault. In a trial it is blown up.
+        if p.told != Told::Held {
+            (p.slow, p.very) = (u32::MAX, u32::MAX);
+            push(&mut p.asking, t, RECENT);
+        }
+        return p.told == Told::Free;
+    }
     p.fresh += 1;
     let w = &mut p.windows[(p.told as usize).min(2)];
     (w.ms, w.groups, w.frames) = (w.ms + t.ms, w.groups + t.groups, w.frames + 1);

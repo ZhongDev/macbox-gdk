@@ -559,6 +559,50 @@ static void check_idle(void)
     CHECK(fg_snap_valid, "no snapshot of a whole upscale");
 }
 
+// What the caller is told of marked dispatches: the time, and that the GPU
+// gave up on a command buffer, which none of ours does by itself.
+static void check_timed(void)
+{
+    static struct timed_ring ring;
+    start(NULL);
+    static struct rays_init_args ra;
+    ra.times = (u64)(uintptr_t)&ring;
+    rays_init(&ra);
+    CHECK(ra.ok, "rays_init: %s", ra.err);
+    NSError *e = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "kernel void k(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i % 64] += 1; }\n"
+        options:nil error:&e];
+    u64 pipe = hand_out([device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&e]);
+    id<MTLBuffer> b = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    make_resident(b);
+    u64 w[12] = { K_DISPATCH | 12ull << 16 | K_TIMED | 7ull << 33, pipe, hand_out(b), 0, 0, 0, 100, 2, 1, 64, 1, 1 };
+    atomic_store(&ring.tag, 5);
+    struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = 12 };
+    submit(&sa);
+    CHECK(sa.ok, "refused at word %llu", sa.bad);
+    u64 done = 0;
+    wait_ms(sa.serial, 5000, &done);
+    for (int i = 0; i < 1000 && !atomic_load(&ring.written); i++) usleep(1000);
+    struct timed_entry *t = &ring.entries[0];
+    CHECK(atomic_load(&t->seq) == 1 && t->tag == 5 && t->number == 7 && t->groups == 200 && t->ns && t->ns < 1000000000ull,
+          "seq %llu tag %llu number %llu groups %llu ns %llu", (u64)atomic_load(&t->seq), t->tag, t->number, t->groups, t->ns);
+    // As if the next one had ended in an error, one of its two encoders
+    // without a number.
+    struct timed_cb *cb = &timed_cbs[1];
+    cb->tag = 6; cb->n = 2; cb->indirects = 0;
+    cb->recs[0] = (struct timed_rec){ .number = 9, .groups = 3 };
+    cb->recs[1] = (struct timed_rec){ .number = -1 };
+    atomic_store(&cb->busy, 1);
+    timed_done(cb, 0, nil, nil);
+    t = &ring.entries[1];
+    CHECK(atomic_load(&t->seq) == 2 && t->tag == 6 && t->number == 9 && t->groups == 3 && t->ns == TIMED_GAVE_UP,
+          "gave up: seq %llu tag %llu number %llu groups %llu ns %llu", (u64)atomic_load(&t->seq), t->tag, t->number, t->groups, t->ns);
+    CHECK(atomic_load(&ring.written) == 2 && atomic_load(&ring.lost) == 1 && !atomic_load(&cb->busy), "written %llu, lost %llu",
+          (u64)atomic_load(&ring.written), (u64)atomic_load(&ring.lost));
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -571,6 +615,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "content")) check_content();
         else if (!strcmp(what, "idle")) check_idle();
         else if (!strcmp(what, "barrier")) check_barrier();
+        else if (!strcmp(what, "timed")) check_timed();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -586,7 +631,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack drawable content idle barrier}
+checks=${*:-wait cache pack drawable content idle barrier timed}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

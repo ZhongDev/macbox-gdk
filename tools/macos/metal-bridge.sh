@@ -5305,7 +5305,9 @@ static int make_ray_pipelines(const char *source, NSString *const __strong *name
 // in the caller's memory (crates/gdk-gpu/src/metal/rays_guard.rs has the same
 // structs), before it raises the completion word.
 enum { TIMED_ENTRIES = 1024, TIMED_CBS = 16, TIMED_RECS = 32, TIMED_INDIRECTS = 64 };
-// `seq`: 1 + how many entries came before, written last.
+// `seq`: 1 + how many entries came before, written last. `ns`: TIMED_GAVE_UP
+// where the command buffer ended in an error, whichever program's fault.
+static const u64 TIMED_GAVE_UP = ~0ull;
 struct timed_entry { _Atomic u64 seq; u64 tag, number, groups, ns; };
 // `tag`: the caller's, copied into the entries of what is submitted under it.
 // `lost`: encoders without a time.
@@ -5402,14 +5404,15 @@ static void timed_done(struct timed_cb *cb, int ok, id<MTLBuffer> scratch, id<MT
             in.rec->groups += (u64)g[0] * g[1] * g[2];
         }
     }
+    double tick = atomic_load(&timed_tick);
     NSData *own = ok ? [cb->samples resolveCounterRange:NSMakeRange(0, (NSUInteger)(2 * cb->n))] : nil;
     for (u64 i = 0; i < cb->n; i++) {
         struct timed_rec *rec = &cb->recs[i];
         NSData *of = rec->gprof && ok && gprof ? [gprof resolveCounterRange:NSMakeRange((NSUInteger)rec->s0, 2)] : own;
         u64 at = rec->gprof ? 0 : rec->s0;
         const MTLCounterResultTimestamp *t = of && of.length >= (at + 2) * sizeof(*t) ? (const MTLCounterResultTimestamp *)of.bytes + at : NULL;
-        if (rec->number < 0 || !t || !t[0].timestamp || t[0].timestamp == MTLCounterErrorValue || t[1].timestamp == MTLCounterErrorValue
-            || t[0].timestamp < cb->from || t[1].timestamp < t[0].timestamp) {
+        if (rec->number < 0 || (ok && (!t || !t[0].timestamp || t[0].timestamp == MTLCounterErrorValue || t[1].timestamp == MTLCounterErrorValue
+            || t[0].timestamp < cb->from || t[1].timestamp < t[0].timestamp))) {
             atomic_fetch_add(&ring->lost, 1);
             continue;
         }
@@ -5419,7 +5422,7 @@ static void timed_done(struct timed_cb *cb, int ok, id<MTLBuffer> scratch, id<MT
         e->tag = cb->tag;
         e->number = (u64)rec->number;
         e->groups = rec->groups;
-        e->ns = (u64)((double)(t[1].timestamp - t[0].timestamp) * atomic_load(&timed_tick));
+        e->ns = ok ? (u64)((double)(t[1].timestamp - t[0].timestamp) * tick) : TIMED_GAVE_UP;
         atomic_store(&e->seq, k + 1);
     }
     atomic_store(&cb->busy, 0);
@@ -8039,13 +8042,14 @@ static NTSTATUS submit(void *p)
             (void)rect_scratch;
             (void)depth_scratch;
             (void)cb_retain;
-            if (done.status == MTLCommandBufferStatusError) {
-                fail_serial(event, error_word, serial);
-                report_error(done, serial);
-            }
+            // Before an error counts as the end of it.
             if (timed) {
                 timed_done(timed, done.status == MTLCommandBufferStatusCompleted, scratch, recs_heap ? gprof_sb : nil);
                 if (held_slot >= 0) atomic_store(&scratch_held[held_slot], 0);
+            }
+            if (done.status == MTLCommandBufferStatusError) {
+                fail_serial(event, error_word, serial);
+                report_error(done, serial);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {

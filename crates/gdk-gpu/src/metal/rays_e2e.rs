@@ -654,6 +654,11 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
         assert!(n < 400, "it never asks again");
     }
     println!("asks again after {n} frames");
+
+    // The GPU gives up on a command buffer it is in.
+    rays_guard::seam::gave_up_on(k);
+    t.finish();
+    assert!(held() == HELD && rays_guard::seam::holds(k));
 }
 
 /// The builder's copy of what the same list has just written through one
