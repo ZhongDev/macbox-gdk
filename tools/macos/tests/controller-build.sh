@@ -49,7 +49,8 @@ for target in "$@"; do
     server/wineserver|dlls/ntdll/ntdll.so|dlls/ntdll/x86_64-windows/ntdll.dll|\
     dlls/dbghelp/x86_64-windows/dbghelp.dll|dlls/mmdevapi/x86_64-windows/mmdevapi.dll|\
     dlls/setupapi/x86_64-windows/setupapi.dll|\
-    dlls/winebus.sys/winebus.so|dlls/winecoreaudio.drv/winecoreaudio.so)
+    dlls/winebus.sys/winebus.so|dlls/winecoreaudio.drv/winecoreaudio.so|\
+    dlls/win32u/win32u.so|dlls/winemac.drv/winemac.so)
       mkdir -p "$(dirname "$target")"
       printf 'rebuilt %s\n' "$target" > "$target" ;;
     *) echo "unexpected full build/install: $target" >&2; exit 1 ;;
@@ -77,6 +78,9 @@ prefix="$tmp/upgrade/target/wine-cx"
 [[ "$(< "$prefix/lib/wine/x86_64-windows/ntdll.dll" 2> /dev/null)" == 'rebuilt dlls/ntdll/x86_64-windows/ntdll.dll' ]] || fail "existing Wine did not gain the patched ntdll.dll"
 [[ "$(< "$prefix/lib/wine/x86_64-windows/dbghelp.dll" 2> /dev/null)" == 'rebuilt dlls/dbghelp/x86_64-windows/dbghelp.dll' ]] || fail "existing Wine did not gain the patched dbghelp.dll"
 [[ "$(< "$prefix/lib/wine/x86_64-windows/setupapi.dll" 2> /dev/null)" == 'rebuilt dlls/setupapi/x86_64-windows/setupapi.dll' ]] || fail "existing Wine did not gain the patched setupapi.dll"
+for part in win32u/win32u.so winemac.drv/winemac.so; do
+  [[ "$(< "$prefix/lib/wine/x86_64-unix/${part:t}" 2> /dev/null)" == "rebuilt dlls/$part" ]] || fail "existing Wine did not gain the patched ${part:t}"
+done
 cmp "$prefix/lib/libSDL2-2.0.0.dylib" "$tmp/upgrade/target/deps/lib/libSDL2-2.0.0.dylib"
 [[ "$(< "$prefix/lib/external/D3DMetal.framework/sentinel")" == 'keep D3DMetal' ]] || fail "D3DMetal changed"
 args="$tmp/upgrade/target/crossover/build/configure.args"

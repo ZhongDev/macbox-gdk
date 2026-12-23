@@ -1,0 +1,142 @@
+win32u, winemac: coming back to a window does not wait for explorer.exe.
+
+Each time a process becomes the active app, winemac makes up a "displays
+changed" event, in case a process that ended abruptly left the desktop with
+another resolution. The thread that looks for driver events next handles
+it: it reads all displays and their modes again and sends WM_DISPLAYCHANGE
+to the desktop window. That window is explorer.exe's, and the wait for its
+answer had no limit. GetAsyncKeyState looks for driver events too, so the
+thread can be any that polls the keyboard, with whatever locks it holds.
+The author of the change this follows saw 3 to 50 s without a frame after
+switching back to a title, with the title's threads in that wait (macOS
+27.2, a 5K display beside the built-in one).
+
+win32u now tells the desktop window without waiting, as it already did when
+a program changes the mode. winemac says nothing on an activation when the
+displays, their places and their modes are those of the last one and macOS
+reported no change since. A change that was undone again was reported, so
+the case the event was made up for is still told. macOS's own reports reach
+explorer.exe as before. MACBOX_DISPLAY_CHANGE_WAIT=1 brings back the old
+way in both.
+
+After sahib453/WinMac (ebb456d, pull request 534, by bgrishin), written anew.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -4295,6 +4295,13 @@
+     source_release( primary );
+ 
+     return ret;
++}
++
++/* macbox-gdk: MACBOX_DISPLAY_CHANGE_WAIT=1 waits for the desktop window again. */
++static BOOL display_change_waits(void)
++{
++    const char *env = getenv( "MACBOX_DISPLAY_CHANGE_WAIT" );
++    return env && !strcmp( env, "1" );
+ }
+ 
+ static void display_mode_changed( BOOL broadcast )
+@@ -4312,9 +4319,14 @@
+         return;
+     }
+ 
+-    if (!broadcast)
++    if (!broadcast && display_change_waits())
+         send_message( get_desktop_window(), WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
+                       MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ) );
++    else if (!broadcast)
++        /* The desktop window is explorer.exe's, which may take long to answer, and the caller can be
++         * any thread that looks for driver events (GetAsyncKeyState does), whatever locks it holds. */
++        send_notify_message( get_desktop_window(), WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
++                             MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ), FALSE );
+     else
+     {
+         /* broadcast to all the windows as well if an application changed the display settings */
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -1061,8 +1061,61 @@
+     free(red);
+     return (err == kCGErrorSuccess);
+ }
++
++/* macbox-gdk: the displays as numbers, a row each: id, place (4), pixels (2), refresh rate. */
++typedef double display_rows[16][8];
++
++static BOOL read_displays(display_rows rows)
++{
++    CGDirectDisplayID ids[16];
++    uint32_t i, count;
+ 
++    memset(rows, 0, sizeof(display_rows));
++    if (CGGetActiveDisplayList(ARRAY_SIZE(ids), ids, &count) != kCGErrorSuccess) return FALSE;
++    for (i = 0; i < count; i++)
++    {
++        CGRect place = CGDisplayBounds(ids[i]);
++        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(ids[i]);
++
++        if (!mode) return FALSE;
++        rows[i][0] = ids[i];
++        rows[i][1] = place.origin.x;
++        rows[i][2] = place.origin.y;
++        rows[i][3] = place.size.width;
++        rows[i][4] = place.size.height;
++        rows[i][5] = CGDisplayModeGetPixelWidth(mode);
++        rows[i][6] = CGDisplayModeGetPixelHeight(mode);
++        rows[i][7] = CGDisplayModeGetRefreshRate(mode);
++        CGDisplayModeRelease(mode);
++    }
++    return TRUE;
++}
++
+ /***********************************************************************
++ *              displays_need_telling
++ *
++ * macbox-gdk: whether an activation has a display change to tell of: macOS
++ * reported one since the last activation (a change that was undone again
++ * counts), or the displays are not those of that activation, or this is the
++ * first. MACBOX_DISPLAY_CHANGE_WAIT=1 tells of every activation again.
++ */
++static BOOL displays_need_telling(BOOL activating)
++{
++    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++    static display_rows told;
++    static BOOL told_valid;
++    const char *env = getenv("MACBOX_DISPLAY_CHANGE_WAIT");
++    display_rows now;
++    BOOL now_valid = activating && read_displays(now), ret;
++
++    pthread_mutex_lock(&mutex);
++    ret = !now_valid || !told_valid || memcmp(now, told, sizeof(now));
++    if ((told_valid = now_valid)) memcpy(told, now, sizeof(now));
++    pthread_mutex_unlock(&mutex);
++    return ret || (env && !strcmp(env, "1"));
++}
++
++/***********************************************************************
+  *              macdrv_displays_changed
+  *
+  * Handler for DISPLAYS_CHANGED events.
+@@ -1070,13 +1123,15 @@
+ void macdrv_displays_changed(const macdrv_event *event)
+ {
+     HWND hwnd = NtUserGetDesktopWindow();
++    BOOL tell = displays_need_telling(event->displays_changed.activating);
+ 
+     /* A system display change will get delivered to all GUI-attached threads,
+        so the desktop-window-owning thread will get it and all others should
+        ignore it.  A synthesized display change event due to activation
+        will only get delivered to the activated process.  So, it needs to
+-       process it (by sending it to the desktop window). */
+-    if (event->displays_changed.activating ||
++       process it (by sending it to the desktop window), if there is anything
++       to tell. */
++    if ((event->displays_changed.activating && tell) ||
+         NtUserGetWindowThread(hwnd, NULL) == GetCurrentThreadId())
+         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
+ }
