@@ -1697,7 +1697,10 @@ mod tests {
         let (mut read, mut write): (HANDLE, HANDLE) = (null_mut(), null_mut());
         // SAFETY: out pointers to two handles.
         assert_ne!(unsafe { CreatePipe(&mut read, &mut write, null(), 0) }, 0);
-        let name: Vec<u16> = "Software\\macbox-profile-test".encode_utf16().chain([0]).collect();
+        // A key of this process: suites run at once share the registry, and
+        // when another deletes the key nothing wakes the watcher any more.
+        let name = format!("Software\\macbox-profile-test-{}", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let mut key: HKEY = null_mut();
         // SAFETY: a volatile key of our own under the test prefix's user hive.
         assert_eq!(
@@ -1748,8 +1751,8 @@ mod tests {
         // SAFETY: our pipe and key; a value of two UTF-16 units.
         unsafe {
             let mut written = 0;
-            WriteFile(write, [1u8].as_ptr(), 1, &mut written, null_mut());
-            RegSetValueExW(key, value.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), 4);
+            assert_ne!(WriteFile(write, [1u8].as_ptr(), 1, &mut written, null_mut()), 0);
+            assert_eq!(RegSetValueExW(key, value.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), 4), 0);
         }
         assert_eq!(reader.join().unwrap(), 1);
         assert_eq!(watcher.join().unwrap(), 0);
