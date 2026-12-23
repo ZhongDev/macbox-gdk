@@ -107,6 +107,10 @@ pub(crate) extern "system" fn schedule(
 
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
+    #[cfg(all(windows, test))]
+    if let Some(own) = OWN.get() {
+        return own;
+    }
     FRAME.load(Ordering::Relaxed)
 }
 
@@ -130,8 +134,25 @@ fn began() {
 }
 
 #[cfg(all(windows, test))]
+thread_local! {
+    /// A test's own frame ([`own_for_test`]).
+    static OWN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// From now on this thread's frame moves by [`advance_for_test`] alone, not
+/// by what the tests beside it present and advance.
+#[cfg(all(windows, test))]
+pub(crate) fn own_for_test() {
+    OWN.set(Some(current()));
+}
+
+/// The next frame: this thread's own, or everybody's.
+#[cfg(all(windows, test))]
 pub(crate) fn advance_for_test() {
-    FRAME.fetch_add(1, Ordering::Relaxed);
+    match OWN.get() {
+        Some(own) => OWN.set(Some(own + 1)),
+        None => _ = FRAME.fetch_add(1, Ordering::Relaxed),
+    }
 }
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a

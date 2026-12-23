@@ -4869,20 +4869,38 @@ pub(crate) mod tests {
         );
     }
 
+    /// `MACBOX_HOT_OPEN=2` for this test, its frames its own.
+    fn hot_open_after_two_frames() {
+        HOT_OPEN.with(|k| k.set(2));
+        crate::frame::own_for_test();
+    }
+
+    /// Addresses for `pages` pages that no other test had or will have: from
+    /// 512 GiB on, where the system puts nothing unasked, each once, 16 MiB
+    /// apart and not all at a stripe's start. Many tests free memory the
+    /// guards still know, or tell them of it after it is free; a test given
+    /// the same addresses meanwhile found its pages guarded, held, linked or
+    /// opened by another.
+    fn addresses(pages: usize) -> *const std::ffi::c_void {
+        static NEXT: AtomicU64 = AtomicU64::new(1 << 39);
+        let at = NEXT.fetch_add(((pages + 257) * PAGE) as u64, Ordering::Relaxed);
+        assert!(at < 1 << 40, "shaders reach title memory below 1 TiB only");
+        at as _
+    }
+
+    /// `pages` pages at [`addresses`] of their own, allocated as `kind` says.
+    fn allocate(pages: usize, kind: u32) -> usize {
+        let at = addresses(pages);
+        // SAFETY: a fresh allocation, freed by the test.
+        let p = unsafe { VirtualAlloc(at, pages * PAGE, kind, PAGE_READWRITE) };
+        assert_eq!(p.cast_const(), at, "{pages} pages");
+        p as usize
+    }
+
     /// A write-watched allocation of `pages` pages (as the runtime's pools),
     /// on a 64 KiB boundary (the allocation granularity).
     pub(crate) fn pool(pages: usize) -> usize {
-        // SAFETY: a fresh allocation, freed by the test.
-        let p = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                pages * PAGE,
-                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-                PAGE_READWRITE,
-            )
-        } as usize;
-        assert!(p != 0 && p.is_multiple_of(PAGE));
-        p
+        allocate(pages, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH)
     }
 
     /// Frees a test's allocation at `p`, unless the guards still guard or
@@ -4929,9 +4947,7 @@ pub(crate) mod tests {
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
             VirtualFree, VirtualQuery,
         };
-        // SAFETY: plain reservation and commit of our own memory.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
-        assert_ne!(base, 0);
+        let base = allocate(4, MEM_RESERVE);
         // The last two blocks committed as plain private memory.
         // SAFETY: inside our reservation.
         assert!(!unsafe { VirtualAlloc((base + 2 * PAGE) as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
@@ -4972,7 +4988,7 @@ pub(crate) mod tests {
 
     #[test]
     fn take_many_frame_windowed_hot_open_and_drop_many_opens_runs() {
-        HOT_OPEN.with(|k| k.set(2));
+        hot_open_after_two_frames();
         let p = pool(3);
         let a = track(p, 2 * PAGE, true).expect("a tracked");
         let b = track(p + PAGE, 2 * PAGE, true).expect("b tracked");
@@ -5022,7 +5038,7 @@ pub(crate) mod tests {
         // 1. Aliased CPU write faults on staging VA `b` (aliased to tracked texture VA `a`)
         //    must record `a` as faulted so `a` and `b` promote to `MACBOX_HOT_OPEN` across
         //    consecutive frames instead of faulting forever.
-        HOT_OPEN.with(|k| k.set(2));
+        hot_open_after_two_frames();
         let a = pool(1);
         let b = pool(1);
         let tex = track(a, PAGE, true).expect("tex tracked");
@@ -5079,7 +5095,7 @@ pub(crate) mod tests {
 
     #[test]
     fn heap_and_heavily_shared_pages_never_hot_open() {
-        HOT_OPEN.with(|k| k.set(2));
+        hot_open_after_two_frames();
         // Descriptor heap pages must stay guarded across repeated takes so
         // `sync_heaps` does not re-scan open pages on every submission.
         let ph = pool(2);
@@ -5165,7 +5181,7 @@ pub(crate) mod tests {
         // keeping pages guarded (`PAGE_READONLY`) so the follow-up `take_many`
         // takes them without any `VirtualProtect` syscalls and never promotes
         // external-write-only pages to `MACBOX_HOT_OPEN`.
-        HOT_OPEN.with(|k| k.set(2));
+        hot_open_after_two_frames();
         for _ in 0..3 {
             crate::frame::advance_for_test();
             title_memory_written_pages(&[p + 2 * PAGE, p, p + 3 * PAGE, p + PAGE]);
@@ -5289,7 +5305,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_page_written_at_every_take_is_left_open_and_still_copied() {
-        HOT_OPEN.with(|k| k.set(2));
+        hot_open_after_two_frames();
         let p = pool(2);
         let a = track(p, 2 * PAGE, true).expect("pool memory is tracked");
         let b = track(p, PAGE, true).expect("tracked");
@@ -5328,6 +5344,7 @@ pub(crate) mod tests {
     /// it is guarded at its take as before.
     #[test]
     fn a_page_shown_at_many_addresses_is_left_open_with_views() {
+        let _alone = MANY.lock().unwrap_or_else(|e| e.into_inner());
         crate::nmt_pages::tests::set(Some("views"));
         let p = pool(2);
         let t = track(p, 2 * PAGE, true).expect("pool memory is tracked");
@@ -5351,10 +5368,14 @@ pub(crate) mod tests {
         free(p);
     }
 
+    /// Tests with a page shown at more than `MANY_VIEWS` addresses, one at a
+    /// time: [`MANY_VIEW_PAGES`] counts everybody's.
+    static MANY: Mutex<()> = Mutex::new(());
 
     /// `MACBOX_NMT_PAGES=views` holds in the batched take as in a single one.
     #[test]
     fn take_many_leaves_pages_shown_at_many_addresses_open_with_views() {
+        let _alone = MANY.lock().unwrap_or_else(|e| e.into_inner());
         crate::nmt_pages::tests::set(Some("views"));
         let p = pool(2);
         let t = track(p, 2 * PAGE, true).expect("pool memory is tracked");
@@ -5529,8 +5550,7 @@ pub(crate) mod tests {
         // SAFETY: a fresh write-watched reservation of two pages, the first
         // committed; freed below.
         let p = unsafe {
-            let p = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
-            assert_ne!(p, 0);
+            let p = allocate(2, MEM_RESERVE | MEM_WRITE_WATCH);
             assert_ne!(VirtualAlloc(p as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) as usize, 0);
             p
         };
@@ -5739,9 +5759,7 @@ pub(crate) mod tests {
     fn heap_memory_is_not_tracked_and_placeholders_wait_for_mappings() {
         let plain = vec![0u8; 2 * PAGE];
         assert!(track(plain.as_ptr() as usize, plain.len(), true).is_none());
-        // SAFETY: a reservation of ours, freed below.
-        let r = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
-        assert_ne!(r, 0);
+        let r = allocate(2, MEM_RESERVE);
         let t = track(r, 2 * PAGE, true).expect("reserved memory is tracked");
         assert_eq!(t.take(r, r + 2 * PAGE).len(), 1, "copied once (as zeros)");
         assert!(t.take(r, r + 2 * PAGE).is_empty());
@@ -5804,7 +5822,7 @@ pub(crate) mod tests {
     /// title's pool view and tiled heap show the same physical pages),
     /// reported as the runtime does when it maps them.
     pub(crate) fn twin_views(pages: usize) -> (usize, usize) {
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFileEx};
         let len = pages * PAGE;
         // SAFETY: a pagefile section mapped read-write twice; the test
         // keeps both views.
@@ -5818,10 +5836,8 @@ pub(crate) mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
-            (
-                MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize,
-                MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize,
-            )
+            let view = || MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, len, addresses(pages)).Value as usize;
+            (view(), view())
         };
         assert!(a != 0 && b != 0);
         for k in (0..len).step_by(PAGE) {
@@ -6408,6 +6424,7 @@ pub(crate) mod tests {
     /// boundary accurately.
     #[test]
     fn many_view_pages_counter_and_chunked_take_many_stay_exact() {
+        let alone = MANY.lock().unwrap_or_else(|e| e.into_inner());
         let before = MANY_VIEW_PAGES.load(Ordering::Acquire);
         let hub = 0x7000_0000usize;
         let spokes: Vec<usize> = (1..=crate::nmt_pages::MANY_VIEWS + 2).map(|i| hub + i * PAGE).collect();
@@ -6429,6 +6446,7 @@ pub(crate) mod tests {
         );
         title_memory_remapped(hub, PAGE);
         assert_eq!(MANY_VIEW_PAGES.load(Ordering::Acquire), before);
+        drop(alone);
 
         // Multi-chunk (> 256 pages) `take_many`: first take guards all 300 pages,
         // second take via `title_memory_written_pages` exercises the read-taken
@@ -6525,8 +6543,10 @@ pub(crate) mod tests {
     fn a_mapping_told_in_pieces_comes_to_the_same() {
         const N: usize = 200;
         let told = |at_once: usize, whole: bool| {
-            // The first half tracked, the second its other address.
-            let base = pool(2 * N);
+            // The first half tracked, the second its other address; from the
+            // same place in a stripe each time, for as many protection calls.
+            let p = pool(2 * N + 64);
+            let base = p.next_multiple_of(PAGE << PAGE_STRIPE_SHIFT);
             let (first, second) = (base / PAGE, base / PAGE + N);
             let t = track(base, N * PAGE, true).expect("tracked");
             let holds = |f: &dyn Fn()| {
@@ -6559,7 +6579,7 @@ pub(crate) mod tests {
             assert_eq!(after.3.len(), N, "what a page's other address showed is new");
             assert!(after.1.is_empty() && after.2.len() == pages);
             drop(t);
-            free(base);
+            free(p);
             (linked, after, linking, remapping)
         };
         for whole in [false, true] {
