@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 
 use super::format::{self, mtl};
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
+use crate::gpu_gaps::Stage;
 use crate::object::This;
 use crate::resource::{MemoryKey, ResourceDesc};
 
@@ -981,7 +982,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             }
         }
         if let Some(t0) = t_trk {
-            UP_TRACK_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            UP_TRACK_NS.fetch_add(crate::gpu_gaps::note(Stage::Take, t0), Ordering::Relaxed);
         }
         let t_take = (timed && record_stats).then(std::time::Instant::now);
         if !pending.is_empty() {
@@ -1024,7 +1025,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             }
         }
         if let Some(t0) = t_take {
-            UP_TAKE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            UP_TAKE_NS.fetch_add(crate::gpu_gaps::note(Stage::Take, t0), Ordering::Relaxed);
         }
     } else {
         let t_take = (timed && record_stats).then(std::time::Instant::now);
@@ -1034,7 +1035,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             }
         }
         if let Some(t0) = t_take {
-            UP_TAKE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            UP_TAKE_NS.fetch_add(crate::gpu_gaps::note(Stage::Take, t0), Ordering::Relaxed);
         }
     }
     work
@@ -1258,7 +1259,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         (out, Vec::new())
     };
     if let Some(t0) = t_scan {
-        UP_SCAN_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        UP_SCAN_NS.fetch_add(crate::gpu_gaps::note(Stage::Take, t0), Ordering::Relaxed);
     }
     // Drop write-watch trackers for textures no longer viewed or now GPU-written
     // in one batched `GUARDS` hold outside all descriptor/VIEWED locks.
@@ -1270,7 +1271,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let trackers: Vec<crate::watch::Tracked> = to_detach.iter().filter_map(|t| t.take_tracked()).collect();
         crate::watch::Tracked::drop_many(trackers);
         if let Some(t0) = t_det {
-            UP_DETACH_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            UP_DETACH_NS.fetch_add(crate::gpu_gaps::note(Stage::Take, t0), Ordering::Relaxed);
         }
     }
     for t in &todo {
@@ -1376,7 +1377,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         batch.finish().into_iter().collect()
     };
     if let Some(t0) = t_detile {
-        UP_DETILE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        UP_DETILE_NS.fetch_add(crate::gpu_gaps::note(Stage::Detile, t0), Ordering::Relaxed);
     }
     start_from_twins(seeds, stream, &mut out);
     out

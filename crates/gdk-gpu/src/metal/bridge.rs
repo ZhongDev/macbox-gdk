@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 31;
+pub(crate) const ABI: u64 = 32;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +56,7 @@ pub(crate) enum Call {
     Thread = 24,
     RaysInit = 25,
     RayStructure = 26,
+    Gaps = 27,
 }
 
 /// The kernels of `metal::rays` (`rays_init`); `trace` (1): the tests' too;
@@ -87,9 +88,22 @@ pub(crate) struct RayStructureArgs {
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ThreadArgs {
-    /// 1: submits, 2: presents.
+    /// 1: submits, 2: presents; 0: nothing to note.
     pub(crate) job: u64,
     pub(crate) ok: u64,
+    /// The CPU time it has had.
+    pub(crate) cpu_ns: u64,
+}
+
+/// The gaps between command buffers since the last call (`gpu_gaps`), at most
+/// `room` at `out`; `now`: the bridge's clock, which their times are in.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct GapsArgs {
+    pub(crate) out: u64,
+    pub(crate) room: u64,
+    pub(crate) n: u64,
+    pub(crate) now: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).

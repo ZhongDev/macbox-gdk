@@ -29,8 +29,8 @@ use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
-    ActivityArgs, Bridge, Call, DisplayArgs, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
-    ThreadArgs, WaitArgs, WrapArgs,
+    ActivityArgs, Bridge, Call, DisplayArgs, GapsArgs, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs,
+    SubmitArgs, ThreadArgs, WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
@@ -685,6 +685,9 @@ impl Metal {
                 "metal long frame"
             );
         }
+        if queue::stats_timing_on() {
+            self.note_gaps();
+        }
         (p.sums, p.report_ns) = (sums, 0);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
@@ -790,6 +793,9 @@ impl Metal {
                     "metal cpu breakdown"
                 );
                 tracing::info!(frame, "{}", p.times.line());
+                for line in crate::gpu_gaps::take_lines(frames, crate::pipeline::profile_id::on()) {
+                    tracing::info!(frame, "metal: {line}");
+                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             p.times.clear();
@@ -820,10 +826,28 @@ impl Metal {
     /// Names the calling thread in the thread times of `MACBOX_METAL_STATS`:
     /// it does `job` (1: submits, 2: presents) for the title.
     pub(crate) fn note_thread(&self, job: u64) -> bool {
-        let mut args = ThreadArgs { job, ok: 0 };
+        let mut args = ThreadArgs { job, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Thread, &mut args) };
         args.ok != 0
+    }
+
+    /// The CPU time this thread has had (ns).
+    pub(crate) fn thread_cpu_ns(&self) -> u64 {
+        let mut args = ThreadArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Thread, &mut args) };
+        args.cpu_ns
+    }
+
+    /// Hands the GPU's gaps since the last call to `crate::gpu_gaps`.
+    pub(crate) fn note_gaps(&self) {
+        // More than a frame has; the rest comes with the next call.
+        let mut gaps = [crate::gpu_gaps::Gap::default(); 64];
+        let mut args = GapsArgs { out: gaps.as_mut_ptr() as u64, room: gaps.len() as u64, ..Default::default() };
+        // SAFETY: the entry's struct, and room for so many gaps.
+        unsafe { self.bridge.call(Call::Gaps, &mut args) };
+        crate::gpu_gaps::frame(&gaps[..args.n as usize], args.now, Instant::now());
     }
 
     /// Tells macOS that the player just did something (`crate::user_activity`).

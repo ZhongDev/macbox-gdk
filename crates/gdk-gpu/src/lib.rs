@@ -213,6 +213,10 @@ mod copy_twins;
 // its tests run everywhere.
 #[cfg(any(windows, test))]
 mod frame_times;
+// mac: what the GPU waited for when it stood idle (`MACBOX_METAL_STATS`);
+// plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod gpu_gaps;
 // mac: which deferred clears share a render pass
 // (`MACBOX_METAL_MERGE_CLEARS`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]

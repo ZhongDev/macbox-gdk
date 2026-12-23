@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 31
+#define ABI 32
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -576,6 +576,19 @@ static void heap_pool_usage(u64 used[3], u64 size[3]);
 // Host time of the last commit of title work, under `submit_lock`.
 static double last_commit_at;
 
+// The gaps between command buffers past 1 ms that `gpu_gaps` has not handed
+// over yet, under `gstats_gap_lock` (the oldest go when nobody asks). `kind`:
+// 0 before a submission, 1 before a present. Then the times, in ns as `now_ns`
+// counts: the GPU's last work before it done, the next command buffer
+// committed, taken up by the driver and done with (0: it does not say),
+// started and ended by the GPU.
+struct gpu_gap { u64 kind, serial, from, commit, driver, driven, start, end; };
+enum { GPU_GAPS = 512 };
+static struct gpu_gap gpu_gap_ring[GPU_GAPS];
+static u64 gpu_gap_n, gpu_gap_given;
+// Somebody asks for them (`gpu_gaps`), whatever MACBOX_METAL_STATS says.
+static _Atomic int gpu_gaps_wanted;
+
 // The GPU's idle time before a command buffer that ran from `gpu_start` to
 // `gpu_end`, for the stats line; returns it in seconds (0 if none).
 static double stats_note_gpu_span(double gpu_start, double gpu_end)
@@ -604,16 +617,28 @@ static double stats_note_gpu_span(double gpu_start, double gpu_end)
 // (`kernelStartTime` to `kernelEndTime`, where residency is made) splits the
 // latter: `driver` waited before the driver took the buffer, `in driver` is
 // the driver's own time, `then` the wait for the GPU after it.
-static void note_gpu_gap(id<MTLCommandBuffer> done, const char *what, u64 serial, double committed, double prev_committed)
+// Gaps past 1 ms are kept for the caller (`gpu_gaps`).
+static void note_gpu_gap(id<MTLCommandBuffer> done, int present, u64 serial, double committed, double prev_committed)
 {
     double gap = stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
+    if (gap > 0.001 && gap < 1.0) {
+        double ks = done.kernelStartTime, ke = done.kernelEndTime, start = done.GPUStartTime;
+        int k = ks > 0.0 && ke >= ks;
+        os_unfair_lock_lock(&gstats_gap_lock);
+        gpu_gap_ring[gpu_gap_n++ % GPU_GAPS] = (struct gpu_gap){
+            .kind = (u64)present, .serial = serial, .from = (u64)((start - gap) * 1e9), .commit = (u64)(committed * 1e9),
+            .driver = k ? (u64)(ks * 1e9) : 0, .driven = k ? (u64)(ke * 1e9) : 0,
+            .start = (u64)(start * 1e9), .end = (u64)(done.GPUEndTime * 1e9),
+        };
+        os_unfair_lock_unlock(&gstats_gap_lock);
+    }
     if (gap > 0.1 && gap < 1.0) {
         double ks = done.kernelStartTime, ke = done.kernelEndTime;
         int k = ks > 0.0 && ke >= ks;
         fprintf(stderr,
                 "macbox_metal: GPU idle %.0f ms before %s %llu: committed %.0f ms after the commit before, "
                 "started %.0f ms after its own commit (driver after %.0f ms, in driver %.1f ms, then %.0f ms), ran %.1f ms\n",
-                gap * 1e3, what, serial, (committed - prev_committed) * 1e3, (done.GPUStartTime - committed) * 1e3,
+                gap * 1e3, present ? "the present of frame" : "serial", serial, (committed - prev_committed) * 1e3, (done.GPUStartTime - committed) * 1e3,
                 k ? (ks - committed) * 1e3 : -1.0, k ? (ke - ks) * 1e3 : -1.0, k ? (done.GPUStartTime - ke) * 1e3 : -1.0,
                 (done.GPUEndTime - done.GPUStartTime) * 1e3);
     }
@@ -2838,8 +2863,9 @@ static NTSTATUS present(void *p)
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
-                note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
+            if ((st_on || atomic_load(&gpu_gaps_wanted)) && done.status == MTLCommandBufferStatusCompleted
+                && done.GPUEndTime > done.GPUStartTime)
+                note_gpu_gap(done, 1, shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4) {
@@ -5924,7 +5950,7 @@ static NTSTATUS submit(void *p)
                         u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9); \
                         atomic_fetch_add(gpu_word, cb_ns); \
                         if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns); \
-                        if (st_on) note_gpu_gap(done, "serial", _pre_ser, _pre_at, _pre_prev); \
+                        if (st_on || atomic_load(&gpu_gaps_wanted)) note_gpu_gap(done, 0, _pre_ser, _pre_at, _pre_prev); \
                     } \
                 }]; \
                 attach_residency(_pre_cb); \
@@ -8059,7 +8085,7 @@ static NTSTATUS submit(void *p)
                 u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
                 atomic_fetch_add(gpu_word, cb_ns);
                 if (gprof_sb && recs_heap) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
-                if (st_on) note_gpu_gap(done, "serial", serial, committed, prev_committed);
+                if (st_on || atomic_load(&gpu_gaps_wanted)) note_gpu_gap(done, 0, serial, committed, prev_committed);
             }
             if (gprof_sb && recs_heap) {
                 if (done.status == MTLCommandBufferStatusCompleted && nsamp_cap > 0) {
@@ -8811,11 +8837,21 @@ static NTSTATUS user_activity(void *p)
 }
 
 // 24: the calling thread does `job` (1: submits, 2: presents) for the title,
-// so the thread times of MACBOX_METAL_STATS name it.
-struct thread_args { u64 job, ok; };
+// so the thread times of MACBOX_METAL_STATS name it; 0: nothing to note. Gives
+// the CPU time the thread has had (not by CLOCK_THREAD_CPUTIME_ID: under
+// Rosetta it counts ticks as ns).
+struct thread_args { u64 job, ok, cpu_ns; };
 static NTSTATUS note_thread(void *p)
 {
     struct thread_args *a = p;
+    thread_extended_info_data_t ext;
+    mach_msg_type_number_t ext_n = THREAD_EXTENDED_INFO_COUNT;
+    a->cpu_ns = thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO, (thread_info_t)&ext, &ext_n)
+        == KERN_SUCCESS ? ext.pth_user_time + ext.pth_system_time : 0;
+    if (!a->job) {
+        a->ok = a->cpu_ns != 0;
+        return 0;
+    }
     u64 tid = 0;
     pthread_threadid_np(NULL, &tid);
     os_unfair_lock_lock(&jobs_lock);
@@ -8828,6 +8864,24 @@ static NTSTATUS note_thread(void *p)
         a->ok = 1;
     }
     os_unfair_lock_unlock(&jobs_lock);
+    return 0;
+}
+
+// 27: the gaps noted since the last call (`note_gpu_gap`), oldest first, at
+// most `room` of them at `out`; `n` how many. `now` is the clock they are in.
+// They are noted from the first call on, or with MACBOX_METAL_STATS.
+struct gaps_args { u64 out, room, n, now; };
+static NTSTATUS gpu_gaps(void *p)
+{
+    struct gaps_args *a = p;
+    struct gpu_gap *out = (struct gpu_gap *)(uintptr_t)a->out;
+    a->n = 0;
+    atomic_store(&gpu_gaps_wanted, 1);
+    os_unfair_lock_lock(&gstats_gap_lock);
+    if (gpu_gap_n - gpu_gap_given > GPU_GAPS) gpu_gap_given = gpu_gap_n - GPU_GAPS;
+    while (a->n < a->room && gpu_gap_given < gpu_gap_n) out[a->n++] = gpu_gap_ring[gpu_gap_given++ % GPU_GAPS];
+    os_unfair_lock_unlock(&gstats_gap_lock);
+    a->now = now_ns();
     return 0;
 }
 
@@ -8859,6 +8913,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     note_thread,
     rays_init,
     ray_structure,
+    gpu_gaps,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

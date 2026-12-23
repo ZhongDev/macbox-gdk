@@ -811,9 +811,10 @@ fn spun<T>(_: impl Fn() -> Option<T>) -> Option<T> {
 /// ([`TIMES`]) and by thread (`crate::serial_clocks`).
 fn waited_for_guards(started: std::time::Instant) -> u64 {
     let k = usize::from(!IN_FAULT.with(|f| f.get()));
-    let waited = started.elapsed().as_micros() as u64;
+    let took = started.elapsed();
+    let waited = took.as_micros() as u64;
     #[cfg(test)]
-    guard_bench::waited(started.elapsed());
+    guard_bench::waited(took);
     TIMES[k].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
     // mac: and by thread (`crate::serial_clocks`), log only.
     use crate::serial_clocks::Role;
@@ -827,6 +828,13 @@ fn waited_for_guards(started: std::time::Instant) -> u64 {
         Role::Other
     };
     crate::serial_clocks::guard_wait(role, waited);
+    use crate::gpu_gaps::Stage;
+    let stage = match role {
+        Role::Fault => Stage::FaultWait,
+        Role::Worker => Stage::WorkerWait,
+        Role::Holder | Role::Other => Stage::OtherWait,
+    };
+    crate::gpu_gaps::guard_wait(stage, started, took);
     waited
 }
 

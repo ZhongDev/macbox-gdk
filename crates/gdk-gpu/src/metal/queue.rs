@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use gdk_core::memory_trace::{self, Kind};
 
+use crate::gpu_gaps::{self, Asked, Stage};
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
@@ -108,11 +109,13 @@ enum SubmitJob {
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
         owed: Owed,
+        asked: Asked,
     },
     Uploads {
         seq: u64,
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
+        asked: Asked,
     },
     Signal {
         fence: usize,
@@ -129,6 +132,7 @@ enum SubmitJob {
         /// `MACBOX_SNAP_DIR`: the snapshot this present takes, decided
         /// in the title's present order.
         snap: Option<super::snap::Due>,
+        asked: Asked,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
@@ -346,7 +350,9 @@ pub(crate) fn present(
         super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref(), snap);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
+        let (since, asked) = (gpu_gaps::on().then(std::time::Instant::now), Asked::present());
         m.present(frame, size, tex_h, ov_h, flags, true);
+        gpu_gaps::did(Stage::Present, since, asked);
         return;
     }
     {
@@ -356,14 +362,14 @@ pub(crate) fn present(
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         if let Some(full) = full {
-            PRESENT_WAIT_NS.fetch_add(full.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            PRESENT_WAIT_NS.fetch_add(gpu_gaps::note(Stage::PresentWait, full), Ordering::Relaxed);
         }
         *pending += 1;
     }
     // Here rather than on the worker: pass dumps are armed and disarmed
     // between the title's presents, whatever the worker's lag.
     let snap = super::snap::before_present(frame);
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay, flags, snap });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay, flags, snap, asked: Asked::present() });
 }
 
 /// Diagnostic (`MACBOX_METAL_SYNC=1`, off by default): each submission
@@ -415,7 +421,7 @@ pub(crate) fn flush_submits() {
 /// anything was finished.
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
-    let _paying = PAYING.lock().unwrap_or_else(|e| e.into_inner());
+    let _paying = gpu_gaps::locked(try_paying(), || PAYING.lock().unwrap_or_else(|e| e.into_inner()));
     advance_finished_tokens();
     let done = m.completed();
     let finished: Vec<Owed> = {
@@ -480,7 +486,8 @@ fn pump(s: &mut State) -> u32 {
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
         // capture a token >= this batch's `seq`.
-        let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let building = &super::memory::BUILDING;
+        let _building = gpu_gaps::locked(building.try_read().ok(), || building.read().unwrap_or_else(|e| e.into_inner()));
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
@@ -522,7 +529,7 @@ fn pump(s: &mut State) -> u32 {
                         })
                     });
                     if let Some(t0) = t0 {
-                        RESOLVE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        RESOLVE_NS.fetch_add(gpu_gaps::note(Stage::Resolve, t0), Ordering::Relaxed);
                         RESOLVE_SEGS.fetch_add(1, Ordering::Relaxed);
                     }
                     o.pins.extend_from(resolved_pins);
@@ -543,7 +550,7 @@ fn pump(s: &mut State) -> u32 {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
+        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o, asked: Asked::lists() });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
@@ -649,10 +656,11 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
     let timed = stats_timing_on();
-    let entered = timed.then(std::time::Instant::now);
+    let cpu_ns = || super::metal().map_or(0, |m| m.thread_cpu_ns());
     if timed {
         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
         note_thread(SUBMITS);
+        gpu_gaps::enter(std::time::Instant::now(), cpu_ns());
     }
     // Pay completed GPU work first so `finish_downloads` / `texback` writes
     // are visible to `sync_heaps` and `upload_viewed` on this same frame.
@@ -662,17 +670,17 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();
     if let Some(t0) = t0 {
-        COMPLETE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        COMPLETE_NS.fetch_add(gpu_gaps::note(Stage::Complete, t0), Ordering::Relaxed);
     }
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
     let t1 = timed.then(std::time::Instant::now);
     crate::descriptor::sync_heaps();
     if let Some(t1) = t1 {
-        SYNC_HEAPS_NS.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        SYNC_HEAPS_NS.fetch_add(gpu_gaps::note(Stage::Sync, t1), Ordering::Relaxed);
     }
     upload_viewed();
-    let mut s = state();
+    let mut s = gpu_gaps::locked(try_state(), state);
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
             let waits = segment.waits.clone();
@@ -681,8 +689,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     }
     pump(&mut s);
     drop(s);
-    if let Some(entered) = entered {
-        EXEC_NS.fetch_add(entered.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if timed {
+        EXEC_NS.fetch_add(gpu_gaps::leave(cpu_ns()), Ordering::Relaxed);
     }
 }
 
@@ -805,7 +813,7 @@ pub(crate) fn take_uploads(frame: u64, full: bool) -> (super::Stream, Vec<super:
 }
 
 fn upload_viewed() {
-    let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = gpu_gaps::locked(UPLOAD_LOCK.try_lock().ok(), || UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
     let frame = crate::frame::current();
     let full = {
         let mut s = state();
@@ -824,7 +832,7 @@ fn upload_viewed() {
     }
     let started = std::time::Instant::now();
     let (uploads, staging) = take_uploads(frame, full);
-    let elapsed = started.elapsed().as_nanos() as u64;
+    let elapsed = gpu_gaps::note(Stage::Upload, started);
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     if stats_timing_on() {
         if full {
@@ -837,7 +845,7 @@ fn upload_viewed() {
     if uploads.is_empty() {
         return;
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, asked: Asked::lists() });
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
@@ -932,10 +940,10 @@ fn workers() {
                     // and coalesce back-to-back queued non-empty Batches up to 56k words so
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, mut stream, staging }
+                        SubmitJob::Uploads { seq: up_seq, mut stream, staging, .. }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed, asked }) = q.pop_front() else {
                                 unreachable!()
                             };
                             let up = stream.sealed();
@@ -944,11 +952,11 @@ fn workers() {
                             combined.push(super::Stream::BARRIER_WORD);
                             combined.extend_from_slice(&words);
                             owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
+                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed, asked }
                         }
                         other => other,
                     };
-                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
+                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed, .. } = job
                         && !words.is_empty()
                     {
                         const MAX_MERGED_WORDS: usize = 56_000;
@@ -957,8 +965,13 @@ fn workers() {
                             Some(SubmitJob::Batch { words: next, .. })
                                 if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
                         ) {
-                            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
-                                q.pop_front()
+                            let Some(SubmitJob::Batch {
+                                seq: next_seq,
+                                words: next_words,
+                                keep_bytes: next_keep,
+                                owed: next_owed,
+                                ..
+                            }) = q.pop_front()
                             else {
                                 unreachable!()
                             };
@@ -976,8 +989,9 @@ fn workers() {
                     }
                     job
                 };
+                let since = gpu_gaps::on().then(std::time::Instant::now);
                 match job {
-                    SubmitJob::Batch { seq, words, keep_bytes, owed } => {
+                    SubmitJob::Batch { seq, words, keep_bytes, owed, asked } => {
                         if words.is_empty() {
                             let paying = try_paying();
                             let (pay_now, last) = {
@@ -1002,6 +1016,7 @@ fn workers() {
                             continue;
                         }
                         let res = m.submit_words(&words);
+                        gpu_gaps::did(Stage::Encode, since, asked);
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -1034,8 +1049,9 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Uploads { seq, mut stream, staging } => {
+                    SubmitJob::Uploads { seq, mut stream, staging, asked } => {
                         let res = m.submit(&mut stream);
+                        gpu_gaps::did(Stage::Encode, since, asked);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
@@ -1077,12 +1093,13 @@ fn workers() {
                             crate::fence::let_go(fence as This);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay, flags, snap } => {
+                    SubmitJob::Present { frame, size, texture, overlay, flags, snap, asked } => {
                         note_present_on_submit(frame);
                         super::snap::at_present(m, frame, texture.as_ref(), overlay.as_ref(), snap);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         m.present(frame, size, tex_h, ov_h, flags, false);
+                        gpu_gaps::did(Stage::Present, since, asked);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());

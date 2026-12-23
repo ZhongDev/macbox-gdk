@@ -3789,6 +3789,75 @@ fn wait_for_word(at: u64, value: u64) {
     }
 }
 
+/// The title's thread gives a submission 12 ms late, reading textures: the
+/// GPU's gap before it is that stage's (`crate::gpu_gaps`), and work let go
+/// late by a thread of ours was held.
+#[test]
+fn a_gap_before_a_late_submission_is_its_stages() {
+    use crate::gpu_gaps::{self, Stage};
+    let Some(m) = bridge("a_gap_before_a_late_submission_is_its_stages") else { return };
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let queue = memory.at as usize + 0x100;
+    let done = memory.at as u64;
+    let give = |value: u64| {
+        let mut segment = crate::list::metal::Segment::default();
+        segment.stream.fill(w.handle, 4096, 1 << 16, 0);
+        segment.after = vec![(done, crate::queue::Written::Value(value), 8)];
+        queue::hold(queue, std::sync::Arc::new(segment));
+    };
+    gpu_gaps::seam::note_all(true);
+    m.note_gaps();
+    gpu_gaps::enter(Instant::now(), 0);
+    give(1);
+    gpu_gaps::leave(0);
+    wait_for_word(done, 1);
+    let serial = m.completed();
+
+    let late = Duration::from_millis(12);
+    let reads = |in_execute: bool| {
+        if in_execute {
+            gpu_gaps::enter(Instant::now(), 0);
+        }
+        let since = Instant::now();
+        std::thread::sleep(late);
+        gpu_gaps::note(Stage::Detile, since);
+        give(if in_execute { 2 } else { 3 });
+        if in_execute {
+            gpu_gaps::leave(0);
+        }
+    };
+    reads(true);
+    wait_for_word(done, 2);
+    reads(false);
+    wait_for_word(done, 3);
+    m.note_gaps();
+    m.note_gaps();
+    gpu_gaps::seam::note_all(false);
+
+    for (serial, stage) in [(serial + 1, Stage::Detile), (serial + 2, Stage::Held)] {
+        let (long, parts) = gpu_gaps::seam::before(serial).expect("the GPU stood idle before it");
+        println!("{:.2} ms before serial {serial}: {parts:?}", long as f64 / 1e6);
+        let its = parts.iter().find(|p| p.0 == stage).map_or(0, |p| p.1);
+        assert!(its >= 11_000_000 && its <= long, "{stage:?} had {its} ns of {long}: {parts:?}");
+    }
+    for line in gpu_gaps::take_lines(1.0, true) {
+        println!("{line}");
+    }
+    m.release(w.handle);
+}
+
+/// A thread's CPU time is told in ns, also under Rosetta, whose
+/// CLOCK_THREAD_CPUTIME_ID has 24 of them in a microsecond.
+#[test]
+fn a_threads_cpu_time_is_in_ns() {
+    let Some(m) = bridge("a_threads_cpu_time_is_in_ns") else { return };
+    let (since, had) = (Instant::now(), m.thread_cpu_ns());
+    while since.elapsed() < Duration::from_millis(40) {}
+    let ran = m.thread_cpu_ns() - had;
+    assert!((4_000_000..=since.elapsed().as_nanos() as u64 + 1_000_000).contains(&ran), "{ran} ns of 40 ms");
+}
+
 #[test]
 fn a_cpu_signal_runs_work_held_behind_its_fence_at_once() {
     use crate::object::{HRESULT, S_OK, This, slot};
