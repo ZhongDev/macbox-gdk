@@ -248,6 +248,10 @@ mod carve_set;
 mod one_range;
 #[cfg(windows)]
 mod alias_verify;
+// mac: which pages the guards made read-only, as a table of bits; plain std,
+// so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod page_bits;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

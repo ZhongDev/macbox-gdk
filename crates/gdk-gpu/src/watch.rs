@@ -305,7 +305,7 @@ pub(crate) struct Tracked {
 
 struct Guards {
     /// Blocks (pages) we made read-only.
-    protected: BTreeSet<usize>,
+    protected: crate::page_bits::PageBits,
     /// The trackers holding each page.
     holders: BTreeMap<usize, Vec<Arc<Changed>>>,
     /// Pages `[first, last)` of writes the guards do not see that are under
@@ -384,7 +384,7 @@ impl Guards {
 /// `MACBOX_NMT_COPIES` asks for it ([`guards_read`]); everything else, and
 /// everything without the switch, takes it for writing ([`guards`]).
 static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
-    protected: BTreeSet::new(),
+    protected: crate::page_bits::PageBits::new(),
     holders: BTreeMap::new(),
     busy: Vec::new(),
     alias_of: BTreeMap::new(),
@@ -1547,7 +1547,7 @@ fn open_ranges_with_mask(
                 let mut g = guards();
                 let mut out = Vec::new();
                 for &(first, last) in ranges {
-                    for &p in g.protected.range(first..last) {
+                    for p in g.protected.range(first..last) {
                         if page_stripe(p) == s {
                             out.push(p);
                         }
@@ -2440,8 +2440,8 @@ impl Tracked {
             let vetted = vetted_pages();
             // Chunk the shared `GUARDS.read()` pass so waiting write faults never
             // stall behind a multi-thousand-page scan + `clear_taken`, and walk
-            // contiguous runs via `BTreeSet`/`BTreeMap::range` instead of per-page
-            // root-to-leaf descents.
+            // contiguous runs of the maps via `BTreeMap::range` instead of
+            // per-page root-to-leaf descents.
             const READ_CHUNK: usize = 256;
             let (mut need_write, pre_asked) = if use_locks {
                 let t_rd = timed.then(std::time::Instant::now);
@@ -2467,14 +2467,10 @@ impl Tracked {
                             }
                             let r0 = chunk[i];
                             let r1 = chunk[j - 1] + 1;
-                            let mut prot_it = g.protected.range(r0..r1).copied().peekable();
                             let mut alias_it = g.alias_of.range(r0..r1).peekable();
                             let mut open_it = check_open.then(|| g.open.range(r0..r1).peekable());
                             for p in r0..r1 {
-                                while prot_it.peek().is_some_and(|&q| q < p) {
-                                    prot_it.next();
-                                }
-                                let is_guarded = prot_it.peek() == Some(&p);
+                                let is_guarded = g.protected.contains(&p);
                                 while alias_it.peek().is_some_and(|&(&q, _)| q < p) {
                                     alias_it.next();
                                 }
@@ -3367,7 +3363,7 @@ fn mark_changed_with_aliases(g: &mut Guards, first: usize, last: usize, save: bo
 /// `g.protected` until opened via [`open_pages_by_stripe`] outside `GUARDS`).
 fn changed_collect_guarded(g: &mut Guards, first: usize, last: usize, save: bool, guarded_out: &mut Vec<usize>) {
     mark_changed_with_aliases(g, first, last, save);
-    guarded_out.extend(g.protected.range(first..last).copied());
+    guarded_out.extend(g.protected.range(first..last));
 }
 
 /// Marks `[first, last)` changed in the trackers holding its pages,
@@ -3710,7 +3706,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         // Only lock `PAGE_LOCKS[s]` for stripes that currently hold protected
         // pages in `[first, last)` or have a concurrent `protect_*` in flight.
         let mut mask = [0u64; STRIPE_MASK_WORDS];
-        for &p in g.protected.range(first..last) {
+        for p in g.protected.range(first..last) {
             let s = page_stripe(p);
             mask[s >> 6] |= 1u64 << (s & 63);
         }

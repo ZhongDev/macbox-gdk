@@ -14,7 +14,8 @@
 //!    beside a thread that takes them again without a pause;
 //! 4. a made-up frame at a busy frame's rate, the threads writing each at
 //!    times of its own, then all at once;
-//! 5. the set of guarded pages as it is (a tree) against a table of bits.
+//! 5. the set of guarded pages, a table of bits (`crate::page_bits`), against
+//!    the tree it was.
 //!
 //! Parts 3 and 4 run each way of waiting in turn: asleep at once
 //! (`MACBOX_GUARD_SPIN=0`), and after a spin of 10 or of 50 us, which is what
@@ -807,49 +808,23 @@ fn made_up_frame(world: &World, tick: f64, frames: usize, writers: usize, when: 
     }
 }
 
-/// Bits of the pages below 1 TiB in words, found with no search.
-struct Bits(Vec<u64>);
-
-impl Bits {
-    fn has(&self, page: usize) -> bool {
-        self.0[page / 64] >> (page % 64) & 1 != 0
-    }
-    fn set(&mut self, page: usize) {
-        self.0[page / 64] |= 1 << (page % 64);
-    }
-    fn unset(&mut self, page: usize) -> bool {
-        let had = self.has(page);
-        self.0[page / 64] &= !(1 << (page % 64));
-        had
-    }
-}
-
 /// Part 5.
 fn sets(tick: f64) {
-    // The pages guarded now, moved below 1 TiB with their distances kept.
-    let (tree, holders) = {
+    let (pages, holders) = {
         let g = super::guards();
         (
-            g.protected.clone(),
+            g.protected.range(0..usize::MAX).collect::<Vec<usize>>(),
             g.holders
                 .iter()
                 .map(|(&p, h)| (p, h.len()))
                 .collect::<BTreeMap<usize, usize>>(),
         )
     };
-    let low = *tree.first().expect("guarded pages");
-    let span = tree.last().unwrap() - low + 1;
-    let mut tree: BTreeSet<usize> = tree.into_iter().map(|p| p - low).collect();
-    let holders: BTreeMap<usize, usize> = holders
-        .into_iter()
-        .filter(|(p, _)| *p >= low)
-        .map(|(p, n)| (p - low, n))
-        .collect();
-    let mut bits = Bits(vec![0; span.div_ceil(64) + 1]);
-    for &p in &tree {
-        bits.set(p);
+    let mut tree: BTreeSet<usize> = pages.iter().copied().collect();
+    let mut bits = crate::page_bits::PageBits::new();
+    for &p in &pages {
+        bits.insert(p);
     }
-    let pages: Vec<usize> = tree.iter().copied().collect();
     let mut rng = Rng(77);
     let asked: Vec<usize> = (0..200_000)
         .map(|_| pages[rng.below(pages.len())])
@@ -888,22 +863,24 @@ fn sets(tick: f64) {
     row("tree: is a page in it", &mut |p| {
         usize::from(tree.contains(&p))
     });
-    row("bits: is a page in it", &mut |p| usize::from(bits.has(p)));
+    row("bits: is a page in it", &mut |p| {
+        usize::from(bits.contains(&p))
+    });
     row("tree: out and in again", &mut |p| {
         let had = tree.remove(&p);
         tree.insert(p);
         usize::from(had)
     });
     row("bits: out and in again", &mut |p| {
-        let had = bits.unset(p);
-        bits.set(p);
+        let had = bits.remove(&p);
+        bits.insert(p);
         usize::from(had)
     });
     row("tree: the pages of a 4 MiB stripe", &mut |p| {
         tree.range(p & !63..(p & !63) + 64).count()
     });
     row("bits: the pages of a 4 MiB stripe", &mut |p| {
-        bits.0[p / 64].count_ones() as usize
+        bits.range(p & !63..(p & !63) + 64).count()
     });
     row("the holders' tree: who holds a page", &mut |p| {
         holders.get(&p).copied().unwrap_or(0)
