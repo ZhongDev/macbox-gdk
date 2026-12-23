@@ -1684,7 +1684,8 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        Ok(if float { self.as_int(r) } else { r })
+        let r = if float { self.as_int(r) } else { r };
+        Ok(if prefix.is_none() && !op.counts() { self.helper_takes_own(x, r) } else { r })
     }
 
     /// What comes before the blocks: their DXIL blocks and loop counters,

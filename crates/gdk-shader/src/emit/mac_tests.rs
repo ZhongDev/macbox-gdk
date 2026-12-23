@@ -181,6 +181,7 @@ const EARLY: Mac = Mac {
     mesh_keeps_maxima: false,
     no_class_runs: false,
     no_mask_join_dead: false,
+    no_helper_waves: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -483,6 +484,7 @@ const WRITERS: Mac = Mac {
     mesh_keeps_maxima: false,
     no_class_runs: false,
     no_mask_join_dead: false,
+    no_helper_waves: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a
@@ -894,5 +896,65 @@ fn many_lanes_in_random_order_leave_the_maximum() {
                 lanes_n = lanes.len()
             );
         }
+    }
+}
+
+// ---- Helper lanes (`Lower::helper_takes_own`) ----
+
+/// A wave32 pixel program that exports what `op` (a VOP2 opcode) makes of
+/// the lanes' numbers over the whole wave, the way the console compiler
+/// expands it, with `identity` in the lanes outside EXEC; or, without an
+/// `op`, the number of EXEC's lowest lane by `v_readlane_b32`.
+fn over_the_wave(op: Option<(u32, u32)>) -> NativeProgram {
+    let vop3 = |op: u32, dst: u32, src0: u32, src1: u32, src2: u32| [0xD400_0000 | op << 16 | dst, src0 | src1 << 9 | src2 << 18];
+    let mut w = vop3(0x365, 1, 193, 128, 0).to_vec(); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    match op {
+        None => {
+            w.push(0xBE83_137E); // s_ff1_i32_b32 s3, exec_lo
+            w.extend(vop3(0x360, 2, 256 + 1, 3, 0)); // v_readlane_b32 s2, v1, s3
+        }
+        Some((op, identity)) => {
+            let v5 = op << 25 | 5 << 17 | 5 << 9; // v_<op> v5, <src0>, v5
+            w.push(0xBE80_3DC1); // s_or_saveexec_b32 s0, -1
+            w.extend(vop3(0x101, 5, identity, 256 + 1, 0)); // v_cndmask_b32 v5, <identity>, v1, s0
+            for lanes in [[1, 0, 3, 2, 5, 4, 7, 6], [2, 2, 0, 0, 6, 6, 4, 4], [4, 4, 4, 4, 0, 0, 0, 0]] {
+                let sel = (0..8).fold(0, |s, i| s | lanes[i] << (3 * i));
+                w.extend([v5 | 0xE9, sel << 8 | 5]); // dpp8
+            }
+            w.extend([v5 | 0xFA, 0xFF00_0000 | 1 << 19 | 0x140 << 8 | 5]); // row_mirror
+            w.extend(vop3(0x378, 8, 256 + 5, 128, 128)); // v_permlanex16_b32 v8, v5, 0, 0
+            w.push(v5 | (256 + 8));
+            w.extend(vop3(0x360, 2, 256 + 5, 128, 0)); // v_readlane_b32 s2, v5, 0
+            w.push(0xBEFE_0300); // s_mov_b32 exec_lo, s0
+        }
+    }
+    w.extend([v_mov(0, 2), 0xF800_180F, 0, S_ENDPGM]); // v_mov_b32 v0, s2; exp mrt0 v0, v0, v0, v0
+    pixel(&w, 0, POSITION)
+}
+
+/// A helper lane takes its own value from what the same value twice does
+/// not change, and from a lane read; from a sum it takes what the host
+/// gives. With `MACBOX_HELPER_WAVES=0` it does from all of them. (On the
+/// GPU: gdk-gpu's `metal::tests::helper_lanes`.)
+#[test]
+fn helper_lanes_take_their_own_value_from_wave_minimums_and_lane_reads() {
+    const MINUS_1: u32 = 193;
+    let (min, max, and, or, xor, add) = (0x13, 0x14, 0x1B, 0x1C, 0x1D, 0x25);
+    let tests = [
+        (None, 1),
+        (Some((min, MINUS_1)), 1),
+        (Some((max, 128)), 1),
+        (Some((and, MINUS_1)), 1),
+        (Some((or, 128)), 1),
+        (Some((xor, 128)), 0),
+        (Some((add, 128)), 0),
+    ];
+    for (op, helpers) in tests {
+        let native = over_the_wave(op);
+        let own = lowered(&native, vec![target()], Mac::default());
+        assert!(own.wave_ops, "{op:x?}");
+        assert_eq!(own.lock_calls[0], helpers, "{op:x?}");
+        let before = lowered(&native, vec![target()], Mac { no_helper_waves: true, ..Mac::default() });
+        assert_eq!(before.lock_calls[0], 0, "{op:x?}");
     }
 }

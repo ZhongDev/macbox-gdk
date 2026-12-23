@@ -945,6 +945,7 @@ impl<'a> Lower<'a> {
                 }
                 let lane = self.own_half_lane(lane);
                 let r = self.read_lane(a, lane);
+                let r = self.helper_takes_own(a, r);
                 int(self, r)
             }
             "v_writelane_b32" => {

@@ -343,6 +343,20 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
+    /// [`Self::helper_reads_own`] for a lane read (`v_readlane_b32`) and for
+    /// a wave reduction that the same value twice does not change (a
+    /// minimum, a maximum, `and`, `or`), whose loops serve one distinct
+    /// value a round alike: once only helper lanes are left the host reads no
+    /// lane for them. (Seen on Apple's GPUs, in every quad an edge crosses.)
+    /// Not for a sum or count: a lane's own term is no answer to those.
+    /// Not with `Mac::no_helper_waves`.
+    pub(super) fn helper_takes_own(&mut self, own: V, wave: V) -> V {
+        if self.x.mac.no_helper_waves {
+            return wave;
+        }
+        self.helper_reads_own(own, wave)
+    }
+
     pub(super) fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,

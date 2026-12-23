@@ -828,6 +828,17 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And helper lanes with the host's answer from wave reductions and lane
+    // reads, as before (`MACBOX_HELPER_WAVES=0`); with their own value (the
+    // default), nothing.
+    let key = if options.no_helper_waves {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no helper waves");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `MACBOX_READ_MARKS=0|host|verify`, `MACBOX_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -964,6 +975,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_fast_min_max: crate::mac_switches::no_fast_min_max(),
         no_class_runs: crate::mac_switches::no_class_runs(),
         no_mask_join_dead: crate::mac_switches::no_mask_join_dead(),
+        no_helper_waves: crate::mac_switches::no_helper_waves(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -2001,6 +2013,15 @@ mod tests {
         let joined = gdk_shader::emit::Options::default();
         let before = gdk_shader::emit::Options { no_mask_join_dead: true, ..joined };
         assert_ne!(translation_build(joined), translation_build(before));
+    }
+
+    /// Helper lanes' answers as before (`Options::no_helper_waves`) change
+    /// translations, so the cache keys on it.
+    #[test]
+    fn the_cache_keys_on_no_helper_waves() {
+        let own = gdk_shader::emit::Options::default();
+        let before = gdk_shader::emit::Options { no_helper_waves: true, ..own };
+        assert_ne!(translation_build(own), translation_build(before));
     }
 
     /// Each kind of mark left out (mac, prep115: `MACBOX_READ_MARKS=0`,

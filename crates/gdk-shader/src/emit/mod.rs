@@ -1337,6 +1337,13 @@ pub struct Options {
     /// reads the register before it is overwritten (`lower::phis`). The
     /// shader cache keys on it. Mac.
     pub no_mask_join_dead: bool,
+    /// Helper lanes of a pixel program take what the host gives them from a
+    /// wave minimum, maximum, bitwise and or or, and from a lane read, as
+    /// before (`MACBOX_HELPER_WAVES=0`): nothing once they are alone in a
+    /// loop, which then runs to its limit. By default they take their own
+    /// value, as from a first-lane read (`lower::Lower::helper_reads_own`).
+    /// The shader cache keys on it. Mac.
+    pub no_helper_waves: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1979,6 +1986,7 @@ fn emit_form_with(
             mesh_keeps_maxima: options.mesh_keeps_maxima,
             no_class_runs: options.no_class_runs,
             no_mask_join_dead: options.no_mask_join_dead,
+            no_helper_waves: options.no_helper_waves,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

@@ -351,6 +351,10 @@ pub(crate) struct Mac {
     /// A lane mask joined with a number no lane reads as one refuses the
     /// program, as before (`emit::Options::no_mask_join_dead`).
     pub no_mask_join_dead: bool,
+    /// Only a first-lane read gives a helper lane its own value, not wave
+    /// reductions and lane reads, as before
+    /// (`emit::Options::no_helper_waves`).
+    pub no_helper_waves: bool,
 }
 
 thread_local! {
