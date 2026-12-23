@@ -271,6 +271,9 @@ tools/macos/test-metal.sh --release -p gdk-gpu --lib guard_bench -- --ignored --
 # What the locks all threads share cost those that write views and record lists (idle machine)
 tools/macos/test-metal.sh --release -p gdk-gpu --lib lock_bench -- --ignored --nocapture
 
+# What recording a draw and a dispatch costs a title's threads (idle machine)
+tools/macos/test-metal.sh --release -p gdk-gpu --lib record_bench -- --ignored --nocapture
+
 # The bridge's MACBOX_METAL_STATS report (no Wine needed)
 tools/macos/test-metal-stats.sh
 

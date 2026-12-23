@@ -28,26 +28,26 @@ use std::time::{Duration, Instant};
 
 use crate::object::{Iid, S_OK, This, guid};
 
-mod gfx10;
+pub(crate) mod gfx10;
 
 /// The render target's width and height, and the compute shader's group
 /// size (the compute shader's own constants).
-const SIZE: u32 = 64;
-const GROUP: u32 = 8;
+pub(crate) const SIZE: u32 = 64;
+pub(crate) const GROUP: u32 = 8;
 
-const QUEUE: Iid = guid(
+pub(crate) const QUEUE: Iid = guid(
     0x0ec870a6,
     0x5d7e,
     0x4c22,
     [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
 );
-const ALLOCATOR: Iid = guid(
+pub(crate) const ALLOCATOR: Iid = guid(
     0x6102dee4,
     0xaf59,
     0x4b09,
     [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
 );
-const LIST: Iid = guid(
+pub(crate) const LIST: Iid = guid(
     0x5b160d0f,
     0xac1b,
     0x4185,
@@ -65,7 +65,7 @@ const RESOURCE: Iid = guid(
     0x4059,
     [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
 );
-const FENCE: Iid = guid(
+pub(crate) const FENCE: Iid = guid(
     0x0a753dcf,
     0xc4d8,
     0x4b91,
@@ -80,17 +80,17 @@ const PIPELINE: Iid = guid(
 
 // DXGI formats.
 pub(crate) const RGBA8: u32 = 28;
-const D32: u32 = 40;
+pub(crate) const D32: u32 = 40;
 const RG32F: u32 = 16;
 const RGB32F: u32 = 6;
-const R16U: u32 = 57;
-const R32_TYPELESS: u32 = 39;
+pub(crate) const R16U: u32 = 57;
+pub(crate) const R32_TYPELESS: u32 = 39;
 
 // Resource states.
 const COMMON: u32 = 0;
-const RENDER_TARGET: u32 = 0x4;
-const UNORDERED: u32 = 0x8;
-const DEPTH_WRITE: u32 = 0x10;
+pub(crate) const RENDER_TARGET: u32 = 0x4;
+pub(crate) const UNORDERED: u32 = 0x8;
+pub(crate) const DEPTH_WRITE: u32 = 0x10;
 const NON_PIXEL: u32 = 0x40;
 pub(crate) const PIXEL: u32 = 0x80;
 pub(crate) const GENERIC_READ: u32 = 0xAC3;
@@ -142,8 +142,8 @@ pub(crate) struct ResourceDesc {
 
 #[repr(C)]
 pub(crate) struct ClearValue {
-    format: u32,
-    value: [f32; 4],
+    pub(crate) format: u32,
+    pub(crate) value: [f32; 4],
 }
 
 #[repr(C)]
@@ -157,10 +157,10 @@ struct Barrier {
 }
 
 #[repr(C)]
-struct BufferView {
-    address: u64,
-    size: u32,
-    stride_or_format: u32,
+pub(crate) struct BufferView {
+    pub(crate) address: u64,
+    pub(crate) size: u32,
+    pub(crate) stride_or_format: u32,
 }
 
 #[repr(C)]
@@ -617,28 +617,9 @@ fn thread_cpu() -> Duration {
     Duration::from_nanos((v(user) + v(kernel)) * 100)
 }
 
-#[test]
-#[ignore = "a benchmark: run alone, in release"]
-fn list_calls() {
-    if crate::host::host().is_none() {
-        return; // no host GPU here
-    }
-    let threads = env("LIST_BENCH_THREADS", 5);
-    let draws = env("LIST_BENCH_DRAWS", 1600);
-    let frames = env("LIST_BENCH_FRAMES", 10);
+/// A graphics pipeline of a vertex and a pixel shader of [`gfx10`]'s.
+pub(crate) fn graphics_pipeline(vertex: &[u8], pixel: &[u8]) -> This {
     let device = crate::device::device();
-
-    let (views_heap, view_cpu, view_gpu) = heap(0, THREAD_VIEWS * (threads + 1), true);
-    let (samplers_heap, sampler_cpu, sampler_gpu) = heap(1, 16, true);
-    let (_staging, staging_cpu, _) = heap(0, 16, false);
-    let (_targets, rtv_cpu, _) = heap(2, threads, false);
-    let (_depths, dsv_cpu, _) = heap(3, threads, false);
-
-    let shaders = [
-        gfx10::vertex_container(),
-        gfx10::pixel_container(),
-        gfx10::compute_container(),
-    ];
     let names = [c"POSITION", c"NORMAL", c"TEXCOORD"];
     let elements: Vec<InputElement> = [(RGB32F, 0), (RGB32F, 12), (RG32F, 24)]
         .iter()
@@ -655,8 +636,8 @@ fn list_calls() {
         .collect();
     let mut s = Stream::default();
     s.push(0, &0u64.to_le_bytes(), true);
-    s.push(1, &pointer(shaders[0].as_ptr(), shaders[0].len()), true);
-    s.push(2, &pointer(shaders[1].as_ptr(), shaders[1].len()), true);
+    s.push(1, &pointer(vertex.as_ptr(), vertex.len()), true);
+    s.push(2, &pointer(pixel.as_ptr(), pixel.len()), true);
     s.push(10, &words(&[3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]), false);
     let keep = [1, 1, 1, 8];
     let mut depth = vec![1, 1, 2, 0, 0xffff];
@@ -681,10 +662,16 @@ fn list_calls() {
         &mut graphics
     );
     assert_eq!(hr, S_OK, "the graphics pipeline");
+    graphics
+}
+
+/// A compute pipeline.
+pub(crate) fn compute_pipeline(shader: &[u8]) -> This {
+    let device = crate::device::device();
     let desc = ComputeDesc {
         root: std::ptr::null(),
-        code: shaders[2].as_ptr(),
-        size: shaders[2].len(),
+        code: shader.as_ptr(),
+        size: shader.len(),
     };
     let mut compute = std::ptr::null();
     let hr = call!(
@@ -696,6 +683,33 @@ fn list_calls() {
         &mut compute
     );
     assert_eq!(hr, S_OK, "the compute pipeline");
+    compute
+}
+
+#[test]
+#[ignore = "a benchmark: run alone, in release"]
+fn list_calls() {
+    if crate::host::host().is_none() {
+        return; // no host GPU here
+    }
+    let threads = env("LIST_BENCH_THREADS", 5);
+    let draws = env("LIST_BENCH_DRAWS", 1600);
+    let frames = env("LIST_BENCH_FRAMES", 10);
+    let device = crate::device::device();
+
+    let (views_heap, view_cpu, view_gpu) = heap(0, THREAD_VIEWS * (threads + 1), true);
+    let (samplers_heap, sampler_cpu, sampler_gpu) = heap(1, 16, true);
+    let (_staging, staging_cpu, _) = heap(0, 16, false);
+    let (_targets, rtv_cpu, _) = heap(2, threads, false);
+    let (_depths, dsv_cpu, _) = heap(3, threads, false);
+
+    let shaders = [
+        gfx10::vertex_container(),
+        gfx10::pixel_container(0, 0),
+        gfx10::compute_container(),
+    ];
+    let graphics = graphics_pipeline(&shaders[0], &shaders[1]);
+    let compute = compute_pipeline(&shaders[2]);
 
     // Shared buffers and views: the scene's constants (view 0), the
     // texture (view 5, and the copies' source), a sampler.

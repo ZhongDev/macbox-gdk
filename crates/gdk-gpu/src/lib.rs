@@ -109,6 +109,10 @@ mod list_bench;
 // default).
 #[cfg(all(windows, test))]
 mod lock_bench;
+// mac: times recording draws and dispatches on the Metal backend (ignored by
+// default).
+#[cfg(all(windows, test))]
+mod record_bench;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

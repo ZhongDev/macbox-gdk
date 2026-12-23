@@ -186,12 +186,24 @@ fn vertex() -> Vec<u32> {
 /// the draw's, s2 the texture's, s3 the sampler's, then (s4) the
 /// primitive's attribute location. The perspective-centre
 /// barycentrics arrive in v0-v1. Colour = texture x (ambient + n.l x
-/// light) x albedo + specular x (n.h)^shininess x light + emitted.
-fn pixel() -> Vec<u32> {
+/// light) x albedo + specular x (n.h)^shininess x light + emitted. With
+/// `more` views in the draw's table, the first dword of each is added, of
+/// the root view (s4-s5) and of the root constants (s6-s9).
+fn pixel(more: u32) -> Vec<u32> {
     let mut a = Asm::default();
     // The primitive's attribute location arrives after the user data;
     // interpolation reads it from M0.
-    a.s_mov(124, 4);
+    a.s_mov(124, if more == 0 { 4 } else { 10 });
+    if more != 0 {
+        // A buffer descriptor (s[72:75]) of the root view's 256 bytes.
+        a.s_mov(72, 4);
+        a.s_mov(73, 5);
+        a.s_movk(74, 256);
+        a.s_mov(75, ZERO);
+        a.s_mov(77, 6);
+        a.smem(8, 76, 72, 0); // s_buffer_load_dword s76
+        a.wait_scalar();
+    }
     a.table(6, 0);
     a.smem(2, 8, 6, 0); // s_load_dwordx4 s[8:11]: scene constants
     a.table(60, 1);
@@ -261,6 +273,17 @@ fn pixel() -> Vec<u32> {
         a.mul(v(24), 24 + c, 24); // x light
         a.add(v(d), v(d), 24);
         a.add(v(d), 40 + c, d); // + emitted
+    }
+    if more != 0 {
+        a.add(v(21), 76, 21);
+        a.add(v(21), 77, 21);
+    }
+    for k in 1..=more {
+        a.smem(2, 68, 60, 32 * k); // s_load_dwordx4 s[68:71]
+        a.wait_scalar();
+        a.smem(8, 72, 68, 0); // s_buffer_load_dword s72
+        a.wait_scalar();
+        a.add(v(21), 72, 21);
     }
     a.vop1(1, v(24), F1);
     a.export(0, 0xF, true, true, [21, 22, 23, 24]);
@@ -348,7 +371,8 @@ struct Program {
     code: Vec<u32>,
     vgprs: u32,
     sgprs: u32,
-    /// Root parameters: (slot, user-data dword), each a descriptor table.
+    /// Root parameters: (slot, user-data dword), each a descriptor table but
+    /// for the root constants (slot 4) and the root view (slot 5).
     layout: Vec<(u8, u8)>,
     /// Descriptors read: (type: 0 SRV, 1 sampler, 2 CBV, 3 UAV; slot,
     /// user-data dword, offset in the table in dwords, register, dwords).
@@ -378,15 +402,20 @@ fn fssm(p: &Program) -> Vec<u8> {
     payload.extend(&p.stage_data);
     let layout_at = payload.len();
     for &(slot, user_data) in &p.layout {
-        // Root type 3 (a table), range at 0, one SGPR, register 0.
-        for w in [3u32, 0, 1, 0] {
+        // Root type (3 a table), range at 0, SGPRs, register 0.
+        let (root, sgprs) = match slot {
+            4 => (0u32, 4),
+            5 => (1, 2),
+            _ => (3, 1),
+        };
+        for w in [root, 0, sgprs, 0] {
             payload.extend(w.to_le_bytes());
         }
         payload.extend([user_data, slot, 0, 0]);
     }
     let used_at = payload.len();
     for &(kind, slot, user_data, offset, register, dwords) in &p.used {
-        payload.extend([kind, 3, 0, 0]);
+        payload.extend([kind, if slot == 5 { 1 } else { 3 }, 0, 0]);
         for w in [offset, register, 0] {
             payload.extend(w.to_le_bytes());
         }
@@ -482,7 +511,7 @@ fn interpolants() -> [Element; 4] {
     ]
 }
 
-pub(super) fn vertex_container() -> Vec<u8> {
+pub(crate) fn vertex_container() -> Vec<u8> {
     let mut data = vec![0u8; 0x190];
     // Inputs: usage (6 generic), row, mask, first VGPR, highest channel.
     let inputs: [[u8; 5]; 3] = [[6, 0, 7, 4, 2], [6, 1, 7, 7, 2], [6, 2, 3, 10, 1]];
@@ -512,7 +541,10 @@ pub(super) fn vertex_container() -> Vec<u8> {
     container(1, &p, &[(b"ISG1", isg), (b"OSG1", osg)])
 }
 
-pub(super) fn pixel_container() -> Vec<u8> {
+/// `constants` more constant buffers and `buffers` buffers are in the draw's
+/// table after its first view; if any, it reads root constants (slot 4) and a
+/// root view (slot 5) too.
+pub(crate) fn pixel_container(constants: u32, buffers: u32) -> Vec<u8> {
     let mut data = vec![0u8; 0x14c + 8 * (4 + 400)];
     // Inputs: usage, row, mask, attribute, default, second row, slot, flags.
     for n in 0..3u8 {
@@ -529,18 +561,26 @@ pub(super) fn pixel_container() -> Vec<u8> {
     for mrt in 0..8 {
         put(&mut data, 0x14c + mrt * 404, &u32::MAX.to_le_bytes());
     }
+    let mut used = vec![
+        (2, 0, 0, 0, 0, 4),
+        (2, 1, 1, 0, 1, 4),
+        (0, 2, 2, 0, 0, 8),
+        (1, 3, 3, 0, 0, 4),
+    ];
+    used.extend((1..=constants).map(|k| (2, 1, 1, 8 * k, 1 + k, 4)));
+    used.extend((1..=buffers).map(|k| (0, 1, 1, 8 * (constants + k), k, 4)));
+    let mut layout = vec![(0, 0), (1, 1), (2, 2), (3, 3)];
+    if constants + buffers != 0 {
+        used.push((2, 5, 4, 0, 1 + constants + 1, 4));
+        layout.extend([(5, 4), (4, 6)]);
+    }
     let p = Program {
         stage: PS,
-        code: pixel(),
+        code: pixel(constants + buffers),
         vgprs: 32,
-        sgprs: 66,
-        layout: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
-        used: vec![
-            (2, 0, 0, 0, 0, 4),
-            (2, 1, 1, 0, 1, 4),
-            (0, 2, 2, 0, 0, 8),
-            (1, 3, 3, 0, 0, 4),
-        ],
+        sgprs: if constants + buffers == 0 { 66 } else { 80 },
+        layout,
+        used,
         stage_data: data,
     };
     let isg = signature(&interpolants(), true);
@@ -548,7 +588,7 @@ pub(super) fn pixel_container() -> Vec<u8> {
     container(0, &p, &[(b"ISG1", isg), (b"OSG1", osg)])
 }
 
-pub(super) fn compute_container() -> Vec<u8> {
+pub(crate) fn compute_container() -> Vec<u8> {
     let mut data = vec![0u8; 0x40];
     // COMPUTE_PGM_RSRC2: one user SGPR, group ids x and y, thread ids x
     // and y.

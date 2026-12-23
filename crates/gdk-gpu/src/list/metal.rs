@@ -1243,6 +1243,8 @@ impl Recording {
         arg_fixes: &mut ArgFixes,
     ) -> bool {
         use crate::metal::stream::ArgFix;
+        #[cfg(test)]
+        let _timed = crate::record_bench::Arguments::start();
         out.clear();
         arg_fixes.clear();
         let (shader, visibility) = &p.stages[stage];
