@@ -666,6 +666,22 @@ static void note_gpu_gap(id<MTLCommandBuffer> done, int present, u64 serial, dou
     }
 }
 
+// Notes the gap before a MetalFX command buffer once it ran: `serial` is the
+// submission's it is a part of, or (`present`) the frame's. Called under
+// `submit_lock`, right before its commit.
+static int stats_enabled(void);
+static void watch_gpu_gap(id<MTLCommandBuffer> commands, int present, u64 serial)
+{
+    int st_on = stats_enabled();
+    double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
+    last_commit_at = committed;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if ((st_on || atomic_load(&gpu_gaps_wanted)) && done.status == MTLCommandBufferStatusCompleted
+            && done.GPUEndTime > done.GPUStartTime)
+            note_gpu_gap(done, present, serial, committed, prev_committed);
+    }];
+}
+
 enum {
     GPROF_COMP_TITLE = 0,
     GPROF_COMP_CLAMP = 1,
@@ -2790,6 +2806,7 @@ static NTSTATUS present(void *p)
                                 }];
                                 [cb_interp presentDrawable:drawable_interp];
                                 attach_residency(cb_interp);
+                                watch_gpu_gap(cb_interp, 1, a->frame);
                                 [cb_interp commit];
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
@@ -7409,10 +7426,10 @@ static NTSTATUS submit(void *p)
                                         atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
                                         atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
                                     }
-                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            watch_gpu_gap(mfx_cb, 0, last_serial + 1);
                             [mfx_cb commit];
                             sub_cb_committed = 1;
                             st_extra_cbs++;
@@ -7584,10 +7601,10 @@ static NTSTATUS submit(void *p)
                                         atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
                                         atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
                                     }
-                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            watch_gpu_gap(mfx_cb, 0, last_serial + 1);
                             [mfx_cb commit];
                             sub_cb_committed = 1;
                             st_extra_cbs++;
@@ -7721,10 +7738,10 @@ static NTSTATUS submit(void *p)
                                         atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
                                         atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
                                     }
-                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            watch_gpu_gap(mfx_cb, 0, last_serial + 1);
                             [mfx_cb commit];
                             sub_cb_committed = 1;
                             st_extra_cbs++;

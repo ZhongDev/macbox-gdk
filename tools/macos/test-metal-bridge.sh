@@ -485,6 +485,19 @@ static void upscale(id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> m
     CHECK(sa.ok, "the upscale was refused at word %llu", sa.bad);
 }
 
+// The real temporal scaler over the corner of `in_w` x `in_h` of these, waited for: its serial.
+static u64 upscale_temporal(id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> dst, uint32_t in_w, uint32_t in_h, u64 flags)
+{
+    u64 w[15] = { (u64)K_TEMPORAL_UPSCALE | 15ull << 16, H_OF(color), H_OF(depth), H_OF(motion), 0, 0, H_OF(dst), in_w | (u64)in_h << 32,
+                  dst.width | (u64)dst.height << 32, 0, 0, to_bits(1) | (u64)to_bits(1) << 32, to_bits(1), 0x28 | flags, 0 };
+    struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = 15 };
+    submit(&sa);
+    u64 done = 0;
+    wait_ms(sa.serial, 20000, &done);
+    CHECK(sa.ok && done >= sa.serial && mfx_temporal, "the upscale did not run: ok %llu, done %llu of %llu", sa.ok, done, sa.serial);
+    return sa.serial;
+}
+
 // Under dynamic resolution the count is of the part MetalFX is told to read:
 // beside it lies what another frame left, here nothing finite. The real
 // scaler, with the clean copy and with the count alone.
@@ -503,13 +516,8 @@ static void check_clean_part(void)
         memcpy(t, four, 8);
     });
     for (int only = 0; only < 2; only++) {
-        u64 w[15] = { (u64)K_TEMPORAL_UPSCALE | 15ull << 16, H_OF(color), H_OF(depth), H_OF(motion), 0, 0, H_OF(dst), in_w | (u64)in_h << 32,
-                      512 | 384ull << 32, 0, 0, to_bits(1) | (u64)to_bits(1) << 32, to_bits(1), only ? 0x20 : 0x20 | 1ull << 20, 0 };
-        struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = 15 };
-        submit(&sa);
-        u64 done = 0, got[2];
-        wait_ms(sa.serial, 20000, &done);
-        CHECK(sa.ok && done >= sa.serial && mfx_temporal, "the upscale did not run: ok %llu, done %llu of %llu", sa.ok, done, sa.serial);
+        u64 got[2];
+        upscale_temporal(color, depth, motion, dst, in_w, in_h, only ? 0 : 1ull << 20);
         CHECK(mfx_odd_texels(got) == 1 && got[0] == 2 && got[1] == 1, "%s a part: %llu texels below 0 and %llu not finite, not 2 and 1",
               only ? "counting" : "cleaning", got[0], got[1]);
     }
@@ -612,6 +620,48 @@ static void check_content(void)
     upscale(color, small_d, small_m, dst, 192, 192);
     upscale(color, large_d, large_m, dst, 96, 96);
     CHECK(fg_snap_w == 192 && fg_snap_cw == 192 && fg_snap_ch == 192, "a small part of a large texture replaced the frame's: %lu of %lu", (unsigned long)fg_snap_cw, (unsigned long)fg_snap_w);
+}
+
+// The gap noted since the last call that is before submission or frame `serial`.
+static struct gpu_gap gap_before(u64 kind, u64 serial)
+{
+    static struct gpu_gap got[GPU_GAPS];
+    struct gaps_args a = { .out = (u64)(uintptr_t)got, .room = GPU_GAPS };
+    gpu_gaps(&a);
+    struct gpu_gap found = {0};
+    for (u64 i = 0; i < a.n; i++) if (got[i].kind == kind && got[i].serial == serial) found = got[i];
+    return found;
+}
+
+// The GPU's gap before a MetalFX command buffer is noted, with that buffer's
+// own commit: before an upscale, the first of its submission here, and before
+// a made frame, the first of its present.
+static void check_gaps(void)
+{
+    setenv("MACBOX_METAL_STATS", "1", 1);
+    start_fg();
+    enum { LATE_US = 8000, ROUNDS = 4 };
+    void (^zero)(NSUInteger, NSUInteger, void *) = ^(NSUInteger x, NSUInteger y, void *t) { memset(t, 0, 4); };
+    void (^black)(NSUInteger, NSUInteger, void *) = ^(NSUInteger x, NSUInteger y, void *t) { memset(t, 0, 8); };
+    id<MTLTexture> depth = texture_of(MTLPixelFormatR32Float, 128, 128, 4, zero), motion = texture_of(MTLPixelFormatRG16Float, 128, 128, 4, zero);
+    id<MTLTexture> color = texture_of(MTLPixelFormatRGBA16Float, 128, 128, 8, black), dst = texture_of(MTLPixelFormatRGBA16Float, 256, 256, 8, black);
+    for (int i = 0; i < 2 * ROUNDS; i++) {
+        int shows = i >= ROUNDS;
+        u64 serial = 0, made = fg_interp_count;
+        if (shows) upscale_temporal(color, depth, motion, dst, 128, 128, 0);
+        usleep(LATE_US);
+        gap_before(0, 0); // only what comes now
+        if (shows) serial = show(texture_of(MTLPixelFormatRGBA16Float, 256, 256, 8, black), 2).frame;
+        else serial = upscale_temporal(color, depth, motion, dst, 128, 128, 0);
+        u64 last = (u64)(last_commit_at * 1e9);
+        usleep(LATE_US); // the handlers
+        // No GPU work before the first, and no history for a made frame.
+        if (i % ROUNDS < 2) continue;
+        CHECK(!shows || fg_interp_count == made + 1, "no frame was made");
+        struct gpu_gap g = gap_before((u64)shows, serial);
+        CHECK(g.start - g.from >= LATE_US * 1000 / 2 && g.commit < last, "%s: a gap of %llu us, of a buffer committed %lld us before the last",
+              shows ? "a made frame" : "an upscale", (g.start - g.from) / 1000, g.commit ? ((long long)last - (long long)g.commit) / 1000 : -1ll);
+    }
 }
 
 // What keeps frame generation from making frames, each twice: the log says
@@ -737,6 +787,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "drawable")) check_drawable();
         else if (!strcmp(what, "content")) check_content();
         else if (!strcmp(what, "idle")) check_idle();
+        else if (!strcmp(what, "gaps")) check_gaps();
         else if (!strcmp(what, "barrier")) check_barrier();
         else if (!strcmp(what, "timed")) check_timed();
         else if (!strcmp(what, "counts")) check_counts();
@@ -758,7 +809,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack clean drawable content idle barrier timed counts}
+checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;
