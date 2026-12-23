@@ -256,6 +256,8 @@ tools/macos/test-run.sh --summary
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
+If macOS shows a pad (some third-party ones) but the title gets no input from it, try `SDL_JOYSTICK_MFI=0` in front of the launcher: SDL then reads it as a plain HID device instead of leaving it to Apple's GameController framework. It is read when Wine's device service starts, so close every program of the prefix first. Not set by default, as pads that work today would take another path.
+
 While no controller is connected (or with `MACBOX_HOST_PADS=0`), the keyboard drives a stand-in controller. Letters are keys at that letter's place on a US keyboard, whatever the layout prints on them (on AZERTY the left stick is Z, Q, S, D): left stick W, A, S, D; right stick I, J, K, L; triggers Z and C; shoulders Q and E; X and Y buttons X and Y; stick clicks F and H. Enter is A, Backspace B, Esc Menu, Tab View, the arrows the D-pad. `MACBOX_KEYS` letters mean the same places on every layout. `MACBOX_INPUT_KEY_LABELS=1` matches letters by what the layout prints instead, as before. The title's own keyboard device gets every key as the layout reports it.
 
 ## Running Tests Under Wine
