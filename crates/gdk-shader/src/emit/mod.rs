@@ -1381,6 +1381,14 @@ pub struct Options {
     /// Metal tests); not promised on another. The shader cache keys on it.
     /// Mac.
     pub short_rcp: bool,
+    /// After [`Options::shader_clean`]'s passes, one more (`bitcode::opt`'s
+    /// `need`): a register written in some lanes only keeps no old value
+    /// where nothing reads one. Exact: the program does the same, with
+    /// fewer values held at once. Not for programs that walk the ray
+    /// tracing tree themselves (`image_bvh_intersect_ray`), which a trial
+    /// of the idea made slower. After WinMac's (PR 609). The shader cache
+    /// keys on it. Mac.
+    pub need_pass: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1805,14 +1813,23 @@ pub fn emit_with(
     )
 }
 
+/// Whether `p` walks the ray tracing tree itself.
+fn walks_rays(p: &ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().starts_with("image_bvh"))
+}
+
 fn emit_pruned(
     input: &EmitInput<'_>,
     options: Options,
     keep: Option<&lower::KeptOutputs>,
 ) -> Result<HostShader, ShaderError> {
-    // Mac (`Options::shader_clean`): the modules made from here on get the
-    // clean-up passes.
-    let _clean = shader::CleanScope::new(options.shader_clean);
+    // Mac (`Options::shader_clean`, `Options::need_pass`): the modules made
+    // from here on get the clean-up passes.
+    let mut passes = options.shader_clean & bitcode::opt::MODULE;
+    if options.need_pass && !walks_rays(input.p) {
+        passes |= bitcode::opt::NEED;
+    }
+    let _clean = shader::CleanScope::new(passes);
     // Mac (`Options::hw_rays`): the walks a query may answer, and the same
     // ones without, for the lanes to choose from.
     if let Some(p) = lower::rays::fork(input, options) {

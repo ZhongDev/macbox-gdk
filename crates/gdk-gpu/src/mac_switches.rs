@@ -1185,6 +1185,22 @@ fn the_short_reciprocal_is_for_the_families_it_was_compared_on() {
     }
 }
 
+/// Whether translated modules get the pass that keeps no old register
+/// values nothing reads (`gdk_shader::emit::Options::need_pass`):
+/// `MACBOX_NEED_PASS=1`, off by default. Exact, but a longer translation,
+/// and every program is translated again the first time.
+pub(crate) fn need_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MACBOX_NEED_PASS").ok();
+        let on = setting(value.as_deref().map(str::trim), false);
+        if on {
+            tracing::info!("MACBOX_NEED_PASS=1: old register values nothing reads are not kept");
+        }
+        on
+    })
+}
+
 /// The Metal device's Apple GPU family (1010 is family 10), 0 without the
 /// Metal backend.
 fn metal_family() -> u64 {

@@ -18,6 +18,9 @@ mod memory_keys;
 pub(crate) use memory_keys::PageKey;
 /// Mac: the short reciprocals that are plain divisions after all.
 mod reciprocals;
+/// Tests: a written module read back.
+#[cfg(test)]
+mod read;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

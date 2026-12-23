@@ -47,7 +47,7 @@ fn a_program_gets_the_clean_up_of_its_scope() {
     assert_eq!(Shader::new(false).clean, base);
     {
         let _outer = CleanScope::new(clean::ALL);
-        assert_eq!(Shader::new(true).clean, clean::ALL);
+        assert_eq!(Shader::new(true).clean, clean::ALL | base);
         {
             let _inner = CleanScope::new(clean::DEAD | 64);
             assert_eq!(
@@ -56,7 +56,7 @@ fn a_program_gets_the_clean_up_of_its_scope() {
                 "bits past the passes are dropped"
             );
         }
-        assert_eq!(Shader::new(true).clean, clean::ALL);
+        assert_eq!(Shader::new(true).clean, clean::ALL | base);
     }
     assert_eq!(Shader::new(false).clean, base);
     // The suite's switch, when it is set.
@@ -120,4 +120,42 @@ fn the_clean_up_option_reaches_the_translation() {
         (report.ssa_before.as_deref(), report.ssa_after.as_deref()),
         (None, None)
     );
+}
+
+/// `Options::need_pass`: a register written under a lane mask and stored
+/// under it loses its old value; a program that walks the ray tracing tree
+/// is the same, byte for byte.
+#[test]
+fn the_need_pass_reaches_programs_without_a_ray_walk() {
+    use crate::rays::walk::{compute, translate, walk};
+    if clean_in_tests() != 0 {
+        return;
+    }
+    let code = [
+        0x7E02_0287,              // v_mov_b32 v1, 7
+        0x3404_0082,              // v_lshlrev_b32 v2, 2, v0
+        0x7D88_0090,              // v_cmp_gt_u32 vcc, 16, v0
+        0xBE84_3C6A,              // s_and_saveexec_b32 s4, vcc
+        0x3402_0083,              // v_lshlrev_b32 v1, 3, v0
+        0xD834_0000, 0x0000_0102, // ds_write_b32 v2, v1
+        0xBEFE_0304,              // s_mov_b32 exec_lo, s4
+        S_ENDPGM,
+    ];
+    let masked = compute(&code, 8, false);
+    for shader_clean in [0, clean::ALL] {
+        let of = |native, need_pass| {
+            check::arm(true);
+            let dxil = translate(native, Options { need_pass, shader_clean, ..Options::default() }).dxil;
+            let report = check::take(&dxil);
+            check::arm(false);
+            (dxil, report)
+        };
+        let ((plain, _), (needed, report)) = (of(&masked, false), of(&masked, true));
+        assert_ne!(plain, needed);
+        let report = report.expect("the pass ran");
+        assert_eq!((report.differs, report.ssa_after), (None, None));
+        assert!(report.after.1 < report.before.1);
+        let walk = walk(1, false);
+        assert!(of(&walk, false).0 == of(&walk, true).0);
+    }
 }

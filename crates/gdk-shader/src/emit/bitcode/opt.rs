@@ -27,7 +27,11 @@
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
 //!
-//! Which passes run is `emit::Options::shader_clean`
+//! - [`NEED`] ([`need`], mac): a select or join whose other values nothing
+//!   reads gives the one that is read. After the others, and only where
+//!   `emit::Options::need_pass` asks for it.
+//!
+//! Which of the others run is `emit::Options::shader_clean`
 //! (`MACBOX_SHADER_CLEAN=1`, `MACBOX_SHADER_CLEAN_PASSES`), part of the
 //! translation and so of the shader cache's key; off by default, and then
 //! [`Module::optimise`] is never called.
@@ -46,6 +50,8 @@ use crate::structure::Map as HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
+/// Mac: the pass [`NEED`].
+mod need;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -62,6 +68,9 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
+/// Mac: old values nothing reads are not kept ([`need`]). Not one of
+/// [`ALL`]: `emit::Options::need_pass` asks for it by itself.
+pub const NEED: u32 = 32;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -222,6 +231,9 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
+            self.drop_dead();
+        }
+        if passes & NEED != 0 && self.drop_unneeded() != (0, 0) && passes & DEAD != 0 {
             self.drop_dead();
         }
     }

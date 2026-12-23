@@ -301,9 +301,44 @@ fn name_word(name: &str) -> u64 {
 /// Runs `m` with the made-up inputs of `seed`: its effects in order, and
 /// whether it was stopped at [`MAX_BLOCKS`].
 pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
-    let mut trace: Vec<Event> = Vec::new();
+    let mut trace = Vec::new();
+    let cut = run_into(m, seed, None, &mut trace, &mut vec![None; m.insts.len()], &mut vec![0; m.insts.len()]);
+    (trace, cut)
+}
+
+/// The first operand to look at of an instruction [`run_watching`] is to
+/// watch.
+type Watch<'a> = &'a dyn Fn(u32, &Op) -> Option<usize>;
+
+/// What [`run_watching`] saw.
+pub(super) struct Watched {
+    pub(super) trace: Vec<Event>,
+    pub(super) cut: bool,
+    /// Per instruction: its last value, and when it last ran.
+    pub(super) vals: Vec<Option<u64>>,
+    pub(super) times: Vec<u64>,
+}
+
+/// [`run`], where the branches taken and the operands of the instructions
+/// `watch` names are effects too.
+pub(super) fn run_watching(m: &Module, seed: u64, watch: Watch) -> Watched {
+    let n = m.insts.len();
+    let mut w = Watched { trace: Vec::new(), cut: false, vals: vec![None; n], times: vec![0; n] };
+    w.cut = run_into(m, seed, Some(watch), &mut w.trace, &mut w.vals, &mut w.times);
+    w
+}
+
+fn run_into(
+    m: &Module,
+    seed: u64,
+    watch: Option<Watch>,
+    trace: &mut Vec<Event>,
+    vals: &mut [Option<u64>],
+    times: &mut [u64],
+) -> bool {
+    let mut clock = 0;
     if m.blocks.is_empty() {
-        return (trace, false);
+        return false;
     }
     let effects = m.effects();
     // A join nothing reads may lack values (`Module::write` leaves it out).
@@ -318,9 +353,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
         TypeDef::Float => x & 0xFFFF_FFFF,
         _ => x,
     };
-    let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
     let mut memory: HashMap<u64, u64> = HashMap::new();
-    let mut slots = 0u64;
     // Bumped by every effect: what reads of memory see.
     let mut writes = 0u64;
     // Bumped by every effect and every block entered: what wave operations
@@ -334,7 +367,15 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                 _ => *x as u64,
             },
             Const::Float(b) => u64::from(*b),
-            Const::Undef => 0,
+            // Anything, so that a read of one that mattered shows.
+            Const::Undef => {
+                let x = hash(seed, &[12, u64::from(ty.0)]);
+                match m.types[ty.0 as usize] {
+                    TypeDef::Int(b) => x & mask(b),
+                    TypeDef::Float => x & 0xFFFF_FFFF,
+                    _ => x,
+                }
+            }
             Const::Aggregate(fields) => {
                 let f: Vec<u64> = fields.iter().map(|&f| constant(m, f, seed)).collect();
                 hash(
@@ -367,8 +408,8 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
         let mut joined = Vec::with_capacity(blk.phis.len());
         for &p in &blk.phis {
             let Op::Phi(incoming) = &m.insts[p as usize].op else {
-                fail(&mut trace, format!("%{p} among the joins is no join"));
-                return (trace, false);
+                fail(trace, format!("%{p} among the joins is no join"));
+                return false;
             };
             let found = path
                 .iter()
@@ -380,22 +421,24 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                     continue;
                 }
                 fail(
-                    &mut trace,
+                    trace,
                     format!("join %{p} has no value from block {from}"),
                 );
-                return (trace, false);
+                return false;
             };
-            match eval(&vals, v) {
+            match eval(vals, v) {
                 Ok(x) => joined.push((p, Some(x))),
                 Err(_) if !live[p as usize] => joined.push((p, None)),
                 Err(e) => {
-                    fail(&mut trace, e);
-                    return (trace, false);
+                    fail(trace, e);
+                    return false;
                 }
             }
         }
+        clock += 1;
         for (p, x) in joined {
             vals[p as usize] = x;
+            times[p as usize] = clock;
         }
         // What `Module::write` writes: an instruction nothing reads that
         // has no effect is not run.
@@ -403,13 +446,16 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
             let inst = &m.insts[i as usize];
             let mut args = Vec::new();
             let mut err = None;
-            for_each_operand(&inst.op, |v| match eval(&vals, v) {
+            for_each_operand(&inst.op, |v| match eval(vals, v) {
                 Ok(x) => args.push(x),
                 Err(e) => err = err.take().or(Some(e)),
             });
             if let Some(e) = err {
-                fail(&mut trace, e);
-                return (trace, false);
+                fail(trace, e);
+                return false;
+            }
+            if let Some(from) = watch.and_then(|w| w(i, &inst.op)) {
+                trace.push((format!("watched %{i}"), args[from..].to_vec()));
             }
             let ty = inst.ty;
             let r = match &inst.op {
@@ -525,11 +571,9 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                     w.extend(&args);
                     hash(seed, &w)
                 }
-                // Another place for each, in the order they run.
-                Op::Alloca(..) => {
-                    slots += 1;
-                    hash(seed, &[11, slots])
-                }
+                // Another place for each, whichever of them are left (they
+                // are in the entry block: each runs once).
+                Op::Alloca(..) => hash(seed, &[11, u64::from(i)]),
                 Op::Load(_) => {
                     let p = args[0];
                     let x = memory
@@ -590,13 +634,18 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                     fit(ty, hash(seed, &w))
                 }
                 Op::Phi(_) => {
-                    fail(&mut trace, format!("join %{i} in a block's body"));
-                    return (trace, false);
+                    fail(trace, format!("join %{i} in a block's body"));
+                    return false;
                 }
             };
             vals[i as usize] = Some(r);
+            clock += 1;
+            times[i as usize] = clock;
         }
         from = b;
+        if let (Some(_), Some(Term::CondBr(c, ..))) = (watch, blk.term) {
+            trace.push(("branch".into(), eval(vals, c).into_iter().collect()));
+        }
         let passes_on = blk.phis.is_empty() && matches!(blk.term, Some(Term::Br(_)));
         if !passes_on {
             path.clear();
@@ -604,25 +653,25 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
         path.push(b);
         b = match blk.term {
             None => {
-                fail(&mut trace, format!("block {b} has no terminator"));
-                return (trace, false);
+                fail(trace, format!("block {b} has no terminator"));
+                return false;
             }
             Some(Term::Ret) => {
                 trace.push(("ret".into(), Vec::new()));
-                return (trace, false);
+                return false;
             }
             Some(Term::Br(t)) => t,
-            Some(Term::CondBr(c, t, f)) => match eval(&vals, c) {
+            Some(Term::CondBr(c, t, f)) => match eval(vals, c) {
                 Ok(x) if x & 1 != 0 => t,
                 Ok(_) => f,
                 Err(e) => {
-                    fail(&mut trace, e);
-                    return (trace, false);
+                    fail(trace, e);
+                    return false;
                 }
             },
         };
     }
-    (trace, true)
+    true
 }
 
 #[cfg(test)]

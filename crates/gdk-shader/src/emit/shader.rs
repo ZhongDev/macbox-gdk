@@ -13,13 +13,13 @@ thread_local! {
 }
 
 /// Gives the programs this thread makes the clean-up passes `passes`
-/// ([`opt`]; `emit::Options::shader_clean`) until it is dropped, when the
-/// passes before it are back (mac).
+/// ([`opt`]; `emit::Options::shader_clean`, `need_pass`) until it is
+/// dropped, when the passes before it are back (mac).
 pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::NEED))))
     }
 }
 
@@ -46,7 +46,7 @@ pub(crate) fn clean_in_tests() -> u32 {
         };
         match n {
             Some(1) => opt::ALL,
-            Some(n) => n & opt::MODULE,
+            Some(n) => n & (opt::MODULE | opt::NEED),
             None => 0,
         }
     })

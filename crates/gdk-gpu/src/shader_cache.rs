@@ -859,6 +859,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And the pass that keeps no old register values nothing reads (mac,
+    // `MACBOX_NEED_PASS=1`); without it, nothing.
+    let key = if options.need_pass {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"need pass 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `MACBOX_READ_MARKS=0|host|verify`, `MACBOX_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -998,6 +1008,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_helper_waves: crate::mac_switches::no_helper_waves(),
         native_image_minmax: atomic_locks() && crate::mac_switches::native_image_minmax(),
         short_rcp: crate::mac_switches::short_rcp(),
+        need_pass: crate::mac_switches::need_pass(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -2064,6 +2075,14 @@ mod tests {
     #[test]
     fn the_cache_keys_on_short_rcp() {
         let with = |short_rcp| translation_build(gdk_shader::emit::Options { short_rcp, ..Default::default() });
+        assert_ne!(with(true), with(false));
+    }
+
+    /// The pass that keeps no old register values nothing reads
+    /// (`Options::need_pass`) changes translations, so the cache keys on it.
+    #[test]
+    fn the_cache_keys_on_the_need_pass() {
+        let with = |need_pass| translation_build(gdk_shader::emit::Options { need_pass, ..Default::default() });
         assert_ne!(with(true), with(false));
     }
 
