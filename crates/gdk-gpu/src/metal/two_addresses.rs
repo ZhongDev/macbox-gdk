@@ -70,6 +70,31 @@ pub(crate) enum By {
     Heap,
 }
 
+/// A program's name (its hash), copied: a pipeline may go while what it did
+/// is still looked at, and its shader with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Name([u8; 16]);
+
+impl Name {
+    pub(crate) fn of(name: &str) -> Name {
+        let mut bytes = [0; 16];
+        let len = name.len().min(16);
+        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+        Name(bytes)
+    }
+
+    /// For [`Notes::new_read`].
+    pub(crate) fn key(self) -> u64 {
+        u128::from_le_bytes(self.0) as u64
+    }
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(String::from_utf8_lossy(&self.0).trim_end_matches('\0'))
+    }
+}
+
 /// What a program may read (and, `writes`, write).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Access {
@@ -83,7 +108,7 @@ pub(crate) struct Access {
     sure: bool,
     /// The barriers recorded before it in its segment.
     step: u32,
-    program: &'static str,
+    program: Name,
 }
 
 /// A segment's, in order.
@@ -134,7 +159,7 @@ impl Notes {
     }
 
     /// Program `program` may touch the `len` bytes at `va`, `gpu` on the GPU.
-    pub(crate) fn touch(&mut self, by: By, (va, len, gpu): (u64, u64, u64), writes: bool, sure: bool, program: &'static str) {
+    pub(crate) fn touch(&mut self, by: By, (va, len, gpu): (u64, u64, u64), writes: bool, sure: bool, program: Name) {
         if len == 0 || gpu == 0 {
             return;
         }
@@ -143,7 +168,7 @@ impl Notes {
     }
 
     /// `program` finds memory as `by` says, where it is not seen.
-    pub(crate) fn unseen(&mut self, by: By, program: &'static str) {
+    pub(crate) fn unseen(&mut self, by: By, program: Name) {
         self.push(Access { start: 0, end: 0, delta: 0, by, writes: false, sure: false, step: self.step, program });
     }
 
@@ -195,7 +220,7 @@ struct Book {
     frame: u64,
     counts: Counts,
     /// Pairs of programs said, with how the second reads.
-    said: Vec<(&'static str, &'static str, By)>,
+    said: Vec<(Name, Name, By)>,
 }
 
 impl Book {
@@ -232,8 +257,8 @@ impl Book {
                 if self.said.len() < 16 && !self.said.contains(&pair) {
                     self.said.push(pair);
                     tracing::info!(
-                        writer = pair.0,
-                        reader = pair.1,
+                        writer = ?pair.0,
+                        reader = ?pair.1,
                         by = ?a.by,
                         at = format_args!("{:#x}", a.start.max(w.access.start)),
                         bytes = a.end.min(w.access.end) - a.start.max(w.access.start),
@@ -351,15 +376,15 @@ pub(crate) mod tests {
     #[test]
     fn a_read_elsewhere_after_a_barrier_counts() {
         let log = log(|n| {
-            n.touch(By::View, (AT, 256, AT + SPAN), true, true, "writer");
-            n.touch(By::View, (AT, 256, AT + WRAP), false, true, "reader");
-            n.unseen(By::Table, "walker");
+            n.touch(By::View, (AT, 256, AT + SPAN), true, true, Name::of("writer"));
+            n.touch(By::View, (AT, 256, AT + WRAP), false, true, Name::of("reader"));
+            n.unseen(By::Table, Name::of("walker"));
             n.at(1);
-            n.touch(By::View, (AT + 252, 64, AT + 252 + WRAP), false, true, "reader");
-            n.touch(By::Root, (AT - 64, 1 << 20, AT - 64 + WRAP), false, false, "reader");
-            n.touch(By::Indirect, (AT + 16, 12, AT + 16 + WRAP), false, true, "reader");
-            n.unseen(By::Table, "walker");
-            n.unseen(By::Heap, "walker");
+            n.touch(By::View, (AT + 252, 64, AT + 252 + WRAP), false, true, Name::of("reader"));
+            n.touch(By::Root, (AT - 64, 1 << 20, AT - 64 + WRAP), false, false, Name::of("reader"));
+            n.touch(By::Indirect, (AT + 16, 12, AT + 16 + WRAP), false, true, Name::of("reader"));
+            n.unseen(By::Table, Name::of("walker"));
+            n.unseen(By::Heap, Name::of("walker"));
         });
         let mut book = Book::new();
         book.look(&log, &|_, _| true);
@@ -383,10 +408,10 @@ pub(crate) mod tests {
     #[test]
     fn a_clean_order_counts_nothing() {
         let write = |n: &mut Notes| {
-            n.touch(By::View, (AT, 256, AT + SPAN), true, true, "writer");
+            n.touch(By::View, (AT, 256, AT + SPAN), true, true, Name::of("writer"));
             n.at(1);
         };
-        let read = |n: &mut Notes, va: u64, to: u64| n.touch(By::View, (va, 64, va + to), false, true, "reader");
+        let read = |n: &mut Notes, va: u64, to: u64| n.touch(By::View, (va, 64, va + to), false, true, Name::of("reader"));
         let met = |log: &Log, doubled: bool| {
             let mut book = Book::new();
             book.look(log, &|_, _| doubled);
@@ -407,7 +432,7 @@ pub(crate) mod tests {
         assert_eq!(met(&other, true)[1], [1, 0]);
         assert_eq!(met(&other, false), none, "no span is over it");
         let at_once = log(|n| {
-            n.touch(By::View, (AT, 256, AT + SPAN), true, true, "writer");
+            n.touch(By::View, (AT, 256, AT + SPAN), true, true, Name::of("writer"));
             read(n, AT, WRAP);
         });
         assert_eq!(met(&at_once, true), none);
@@ -425,6 +450,24 @@ pub(crate) mod tests {
         assert!(book.writes.is_empty());
     }
 
+    /// A name is kept after its pipeline and shader are gone: nothing said
+    /// is said again, or read from memory that is another's by then.
+    #[test]
+    fn a_reported_pair_outlives_its_programs() {
+        let mut book = Book::new();
+        for _ in 0..2 {
+            let shader = String::from("0123456789abcdef");
+            let log = log(|n| {
+                n.touch(By::View, (AT, 256, AT + SPAN), true, true, Name::of(&shader));
+                n.at(1);
+                n.touch(By::View, (AT, 256, AT + WRAP), false, true, Name::of("reader"));
+            });
+            drop(shader);
+            book.look(&log, &|_, _| true);
+        }
+        assert_eq!(format!("{:?}", book.said), "[(0123456789abcdef, reader, View)]");
+    }
+
     /// Reads are noted once between two barriers, and no more is kept than
     /// there is room for.
     #[test]
@@ -436,7 +479,7 @@ pub(crate) mod tests {
         n.take();
         assert!(n.new_read(0x1234), "in the next segment");
 
-        let many = log(|n| (0..LOG as u64 + 5).for_each(|i| n.touch(By::View, (AT + i * 256, 256, AT + SPAN), true, true, "writer")));
+        let many = log(|n| (0..LOG as u64 + 5).for_each(|i| n.touch(By::View, (AT + i * 256, 256, AT + SPAN), true, true, Name::of("writer"))));
         assert_eq!((many.accesses.len(), many.lost), (LOG, 5));
         let mut book = Book::new();
         book.look(&many, &|_, _| true);

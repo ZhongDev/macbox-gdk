@@ -1555,14 +1555,14 @@ impl Recording {
     /// Notes the title memory a stage of `p` names, whose root arguments are
     /// `arguments` with the addresses `fixes` lists: root views, and the
     /// buffers its tables view (`crate::metal::two_addresses`).
-    fn note_addresses(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, stage: usize, compute: bool, arguments: &[u8], fixes: &ArgFixes) {
+    fn note_addresses(&mut self, p: &crate::pipeline::metal::MetalPipeline, stage: usize, compute: bool, arguments: &[u8], fixes: &ArgFixes) {
         use crate::descriptor::View;
         use crate::metal::stream::ArgFix;
-        use crate::metal::two_addresses::{By, unseen_write};
+        use crate::metal::two_addresses::{By, Name, unseen_write};
         use gdk_shader::native::ResourceType;
         let shader = &p.stages[stage].0;
         let Some(translated) = shader.translated() else { return };
-        let (host, program) = (&translated.host, shader.hash.as_str());
+        let (host, program) = (&translated.host, Name::of(&shader.hash));
         let mut notes = self.notes.take().unwrap_or_default();
         notes.at(self.current.stream.barriers);
         let roots_i = usize::from(compute);
@@ -1604,7 +1604,7 @@ impl Recording {
             }
         }
         for (by, reads, writes) in [(By::Table, host.memory, host.memory_writes), (By::Heap, host.heap, host.heap_writes)] {
-            if reads && notes.new_read(program.as_ptr() as u64 ^ by as u64) {
+            if reads && notes.new_read(program.key() ^ by as u64) {
                 notes.unseen(by, program);
             }
             if writes {
@@ -1618,6 +1618,7 @@ impl Recording {
     /// `va`, at `gpu`.
     fn note_indirect(&mut self, va: u64, len: u64, gpu: u64) {
         let program = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.stages.first()).map_or("", |(s, _)| s.hash.as_str());
+        let program = crate::metal::two_addresses::Name::of(program);
         let notes = self.notes.get_or_insert_default();
         notes.at(self.current.stream.barriers);
         notes.touch(crate::metal::two_addresses::By::Indirect, (va, len, gpu), false, true, program);
