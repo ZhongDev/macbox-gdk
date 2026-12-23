@@ -78,8 +78,10 @@ impl Op {
 pub(crate) enum Sym {
     Unknown,
     K(u32),
-    /// The lane's own value of a VGPR value from before the section.
-    Own(Value),
+    /// A lane's value of a VGPR value from before the section: which
+    /// lane's, as DPP, `v_permlane16_b32` and `v_readlane_b32` move it to
+    /// others.
+    Of(Value, u32),
     /// A uniform value from before the section.
     Uni(Value),
     /// `op` over `lanes` of `mask ? src : ident` (`op` none: one lane).
@@ -160,35 +162,46 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             Fields::Sop {
                 dst: Some(Operand::Scalar { code, .. }),
                 ..
-            } if start => inst.write(Reg::S(*code)),
+            } if start => mask_words(wave, *code, |r| inst.write(r)).map(|saved| (*code, saved)),
             _ => None,
         };
-        let Some(saved) = saved else {
+        let Some((code, saved)) = saved else {
             i += 1;
             continue;
         };
         let end = (i + 1..insts.len()).find(|&j| {
-            insts[j].write(Reg::S(EXEC)).is_some()
-                && insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
+            insts[j].write(Reg::S(EXEC)).is_some() && insts[j].read(Reg::S(code)) == Some(saved.0)
         });
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
+        // The high word comes back with the low one, or in an instruction of
+        // its own beside it. Where it is not the saved one, other lanes go
+        // on than were there before: no value of the section is known.
+        let high = |j: usize| {
+            insts.get(j).is_some_and(|x| {
+                x.write(Reg::S(EXEC + 1)).is_some() && x.read(Reg::S(code + 1)) == Some(saved.1)
+            })
+        };
+        let shapes = if wave == 32 || [end, end + 1, end - 1].into_iter().any(high) {
+            simulate(&insts[i + 1..end], wave, saved)
+        } else {
+            HashMap::new()
+        };
         out.insert(i, Section { end, shapes });
         i = end + 1;
     }
     out
 }
 
-fn saved_code(inst: &Inst) -> u8 {
-    match &inst.fields {
-        Fields::Sop {
-            dst: Some(Operand::Scalar { code, .. }),
-            ..
-        } => *code,
-        _ => NULL,
-    }
+/// The two words of the lane mask at SGPR `code`, by what `word` says each
+/// register holds: a mask is known by its low word elsewhere
+/// (`crate::structure`), which says nothing once the high one is
+/// overwritten. In wave32 a mask is one word, here in both places.
+fn mask_words(wave: u32, code: u8, word: impl Fn(Reg) -> Option<Value>) -> Option<(Value, Value)> {
+    let low = word(Reg::S(code))?;
+    let high = if wave == 64 { word(Reg::S(code.checked_add(1)?))? } else { low };
+    Some((low, high))
 }
 
 /// The lane `l` reads with DPP, whether it reads 0 instead, and whether it
@@ -324,7 +337,7 @@ fn half(op: Op, a: Sym, b: Option<Sym>, old: Sym) -> Sym {
     }
 }
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
+fn simulate(insts: &[Inst], wave: u32, saved: (Value, Value)) -> HashMap<Value, Shape> {
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -333,7 +346,8 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
     let mut exec = all;
     let mut vec: HashMap<Value, Vec<Sym>> = HashMap::new();
     let mut uni: HashMap<Value, Sym> = HashMap::new();
-    // Masks the section derives from the saved EXEC (`s_and` with it).
+    // Masks the section derives from the saved EXEC (`s_and` with it), by
+    // both words.
     let mut masked = vec![saved];
     for inst in insts {
         let name = inst.name();
@@ -365,12 +379,20 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
         }
+        // The low word of a source that is one of those masks.
+        let mask_of = |o: &Operand| match *o {
+            Operand::Scalar { code, .. } => mask_words(wave, code, |r| inst.read(r))
+                .filter(|m| masked.contains(m))
+                .map(|m| m.0),
+            _ => None,
+        };
         if let Fields::Sop { dst, src, .. } = &inst.fields {
             if name.starts_with("s_and_b")
-                && src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if inst.read(Reg::S(code)).is_some_and(|v| masked.contains(&v))))
-                && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
+                && src.iter().any(|o| mask_of(o).is_some())
+                && let Some(Operand::Scalar { code, .. }) = dst
+                && let Some(m) = mask_words(wave, *code, |r| inst.write(r))
             {
-                masked.push(w);
+                masked.push(m);
             }
             if name == "s_mov_b32"
                 && let (Some(Operand::Scalar { code: dc, .. }), Some(s0)) = (dst, src.first())
@@ -409,7 +431,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                     Some(x) => vec
                         .get(&x)
                         .cloned()
-                        .unwrap_or_else(|| (0..wave).map(|_| Sym::Own(x)).collect()),
+                        .unwrap_or_else(|| (0..wave).map(|l| Sym::Of(x, l)).collect()),
                     None => one(Sym::Unknown),
                 },
                 Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
@@ -628,14 +650,13 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 })
                 .collect(),
             ("v_cndmask_b32", Some(a)) => {
-                let mask = match v.src.get(2) {
-                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                    _ => None,
-                };
+                let mask = v.src.get(2).and_then(mask_of);
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) if masked.contains(&m) => {
+                        // The mask is asked about the lane that selects: what
+                        // came from another is no masked input of either.
+                        (Sym::K(ident), Some(Sym::Of(x, from)), Some(m)) if from as usize == l => {
                             Sym::Red {
                                 op: None,
                                 src: x,
@@ -776,7 +797,7 @@ fn shapes(
     let mut out = HashMap::new();
     let single = |s: Sym| match s {
         Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Uni(x) => Some(Shape::Value(x)),
         Sym::Red {
             op: Some(op),
             src,
@@ -816,6 +837,10 @@ fn shapes(
 
 fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     let first = lanes[0];
+    if let Sym::Of(x, _) = first {
+        let each = lanes.iter().zip(0..).all(|(&s, l)| s == Sym::Of(x, l));
+        return each.then_some(Shape::Value(x));
+    }
     let own = |l: usize, s: Sym| match s {
         Sym::Red {
             op: None,
@@ -834,7 +859,7 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     if lanes.iter().all(|&s| s == first) {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
-            Sym::Uni(x) | Sym::Own(x) => Some(Shape::Value(x)),
+            Sym::Uni(x) => Some(Shape::Value(x)),
             Sym::Red {
                 op: Some(op),
                 src,
@@ -1150,6 +1175,126 @@ mod tests {
         let sec = &sections(&p, 0)[&0];
         assert_eq!(sec.shapes.get(&v2_val), Some(&Shape::K(7)));
         assert_eq!(sec.shapes.get(&v3_val), Some(&Shape::K(7)));
+    }
+
+    /// What `body`, run between `s_or_saveexec s0, -1` and `restore`, leaves
+    /// in the last register it writes, and the value `v0` had before.
+    fn left(wave64: bool, body: &[u32], restore: &[u32]) -> (Option<Shape>, Value) {
+        let save = sop1(0, if wave64 { 0x25 } else { 0x3D }, 193);
+        let words: Vec<u32> = [&[save][..], body, restore].concat();
+        let p = build(&words, wave64);
+        let insts = &p.blocks[0].insts;
+        let exec = |i: &Inst| [EXEC, EXEC + 1].iter().any(|&s| i.write(Reg::S(s)).is_some());
+        let end = insts.iter().skip(1).position(exec).unwrap();
+        let last = insts[end].writes[0].1;
+        let v0 = p.inputs.iter().find(|i| i.0 == Reg::V(0)).unwrap().1;
+        (sections(&p, 0)[&0].shapes.get(&last).copied(), v0)
+    }
+
+    const S_MOV_B32: u8 = 0x03;
+    const S_MOV_B64: u8 = 0x04;
+    const V_READLANE_B32: u16 = 0x360;
+    const V_PERMLANE16_B32: u16 = 0x377;
+    const V_CNDMASK_B32: u16 = 0x101;
+
+    /// A mask of 64 lanes is the one the section made only while both its
+    /// words are: with the high one overwritten the lanes above 31 select
+    /// something else. In wave32 the register beside a mask is no part of it.
+    #[test]
+    fn a_wave64_mask_is_both_its_words() {
+        for wave64 in [false, true] {
+            let restore = [sop1(EXEC, if wave64 { S_MOV_B64 } else { S_MOV_B32 }, 0)];
+            // s[2:3] = s[0:1] & vcc, s[4:5] = s[2:3] & vcc, in wave32 the
+            // first of each alone.
+            let and = |dst: u32, src: u32| if wave64 { 0x8780_6A00 | dst << 16 | src } else { 0x8700_6A00 | dst << 16 | src };
+            let select = vop3(1, V_CNDMASK_B32, 128, 256, 4); // v_cndmask_b32 v1, 0, v0, s4
+            let high = |s: u8| sop1(s, S_MOV_B32, 128); // s_mov_b32 s<n>, 0
+            let programs: [(&[u32], bool); 4] = [
+                (&[and(2, 0), and(4, 2)], true),
+                (&[and(2, 0), high(3), and(4, 2)], !wave64),
+                (&[and(2, 0), and(4, 2), high(5)], !wave64),
+                (&[and(2, 0), and(4, 2), high(3)], true),
+            ];
+            for (masks, known) in programs {
+                let (shape, v0) = left(wave64, &[masks, &select].concat(), &restore);
+                let is = matches!(shape, Some(Shape::Masked(x, _, 0)) if x == v0);
+                assert_eq!(is, known, "wave64 {wave64}, {masks:x?}: {shape:?}");
+                assert_eq!(shape.is_some(), known);
+            }
+            // vcc = s[0:1] & vcc and v_cndmask_b32 v1, 0, v0, vcc.
+            for (body, known) in [
+                (&[and(106, 0), vop2(1, 0x01, 128, 0)][..], true),
+                (&[and(106, 0), high(107), vop2(1, 0x01, 128, 0)], !wave64),
+            ] {
+                assert_eq!(left(wave64, body, &restore).0.is_some(), known, "wave64 {wave64}, {body:x?}");
+            }
+        }
+    }
+
+    /// The section ends where the saved mask is EXEC again, both words of
+    /// it: together or one after the other. With another high word nothing
+    /// it leaves is known, and sections after it are found all the same.
+    #[test]
+    fn a_wave64_restore_is_of_both_words() {
+        let select = vop3(1, V_CNDMASK_B32, 128, 256, 0); // v_cndmask_b32 v1, 0, v0, s[0:1]
+        let (low, high) = (sop1(EXEC, S_MOV_B32, 0), sop1(EXEC + 1, S_MOV_B32, 1));
+        let whole: [&[u32]; 3] = [&[sop1(EXEC, S_MOV_B64, 0)], &[low, high], &[high, low]];
+        for restore in whole {
+            let (shape, v0) = left(true, &select, restore);
+            assert!(matches!(shape, Some(Shape::Masked(x, _, 0)) if x == v0), "{restore:x?}: {shape:?}");
+        }
+        let changed: [&[u32]; 3] = [
+            &[sop1(1, S_MOV_B32, 193), sop1(EXEC, S_MOV_B64, 0)],
+            &[low, sop1(EXEC + 1, S_MOV_B32, 193)],
+            &[low],
+        ];
+        for restore in changed {
+            let words = [&[sop1(0, 0x25, 193)][..], &select, restore, &[sop1(0, 0x25, 193)], &select, whole[0]].concat();
+            let found = sections(&build(&words, true), 0);
+            let mut starts: Vec<_> = found.keys().copied().collect();
+            starts.sort_unstable();
+            assert_eq!(starts.len(), 2, "{restore:x?}");
+            assert!(found[&starts[0]].shapes.is_empty(), "{restore:x?}");
+            assert_eq!(found[&starts[1]].shapes.len(), 1, "{restore:x?}");
+        }
+    }
+
+    /// What a lane had before the section is its own only in that lane. A
+    /// lane read and its broadcast are one lane's in all of them, and a
+    /// moved value is another lane's: neither is the value itself, nor what
+    /// a mask of the lanes it is in selects.
+    #[test]
+    fn a_value_moved_between_lanes_is_not_each_lanes_own() {
+        let restore = [sop1(EXEC, S_MOV_B64, 0)];
+        let copy = |from: u16| vop1(2, 0x01, from); // v_mov_b32 v2, <from>
+        let read = vop3(2, V_READLANE_B32, 256, 128, 0); // v_readlane_b32 s2, v0, 0
+        // v_permlane16_b32 v1, v0, 0, 0: each row's first lane.
+        let first = vop3(1, V_PERMLANE16_B32, 256, 128, 128);
+        // Each lane its own (quad_perm [0, 1, 2, 3]), and row_mirror.
+        let same = [vop1(1, 0x01, 0xFA), dpp16(0, 0xE4, 0xF, 0xF, false)];
+        let mirror = [vop1(1, 0x01, 0xFA), dpp16(0, 0x140, 0xF, 0xF, false)];
+        let select = vop3(2, V_CNDMASK_B32, 128, 257, 0); // v_cndmask_b32 v2, 0, v1, s[0:1]
+        let own: [&[u32]; 3] = [&[copy(256)], &[same[0], same[1], copy(257)], &[same[0], same[1], select[0], select[1]]];
+        for (n, body) in own.into_iter().enumerate() {
+            let (shape, v0) = left(true, body, &restore);
+            let is = match shape {
+                Some(Shape::Value(x)) => n < 2 && x == v0,
+                Some(Shape::Masked(x, _, 0)) => n == 2 && x == v0,
+                _ => false,
+            };
+            assert!(is, "{body:x?}: {shape:?}");
+        }
+        let moved: [&[u32]; 6] = [
+            &read,
+            &[read[0], read[1], copy(2)],
+            &[first[0], first[1], copy(257)],
+            &[mirror[0], mirror[1], copy(257)],
+            &[first[0], first[1], select[0], select[1]],
+            &[mirror[0], mirror[1], select[0], select[1]],
+        ];
+        for body in moved {
+            assert_eq!(left(true, body, &restore).0, None, "{body:x?}");
+        }
     }
 
     #[test]

@@ -574,6 +574,27 @@ fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     assert!(one.exchanges == 0 && !one.port_exchange);
 }
 
+/// The count of lanes 30 to 63 is refused once the high word of the mask
+/// that chooses them is another (of lanes 30 and 31 alone then), before both
+/// selects or between them. A mask given back to EXEC a word at a time is
+/// the mask still.
+#[test]
+fn a_whole_wave_count_needs_both_words_of_its_mask() {
+    let count = count_of_lanes(0x3FF0_0000);
+    let and = count.iter().position(|&w| w == 0x8788_066A).unwrap();
+    for after in [1, 3] {
+        let mut words = count.clone();
+        words.insert(and + after, 0xBE89_0380); // s_mov_b32 s9, 0
+        let why = lowered_wave64(&words, false, false).map(drop).unwrap_err();
+        assert!(why.to_string().contains("a whole-wave section step"), "{why}");
+    }
+    let mut words = count;
+    let restore = words.iter().position(|&w| w == 0xBEFE_0406).unwrap();
+    // s_mov_b32 exec_lo, s6 and s_mov_b32 exec_hi, s7
+    words.splice(restore..=restore, [0xBEFE_0306, 0xBEFF_0307]);
+    assert!(lowered_wave64(&words, false, false).expect("the whole mask").wave_ops);
+}
+
 fn exchange() -> Mac {
     Mac {
         exchange: true,
