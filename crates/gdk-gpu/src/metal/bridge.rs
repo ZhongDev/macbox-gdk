@@ -460,8 +460,9 @@ pub(crate) struct ArchiveStatsArgs {
 
 /// The shader converter's compatibility flags (`ir_flags`): for `family`
 /// at `MACBOX_METAL_FAST_IR` level `fast` with `MACBOX_METAL_IR_FLAGS`
-/// `whole` (NUL-terminated text, or 0 for unset); and the device's family
-/// and the flags this process converts with.
+/// `whole` (NUL-terminated text, or 0 for unset); and the device's family,
+/// the flags this process converts with, and whether (1) the device is of a
+/// later family than the bridge knows, whose last one it then goes by.
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
@@ -472,6 +473,7 @@ pub(crate) struct IrFlagsArgs {
     pub(crate) flags: u64,
     pub(crate) device_family: u64,
     pub(crate) live: u64,
+    pub(crate) later: u64,
 }
 
 /// Failed submits `first` and then `second`, settled as their completion

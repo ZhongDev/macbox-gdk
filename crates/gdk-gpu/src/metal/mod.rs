@@ -466,15 +466,22 @@ impl Metal {
         a
     }
 
-    /// The device's Apple GPU family (1010 is family 10).
+    /// The device's Apple GPU family (1010 is family 10), the last one the
+    /// bridge knows for any later GPU ([`Self::later_family`]).
     pub(crate) fn gpu_family(&self) -> u64 {
         self.ir_flags(0, 0, None).device_family
     }
 
+    /// Whether the device is of a later family than [`Self::gpu_family`]
+    /// can say: for what holds only on the families it was tried on.
+    pub(crate) fn later_family(&self) -> bool {
+        self.ir_flags(0, 0, None).later != 0
+    }
+
     /// The shader converter's flags for GPU `family` (1007 is Apple 7) at
     /// `MACBOX_METAL_FAST_IR` level `fast` with `MACBOX_METAL_IR_FLAGS` set
-    /// to `whole`; and the device's family and the flags this process
-    /// converts with.
+    /// to `whole`; and the device's family, the flags this process converts
+    /// with and whether the family is a later one.
     pub(crate) fn ir_flags(&self, family: u32, fast: i32, whole: Option<&str>) -> bridge::IrFlagsArgs {
         let text = whole.map(|w| std::ffi::CString::new(w).expect("no NUL"));
         let mut a = bridge::IrFlagsArgs {

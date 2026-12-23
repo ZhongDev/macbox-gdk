@@ -291,6 +291,9 @@ fn converter_flags_follow_the_family_and_level_unless_a_whole_mask_is_set() {
     // This process converts with what its environment gives.
     let a = m.ir_flags(0, 0, None);
     assert!((1001..=1010).contains(&a.device_family), "family {}", a.device_family);
+    // A later GPU has all of the last known family, and is told apart.
+    assert!(a.later == 0 || a.later == 1 && a.device_family == 1010, "{a:?}");
+    assert_eq!((m.gpu_family(), m.later_family()), (a.device_family, a.later == 1));
     let whole = std::env::var("MACBOX_METAL_IR_FLAGS").ok();
     let fast = std::env::var("MACBOX_METAL_FAST_IR").ok().filter(|v| !v.is_empty()).map_or(1, |v| {
         // atoi: leading digits, else 0.

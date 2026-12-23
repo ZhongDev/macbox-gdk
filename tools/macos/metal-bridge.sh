@@ -154,6 +154,9 @@ static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
 // one, so a test sees it split.
 static int archive_refuse_once;
 static int gpu_family;
+// The last Apple GPU family known here. A later GPU supports this one too and
+// goes by it (ir_flags says whether it is one).
+enum { LAST_FAMILY = 1010 };
 
 // A save waits for this many new pipelines, or `ARCHIVE_SAVE_DELAY_S` after
 // the first one: each save is a shard file of its own, so deltas are batched.
@@ -300,7 +303,7 @@ static int is_transient_compiler_error(NSError *error);
 
 static void init_cache(const char *raw)
 {
-    for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
+    for (gpu_family = LAST_FAMILY; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
     if (!raw[0]) return;
     // Convert Wine Z:\... paths to POSIX /...
@@ -8805,15 +8808,16 @@ static NTSTATUS archive_stats(void *p)
 
 // 18: the converter flags for `family` at MACBOX_METAL_FAST_IR level `fast`
 // with MACBOX_METAL_IR_FLAGS `whole` (the address of NUL-terminated text, or
-// 0 for unset); and the device's family and the flags this process converts
-// with.
-struct ir_flags_args { u64 family, fast, whole, flags, device_family, live; };
+// 0 for unset); and the device's family, the flags this process converts
+// with, and whether the device is of a later family than LAST_FAMILY.
+struct ir_flags_args { u64 family, fast, whole, flags, device_family, live, later; };
 static NTSTATUS ir_flags(void *p)
 {
     struct ir_flags_args *a = p;
     a->flags = compat_flags_for((int)a->family, (int)(int64_t)a->fast, (const char *)(uintptr_t)a->whole);
     a->device_family = (u64)gpu_family;
     a->live = ir_compat_flags();
+    a->later = [device supportsFamily:(MTLGPUFamily)(LAST_FAMILY + 1)];
     return 0;
 }
 

@@ -1248,11 +1248,12 @@ pub(crate) fn need_pass() -> bool {
 }
 
 /// The Metal device's Apple GPU family (1010 is family 10), 0 without the
-/// Metal backend.
+/// Metal backend. One later than the bridge knows is the number after its
+/// last, so that it is on no list of families something was compared on.
 fn metal_family() -> u64 {
     #[cfg(windows)]
     if crate::metal::on() {
-        return crate::metal::metal().map_or(0, |m| m.gpu_family());
+        return crate::metal::metal().map_or(0, |m| m.gpu_family() + u64::from(m.later_family()));
     }
     0
 }
