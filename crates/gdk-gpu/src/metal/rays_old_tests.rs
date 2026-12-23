@@ -379,6 +379,36 @@ fn a_tree_read_half_old_is_built_again_and_right() {
     assert!(valid(&r, top_at) && c.old.again == [1, 0] && c.bottoms_invalid == 1, "{c:?}");
 }
 
+/// Of a tree of a few triangles a few are much: it is not taken for whole
+/// without them.
+#[test]
+fn a_small_tree_read_half_old_is_built_again_too() {
+    let Some(m) = bridge("a_small_tree_read_half_old_is_built_again_too") else { return };
+    let mut rng = Rng(96);
+    let mut w = World::new(m, 2 << 20);
+    for nodes in [2, 2, 2, 2, 3, 4, 6, 9] {
+        let r = small(m, SMALL);
+        let of = model(&mut rng, nodes, false);
+        let at = w.put(&of.words);
+        let on: Vec<_> = (0..40).map(|i| Instance::of(&of, at, placed(&mut rng, 2.0), i)).collect();
+        let top_at = w.put(&top(&on, &mut rng));
+        let asks = [Ask::Bottom { dest: at, triangles: of.triangles }, Ask::Top { dest: top_at, instances: 40 }];
+        let to = rays(&mut rng, 1000, 2.0);
+        let (torn, n) = strayed(&of, 0..nodes.div_ceil(2), 1e3);
+        w.write(at, &torn);
+        w.build(&r, &asks);
+        let c = r.counts();
+        assert_eq!((c.old.outside[0], c.bottoms_invalid, valid(&r, top_at)), ([n, 1], 1, false), "{nodes} nodes: {c:?}");
+        w.write(at, &of.words);
+        for _ in 0..8 {
+            r.frame();
+            w.build(&r, &[]);
+        }
+        assert!(valid(&r, top_at) && r.counts().old.again == [1, 1], "{nodes} nodes: {:?}", r.counts());
+        w.same(&r, top_at, &to, &w.walks(top_at, &to));
+    }
+}
+
 /// What the looks tell of a tree in memory with a second buffer: nothing
 /// where it stays as it was read, and one that has other words under the same
 /// root once its work is done is built again; another tree by then is not
