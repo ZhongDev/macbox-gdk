@@ -17,8 +17,14 @@
 //! pins of wraps in one map against 64, with the standard library's hash and
 //! a short one.
 //!
+//! The third is what a thread that maps memory pays, which takes some of the
+//! locks alone: 64 pieces of a heap mapped one by one and unmapped together,
+//! while no, four or eight threads write constant views.
+//!
 //! `MACBOX_SPLIT_LOCKS=0` runs the first part with one lock for all threads,
-//! as it was (but the second part's lock in parts is then one lock too).
+//! as it was. The second part's lock in parts is then one lock too, and who
+//! takes one alone still pays for all its parts, some 80 ns more than for the
+//! lock there was before.
 //!
 //! Not modelled: what a title does between two calls (here nothing, so the
 //! threads meet at the locks far more often than a title's do), and how many
@@ -90,12 +96,16 @@ struct World {
     buffers: Vec<u64>,
     /// Slots of `unseen` with views of textures, a thread's after another's.
     pictures: u64,
+    /// Memory no wrap holds, for who maps and unmaps: 64 KiB, and `PIECES` of them.
     spare: usize,
+    pieces: usize,
     textures: Vec<usize>,
 }
 
-/// The slots of [`World::unseen`] copies are made from.
+/// The slots of [`World::unseen`] each thread's copies are made from.
 const PICTURES: usize = 64;
+/// Pieces of a heap mapped one by one and unmapped together.
+const PIECES: usize = 64;
 
 impl World {
     fn new() -> World {
@@ -118,21 +128,22 @@ impl World {
         let buffers = (0..MOST * BUFFERS).map(|_| wrapped(1 << 16)).collect();
         let pictures = unseen + (MOST * SLOTS) as u64 * VIEW;
         let srv = [RGBA8, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
-        let made: Vec<usize> = (0..PICTURES)
+        let made: Vec<usize> = (0..MOST * PICTURES)
             .map(|_| resource(1, texture(RGBA8, 0), PIXEL, None) as usize)
             .collect();
-        for t in 0..MOST {
-            for (k, &p) in made.iter().enumerate() {
-                let at = pictures + (t * PICTURES + k) as u64 * VIEW;
-                crate::descriptor::create_srv(device, p as _, &srv, at);
-            }
+        for (k, &p) in made.iter().enumerate() {
+            crate::descriptor::create_srv(device, p as _, &srv, pictures + k as u64 * VIEW);
         }
         // Views of these are the writer's.
         let textures = (0..32)
             .map(|_| resource(1, texture(RGBA8, 0), PIXEL, None) as usize)
             .collect();
-        let spare = address(resource(2, buffer(1 << 16, 0), GENERIC_READ, None)) as usize;
-        memory::unwrap(spare, 1 << 16);
+        let unwrapped = |bytes: usize| {
+            let at = address(resource(2, buffer(bytes as u64, 0), GENERIC_READ, None)) as usize;
+            memory::unwrap(at, bytes);
+            at
+        };
+        let (spare, pieces) = (unwrapped(1 << 16), unwrapped(PIECES << 16));
         World {
             device: device as usize,
             seen,
@@ -140,6 +151,7 @@ impl World {
             buffers,
             pictures,
             spare,
+            pieces,
             textures,
         }
     }
@@ -184,10 +196,11 @@ impl World {
         );
     }
 
-    fn copy(&self, heap: u64, t: usize, n: usize, count: usize) {
+    /// Copies `count` views of `whose` textures to slots of thread `t`.
+    fn copy(&self, heap: u64, t: usize, whose: usize, n: usize, count: usize) {
         // Not the same views at the same slots the next time around.
         let views = (n * 5 + n * count / SLOTS) % (PICTURES - count);
-        let from = self.pictures + (t * PICTURES + views) as u64 * VIEW;
+        let from = self.pictures + (whose * PICTURES + views) as u64 * VIEW;
         let to = self.slot(heap, t, n * count % (SLOTS - count));
         let device = self.device as _;
         call!(
@@ -234,6 +247,23 @@ impl World {
         }
         took
     }
+
+    /// Maps [`PIECES`] pieces of a heap one by one and unmaps them together,
+    /// as a title that streams: nanoseconds a piece, and for the unmapping.
+    fn stream(&self) -> (f64, f64) {
+        let heap = memory::translate(self.buffers[0], 1).expect("wrapped");
+        let ranges: Vec<_> = (0..PIECES)
+            .map(|k| (self.pieces + (k << 16), 1 << 16))
+            .collect();
+        let began = Instant::now();
+        for &(at, len) in &ranges {
+            memory::wrap_slice(at, len, heap.handle, 0, heap.gpu);
+        }
+        let mapped = began.elapsed().as_nanos() as f64 / PIECES as f64;
+        let began = Instant::now();
+        std::hint::black_box(memory::unwrap_deferred_batch(&ranges));
+        (mapped, began.elapsed().as_nanos() as f64)
+    }
 }
 
 type Rows<'a> = Vec<(&'a str, usize, Box<dyn Fn(usize, usize) + Sync + 'a>)>;
@@ -277,17 +307,22 @@ fn recording_locks() {
         (
             "copy of 1 view, heap no shader sees",
             4000,
-            Box::new(|t, n| w.copy(w.unseen, t, n, 1)),
+            Box::new(|t, n| w.copy(w.unseen, t, t, n, 1)),
         ),
         (
             "copy of 1 view, heap shaders see",
             2000,
-            Box::new(|t, n| w.copy(w.seen, t, n, 1)),
+            Box::new(|t, n| w.copy(w.seen, t, t, n, 1)),
+        ),
+        (
+            "  of textures all threads show",
+            2000,
+            Box::new(|t, n| w.copy(w.seen, t, 0, n, 1)),
         ),
         (
             "copy of 8 views, heap shaders see",
             500,
-            Box::new(|t, n| w.copy(w.seen, t, n, 8)),
+            Box::new(|t, n| w.copy(w.seen, t, t, n, 8)),
         ),
         (
             "a texture's view looked up",
@@ -470,5 +505,43 @@ fn recording_locks() {
             );
         }
         println!();
+    }
+
+    println!(
+        "3. what a thread that maps memory pays (us, median of {} times)",
+        rounds * 10
+    );
+    println!(
+        "  {:<42} {:>16} {:>16}",
+        "threads that write views meanwhile",
+        "64 KiB mapped",
+        format!("{PIECES} unmapped")
+    );
+    for threads in [0, 4, 8] {
+        let done = AtomicBool::new(false);
+        let (mapped, unmapped) = std::thread::scope(|s| {
+            for t in 0..threads {
+                let done = &done;
+                s.spawn(move || {
+                    let mut n = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        w.constants(w.seen, t, n);
+                        n += 1;
+                    }
+                });
+            }
+            let took = (0..rounds * 10).map(|_| {
+                std::thread::sleep(Duration::from_micros(200));
+                w.stream()
+            });
+            let took = took.unzip::<_, _, Vec<_>, Vec<_>>();
+            done.store(true, Ordering::Relaxed);
+            took
+        });
+        println!(
+            "  {threads:<42} {:>16.2} {:>16.1}",
+            median(mapped) / 1e3,
+            median(unmapped) / 1e3
+        );
     }
 }
