@@ -21,6 +21,7 @@
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
 use super::View;
+use crate::parts::PartLock;
 
 /// Where the kind sits in a record's `generation` word.
 pub(super) const KIND_SHIFT: u32 = 30;
@@ -99,7 +100,7 @@ struct Shapes {
     index: Option<std::collections::HashMap<Shape, u32, ShapeHashBuilder>>,
 }
 
-static SHAPE_TABLE: std::sync::RwLock<Shapes> = std::sync::RwLock::new(Shapes { list: Vec::new(), index: None });
+static SHAPE_TABLE: PartLock<Shapes> = PartLock::new(Shapes { list: Vec::new(), index: None });
 static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const TLS_CACHE_LEN: usize = 128;
@@ -179,13 +180,13 @@ fn shape_number(shape: Shape) -> Option<u32> {
         return Some(id);
     }
     let found = {
-        let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+        let shapes = SHAPE_TABLE.read();
         shapes.index.as_ref().and_then(|m| m.get(&shape).copied())
     };
     let at = match found {
         Some(at) => at,
         None => {
-            let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
+            let mut shapes = SHAPE_TABLE.write();
             let map = shapes
                 .index
                 .get_or_insert_with(|| std::collections::HashMap::with_hasher(ShapeHashBuilder));
@@ -266,7 +267,7 @@ pub(super) fn shape_by_id(id: u32) -> Option<Shape> {
         return Some(s);
     }
     let s = {
-        let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+        let shapes = SHAPE_TABLE.read();
         *shapes.list.get(id as usize)?
     };
     SHAPE_BY_ID_CACHE.with(|c| {
@@ -365,6 +366,41 @@ mod tests {
         assert_eq!(view_of(i, generation), Some(view(true, desc)));
         (desc[10], desc[11]) = (0, 0x100);
         assert_eq!(words(&view(false, desc), true), None, "past 1 TiB");
+    }
+
+    /// Threads that place the same kinds of view at once, in an order of
+    /// their own, get the same number for each, and read back each other's.
+    /// (More kinds than a thread's own cache holds.)
+    #[test]
+    fn threads_agree_on_the_shapes() {
+        const KINDS: usize = 500;
+        let of = |k: usize| View::Placed(false, [0x3c0d_0000 + k as u32; 14], [0; 16]);
+        let start = std::sync::Barrier::new(8);
+        let found: Vec<Vec<[u32; 2]>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|t| {
+                    let start = &start;
+                    s.spawn(move || {
+                        let mut found = vec![[0; 2]; KINDS];
+                        start.wait();
+                        for n in 0..2 * KINDS {
+                            let k = (t * 61 + n * 7) % KINDS;
+                            found[k] = words(&of(k), true).expect("fits");
+                            assert_eq!(view_of(found[k][0], found[k][1]), Some(of(k)));
+                        }
+                        found
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(found.iter().all(|f| *f == found[0]), "one number for a kind");
+        for (k, &[i, generation]) in found[0].iter().enumerate() {
+            assert!(current(i, generation));
+            assert_eq!(view_of(i, generation), Some(of(k)));
+        }
+        let different: std::collections::BTreeSet<_> = found[0].iter().collect();
+        assert_eq!(different.len(), KINDS);
     }
 
     /// Other views are never named whole, and a table record's words read

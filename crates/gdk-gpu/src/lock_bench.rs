@@ -35,7 +35,7 @@
 //! shown. Less than a minute.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -186,19 +186,26 @@ impl World {
 
     fn placed(&self, heap: u64, t: usize, n: usize) {
         let place = self.place(t, n + n / SLOTS);
+        let count = 1 + (t * SHAPES + n * 7 % SHAPES) as u32;
+        self.placed_of(self.slot(heap, t, n), place, count);
+    }
+
+    /// A placed view of a kind there was none of before, in `unseen`.
+    fn placed_new(&self, t: usize, n: usize) {
+        static MADE: [Apart<AtomicU32>; MOST] = [const { Apart(AtomicU32::new(0)) }; MOST];
+        let count = (1 + t as u32) << 20 | MADE[t].0.fetch_add(1, Ordering::Relaxed);
+        self.placed_of(self.slot(self.unseen, t, n), self.place(t, n), count);
+    }
+
+    /// A placed view of `count` structures at `place`; the count makes its
+    /// kind, the place does not.
+    fn placed_of(&self, slot: u64, place: u64, count: u32) {
         let mut words = [0u32; 14];
         (words[0], words[4]) = (1, 256);
         let mut desc = [0u32; 16];
-        // A buffer of structures; its count makes the shape.
-        let count = 1 + (t * SHAPES + n * 7 % SHAPES) as u32;
         desc[..10].copy_from_slice(&[0, 1, 0x1688, 0, 0, 0, count, 16, 0, 0]);
         (desc[10], desc[11]) = (place as u32, (place >> 32) as u32);
-        crate::descriptor::create_placed_srv(
-            self.device as _,
-            &words,
-            &desc,
-            self.slot(heap, t, n),
-        );
+        crate::descriptor::create_placed_srv(self.device as _, &words, &desc, slot);
     }
 
     /// Copies `count` views of `whose` textures to slots of thread `t`.
@@ -303,6 +310,11 @@ fn recording_locks() {
             "placed view, heap no shader sees",
             4000,
             Box::new(|t, n| w.placed(w.unseen, t, n)),
+        ),
+        (
+            "  of a kind not seen before",
+            100,
+            Box::new(|t, n| w.placed_new(t, n)),
         ),
         (
             "placed view, heap shaders see",
