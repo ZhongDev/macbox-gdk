@@ -2906,6 +2906,65 @@ fn temporal_upscale_held_exposure_survives_inf_texel() {
     }
 }
 
+/// `MACBOX_METALFX_CLAMP=1` (upscale flag bit 20): a gray 0.5 frame with a
+/// block of texels far below 0, a +Inf and a NaN one comes out of MetalFX's
+/// auto exposure as gray everywhere else, with nothing below 0 or not finite.
+#[test]
+fn temporal_upscale_clamps_what_is_no_colour() {
+    let Some(m) = bridge("temporal_upscale_clamps_what_is_no_colour") else { return };
+    let (size, out) = (64u32, 128u32);
+    let texture = |format, size: u32, usage| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO, format, width: u64::from(size), height: u64::from(size), usage, storage: 0,
+            ..Default::default()
+        }).expect("texture").handle
+    };
+    let color = texture(format::mtl::RGBA16_FLOAT, size, 1);
+    let depth = texture(format::mtl::R32_FLOAT, size, 1);
+    let motion = texture(format::mtl::RG16_FLOAT, size, 1);
+    let dst = texture(format::mtl::RGBA16_FLOAT, out, 1 | 2);
+    let mut color_px: Vec<u16> = [0x3800, 0x3800, 0x3800, 0x3c00].repeat((size * size) as usize);
+    let mut put = |x: u32, y: u32, half: u16| {
+        let at = ((y * size + x) * 4) as usize;
+        color_px[at..at + 3].fill(half);
+    };
+    for (x, y) in (8..12).flat_map(|y| (8..12).map(move |x| (x, y))) {
+        put(x, y, 0xe400); // -1024
+    }
+    put(20, 8, 0x7c00);
+    put(8, 20, 0x7e00);
+    m.texture_region(color, true, (size, size), color_px.as_mut_ptr().cast(), (size * 8) as usize);
+    let mut depth_px = vec![0.5f32; (size * size) as usize];
+    m.texture_region(depth, true, (size, size), depth_px.as_mut_ptr().cast(), (size * 4) as usize);
+    let mut motion_px = vec![0u16; (size * size * 2) as usize];
+    m.texture_region(motion, true, (size, size), motion_px.as_mut_ptr().cast(), (size * 4) as usize);
+
+    let errors_before = m.errors();
+    let mut commands = Stream::default();
+    for reset in [1u64, 0] {
+        let flags = 0x01u64 | 0x08 | 0x20 | (reset << 16) | (1 << 20);
+        commands.temporal_upscale(
+            color, depth, motion, 0, 0, dst, [size; 2], [out; 2], [size; 2], [0.0; 2], [1.0; 2], 1.0, 0.0, flags,
+        );
+    }
+    let serial = m.submit(&mut commands).expect("submit temporal upscale");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "temporal upscale timed out");
+    assert_eq!(m.errors(), errors_before, "MetalFX temporal upscale made GPU errors");
+    let mut got = vec![0u16; (out * out * 4) as usize];
+    m.texture_region(dst, false, (out, out), got.as_mut_ptr().cast(), (out * 8) as usize);
+    for (i, texel) in got.chunks_exact(4).enumerate() {
+        let (x, y) = (i as u32 % out, i as u32 / out);
+        for &half in &texel[..3] {
+            assert!(half < 0x7c00 || half == 0x8000, "{half:#06x} at ({x}, {y})");
+            // 0.45 to 0.55, away from the texels that were none.
+            assert!(x.max(y) < 64 || (0x3733..=0x3866).contains(&half), "{half:#06x} at ({x}, {y}), not gray");
+        }
+    }
+    for h in [color, depth, motion, dst] {
+        m.release(h);
+    }
+}
+
 #[test]
 fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
     let Some(m) = bridge("temporal_upscale_after_render_pass_with_depth32_stencil8") else { return };

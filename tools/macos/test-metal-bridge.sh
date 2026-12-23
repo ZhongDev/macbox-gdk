@@ -268,6 +268,7 @@ static void run_texels(id<MTLComputePipelineState> pipe, const float *in, uint32
     [enc setTexture:src atIndex:0];
     [enc setTexture:dst atIndex:1];
     [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:mfx_odd() offset:0 atIndex:1];
     [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [enc endEncoding];
     [cb commit];
@@ -340,6 +341,43 @@ static void check_pack(void)
     }
     free(in);
     free(out);
+}
+
+// The upscaler's colour with MACBOX_METALFX_CLAMP=1: channels below 0 and not
+// finite are 0, the rest keep their bits, and the texels with either are
+// counted, by the kernel that only counts too.
+static void check_clean(void)
+{
+    start(NULL);
+    id<MTLComputePipelineState> clean = mfx_finish_pipeline(3), count = mfx_finish_pipeline(4);
+    CHECK(clean && count, "a pipeline is missing");
+    if (failures) return;
+    // The value, what it becomes, and whether it is below 0 or not finite.
+    const uint32_t is[][4] = { { 0, 0 }, { 0x80000000u, 0 }, { 0x3f800000, 0x3f800000 }, { 0x33800000, 0x33800000 }, { 0x477fe000, 0x477fe000 },
+                               { 0x47c35000 /* 100000 */, 0x477fe000 }, { 0xbf800000u, 0, 1 }, { 0x80800000u, 0, 1 }, { 0xff7fffffu, 0, 1 },
+                               { 0x7f800000, 0, 0, 1 }, { 0xff800000u, 0, 0, 1 }, { 0x7fc00000, 0, 0, 1 }, { 0xffc00000u, 0, 0, 1 }, { 0x7f800001, 0, 0, 1 } };
+    enum { KINDS = sizeof(is) / sizeof(*is), W = KINDS * 3, H = 40 };
+    static float in[W * H * 4], out[W * H * 4];
+    u64 want[2] = { 0, 0 }, got[2];
+    for (int i = 0; i < W * H; i++) {
+        const uint32_t *k = is[i % W / 3];
+        for (int c = 0; c < 4; c++) in[4 * i + c] = 0.25f;
+        in[4 * i + i % 3] = from_bits(k[0]);
+        want[0] += k[2];
+        want[1] += k[3];
+    }
+    for (int only = 0; only < 2; only++) {
+        run_texels(only ? count : clean, in, W, H, MTLPixelFormatRGBA32Float, 16, out);
+        mfx_odd_inputs = 1;
+        CHECK(mfx_odd_texels(got) == 1 && got[0] == want[0] && got[1] == want[1], "%s: %llu texels below 0 and %llu not finite, not %llu and %llu",
+              only ? "counting" : "cleaning", got[0], got[1], want[0], want[1]);
+        for (int i = 0; i < W * H && !only; i++)
+            for (int c = 0; c < 4; c++) {
+                uint32_t to = c == i % 3 ? is[i % W / 3][1] : 0x3e800000;
+                CHECK(to_bits(out[4 * i + c]) == to, "%08x became %08x, not %08x", to_bits(in[4 * i + c]), to_bits(out[4 * i + c]), to);
+            }
+    }
+    CHECK(mfx_odd_texels(got) == 0, "an input counted twice");
 }
 
 // A layer that gives out `give` drawables and then none, and keeps the last.
@@ -664,6 +702,7 @@ int main(int argc, char **argv)
         if (!strcmp(what, "wait")) check_wait();
         else if (!strcmp(what, "cache")) check_cache();
         else if (!strcmp(what, "pack")) check_pack();
+        else if (!strcmp(what, "clean")) check_clean();
         else if (!strcmp(what, "drawable")) check_drawable();
         else if (!strcmp(what, "content")) check_content();
         else if (!strcmp(what, "idle")) check_idle();
@@ -685,7 +724,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack drawable content idle barrier timed counts}
+checks=${*:-wait cache pack clean drawable content idle barrier timed counts}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

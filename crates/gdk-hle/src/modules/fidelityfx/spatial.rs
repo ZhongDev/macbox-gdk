@@ -23,6 +23,25 @@ fn mode() -> UpscaleMode {
     *MODE.get_or_init(|| mode_for(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref()))
 }
 
+/// Upscale flag bit 20: MetalFX temporal scaling reads a copy of the colour
+/// in which channels below 0 and not finite are 0.
+const CLAMP_COLOUR: u64 = 1 << 20;
+
+/// `MACBOX_METALFX_CLAMP=1`: [`CLAMP_COLOUR`]. Such texels come from a title's
+/// own shading, and one spoils its neighbours, or through auto exposure the
+/// whole frame. Opt-in: it costs a pass over the colour, and not every title
+/// has any.
+fn clamp_colour() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_METALFX_CLAMP").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("MACBOX_METALFX_CLAMP=1: MetalFX temporal scaling gets no negative or non-finite colour");
+        }
+        on
+    })
+}
+
 /// Upscale flag bits 32 to 63: the exposure (`f32` bits) MetalFX temporal
 /// scaling is held at instead of its auto exposure where the title asked for
 /// auto or passed no exposure texture; 0: auto.
@@ -311,6 +330,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             | (u64::from(reset) << 16)
             | (u64::from(sharpen) << 17)
             | ((m as u64) << 18)
+            | if clamp_colour() { CLAMP_COLOUR } else { 0 }
             | (u64::from(held_exposure().map_or(0, f32::to_bits)) << HELD_EXPOSURE);
         let udesc = gdk_gpu::external::TemporalUpscale {
             color: d.resources[0].resource.cast(),

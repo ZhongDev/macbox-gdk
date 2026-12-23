@@ -591,6 +591,10 @@ static void note_room(u64 asked, u64 found_ns, u64 all_ns)
 // Host time of the last commit of title work, under `submit_lock`.
 static double last_commit_at;
 
+// Negative and non-finite texels the upscaler was given since the last call,
+// and its inputs looked at (defined with the upscaler).
+static u64 mfx_odd_texels(u64 n[2]);
+
 // The gaps between command buffers past 1 ms that `gpu_gaps` has not handed
 // over yet, under `gstats_gap_lock` (the oldest go when nobody asks). `kind`:
 // 0 before a submission, 1 before a present. Then the times, in ns as `now_ns`
@@ -1169,6 +1173,10 @@ static void stats_maybe_report_locked(void)
             if (kr + br > 0)
                 fprintf(stderr, "macbox_metal: ray structures/frame: kernels=%.2fms builds=%.2fms%s\n",
                         kr, br, st < 3 ? " (MACBOX_METAL_STATS=3 tells kernels from title work)" : "");
+            u64 odd[2], inputs = mfx_odd_texels(odd);
+            if (inputs)
+                fprintf(stderr, "macbox_metal: upscaler input: negative texels %.1f, not finite %.1f a frame over %llu\n",
+                        (double)odd[0] / (double)inputs, (double)odd[1] / (double)inputs, inputs);
             // Under `submit_lock`, the only caller.
             static struct gprof_chot csnap[GPROF_CHOT_MAX];
             static struct gprof_rhot rsnap[GPROF_RHOT_MAX];
@@ -4306,7 +4314,7 @@ struct mfx_finish_args { uint32_t w, h; float sharpness, pad; };
 
 static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
 {
-    static id<MTLComputePipelineState> pipelines[3];
+    static id<MTLComputePipelineState> pipelines[5];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *source = [MFX_SHARED_MSL stringByAppendingString:@""
@@ -4350,18 +4358,39 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
             "    float e = src.read(uint2(0u, 0u)).r;\n"
             "    if (as_type<uint>(e) - 1u >= 0x7f7fffffu) e = 1.0f;\n" // not above 0 and finite
             "    dst.write(half4(half(clamp(e, 1e-4f, 65504.0f)), 0.0h, 0.0h, 1.0h), uint2(0u, 0u));\n"
+            "}\n"
+            // The scaler's colour input without what it cannot use: infinite and
+            // NaN channels and those below 0 are 0. By the bits, as above; -0 is
+            // not counted. `Odd`: texels with a colour channel below 0, and not
+            // finite.
+            "struct Odd { atomic_uint below, open; };\n"
+            "static inline float4 clean(float4 c, device Odd &odd) {\n"
+            "    uint4 b = as_type<uint4>(c);\n"
+            "    bool4 open = (b & 0x7f800000u) == 0x7f800000u, below = b >= 0x80000000u && !open;\n"
+            "    if (any(open.xyz)) atomic_fetch_add_explicit(&odd.open, 1u, memory_order_relaxed);\n"
+            "    if (any(below.xyz && b.xyz != 0x80000000u)) atomic_fetch_add_explicit(&odd.below, 1u, memory_order_relaxed);\n"
+            "    return as_type<float4>(select(min(b, 0x477fe000u), uint4(0u), open || below));\n" // at most 65504
+            "}\n"
+            "kernel void mfx_clean_colour(texture2d<float, access::read> src [[texture(0)]],\n"
+            "                             texture2d<float, access::write> dst [[texture(1)]],\n"
+            "                             device Odd &odd [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+            "    if (p.x < src.get_width() && p.y < src.get_height()) dst.write(clean(src.read(p), odd), p);\n"
+            "}\n"
+            "kernel void mfx_count_colour(texture2d<float, access::read> src [[texture(0)]],\n"
+            "                             device Odd &odd [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+            "    if (p.x < src.get_width() && p.y < src.get_height()) clean(src.read(p), odd);\n"
             "}\n"];
         NSError *error = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
-        NSString *names[3] = { @"mfx_finish", @"mfx_finish_rgb9e5", @"mfx_copy_exposure" };
-        for (int i = 0; i < 3; i++) {
+        NSString *names[5] = { @"mfx_finish", @"mfx_finish_rgb9e5", @"mfx_copy_exposure", @"mfx_clean_colour", @"mfx_count_colour" };
+        for (int i = 0; i < 5; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
             if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&error];
             if (!pipelines[i]) fprintf(stderr, "macbox_metal: mfx finish (%s): %s\n",
                 names[i].UTF8String, error.localizedDescription.UTF8String ?: "?");
         }
     });
-    return (idx >= 0 && idx < 3) ? pipelines[idx] : nil;
+    return (idx >= 0 && idx < 5) ? pipelines[idx] : nil;
 }
 
 // Cached MetalFX scaler + private intermediate textures (guarded by submit_lock).
@@ -4449,6 +4478,49 @@ static id<MTLTexture> ensure_mfx_exp(void)
     mfx_exp = [device newTextureWithDescriptor:d];
     if (mfx_exp) make_resident(mfx_exp);
     return mfx_exp;
+}
+
+// MACBOX_METALFX_CLAMP=1 (upscale flag bit 20): the scaler reads a copy of the
+// colour with neither negative nor non-finite texels in this texture.
+static id<MTLTexture> mfx_colour;
+static u64 mfx_colour_w, mfx_colour_h, mfx_colour_fmt, mfx_colour_usage;
+
+// Whether a colour of `format` can hold them (RGB9E5 and the normalised ones
+// cannot).
+static int mfx_colour_open(MTLPixelFormat format)
+{
+    return format == MTLPixelFormatRGBA16Float || format == MTLPixelFormatRGBA32Float || format == MTLPixelFormatRG11B10Float;
+}
+
+// How many the scaler was given (`Odd`), counted on up by the GPU: with the
+// switch, or from MACBOX_METAL_STATS=2 on. nil if it cannot be made.
+static id<MTLBuffer> mfx_odd(void)
+{
+    static id<MTLBuffer> odd;
+    if (!odd) {
+        odd = [device newBufferWithLength:8 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (odd) {
+            memset(odd.contents, 0, 8);
+            make_resident(odd);
+        }
+    }
+    return odd;
+}
+static u64 mfx_odd_inputs; // under `submit_lock`
+static u64 mfx_odd_texels(u64 n[2])
+{
+    static uint32_t was[2];
+    u64 inputs = mfx_odd_inputs;
+    mfx_odd_inputs = 0;
+    n[0] = n[1] = 0;
+    if (!inputs) return 0;
+    _Atomic uint32_t *at = mfx_odd().contents;
+    for (int i = 0; i < 2; i++) {
+        uint32_t is = atomic_load(&at[i]);
+        n[i] = is - was[i];
+        was[i] = is;
+    }
+    return inputs;
 }
 
 // The binary16 bits of `v`, a number within its normal range.
@@ -7161,9 +7233,26 @@ static NTSTATUS submit(void *p)
                     int jit_mv = (uflags & 0x4ull) != 0;
                     int dyn_res = ((uflags & 0x40ull) != 0) || in_w != color_view.width || in_h != color_view.height;
                     int use_reactive = reactive_tex != nil && reactive_tex.width >= in_w && reactive_tex.height >= in_h;
+                    // The colour as it is, or a clean copy of it; made below.
+                    id<MTLTexture> colour_in = color_view;
+                    id<MTLComputePipelineState> look = nil;
+                    int clean = (uflags & (1ull << 20)) != 0;
+                    if ((clean || st_on >= 2) && mfx_colour_open(color_view.pixelFormat) && mfx_odd()) {
+                        look = mfx_finish_pipeline(clean ? 3 : 4);
+                        if (look && clean) {
+                            if (!cb_retain) cb_retain = [NSMutableArray new];
+                            colour_in = mfx_ensure_private_tex(&mfx_colour, &mfx_colour_w, &mfx_colour_h, &mfx_colour_fmt, &mfx_colour_usage,
+                                                               color_view.width, color_view.height, MTLPixelFormatRGBA16Float,
+                                                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            if (!colour_in) {
+                                colour_in = color_view;
+                                look = nil;
+                            }
+                        }
+                    }
                     struct mfx_temporal_key want;
                     memset(&want, 0, sizeof(want));
-                    want.color_fmt = color_view.pixelFormat;
+                    want.color_fmt = colour_in.pixelFormat;
                     want.depth_fmt = depth_tex.pixelFormat;
                     want.motion_fmt = motion_tex.pixelFormat;
                     want.reactive_fmt = use_reactive ? reactive_tex.pixelFormat : MTLPixelFormatInvalid;
@@ -7230,7 +7319,7 @@ static NTSTATUS submit(void *p)
                                 req_reactive = ((MTLTextureUsage (*)(id, SEL))objc_msgSend)(mfx_temporal, @selector(reactiveTextureUsage));
                             }
                         }
-                        int usage_ok = ((color_view.usage & mfx_temporal.colorTextureUsage) == mfx_temporal.colorTextureUsage)
+                        int usage_ok = ((colour_in.usage & mfx_temporal.colorTextureUsage) == mfx_temporal.colorTextureUsage)
                             && ((depth_tex.usage & mfx_temporal.depthTextureUsage) == mfx_temporal.depthTextureUsage)
                             && ((motion_tex.usage & mfx_temporal.motionTextureUsage) == mfx_temporal.motionTextureUsage)
                             && (!use_reactive || (reactive_tex.usage & req_reactive) == req_reactive);
@@ -7257,8 +7346,23 @@ static NTSTATUS submit(void *p)
                                     }
                                 }
                             }
+                            if (look) {
+                                ERR_AUX_COMPUTE("aux:mfx-clean");
+                                COMPUTE
+                                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                [compute setComputePipelineState:look];
+                                RESET_COMPUTE_CACHE();
+                                [compute setTexture:color_view atIndex:0];
+                                [compute setTexture:colour_in atIndex:1];
+                                [compute setBuffer:mfx_odd() offset:0 atIndex:1];
+                                [compute dispatchThreadgroups:MTLSizeMake((color_view.width + 7) / 8, (color_view.height + 7) / 8, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                GPROF_TAG(4);
+                                compute_dirty = 1;
+                                mfx_odd_inputs++;
+                            }
                             FLUSH_PRE_MFX();
-                            mfx_temporal.colorTexture = color_view;
+                            mfx_temporal.colorTexture = colour_in;
                             mfx_temporal.depthTexture = depth_tex;
                             mfx_temporal.motionTexture = motion_tex;
                             mfx_temporal.outputTexture = out_tex;
