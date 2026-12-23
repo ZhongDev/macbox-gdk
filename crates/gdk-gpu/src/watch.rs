@@ -45,6 +45,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+/// mac: times the guards with no title running (ignored by default).
+#[cfg(test)]
+#[path = "guard_bench.rs"]
+mod guard_bench;
+
 /// Whether title writes may fault into a tracker: the guards here and the
 /// write watch of the runtime's pools (`gdk_hle`'s `XMemVirtualAlloc`,
 /// which Wine emulates with page protection). Every store that hits a
@@ -420,6 +425,8 @@ fn record_guard_hold(line: u32, write: bool, since: Option<std::time::Instant>) 
         return;
     };
     let us = since.elapsed().as_micros() as u64;
+    #[cfg(test)]
+    guard_bench::held(write, since.elapsed());
     let key = (u64::from(line) << 1) | u64::from(write);
     if let Some(slot) = GUARDS_HELD.iter().find(|s| {
         let k = s[0].load(Ordering::Relaxed);
@@ -733,7 +740,8 @@ fn page_lock(stripe: usize) -> StripeLock {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
-            let g = PAGE_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner());
+            let g = spun(|| PAGE_LOCKS[stripe].try_lock().ok())
+                .unwrap_or_else(|| PAGE_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner()));
             let us = waited_for_guards(started);
             DIAG[0].fetch_add(us, Ordering::Relaxed);
             g
@@ -790,11 +798,22 @@ struct Held {
     line: u32,
 }
 
+/// A lock found taken is tried a while longer before the thread sleeps on
+/// it: not here, only where the guards' benchmark compares the two.
+#[cfg(test)]
+use guard_bench::spun;
+#[cfg(not(test))]
+fn spun<T>(_: impl Fn() -> Option<T>) -> Option<T> {
+    None
+}
+
 /// A contended wait for the guard lock that began at `started`, timed
 /// ([`TIMES`]) and by thread (`crate::serial_clocks`).
 fn waited_for_guards(started: std::time::Instant) -> u64 {
     let k = usize::from(!IN_FAULT.with(|f| f.get()));
     let waited = started.elapsed().as_micros() as u64;
+    #[cfg(test)]
+    guard_bench::waited(started.elapsed());
     TIMES[k].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
     // mac: and by thread (`crate::serial_clocks`), log only.
     use crate::serial_clocks::Role;
@@ -820,7 +839,8 @@ fn guards() -> Held {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
-            let guard = GUARDS.write().unwrap_or_else(|e| e.into_inner());
+            let guard = spun(|| GUARDS.try_write().ok())
+                .unwrap_or_else(|| GUARDS.write().unwrap_or_else(|e| e.into_inner()));
             let us = waited_for_guards(started);
             DIAG[1].fetch_add(us, Ordering::Relaxed);
             guard
@@ -906,7 +926,8 @@ fn guards_read() -> Look {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
-            let guard = GUARDS.read().unwrap_or_else(|e| e.into_inner());
+            let guard = spun(|| GUARDS.try_read().ok())
+                .unwrap_or_else(|| GUARDS.read().unwrap_or_else(|e| e.into_inner()));
             let us = waited_for_guards(started);
             DIAG[1].fetch_add(us, Ordering::Relaxed);
             guard
@@ -4127,6 +4148,8 @@ fn install() {
             // mac: who wrote a block of the title's view heap last
             // (`MACBOX_HEAP_REPORTS`; one load without it).
             crate::descriptor::reports::faulted(at, r.ExceptionAddress as usize);
+            #[cfg(test)]
+            guard_bench::opened();
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Keep `_stripe` held across `writable(at)` so no `take` on this stripe

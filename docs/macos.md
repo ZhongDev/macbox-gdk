@@ -265,6 +265,9 @@ tools/macos/test-metal.sh --release -p gdk-gpu --lib bvh_bench -- --ignored --no
 # Benchmark of compute barriers, encoder changes and indirect dispatches (idle machine)
 tools/macos/test-metal.sh --release -p gdk-gpu --lib sync_bench -- --ignored --nocapture
 
+# What a write to a guarded page costs, and waiting for the guards' lock (idle machine)
+tools/macos/test-metal.sh --release -p gdk-gpu --lib guard_bench -- --ignored --nocapture
+
 # The bridge's MACBOX_METAL_STATS report (no Wine needed)
 tools/macos/test-metal-stats.sh
 
