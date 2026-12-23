@@ -944,7 +944,14 @@ impl<'a> Lower<'a> {
                 }
                 let lane = self.own_half_lane(lane);
                 let r = self.read_lane(a, lane);
-                let r = self.helper_takes_own(a, r);
+                let r = if self.helpers_take_own() {
+                    let on = self.exec_here(inst);
+                    // A lane outside EXEC has nothing of its own to say.
+                    let own = on.map_or(a, |on| self.s.m.select(c, on, a, r));
+                    self.helper_takes_own(own, r, on)
+                } else {
+                    r
+                };
                 int(self, r)
             }
             "v_writelane_b32" => {

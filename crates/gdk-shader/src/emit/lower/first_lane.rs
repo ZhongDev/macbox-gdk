@@ -28,12 +28,8 @@ impl Lower<'_> {
         if self.x.p.per_lane_branches {
             return None;
         }
-        let b = self.cur_ir;
-        let i = self.x.p.blocks[b]
-            .insts
-            .iter()
-            .position(|y| std::ptr::eq(y, inst))?;
-        self.x.st.guards[b][i]?;
+        let i = self.index_here(inst)?;
+        self.x.st.guards[self.cur_ir][i]?;
         let (lo, hi) = if self.halves {
             self.exec_half_ballot(inst)?
         } else {
@@ -61,5 +57,18 @@ impl Lower<'_> {
             &[x],
         );
         Some(self.s.m.select(c, some, read, first))
+    }
+
+    /// Whether this lane is in EXEC at `inst`, of the block being lowered,
+    /// which runs whatever EXEC holds; `None` where every lane that gets
+    /// there is, or where that cannot be told.
+    pub(super) fn exec_here(&mut self, inst: &Inst) -> Option<V> {
+        let i = self.index_here(inst)?;
+        self.guard(self.cur_ir, i).ok().flatten()
+    }
+
+    fn index_here(&self, inst: &Inst) -> Option<usize> {
+        let insts = &self.x.p.blocks[self.cur_ir].insts;
+        insts.iter().position(|y| std::ptr::eq(y, inst))
     }
 }

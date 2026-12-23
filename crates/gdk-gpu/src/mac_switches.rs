@@ -1135,13 +1135,14 @@ pub(crate) fn no_mask_join_dead() -> bool {
 
 /// Whether helper lanes of pixel programs take the host's answer from wave
 /// reductions and lane reads (`gdk_shader::emit::Options::no_helper_waves`),
-/// as before: `MACBOX_HELPER_WAVES=0`. By default they take their own value.
+/// as before: `MACBOX_HELPER_WAVES=0`. By default they take their own value
+/// once no covered lane is left.
 pub(crate) fn no_helper_waves() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
         let off = !setting(std::env::var("MACBOX_HELPER_WAVES").ok().as_deref().map(str::trim), true);
         if off {
-            tracing::info!("MACBOX_HELPER_WAVES=0: helper lanes take the host's answer from wave reductions and lane reads, as before");
+            tracing::info!("MACBOX_HELPER_WAVES=0: helper lanes take the host's answer from wave reductions and lane reads also when they are alone, as before");
         }
         off
     })

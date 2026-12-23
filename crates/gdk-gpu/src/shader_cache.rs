@@ -829,8 +829,8 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         key
     };
     // And helper lanes with the host's answer from wave reductions and lane
-    // reads, as before (`MACBOX_HELPER_WAVES=0`); with their own value (the
-    // default), nothing.
+    // reads to the end, as before (`MACBOX_HELPER_WAVES=0`); with their own
+    // value once they are alone (the default), nothing.
     let key = if options.no_helper_waves {
         let mut h = blake3::Hasher::new();
         h.update(&key);

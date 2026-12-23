@@ -343,18 +343,51 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
-    /// [`Self::helper_reads_own`] for a lane read (`v_readlane_b32`) and for
-    /// a wave reduction that the same value twice does not change (a
-    /// minimum, a maximum, `and`, `or`), whose loops serve one distinct
-    /// value a round alike: once only helper lanes are left the host reads no
-    /// lane for them. (Seen on Apple's GPUs, in every quad an edge crosses.)
+    /// Whether [`Self::helper_takes_own`] is asked for: in a pixel program,
+    /// but with `Mac::no_helper_waves`.
+    pub(super) fn helpers_take_own(&self) -> bool {
+        self.s.pixel && !self.x.mac.no_helper_waves
+    }
+
+    /// What a lane has of a lane read (`v_readlane_b32`) or of a wave
+    /// reduction that the same value twice does not change (a minimum, a
+    /// maximum, `and`, `or`), over the lanes in `on` (all that are here
+    /// without it), in a pixel program: a helper lane takes its `own` value
+    /// (what it adds to the reduction: the identity outside `on`) once no
+    /// covered lane is left in `on`, else the host's answer `wave`.
+    ///
+    /// The loops that serve one distinct value a round are built on these
+    /// too, and once only helper lanes are left the host reads no lane for
+    /// them (seen on Apple's GPUs, in every quad an edge crosses): with its
+    /// own value such a lane leaves in its next round. Before that it must
+    /// not have a value of its own, nor its own added to the wave's: on the
+    /// console the result is one scalar, and a helper lane that has another
+    /// one than its covered neighbours takes other branches and other rounds
+    /// than they do, whose derivatives then lack its half.
+    ///
+    /// Whether one is left is a reduction, not a ballot: inside a branch
+    /// those are not exact everywhere ([`Self::exec_ballot`]).
     /// Not for a sum or count: a lane's own term is no answer to those.
-    /// Not with `Mac::no_helper_waves`.
-    pub(super) fn helper_takes_own(&mut self, own: V, wave: V) -> V {
-        if self.x.mac.no_helper_waves {
-            return wave;
+    /// Only with [`Self::helpers_take_own`].
+    pub(super) fn helper_takes_own(&mut self, own: V, wave: V, on: Option<V>) -> V {
+        let (c, i32t) = (self.cur, self.s.t.i32);
+        let helper = self
+            .s
+            .op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let (yes, zero, one) = (self.s.m.bool(true), self.s.m.i32(0), self.s.m.i32(1));
+        let mut covered = self.s.m.bin(c, Bin::Xor, helper, yes);
+        if let Some(on) = on {
+            covered = self.s.m.bin(c, Bin::And, covered, on);
         }
-        self.helper_reads_own(own, wave)
+        let covered = self.s.m.select(c, covered, one, zero);
+        let or = self.s.m.i8(1);
+        self.s.flags |= flags::WAVE_OPS;
+        let left = self
+            .s
+            .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[covered, or]);
+        let none = self.s.m.cmp(c, pred::EQ, left, zero);
+        let alone = self.s.m.bin(c, Bin::And, helper, none);
+        self.s.m.select(c, alone, own, wave)
     }
 
     pub(super) fn read_lane(&mut self, x: V, lane: V) -> V {

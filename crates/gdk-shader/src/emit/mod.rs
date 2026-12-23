@@ -1369,7 +1369,8 @@ pub struct Options {
     /// wave minimum, maximum, bitwise and or or, and from a lane read, as
     /// before (`MACBOX_HELPER_WAVES=0`): nothing once they are alone in a
     /// loop, which then runs to its limit. By default they take their own
-    /// value, as from a first-lane read (`lower::Lower::helper_reads_own`).
+    /// value once no covered lane is left
+    /// (`lower::Lower::helper_takes_own`).
     /// The shader cache keys on it. Mac.
     pub no_helper_waves: bool,
     /// With [`Options::atomic_locks`]: a program whose 64-bit image atomics

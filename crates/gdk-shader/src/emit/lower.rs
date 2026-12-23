@@ -178,6 +178,9 @@ pub(crate) struct Lowered {
     /// "Lock writers").
     #[cfg(test)]
     pub lock_calls: [usize; 3],
+    /// Written bitwise reductions over the wave (`Lower::helper_takes_own`).
+    #[cfg(test)]
+    pub wave_bit_calls: usize,
     /// Written f32-to-f16 conversions and f32 multiply-adds (`host16`).
     #[cfg(test)]
     pub f16_calls: [usize; 2],
@@ -1689,7 +1692,8 @@ impl<'a> Lower<'a> {
             r
         };
         let r = if float { self.as_int(r) } else { r };
-        Ok(if prefix.is_none() && !op.counts() { self.helper_takes_own(x, r) } else { r })
+        let own = prefix.is_none() && !op.counts() && self.helpers_take_own();
+        Ok(if own { self.helper_takes_own(x, r, Some(on)) } else { r })
     }
 
     /// What comes before the blocks: their DXIL blocks and loop counters,
@@ -1949,6 +1953,8 @@ impl<'a> Lower<'a> {
                 "dx.op.atomicCompareExchange.i32",
             ]
             .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            wave_bit_calls: self.s.m.written_calls("dx.op.waveActiveBit.i32"),
             #[cfg(test)]
             f16_calls: ["dx.op.legacyF32ToF16", "dx.op.tertiary.f32"]
                 .map(|f| self.s.m.written_calls(f)),

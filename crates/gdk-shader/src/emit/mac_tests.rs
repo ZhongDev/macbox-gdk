@@ -1000,10 +1000,11 @@ fn over_the_wave(op: Option<(u32, u32)>) -> NativeProgram {
     pixel(&w, 0, POSITION)
 }
 
-/// A helper lane takes its own value from what the same value twice does
-/// not change, and from a lane read; from a sum it takes what the host
-/// gives. With `MACBOX_HELPER_WAVES=0` it does from all of them. (On the
-/// GPU: gdk-gpu's `metal::tests::helper_lanes`.)
+/// A helper lane may take its own value from what the same value twice does
+/// not change, and from a lane read, and asks first whether a covered lane
+/// is left (an `or` over the wave); from a sum it takes what the host gives.
+/// With `MACBOX_HELPER_WAVES=0` it does from all of them. (On the GPU:
+/// gdk-gpu's `metal::tests::helper_lanes`.)
 #[test]
 fn helper_lanes_take_their_own_value_from_wave_minimums_and_lane_reads() {
     const MINUS_1: u32 = 193;
@@ -1024,5 +1025,6 @@ fn helper_lanes_take_their_own_value_from_wave_minimums_and_lane_reads() {
         assert_eq!(own.lock_calls[0], helpers, "{op:x?}");
         let before = lowered(&native, vec![target()], Mac { no_helper_waves: true, ..Mac::default() });
         assert_eq!(before.lock_calls[0], 0, "{op:x?}");
+        assert_eq!(own.wave_bit_calls, before.wave_bit_calls + helpers, "{op:x?}");
     }
 }
