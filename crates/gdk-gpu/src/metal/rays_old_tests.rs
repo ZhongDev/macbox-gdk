@@ -409,6 +409,59 @@ fn a_small_tree_read_half_old_is_built_again_too() {
     }
 }
 
+/// `n` frames without an ask of the title's.
+fn idle(w: &World, r: &Rays, n: usize) {
+    for _ in 0..n {
+        r.frame();
+        w.build(r, &[]);
+    }
+}
+
+/// Frames until a tree refused is due to be built again by the next recording.
+fn until_due(r: &Rays) {
+    for _ in 0..10 {
+        r.frame();
+        if !r.state().again.is_empty() {
+            return;
+        }
+    }
+    panic!("never due");
+}
+
+/// While a tree waits to be built again by us its memory goes, or another is
+/// built over it: it is forgotten, and not built again.
+#[test]
+fn a_tree_that_waits_to_be_built_again_can_be_forgotten() {
+    let Some(m) = bridge("a_tree_that_waits_to_be_built_again_can_be_forgotten") else { return };
+    let mut rng = Rng(97);
+    let mut w = World::new(m, 2 << 20);
+    let [of, small_one] = [700, 40].map(|n| model(&mut rng, n, false));
+    let at = w.put(&of.words);
+    let (torn, _) = strayed(&of, 100..400, 6.5);
+    let ask = Ask::Bottom { dest: at, triangles: of.triangles };
+    for over in [false, true] {
+        let r = small(m, SMALL);
+        w.write(at, &torn);
+        w.build(&r, &[ask]);
+        until_due(&r);
+        let more = if over {
+            // Over its second half.
+            let dest = at + (of.words.len() as u64 * 2).next_multiple_of(256);
+            w.write(dest, &small_one.words);
+            vec![Ask::Bottom { dest, triangles: small_one.triangles }]
+        } else {
+            r.unmapped(at, 1 << 12);
+            Vec::new()
+        };
+        w.build(&r, &more);
+        let c = r.counts();
+        assert_eq!((r.known(at), c.forgotten, c.standing), (None, 1, more.len() as u32), "{over}: {c:?}");
+        assert_eq!((c.old.again, c.bottoms_invalid), ([0, 0], 1), "{over}: {c:?}");
+        idle(&w, &r, 6);
+        assert_eq!((r.known(at), r.counts().old.again), (None, [0, 0]));
+    }
+}
+
 /// What the looks tell of a tree in memory with a second buffer: nothing
 /// where it stays as it was read, and one that has other words under the same
 /// root once its work is done is built again; another tree by then is not

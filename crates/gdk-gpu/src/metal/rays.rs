@@ -1392,9 +1392,18 @@ impl Rays {
         let doubled: Vec<bool> = asks.iter().map(|a| super::memory::doubled_in(a.dest(), a.most_bytes())).collect();
         let mut state = self.state();
         let s = &mut *state;
+        // Of ours none is built whose memory went since, or that another of
+        // the title's now lies over: those are forgotten.
+        let mut gone: BTreeSet<u64> = s.pending.keys().copied().collect();
+        if ours != 0 {
+            let theirs = asks[ours..].iter().filter(|a| !matches!(a, Ask::Forget { .. }));
+            gone.extend(theirs.flat_map(|a| self.over(s, a.dest())));
+        }
         let mut last = std::collections::HashMap::new();
         for (i, a) in asks.iter().enumerate() {
-            last.insert(a.dest(), i);
+            if i >= ours || !gone.contains(&a.dest()) {
+                last.insert(a.dest(), i);
+            }
         }
         let (mut forgets, mut holds) = (std::mem::take(&mut s.owed), Holds::default());
         for (dest, gone) in std::mem::take(&mut s.pending) {
@@ -1407,7 +1416,7 @@ impl Rays {
         let (mut old, mut looks) = (false, Vec::new());
         for (i, &ask) in asks.iter().enumerate() {
             let dest = ask.dest();
-            if last[&dest] != i {
+            if last.get(&dest) != Some(&i) {
                 continue;
             }
             // It may have gone since, or have another over it.
