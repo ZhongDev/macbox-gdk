@@ -348,6 +348,7 @@ static void check_pack(void)
 // counted, by the kernel that only counts too.
 static void check_clean(void)
 {
+    setenv("MACBOX_METAL_STATS", "2", 1); // the count without the switch
     start(NULL);
     id<MTLComputePipelineState> clean = mfx_finish_pipeline(3), count = mfx_finish_pipeline(4);
     CHECK(clean && count, "a pipeline is missing");
@@ -474,14 +475,44 @@ static float as_shown(double x, double y)
 // The title's upscale command for pictures of `in` x `in` rendered into the
 // corner of these textures (mode 2: no scaler is needed for the snapshot).
 static u64 upscale_flags = 8;
+#define H_OF(t) (u64)(uintptr_t)(__bridge void *)(t)
 static void upscale(id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> dst, uint32_t in_w, uint32_t in_h)
 {
-#define H(t) (u64)(uintptr_t)(__bridge void *)(t)
-    u64 w[15] = { (u64)K_TEMPORAL_UPSCALE | 15ull << 16, H(color), H(depth), H(motion), 0, 0, H(dst),
+    u64 w[15] = { (u64)K_TEMPORAL_UPSCALE | 15ull << 16, H_OF(color), H_OF(depth), H_OF(motion), 0, 0, H_OF(dst),
                   in_w | (u64)in_h << 32, 256 | 256ull << 32, 0, 0, to_bits(1) | (u64)to_bits(1) << 32, to_bits(1), 2ull << 18 | upscale_flags, 0 };
     struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = 15 };
     submit(&sa);
     CHECK(sa.ok, "the upscale was refused at word %llu", sa.bad);
+}
+
+// Under dynamic resolution the count is of the part MetalFX is told to read:
+// beside it lies what another frame left, here nothing finite. The real
+// scaler, with the clean copy and with the count alone.
+static void check_clean_part(void)
+{
+    enum { W = 256, H = 192 };
+    const uint32_t in_w = 160, in_h = 112;
+    void (^zero)(NSUInteger, NSUInteger, void *) = ^(NSUInteger x, NSUInteger y, void *t) { memset(t, 0, 4); };
+    id<MTLTexture> depth = texture_of(MTLPixelFormatR32Float, W, H, 4, zero), motion = texture_of(MTLPixelFormatRG16Float, W, H, 4, zero);
+    id<MTLTexture> dst = texture_of(MTLPixelFormatRGBA16Float, 512, 384, 8, ^(NSUInteger x, NSUInteger y, void *t) { memset(t, 0, 8); });
+    id<MTLTexture> color = texture_of(MTLPixelFormatRGBA16Float, W, H, 8, ^(NSUInteger x, NSUInteger y, void *t) {
+        _Float16 v = x >= in_w ? (_Float16)NAN : y >= in_h ? (_Float16)-1 : (_Float16)0.5, four[4] = { v, v, v, 1 };
+        // Three in the part, in its last row and column.
+        if (y == in_h - 1 && x < 2) four[x] = x ? (_Float16)INFINITY : (_Float16)-2;
+        if (x == in_w - 1 && y == 0) four[2] = (_Float16)-2;
+        memcpy(t, four, 8);
+    });
+    for (int only = 0; only < 2; only++) {
+        u64 w[15] = { (u64)K_TEMPORAL_UPSCALE | 15ull << 16, H_OF(color), H_OF(depth), H_OF(motion), 0, 0, H_OF(dst), in_w | (u64)in_h << 32,
+                      512 | 384ull << 32, 0, 0, to_bits(1) | (u64)to_bits(1) << 32, to_bits(1), only ? 0x20 : 0x20 | 1ull << 20, 0 };
+        struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = 15 };
+        submit(&sa);
+        u64 done = 0, got[2];
+        wait_ms(sa.serial, 20000, &done);
+        CHECK(sa.ok && done >= sa.serial && mfx_temporal, "the upscale did not run: ok %llu, done %llu of %llu", sa.ok, done, sa.serial);
+        CHECK(mfx_odd_texels(got) == 1 && got[0] == 2 && got[1] == 1, "%s a part: %llu texels below 0 and %llu not finite, not 2 and 1",
+              only ? "counting" : "cleaning", got[0], got[1]);
+    }
 }
 
 // What rendered the picture of one frame: the part of the textures in use.
@@ -702,7 +733,7 @@ int main(int argc, char **argv)
         if (!strcmp(what, "wait")) check_wait();
         else if (!strcmp(what, "cache")) check_cache();
         else if (!strcmp(what, "pack")) check_pack();
-        else if (!strcmp(what, "clean")) check_clean();
+        else if (!strcmp(what, "clean")) { check_clean(); check_clean_part(); }
         else if (!strcmp(what, "drawable")) check_drawable();
         else if (!strcmp(what, "content")) check_content();
         else if (!strcmp(what, "idle")) check_idle();
@@ -714,6 +745,9 @@ int main(int argc, char **argv)
     return failures ? 1 : 0;
 }
 OBJC
+
+# The bridge gives the temporal scaler only to a process with a signature.
+codesign -f -s - "$out/checks" 2> /dev/null
 
 run() {
     name=$1

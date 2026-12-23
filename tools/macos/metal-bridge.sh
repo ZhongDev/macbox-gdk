@@ -4365,23 +4365,26 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
             // The scaler's colour input without what it cannot use: infinite and
             // NaN channels and those below 0 are 0. By the bits, as above; -0 is
             // not counted. `Odd`: texels with a colour channel below 0, and not
-            // finite.
+            // finite, within `Args`: beside the part rendered the scaler reads
+            // none.
             "struct Odd { atomic_uint below, open; };\n"
-            "static inline float4 clean(float4 c, device Odd &odd) {\n"
+            "static inline float4 clean(float4 c, bool counts, device Odd &odd) {\n"
             "    uint4 b = as_type<uint4>(c);\n"
             "    bool4 open = (b & 0x7f800000u) == 0x7f800000u, below = b >= 0x80000000u && !open;\n"
-            "    if (any(open.xyz)) atomic_fetch_add_explicit(&odd.open, 1u, memory_order_relaxed);\n"
-            "    if (any(below.xyz && b.xyz != 0x80000000u)) atomic_fetch_add_explicit(&odd.below, 1u, memory_order_relaxed);\n"
+            "    if (counts && any(open.xyz)) atomic_fetch_add_explicit(&odd.open, 1u, memory_order_relaxed);\n"
+            "    if (counts && any(below.xyz && b.xyz != 0x80000000u)) atomic_fetch_add_explicit(&odd.below, 1u, memory_order_relaxed);\n"
             "    return as_type<float4>(select(min(b, 0x477fe000u), uint4(0u), open || below));\n" // at most 65504
             "}\n"
             "kernel void mfx_clean_colour(texture2d<float, access::read> src [[texture(0)]],\n"
             "                             texture2d<float, access::write> dst [[texture(1)]],\n"
-            "                             device Odd &odd [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
-            "    if (p.x < src.get_width() && p.y < src.get_height()) dst.write(clean(src.read(p), odd), p);\n"
+            "                             constant Args &a [[buffer(0)]], device Odd &odd [[buffer(1)]],\n"
+            "                             uint2 p [[thread_position_in_grid]]) {\n"
+            "    if (p.x < src.get_width() && p.y < src.get_height()) dst.write(clean(src.read(p), p.x < a.w && p.y < a.h, odd), p);\n"
             "}\n"
             "kernel void mfx_count_colour(texture2d<float, access::read> src [[texture(0)]],\n"
-            "                             device Odd &odd [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
-            "    if (p.x < src.get_width() && p.y < src.get_height()) clean(src.read(p), odd);\n"
+            "                             constant Args &a [[buffer(0)]], device Odd &odd [[buffer(1)]],\n"
+            "                             uint2 p [[thread_position_in_grid]]) {\n"
+            "    if (p.x < src.get_width() && p.y < src.get_height()) clean(src.read(p), p.x < a.w && p.y < a.h, odd);\n"
             "}\n"];
         NSError *error = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
@@ -7357,6 +7360,8 @@ static NTSTATUS submit(void *p)
                                 RESET_COMPUTE_CACHE();
                                 [compute setTexture:color_view atIndex:0];
                                 [compute setTexture:colour_in atIndex:1];
+                                struct mfx_finish_args read = { in_w, in_h, 0.0f, 0.0f };
+                                [compute setBytes:&read length:sizeof(read) atIndex:0];
                                 [compute setBuffer:mfx_odd() offset:0 atIndex:1];
                                 [compute dispatchThreadgroups:MTLSizeMake((color_view.width + 7) / 8, (color_view.height + 7) / 8, 1)
                                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
