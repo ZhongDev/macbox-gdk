@@ -28,6 +28,10 @@ pub(crate) mod reports;
 pub(crate) mod slots;
 // mac: views named whole in their records (`MACBOX_VIEW_INLINE`).
 mod inline;
+// mac: a benchmark, ignored by default (not under `metal`, whose tests are
+// counted).
+#[cfg(all(windows, test))]
+mod span_bench;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(

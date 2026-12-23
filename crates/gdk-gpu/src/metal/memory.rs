@@ -859,8 +859,17 @@ thread_local! {
     static WRAP_CACHE: std::cell::RefCell<WrapCache> = const { std::cell::RefCell::new(WrapCache::new()) };
 }
 
+/// Benchmark (`descriptor::span_bench`): spans that are buffers of
+/// their own are kept as well, as they were once.
+#[cfg(test)]
+pub(crate) static KEEP_OWN_SPANS: AtomicBool = AtomicBool::new(false);
+
 /// Scoped guard activating the thread-local wrap translation cache (1-entry MRU
-/// + 64-entry 2-way set-associative, generation-stamped).
+/// + 64-entry 2-way set-associative, generation-stamped). It keeps wraps and
+/// spans that are slices of one buffer, whose addresses are the wraps' own. A
+/// span that is a buffer of its own is left out: it would answer for every
+/// range inside it, also one that a single wrap holds, at its own address and
+/// not the wrap's (see [`doubled_in`]).
 /// Caller MUST hold `BUILDING.read` for the entire lifetime of this guard
 /// (drop this guard before dropping `BUILDING.read`).
 pub(crate) struct WrapCacheGuard;
@@ -960,10 +969,12 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let place = find(&map, va as usize);
     let mut is_single = true;
+    let mut own_buffer = false;
     let found = match place {
         Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
-            Some(span) => {
+            Some((span, owned)) => {
                 is_single = false;
+                own_buffer = owned;
                 Some(span)
             }
             None => {
@@ -979,9 +990,11 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         }
         other => other,
     };
+    #[cfg(test)]
+    let own_buffer = own_buffer && !KEEP_OWN_SPANS.load(Ordering::Relaxed);
     if let Some(p) = found {
         collect(p.handle, p.wrap_id);
-        if (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
+        if !own_buffer && (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.active > 0 {
@@ -1015,10 +1028,11 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 
 /// A span holding `[va, va + len)`: one made already, else one made now
 /// over the run of adjacent wraps from the one holding `va` (`None` where a
-/// gap breaks the run, or Metal refuses it). Under `WRAPS`' lock (`map`).
-fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
+/// gap breaks the run, or Metal refuses it), and whether it is a buffer of
+/// its own. Under `WRAPS`' lock (`map`).
+fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bool)> {
     let end = va.checked_add(len)?;
-    let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<Place> {
+    let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<(Place, bool)> {
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
         if len > max_len {
             return None;
@@ -1027,7 +1041,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         let (&(start, _), w) = spans.range((lowest, 0)..=(va, usize::MAX)).rev().find(|&(&(s, l), _)| s + l >= end)?;
         touch_used(w);
         let offset = va - start;
-        Some(Place {
+        let place = Place {
             handle: w.handle,
             offset: (w.base_offset + offset) as u64,
             wrap_offset: offset as u64,
@@ -1035,7 +1049,8 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
             left: w.len - offset,
             id: w.id,
             wrap_id: w.wrap_id,
-        })
+        };
+        Some((place, w.owned))
     };
     {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
@@ -1156,6 +1171,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         )
     };
     let (w_handle, w_base, w_gpu, w_len, w_wrap_id) = (wrap.handle, wrap.base_offset, wrap.gpu, wrap.len, wrap.wrap_id);
+    let owned = wrap.owned;
     let existing = {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = find_span(&spans) {
@@ -1163,7 +1179,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         } else if let Some(w) = spans.get(&(run_start, run_len)) {
             touch_used(w);
             let offset = va - run_start;
-            Some(Place {
+            let place = Place {
                 handle: w.handle,
                 offset: (w.base_offset + offset) as u64,
                 wrap_offset: offset as u64,
@@ -1171,7 +1187,8 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 left: w.len - offset,
                 id: None,
                 wrap_id: w.wrap_id,
-            })
+            };
+            Some((place, w.owned))
         } else {
             SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
             spans.insert((run_start, run_len), wrap);
@@ -1187,7 +1204,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         return Some(p);
     }
     let offset = va - run_start;
-    Some(Place {
+    let place = Place {
         handle: w_handle,
         offset: (w_base + offset) as u64,
         wrap_offset: offset as u64,
@@ -1195,7 +1212,8 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         left: w_len - offset,
         id: None,
         wrap_id: w_wrap_id,
-    })
+    };
+    Some((place, owned))
 }
 
 /// Returns true if any existing wrap in `map` overlaps `[at, at + len)`.
@@ -2784,6 +2802,77 @@ mod tests {
             assert!(c.sets[set_idx][1].lookup(c.stamp, 0x1020_0800, 0x1020_0900).is_none());
         });
         drop(g2);
+    }
+
+    /// While the guard is up, a range over two wraps used to leave its span in
+    /// the cache, and every range inside one of the wraps then got the span's
+    /// GPU address, or the wrap's, by which was asked for first.
+    #[test]
+    fn a_range_in_one_wrap_keeps_its_address_after_one_over_two() {
+        let name = "a_range_in_one_wrap_keeps_its_address_after_one_over_two";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 64 << 10;
+        // SAFETY: two contiguous 64 KiB pages we wrap separately.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        wrap(base, PAGE);
+        wrap(base + PAGE, PAGE);
+        let alone = [0, PAGE].map(|at| translate((base + at + 0x100) as u64, 64).expect("a wrap"));
+        assert_ne!(alone[0].handle, alone[1].handle, "two buffers");
+        {
+            let _building = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _cache = WrapCacheGuard::enter();
+            // Once made, once found.
+            for _ in 0..2 {
+                let over = translate((base + PAGE - 0x100) as u64, 0x200).expect("a span");
+                assert!(alone.iter().all(|p| p.handle != over.handle), "the span is a buffer of its own");
+                for (at, alone) in [0, PAGE].into_iter().zip(alone) {
+                    let now = translate((base + at + 0x100) as u64, 64).expect("a wrap");
+                    assert_eq!((now.handle, now.gpu, now.wrap_id), (alone.handle, alone.gpu, alone.wrap_id), "at {at:#x}");
+                }
+            }
+        }
+        unwrap(base, 2 * PAGE);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Slices of one section stay cached: their span has the same addresses.
+    #[test]
+    fn a_span_of_one_section_is_answered_from_the_cache() {
+        let name = "a_span_of_one_section_is_answered_from_the_cache";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 64 << 10;
+        let section = m.new_buffer(2 * PAGE).expect("a section");
+        // SAFETY: a reservation only names the addresses; nothing reads them.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        for at in [0, PAGE] {
+            wrap_slice(base + at, PAGE, section.handle, at, section.gpu + at as u64);
+        }
+        {
+            let _building = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _cache = WrapCacheGuard::enter();
+            let over = translate((base + PAGE - 0x100) as u64, 0x200).expect("a span");
+            assert_eq!((over.handle, over.gpu), (section.handle, section.gpu + PAGE as u64 - 0x100));
+            let kept = WRAP_CACHE.with(|c| {
+                let c = c.borrow();
+                c.mru.lookup(c.stamp, (base + 0x100) as u64, (base + 2 * PAGE) as u64)
+            });
+            assert_eq!(kept.map(|(p, single)| (p.gpu, single)), Some((section.gpu + 0x100, false)));
+        }
+        unwrap(base, 2 * PAGE);
+        m.release(section.handle);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
