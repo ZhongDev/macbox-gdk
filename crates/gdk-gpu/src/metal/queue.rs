@@ -487,7 +487,7 @@ fn pump(s: &mut State) -> u32 {
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
         // capture a token >= this batch's `seq`.
         let building = &super::memory::BUILDING;
-        let _building = gpu_gaps::locked(building.try_read().ok(), || building.read().unwrap_or_else(|e| e.into_inner()));
+        let _building = gpu_gaps::locked(building.try_read(), || building.read());
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);

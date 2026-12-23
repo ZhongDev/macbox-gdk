@@ -546,7 +546,7 @@ fn named_again(list: This, tick: f64) {
                 }
                 place
             };
-            let _building = memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _building = memory::BUILDING.read();
             let _cache = memory::WrapCacheGuard::enter();
             let a = stamp();
             let (found, pins) = memory::collecting(|| {

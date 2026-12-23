@@ -20,7 +20,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use super::Handle;
-use crate::parts::{self, Apart, ShortHash};
+use crate::parts::{self, Apart, PartLock, ShortHash};
 
 /// One wrapped range.
 #[derive(Debug)]
@@ -731,7 +731,7 @@ fn remove_cold_spans(frame: u64, keys: &[(usize, usize)]) {
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = BUILDING.write();
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         for key in keys {
             let Some(w) = spans.get(key) else { continue };
@@ -1273,7 +1273,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         }
     }
     loop {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = BUILDING.write();
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         if map
             .get(&at)
@@ -1523,7 +1523,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
         }
     }
     loop {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = BUILDING.write();
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
@@ -1603,7 +1603,9 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapp
 /// that a release cannot fall between those steps. One did: it left a slot
 /// with a texture buffer whose buffer had left the residency set, and the
 /// GPU faulted on it (deterministic per run, never alone in a test).
-pub(crate) static BUILDING: RwLock<()> = RwLock::new(());
+/// A submission keeps it shared from finding its addresses until it has its
+/// place in the queue, so that a release after it takes a later token.
+pub(crate) static BUILDING: PartLock<()> = PartLock::new(());
 
 /// Metal objects over title memory that went (wraps, spans, their texture
 /// buffers), with the frame they went in: lists the title recorded before
@@ -2184,7 +2186,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
         return;
     }
     let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = BUILDING.write();
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         super::rays::unmapped(at as u64, len as u64);
@@ -2221,7 +2223,7 @@ pub(crate) fn unwrap_freed(at: usize, len: usize) {
         return;
     }
     let (removed, inner) = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = BUILDING.write();
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let inner = map.range(at.saturating_add(1)..at.saturating_add(len)).count() as u64;
         super::rays::unmapped(at as u64, len as u64);
@@ -2255,7 +2257,7 @@ pub(crate) fn unwrap_stale(at: usize, len: usize) {
         return;
     }
     let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = BUILDING.write();
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let stale = map
             .range(..at.saturating_add(len))
@@ -2341,7 +2343,7 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
     let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = BUILDING.write();
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         super::rays::unmapped(at as u64, len as u64);
@@ -2367,7 +2369,7 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
         return None;
     }
     let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = BUILDING.write();
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         for &(at, end) in &intervals {
             super::rays::unmapped(at as u64, (end - at) as u64);
@@ -2892,7 +2894,7 @@ mod tests {
         let alone = [0, PAGE].map(|at| translate((base + at + 0x100) as u64, 64).expect("a wrap"));
         assert_ne!(alone[0].handle, alone[1].handle, "two buffers");
         {
-            let _building = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _building = BUILDING.read();
             let _cache = WrapCacheGuard::enter();
             // Once made, once found.
             for _ in 0..2 {
@@ -2927,7 +2929,7 @@ mod tests {
             wrap_slice(base + at, PAGE, section.handle, at, section.gpu + at as u64);
         }
         {
-            let _building = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _building = BUILDING.read();
             let _cache = WrapCacheGuard::enter();
             let over = translate((base + PAGE - 0x100) as u64, 0x200).expect("a span");
             assert_eq!((over.handle, over.gpu), (section.handle, section.gpu + PAGE as u64 - 0x100));

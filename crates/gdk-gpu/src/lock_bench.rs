@@ -13,9 +13,12 @@
 //! costs with eight threads what it costs with one needs no change.
 //!
 //! The second part has the locks alone: one that all threads share against
-//! one with a part for each thread, for who reads and for who writes, and the
+//! one in parts (`crate::parts`), for who reads and for who writes, and the
 //! pins of wraps in one map against 64, with the standard library's hash and
 //! a short one.
+//!
+//! `MACBOX_SPLIT_LOCKS=0` runs the first part with one lock for all threads,
+//! as it was (but the second part's lock in parts is then one lock too).
 //!
 //! Not modelled: what a title does between two calls (here nothing, so the
 //! threads meet at the locks far more often than a title's do), and how many
@@ -35,7 +38,7 @@ use crate::list_bench::{
     texture,
 };
 use crate::metal::memory;
-use crate::parts::{Apart, ShortHash};
+use crate::parts::{Apart, PartLock, ShortHash};
 
 const THREADS: [usize; 4] = [1, 2, 4, 8];
 const MOST: usize = 8;
@@ -233,8 +236,6 @@ impl World {
     }
 }
 
-const PARTS: usize = 32;
-
 type Rows<'a> = Vec<(&'a str, usize, Box<dyn Fn(usize, usize) + Sync + 'a>)>;
 
 #[test]
@@ -364,9 +365,9 @@ fn recording_locks() {
     }
 
     let one = RwLock::new(0u64);
-    let parts: Vec<Apart<RwLock<()>>> = (0..PARTS).map(|_| Apart(RwLock::new(()))).collect();
+    let parts = PartLock::new(0u64);
     let count = Apart(AtomicUsize::new(0));
-    let counts: Vec<Apart<AtomicUsize>> = (0..PARTS).map(|_| Apart(AtomicUsize::new(0))).collect();
+    let counts: Vec<Apart<AtomicUsize>> = (0..MOST).map(|_| Apart(AtomicUsize::new(0))).collect();
     let slow: Mutex<HashMap<u64, u32>> = Mutex::default();
     type Pins = HashMap<u64, u32, ShortHash>;
     let quick: Mutex<Pins> = Mutex::default();
@@ -392,10 +393,10 @@ fn recording_locks() {
             }),
         ),
         (
-            "a part of it for each thread, read",
+            "a lock in parts, read",
             20_000,
-            Box::new(|t, _| {
-                std::hint::black_box(&*parts[t].0.read().unwrap());
+            Box::new(|_, _| {
+                std::hint::black_box(*parts.read());
             }),
         ),
         (
@@ -410,14 +411,13 @@ fn recording_locks() {
             }),
         ),
         (
-            "all 32 parts, taken alone by one thread",
+            "a lock in parts, taken alone by one thread",
             2000,
             Box::new(|t, _| {
                 if t == 0 {
-                    let all: Vec<_> = parts.iter().map(|p| p.0.write().unwrap()).collect();
-                    drop(all);
+                    *parts.write() += 1;
                 } else {
-                    std::hint::black_box(&*parts[t].0.read().unwrap());
+                    std::hint::black_box(*parts.read());
                 }
             }),
         ),
