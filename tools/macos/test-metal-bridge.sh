@@ -603,6 +603,50 @@ static void check_timed(void)
           (u64)atomic_load(&ring.written), (u64)atomic_load(&ring.lost));
 }
 
+static int no_dispatch;
+static void (*dispatch_groups)(id, SEL, MTLSize, MTLSize);
+static void dispatch_groups_unless(id enc, SEL sel, MTLSize groups, MTLSize threads)
+{
+    if (!no_dispatch) dispatch_groups(enc, sel, groups, threads);
+}
+
+// An indirect dispatch whose clamp the GPU never ran, as after a reset in the
+// middle of a submission, does nothing: the buffer its clamped records go to
+// is used again and still holds the submission's before.
+static void check_counts(void)
+{
+    start(NULL);
+    NSError *e = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "kernel void k(device atomic_uint *b [[buffer(0)]]) { atomic_fetch_add_explicit(b, 1, memory_order_relaxed); }\n"
+        options:nil error:&e];
+    u64 pipe = hand_out([device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&e]);
+    id<MTLBuffer> count = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> records = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    make_resident(count);
+    make_resident(records);
+    const uint32_t groups[6] = { 3, 1, 1, 4, 1, 1 };
+    memcpy(records.contents, groups, sizeof(groups));
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    Method m = class_getInstanceMethod(object_getClass(enc), @selector(dispatchThreadgroups:threadsPerThreadgroup:));
+    dispatch_groups = (void *)method_setImplementation(m, (IMP)dispatch_groups_unless);
+    [enc endEncoding];
+    // Two records of 12 bytes, no count buffer, one thread a group.
+    u64 w[17] = { K_INDIRECT | 17ull << 16, 2, hand_out(records), 0, 12, 2, 0, 0, 64, pipe, hand_out(count), 0, 0, 0, 1, 1, 1 };
+    for (int i = 0; i < 2; i++) {
+        no_dispatch = i;
+        struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = 17 };
+        submit(&sa);
+        CHECK(sa.ok, "refused at word %llu", sa.bad);
+        u64 done = 0;
+        wait_ms(sa.serial, 5000, &done);
+        uint32_t ran = *(const uint32_t *)count.contents;
+        CHECK(done >= sa.serial && ran == 7, "%s: %u groups ran in all, not 7", i ? "no clamp" : "clamped", ran);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -616,6 +660,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "idle")) check_idle();
         else if (!strcmp(what, "barrier")) check_barrier();
         else if (!strcmp(what, "timed")) check_timed();
+        else if (!strcmp(what, "counts")) check_counts();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -631,7 +676,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack drawable content idle barrier timed}
+checks=${*:-wait cache pack drawable content idle barrier timed counts}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

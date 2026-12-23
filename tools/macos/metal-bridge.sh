@@ -6022,7 +6022,10 @@ static NTSTATUS submit(void *p)
                     }
                 }
             }
-            if (scratch) memset(scratch.contents, 0, 16);
+            // All this submission uses, not only the budget word: where the GPU
+            // gives up before a clamp ran, its draws and dispatches must find
+            // counts of 0 and not what an earlier submission left there.
+            if (scratch) memset(scratch.contents, 0, scratch_bytes);
             clamped_at = calloc(indirect, sizeof(u64));
         }
         static u64 tlab_serial[32];
