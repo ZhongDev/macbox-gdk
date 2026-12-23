@@ -151,13 +151,35 @@ fn rounds_reciprocals(m: &crate::metal::Metal, name: &str, options: Options) {
     );
 }
 
+/// VOP2 `op v<vdst>, src0, v<vsrc1>`.
+const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+    op << 25 | vdst << 17 | vsrc1 << 9 | src0
+}
+
+/// One result more in a hash. A result that differs always changes it, and
+/// several cancel out once in 2^32, also where all differ in the same way
+/// (which a sum of products, one bit over and over, does not promise).
+fn stir(h: u32, result: u32) -> u32 {
+    let h = (h ^ result).wrapping_mul(0x9E37_79B1);
+    h ^ h >> 15
+}
+
+/// [`stir`] of the hash in `v<h>` and the result in `v<r>`, which is lost
+/// (`v12` holds the factor).
+fn stirred(h: u8, r: u8) -> Vec<u32> {
+    let (vh, vr) = (u32::from(h), u32::from(r));
+    let mut w = vec![vop2(0x1D, vh, u32::from(v(r)), vh)]; // v_xor_b32 vh, vr, vh
+    w.extend(vop3(0x169, h, v(h), v(12), 0)); // v_mul_lo_u32 vh, vh, v12
+    w.push(vop2(0x16, vr, 128 + 15, vh)); // v_lshrrev_b32 vr, 15, vh
+    w.push(vop2(0x1D, vh, u32::from(v(r)), vh)); // v_xor_b32 vh, vr, vh
+    w
+}
+
 /// The body of a program whose lane `i` takes the floats with the bits
 /// `4096 i` to `4096 i + 4095`, one at a time, through `form` (from `v10`
-/// into `v11`; `v13` up are free) and leaves `h` of all the results in `v0`:
-/// `h = h * 0x9E3779B1 + result` for each. With an odd factor one result
-/// that differs always changes `h`; several cancel out once in 2^32.
+/// into `v11`; `v13` up are free) and leaves a hash of all the results in
+/// `v0` ([`stir`]).
 fn sweep(form: &[u32]) -> Vec<u32> {
-    let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| op << 25 | vdst << 17 | vsrc1 << 9 | src0;
     let mut w = vec![
         vop2(0x1A, 9, 128 + 12, 6), // v_lshlrev_b32 v9, 12, v6 (the lane)
         0x7E00_0280,                // v_mov_b32 v0, 0
@@ -168,8 +190,7 @@ fn sweep(form: &[u32]) -> Vec<u32> {
     let start = w.len();
     w.push(vop2(0x25, 10, 21, 9)); // v_add_nc_u32 v10, s21, v9
     w.extend_from_slice(form);
-    w.extend(vop3(0x169, 0, v(0), v(12), 0)); // v_mul_lo_u32 v0, v0, v12
-    w.push(vop2(0x25, 0, u32::from(v(11)), 0)); // v_add_nc_u32 v0, v11, v0
+    w.extend(stirred(0, 11));
     w.push(0x8015_8115); // s_add_u32 s21, s21, 1
     w.extend([0xBF0A_FF15, 4096]); // s_cmp_lt_u32 s21, 4096
     let back = start as i32 - (w.len() as i32 + 1);
@@ -196,7 +217,6 @@ fn the_short_reciprocal_is_the_division_for_every_float() {
     // VOP1 `op v<vdst>, v<src>`, and its VOP3 form with |src|, -|src| or a
     // clamp.
     let vop1 = |op: u32, vdst: u32, src: u8| vec![0x7E00_0000 | vdst << 17 | op << 9 | u32::from(v(src))];
-    let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| op << 25 | vdst << 17 | vsrc1 << 9 | src0;
     let with = |vdst: u8, src: u8, first: u32, second: u32| {
         let [a, b] = vop3(V_RCP_F32, vdst, v(src), 0, 0);
         vec![a | first, b | second]
@@ -256,9 +276,7 @@ fn the_short_reciprocal_is_the_division_for_every_float() {
         // The hash is of the reciprocals: 64 runs worked out here, of
         // operands from 1 up.
         for lane in (0x3F80_0000usize >> 12..).take(64) {
-            let h = (0..4096).fold(0u32, |h, k| {
-                h.wrapping_mul(0x9E37_79B1).wrapping_add(rcp_rounded((lane as u32) << 12 | k))
-            });
+            let h = (0..4096).fold(0u32, |h, k| stir(h, rcp_rounded((lane as u32) << 12 | k)));
             assert_eq!(short[lane], h, "the reciprocals of {:#010x} up", lane << 12);
         }
     }
