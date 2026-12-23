@@ -402,6 +402,40 @@ fn a_program_that_runs_now_and_then_is_held_too() {
     }
 }
 
+/// Whatever comes, for some hundred frames each: once all is well, every
+/// program asks again, but for the looks at its software time. (60 seeds were
+/// run.)
+#[test]
+fn no_program_is_left_held() {
+    for seed in 1..=15 {
+        let mut g = Gpu::new(1 + seed % 4);
+        g.rng ^= seed << 32;
+        for _ in 0..12 {
+            let frames = 5 + (g.any() * 400.0) as usize;
+            let all = [1.0, 1.0, 6.0, 60.0, f64::INFINITY][(g.any() * 5.0) as usize];
+            let costs: Vec<(Costs, usize)> = (0..10)
+                .map(|k| {
+                    let own = [1.0, 1.0, 1.0, 3.0, 9.0, 200.0][(g.any() * 6.0) as usize];
+                    let every = [1, 1, 1, 2, 5, 20, 90][(g.any() * 7.0) as usize];
+                    (by(&ten()[k..=k].to_vec(), own * all), every)
+                })
+                .collect();
+            for n in 0..frames {
+                let of: Costs = costs.iter().filter(|c| n % c.1 == 0).flat_map(|c| c.0.clone()).collect();
+                g.frame(&of, 0.2);
+            }
+        }
+        // Longer than the longest rest.
+        g.frames(9000, &ten(), 0.05);
+        let mut asks = [0; 10];
+        for _ in 0..1000 {
+            g.frame(&ten(), 0.05);
+            (0..10).for_each(|k| asks[k] += usize::from(g.told(k) == Told::Free));
+        }
+        assert!(asks.iter().all(|n| *n > 900) && g.rule.holds.is_empty(), "seed {seed}: {asks:?}");
+    }
+}
+
 /// Times of frames in which what a program was told changed are not taken
 /// for either.
 #[test]
