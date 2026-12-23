@@ -614,7 +614,9 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
     t.finish();
     assert!(valid(super::rays().expect("the switch"), s.tops[0].base));
     let mut rng = Rng(3);
-    let down: Vec<Ray> = (0..1 << 16)
+    // So many that queries are slower by several of the rule's 0.5 ms, whatever
+    // the GPU's clock is: more than its other work here makes of it.
+    let down: Vec<Ray> = (0..MOST_RAYS)
         .map(|_| Ray { origin: [rng.within(-2.0, 2.0), 1.0, rng.within(-3.0, 2.0)], far: 1000.0, dir: [rng.within(-0.01, 0.01), -1.0, rng.within(-0.01, 0.01)] })
         .collect();
     let rays = t.put_rays(&down);
@@ -625,16 +627,18 @@ fn a_program_slow_with_queries_is_held_within_a_few_frames() {
     let frame = |t: &mut Title, n: usize| {
         // As good as one can be: what a score does not see.
         word(AT_SCORES).store(1 << 14, std::sync::atomic::Ordering::Relaxed);
-        t.walk_as([How::Groups, How::Record][n % 2], (Kind::Masked, auto), &rays, start(mask(2)));
-        let found = t.finish().remove(0);
-        assert!(found.iter().zip(&off).all(|(a, b)| a[..3] == b[..3]), "frame {n}: other hits");
-        found == off
+        for _ in 0..2 {
+            t.walk_as([How::Groups, How::Record][n % 2], (Kind::Masked, auto), &rays, start(mask(2)));
+        }
+        let found = t.finish();
+        assert!(found.iter().all(|f| f.iter().zip(&off).all(|(a, b)| a[..3] == b[..3])), "frame {n}: other hits");
+        found.iter().all(|f| *f == off)
     };
     let software: Vec<bool> = (0..60).map(|n| frame(&mut t, n)).collect();
     println!("{}", software.iter().map(|s| if *s { 's' } else { 'q' }).collect::<String>());
     // Each clean frame's thread groups, whichever way they were asked for.
     for (frames, groups) in rays_guard::seam::seen(k) {
-        assert_eq!(groups, u64::from(frames) * (1 << 16) / 32);
+        assert_eq!(groups, u64::from(frames) * 2 * MOST_RAYS as u64 / 32);
     }
     rays_guard::lines().iter().for_each(|l| println!("{l}"));
     let first = software.iter().position(|s| !s).expect("it asks once its software time is known");
