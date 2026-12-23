@@ -9,6 +9,8 @@
 //! and `buffer_load_dword ... offen` at byte `4 * (lane & 7)`. Lane `i`
 //! reads dword `i & 7` of the table `[11, 22, 33, 44]`: the four past its
 //! 16 bytes read 0. Each lane stores what it read to dword `i` of a raw UAV.
+//! With 8 bytes in SOFFSET it is dword `(i & 7) + 2`, of which the first two
+//! are in the table.
 
 use super::lower::{self, Mac};
 use crate::native::{
@@ -35,7 +37,8 @@ const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
 
 /// The program (code bytes): its root parameters are four root constants
 /// (`s0..s3`, unused) and a table (`s4`) whose first entry is the raw UAV.
-fn code() -> Vec<u8> {
+/// `soffset`: the bytes the load has in SOFFSET.
+fn code(soffset: u32) -> Vec<u8> {
     let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
     w.extend(s_load_dwordx4(8, 4)); // s[8:11]: the result UAV
     w.push(0x3402_0082); // v_lshlrev_b32 v1, 2, v0: dword i of the UAV
@@ -47,7 +50,8 @@ fn code() -> Vec<u8> {
     w.extend([s_mov_b32(15, 0xFF), 0x3101_6FAC]); // s15: raw, OOB_SELECT 3
     w.push(0x3604_0087); // v_and_b32 v2, 7, v0
     w.push(0x3404_0482); // v_lshlrev_b32 v2, 2, v2
-    w.extend([0xE030_1000, 0x8003_0302]); // buffer_load_dword v3, v2, s[12:15], 0 offen
+    w.push(s_mov_b32(16, 0x80 + soffset)); // (an inline constant)
+    w.extend([0xE030_1000, 0x1003_0302]); // buffer_load_dword v3, v2, s[12:15], s16 offen
     w.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
     w.extend([0xE070_1000, 0x8002_0301]); // buffer_store_dword v3, v1, s[8:11], 0 offen
     w.push(S_ENDPGM);
@@ -57,7 +61,7 @@ fn code() -> Vec<u8> {
     w.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-fn native() -> NativeProgram {
+fn native(soffset: u32) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -94,7 +98,7 @@ fn native() -> NativeProgram {
             rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
             threads: [32, 1, 1],
         }),
-        code: code(),
+        code: code(soffset),
     }
 }
 
@@ -137,7 +141,7 @@ fn lowered(native: &NativeProgram, code_table_loads: bool) -> Result<lower::Lowe
 /// the load is counted.
 #[test]
 fn a_buffer_load_of_the_code_table_needs_the_setting_and_is_counted() {
-    let program = native();
+    let program = native(0);
     let _ = lower::take_code_table_loads();
     let refused = match lowered(&program, false) {
         Ok(_) => panic!("translated without the setting"),
@@ -165,14 +169,21 @@ fn a_buffer_load_of_the_code_table_needs_the_setting_and_is_counted() {
 }
 
 /// On the host GPU (and WARP): lane `i` reads dword `i & 7` of the table,
-/// and the four past its 16 bytes read 0.
+/// and the four past its 16 bytes read 0; from 8 bytes on, by SOFFSET, the
+/// last six do.
 #[cfg(windows)]
 #[test]
 fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
+    reads_on_the_gpu(&native(0), [11, 22, 33, 44, 0, 0, 0, 0]);
+    reads_on_the_gpu(&native(8), [33, 44, 0, 0, 0, 0, 0, 0]);
+}
+
+/// On the host GPU (and WARP), lane `i` of `program` stores `want[i & 7]`.
+#[cfg(windows)]
+fn reads_on_the_gpu(program: &NativeProgram, want: [u32; 8]) {
     use super::host::{Dispatch, Host, Root, View};
     use super::{HostShader, validator};
-    let program = native();
-    let l = lowered(&program, true).expect("translated with the setting");
+    let l = lowered(program, true).expect("translated with the setting");
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,
@@ -195,9 +206,7 @@ fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
         v.validate(&mut shader.dxil.clone())
             .expect("DXIL validation failed");
     }
-    let want: Vec<u32> = (0..32)
-        .map(|i| [11, 22, 33, 44, 0, 0, 0, 0][i % 8])
-        .collect();
+    let want: Vec<u32> = (0..32).map(|i| want[i % 8]).collect();
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

@@ -306,7 +306,6 @@ impl Lower<'_> {
             let o = vaddr(self, u8::from(*idxen))?;
             off = self.s.m.bin(c, Bin::Add, off, o);
         }
-        let in_view = off;
         if !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
@@ -314,6 +313,7 @@ impl Lower<'_> {
             let so = self.operand(inst, soffset)?;
             off = self.s.m.bin(c, Bin::Add, off, so);
         }
+        let in_view = off;
         let src = self
             .descriptors
             .get(&(site, false))
