@@ -705,6 +705,13 @@ impl Metal {
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
             let archive = self.archive_stats(false);
+            let stats = std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0");
+            // Before the summary of the same frames, not after it.
+            if stats {
+                for line in [crate::rays::line().map(|l| format!("hardware rays since the start: {l}")), crate::rays::window()].into_iter().flatten() {
+                    tracing::info!(frame, "{line}");
+                }
+            }
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -751,7 +758,7 @@ impl Metal {
                 completed = self.completed(),
                 "metal frame summary"
             );
-            if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {
+            if stats {
                 tracing::info!(
                     frame,
                     cpu = %queue::take_phase_stats(frames),
@@ -768,9 +775,6 @@ impl Metal {
                     "metal cpu breakdown"
                 );
                 tracing::info!(frame, "{}", p.times.line());
-                if let Some(line) = crate::rays::line() {
-                    tracing::info!(frame, "hardware rays since the start: {line}");
-                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             p.times.clear();

@@ -343,7 +343,7 @@ impl Book {
     /// root box and trees that had them at 50, and at 52 of memory with a
     /// second buffer; box nodes for a root that no walk gets past at 54; the
     /// farthest coordinate outside (as bits), without and with a second
-    /// buffer, at 55. Trees built
+    /// buffer, at 55, and at 57 since the CPU last took them. Trees built
     /// again by us at 59, those then whole at 60. Bottom and top levels looked
     /// at before and after the caches were pushed out at 61, those that
     /// differed at 63; looked at later at 65, those that differed at 66, and
@@ -658,6 +658,7 @@ struct State {
     look: u32,
     flusher: Option<Arc<Buffer>>,
     logged: Counts,
+    windowed: (u32, Counts),
     counts: Counts,
 }
 
@@ -961,6 +962,12 @@ pub(crate) fn frame() {
 /// What happened so far.
 pub(crate) fn counts() -> Counts {
     rays().map(Rays::counts).unwrap_or_default()
+}
+
+/// What became of trees that may have been read half old since the last call,
+/// and the frames since then: for the summary of that time.
+pub(crate) fn window() -> Option<(u32, Old)> {
+    rays().map(Rays::window)
 }
 
 /// Programs by their score (`HwRays::Auto`): those that go on asking
@@ -1919,6 +1926,17 @@ impl Rays {
     /// Count `i` of the book.
     fn stat(&self, i: usize) -> u32 {
         self.word(Book::STATS + i * 4).load(Ordering::Relaxed)
+    }
+
+    fn window(&self) -> (u32, Old) {
+        let mut state = self.state();
+        let s = &mut *state;
+        let (frame, was) = s.windowed;
+        let now = self.count(s);
+        s.windowed = (s.frame, now);
+        // One set at this moment may be lost.
+        let farthest = [57, 58].map(|i| self.word(Book::STATS + i * 4).swap(0, Ordering::Relaxed));
+        (s.frame.wrapping_sub(frame), Old { farthest, ..now.old.since(&was.old) })
     }
 
     fn count(&self, s: &State) -> Counts {

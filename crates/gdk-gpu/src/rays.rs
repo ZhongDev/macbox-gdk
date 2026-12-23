@@ -571,6 +571,16 @@ pub(crate) fn line() -> Option<String> {
     ))
 }
 
+/// What became of trees that may have been read half old since the last call:
+/// printed before the summary of the same time. `None` without the switch.
+pub(crate) fn window() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    let (frames, old) = crate::metal::rays::window()?;
+    Some(format!("hardware rays in the {frames} frames before this: {}", old.line()))
+}
+
 /// Tests: the builder's dispatches inside its exports and outside, walks,
 /// and those with a valid top level.
 #[cfg(test)]

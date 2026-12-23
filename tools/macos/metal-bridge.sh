@@ -5006,6 +5006,7 @@ static const char *RAYS_SOURCE =
     "                uint far = as_type<uint>(max(f.x, max(f.y, f.z))), at = 55 + (b.flags & DOUBLED ? 1 : 0);\n"
     "                device atomic_uint *s = AT(atomic_uint, a.stats);\n"
     "                atomic_fetch_max_explicit(&s[at], far, memory_order_relaxed);\n"
+    "                atomic_fetch_max_explicit(&s[at + 2], far, memory_order_relaxed);\n"
     "                ADD(c.outside, 1);\n"
     "                v[0] = v[1] = v[2] = float3(NAN);\n"
     "            }\n"

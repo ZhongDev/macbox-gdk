@@ -256,7 +256,9 @@ fn a_triangle_outside_its_trees_root_box_is_left_out() {
         w.build(&without, &asks);
         assert_eq!(without.counts().old.outside, [[0; 2]; 2]);
     }
-    let old = r.counts().old;
+    let (frames, old) = r.window();
+    assert_eq!((frames, old.outside), (0, r.counts().old.outside));
+    assert!(old.farthest[0] != 0 && r.window().1 == Old { farthest: [0; 2], ..Default::default() }, "each window has its own");
     println!("{}", old.line());
 }
 
