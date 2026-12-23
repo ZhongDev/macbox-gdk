@@ -304,6 +304,10 @@ tools/macos/test-metal.sh --release -p gdk-gpu --lib usage_bench -- --ignored --
 # does not, and what each costs (idle machine)
 tools/macos/test-metal.sh --release -p gdk-gpu --lib conservative_bench -- --ignored --nocapture
 
+# What makes a GPU write at one address seen at another address of the same memory:
+# a report on the hardware, which never fails (no Wine needed)
+tools/macos/tests/two-addresses.sh
+
 # The bridge's MACBOX_METAL_STATS report (no Wine needed)
 tools/macos/test-metal-stats.sh
 
