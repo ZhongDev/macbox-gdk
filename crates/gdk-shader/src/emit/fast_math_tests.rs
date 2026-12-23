@@ -263,60 +263,6 @@ fn a_legacy_multiply_with_a_known_operand_gives_the_same_bits() {
     assert!(cases > 1000, "{cases}");
 }
 
-/// `Lower::either_zero` (`Options::short_zero_mul`): `constant` says which
-/// operand is a constant that is no zero and no denormal.
-fn either_zero(h: Host, a: u32, b: u32, constant: Option<usize>) -> bool {
-    let smaller = match constant {
-        Some(0) => b,
-        Some(_) => a,
-        None => h.max_min(false, a & MAGNITUDE, b & MAGNITUDE),
-    };
-    h.input(smaller) == 0.0
-}
-
-/// The size of the smaller operand finds the pairs a zero wins on a host
-/// that reads denormals as zeros, and there alone.
-#[test]
-fn a_zero_is_found_by_the_smaller_size() {
-    for h in HOSTS.into_iter().filter(|h| h.ftz) {
-        for &a in &edges() {
-            for &b in &edges() {
-                let zero = [a, b].map(|x| x & EXP == 0);
-                assert_eq!(either_zero(h, a, b, None), zero[0] || zero[1], "{h:?} {a:#x} {b:#x}");
-                for constant in [0, 1] {
-                    if !zero[constant] {
-                        let found = either_zero(h, a, b, Some(constant));
-                        assert_eq!(found, zero[1 - constant], "{h:?} {a:#x} {b:#x} constant {constant}");
-                    }
-                }
-            }
-        }
-    }
-    let (keeps, denormal, one) = (HOSTS[0], 1, 0x3F80_0000);
-    assert!(!keeps.ftz && !either_zero(keeps, denormal, one, None));
-}
-
-/// The option reaches the multiply and its add forms, and nothing else, and
-/// only where denormals are taken to be read as zeros.
-#[test]
-fn the_short_zero_test_is_the_legacy_multiplys() {
-    let of = |body: &[u32], fast_flush, short_zero_mul| {
-        let options = super::Options { short_zero_mul, fast_flush, ..super::Options::default() };
-        crate::rays::walk::translate(&crate::rays::walk::compute(body, 8, false), options).dxil
-    };
-    let store = [0x3404_0082, 0xD834_0000, 0x0000_0002, S_ENDPGM]; // v2 = lane * 4: ds_write_b32 v2, v0
-    for (what, first, short) in [
-        ("v_mul_legacy_f32", vec![vop2(V_MUL_LEGACY_F32, 0, vg(0), 1)], true),
-        ("v_mac_legacy_f32", vec![vop2(0x06, 0, vg(0), 1)], true),
-        ("v_mad_legacy_f32", vec![0xD540_0000, 0x0402_0300], true),
-        ("v_mul_f32", vec![vop2(0x08, 0, vg(0), 1)], false),
-    ] {
-        let body = [&[0x7E02_0D00][..], &first, &store].concat(); // v_cvt_f32_u32 v1, v0
-        assert_eq!(of(&body, true, true) != of(&body, true, false), short, "{what}");
-        assert!(of(&body, false, true) == of(&body, false, false), "{what}, denormals kept");
-    }
-}
-
 /// The model's shortcuts are not all of them: the constant cases do not
 /// hold for operands the module notes leave out (so the rules are needed).
 #[test]

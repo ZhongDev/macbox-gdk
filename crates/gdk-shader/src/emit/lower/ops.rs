@@ -629,55 +629,24 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
     /// as zero, so the test is on the exponent bits rather than a float
-    /// compare (whose result would depend on the host's denormal mode), but
-    /// where that is known ([`Self::either_zero`]).
+    /// compare (whose result would depend on the host's denormal mode).
     pub(super) fn legacy_mul(&mut self, a: V, b: V) -> V {
         if let Some(r) = self.legacy_mul_known(a, b) {
             return r;
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let z = if let Some(z) = self.either_zero(a, b) {
-            z
-        } else {
-            let exp = self.s.m.i32(0x7F80_0000);
-            let izero = self.s.m.i32(0);
-            let is_zero = |l: &mut Self, v: V| {
-                let bits = l.as_int(v);
-                let e = l.s.m.bin(c, Bin::And, bits, exp);
-                l.s.m.cmp(c, pred::EQ, e, izero)
-            };
-            let az = is_zero(self, a);
-            let bz = is_zero(self, b);
-            self.s.m.bin(c, Bin::Or, az, bz)
+        let exp = self.s.m.i32(0x7F80_0000);
+        let izero = self.s.m.i32(0);
+        let is_zero = |l: &mut Self, v: V| {
+            let bits = l.as_int(v);
+            let e = l.s.m.bin(c, Bin::And, bits, exp);
+            l.s.m.cmp(c, pred::EQ, e, izero)
         };
+        let az = is_zero(self, a);
+        let bz = is_zero(self, b);
+        let z = self.s.m.bin(c, Bin::Or, az, bz);
         let zero = self.s.m.f32(0);
         self.s.m.select(c, z, zero, m)
-    }
-
-    /// Whether `a` or `b` is a zero or a denormal, on a host that compares
-    /// both as zeros ([`Self::daz`]; elsewhere `None`), with
-    /// [`Mac::short_zero_mul`]: the smaller of the two in size is zero. Of a
-    /// NaN and another value the minimum is the other, as wanted; of two
-    /// NaNs a NaN, which equals nothing.
-    fn either_zero(&mut self, a: V, b: V) -> Option<V> {
-        if !self.x.mac.short_zero_mul {
-            return None;
-        }
-        let c = self.cur;
-        // A constant that is neither leaves the other one to look at.
-        let never = |l: &Self, v: V| l.known.consts.get(&v).is_some_and(|k| k & 0x7F80_0000 != 0);
-        let smaller = if never(self, a) && self.daz(&[b]) {
-            b
-        } else if never(self, b) && self.daz(&[a]) {
-            a
-        } else if self.daz(&[a, b]) {
-            let (a, b) = (self.unary(6, a), self.unary(6, b));
-            self.binary(36, a, b)
-        } else {
-            return None;
-        };
-        let zero = self.s.m.f32(0);
-        Some(self.s.m.cmp(c, pred::OEQ, smaller, zero))
     }
 }

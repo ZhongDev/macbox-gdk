@@ -184,7 +184,6 @@ const EARLY: Mac = Mac {
     no_helper_waves: false,
     native_image_minmax: false,
     short_rcp: false,
-    short_zero_mul: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -490,7 +489,6 @@ const WRITERS: Mac = Mac {
     no_helper_waves: false,
     native_image_minmax: false,
     short_rcp: false,
-    short_zero_mul: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

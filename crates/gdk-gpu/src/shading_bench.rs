@@ -1,7 +1,6 @@
-//! The time shading arithmetic takes on the Metal backend under three
+//! The time shading arithmetic takes on the Metal backend under two
 //! settings of the translator, with no title running:
-//! `MACBOX_RCP_EXACT_SHORT` (reciprocals in four instructions),
-//! `MACBOX_ZERO_MUL_SHORT` (the multiply where a zero wins) and
+//! `MACBOX_RCP_EXACT_SHORT` (reciprocals in four instructions) and
 //! `MACBOX_NEED_PASS` (old register values nothing reads are not kept).
 //!
 //! `tools/macos/test-metal.sh --release -p gdk-gpu --lib shading_bench -- --ignored --nocapture`
@@ -217,8 +216,8 @@ fn shading_bench() {
         }
         p[3] = next();
     }
-    let old = Options { short_rcp: false, short_zero_mul: false, need_pass: false, ..settings() };
-    let all = Options { short_rcp: true, short_zero_mul: true, need_pass: true, ..old };
+    let old = Options { short_rcp: false, need_pass: false, ..settings() };
+    let all = Options { short_rcp: true, need_pass: true, ..old };
     for (name, work) in [
         ("reciprocals", Work::Reciprocals),
         ("multiplies where a zero wins", Work::ZeroMultiplies),
@@ -232,9 +231,8 @@ fn shading_bench() {
         let settings = [
             ("nothing (the old forms against themselves)", make(old)),
             ("MACBOX_RCP_EXACT_SHORT=1", make(Options { short_rcp: true, ..old })),
-            ("MACBOX_ZERO_MUL_SHORT=1", make(Options { short_zero_mul: true, ..old })),
             ("MACBOX_NEED_PASS=1", make(Options { need_pass: true, ..old })),
-            ("all three", make(all)),
+            ("both", make(all)),
         ];
         run(m, heap.handle(), &a);
         let want = out.to_vec();

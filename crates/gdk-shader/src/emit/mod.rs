@@ -1387,14 +1387,6 @@ pub struct Options {
     /// Metal tests); not promised on another. The shader cache keys on it.
     /// Mac.
     pub short_rcp: bool,
-    /// `v_mul_legacy_f32` and the add forms of it (a zero times anything is
-    /// +0) find a zero or denormal operand by one minimum of their sizes and
-    /// one compare with zero, not by the exponent bits of both. The same bits
-    /// for every pair of operands on a host that reads denormals as zeros,
-    /// and so only with [`Options::fast_flush`] (and without
-    /// [`Options::no_fast_min_max`]); constants keep the bit tests
-    /// (`lower::ops`, `Lower::either_zero`). The shader cache keys on it. Mac.
-    pub short_zero_mul: bool,
     /// After [`Options::shader_clean`]'s passes, one more (`bitcode::opt`'s
     /// `need`): a register written in some lanes only keeps no old value
     /// where nothing reads one. Exact: the program does the same, with
@@ -2057,7 +2049,6 @@ fn emit_form_with(
             no_helper_waves: options.no_helper_waves,
             native_image_minmax: options.native_image_minmax,
             short_rcp: options.short_rcp,
-            short_zero_mul: options.short_zero_mul,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {
