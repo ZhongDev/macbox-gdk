@@ -27,7 +27,9 @@
 //! | 4 | the instance handed out reached its root box |
 //! | 5 | its triangle was handed out |
 //! | 6 | the loop was entered since the last test |
+//! | 7 | the program was given a triangle that did not bring its extent down |
 //! | 8-15 | the top level's entry in the ray data |
+//! | 16-31 | how often the walk has asked the query for a triangle |
 //!
 //! Where a loop was entered (bit 6, set on the edges into it) a walk may
 //! start whatever the mode was, or one go on that left an earlier loop with
@@ -35,8 +37,8 @@
 //! out counts as accepted when the extent has come down to its distance; the
 //! query is then told (or, after a nearest hit, done). Software is right
 //! from any node on, since the extent is the program's: an unknown root, a
-//! ray with no sound direction, a node not handed out or a query of more
-//! than [`MOST_STEPS`] steps go there, with "ask me again" pointers still on
+//! ray with no sound direction, a node not handed out or a walk of too many
+//! steps ([`MOST_STEPS`]) go there, with "ask me again" pointers still on
 //! the program's stack read as the roots they stand for (mode 3).
 //!
 //! # Masks
@@ -91,8 +93,14 @@ const _: () = assert!(AT_MARK == AT_LIMIT + 4);
 /// No instance, primitive or node.
 const NONE: u32 = u32::MAX;
 
-/// Candidates one node test asks a query for at most.
-const MOST_STEPS: u32 = 4096;
+/// How often a walk asks a query for a triangle, at most. Most ask once or a
+/// few times. One that meets thousands the program never sees (an instance it
+/// refuses for its mask) was 50 times slower than the plain walk.
+const MOST_STEPS: u32 = 64;
+/// The same of a walk that was given a triangle and kept its extent (bit 7),
+/// and where every triangle comes in turn ([`HwRays::All`]). Software starts
+/// at the root again: what such a program counted, it would count twice.
+const MOST_IN_TURN: u32 = 4096;
 
 /// Nodes of two triangles that are remembered, so that one is given once:
 /// the program visits both, and Metal finds the second now and then after
@@ -116,6 +124,10 @@ const SEEN: usize = 4;
 const WALK: i32 = 5;
 const SAME_INSTANCE: i32 = 2;
 const OTHER_INSTANCE: i32 = 6;
+/// Off the score for a walk that came to [`MOST_STEPS`] and goes on in
+/// software. (Each triangle a query found and the program was not given takes
+/// 1 off.)
+const TOO_MANY: u32 = 4 * MOST_STEPS;
 /// How far a score goes: with every hit taken it turns within 420,000
 /// walks, and sooner where many are refused. (Much less, and it turns
 /// within one image, as the sky takes all and the trees refuse.)
@@ -136,7 +148,10 @@ const NO_MORE: u32 = 3 << 2;
 const ENTERED: u32 = 1 << 4;
 const TAKEN: u32 = 1 << 5;
 const AFRESH: u32 = 1 << 6;
+const GIVEN: u32 = 1 << 7;
 const ENTRY_SHIFT: u32 = 8;
+const ENTRY: u32 = 0xFF;
+const STEPS_SHIFT: u32 = 16;
 
 /// The tests a query may answer, and what they share once one is lowered.
 #[derive(Clone, Default)]
@@ -212,7 +227,7 @@ struct Made {
     ray: [V; 6],
     /// The instance just refused before its root, or [`NONE`].
     old: V,
-    /// Counts of the two searches.
+    /// Counts of the two searches: entries looked at, and steps of the walk.
     n: V,
 }
 
@@ -641,6 +656,13 @@ impl Lower<'_> {
         });
     }
 
+    /// The entry of the top levels that `w` names.
+    fn entry_of(&mut self, w: V) -> V {
+        let (shift, entry) = (self.k(ENTRY_SHIFT), self.k(ENTRY));
+        let k = self.b2(Bin::LShr, w, shift);
+        self.and2(k, entry)
+    }
+
     /// The byte an entry of the top levels starts at.
     fn entry_at(&mut self, k: V) -> V {
         let size = self.k(TOP_BYTES);
@@ -739,8 +761,7 @@ impl Lower<'_> {
         let hi = self.get_slot(m.hi);
         let zero = self.k(0);
         let at = self.begin_guarded(Some(known));
-        let shift = self.k(ENTRY_SHIFT);
-        let k = self.b2(Bin::LShr, w, shift);
+        let k = self.entry_of(w);
         let top = self.entry_at(k);
         let [lo, high, ptr, rows] = self.ray_data(m, top, 0);
         self.set_slot(m.root, ptr);
@@ -1020,6 +1041,17 @@ impl Lower<'_> {
             let lower = l.is(pred::OLT, ray.extent, he);
             let near = l.is(pred::OLE, ray.extent, far);
             let accepted = l.and2(lower, near);
+            // An instance refused before its root box showed no triangle,
+            // unless its root is one.
+            let (four, seven, given) = (l.k(4), l.k(7), l.k(GIVEN));
+            let kind = l.and2(row_root[0], seven);
+            let leaf_root = l.is(pred::IULT, kind, four);
+            let unseen = l.not(leaf_root);
+            let unseen = l.and2(skip, unseen);
+            let harmless = l.or2(accepted, unseen);
+            let given = l.s.m.select(l.cur, harmless, zero, given);
+            let state = l.or2(state, given);
+            l.set_slot(m.w, state);
             let in_turn = l.bits_are(w, PHASE, IN_TURN);
             l.when_else(
                 in_turn,
@@ -1153,8 +1185,7 @@ impl Lower<'_> {
         let trace = self.get_bit(m.trace);
         self.when(trace, |l| {
             let w = l.get_slot(m.w);
-            let shift = l.k(ENTRY_SHIFT);
-            let k = l.b2(Bin::LShr, w, shift);
+            let k = l.entry_of(w);
             let top = l.entry_at(k);
             let [slot] = l.ray_data(m, top, 20);
             let most = l.fk(f32::MAX);
@@ -1186,7 +1217,19 @@ impl Lower<'_> {
         let (rel, abs) = (self.fk(1.0 + 1e-4), self.fk(1e-4));
         let far = self.b2(Bin::Mul, ray.extent, rel);
         let far = self.b2(Bin::Add, far, abs);
-        self.set_slot(m.n, zero);
+        // The walk's steps go on from test to test, in `w`.
+        let w = self.get_slot(m.w);
+        let shift = self.k(STEPS_SHIFT);
+        let before = self.b2(Bin::LShr, w, shift);
+        self.set_slot(m.n, before);
+        let most = self.k(MOST_IN_TURN);
+        let most = if self.x.mac.hw_rays == HwRays::All {
+            most
+        } else {
+            let given = self.bits_are(w, GIVEN, GIVEN);
+            let few = self.k(MOST_STEPS);
+            self.s.m.select(self.cur, given, most, few)
+        };
         let [head, ask, some, look, take, over, end, join] =
             std::array::from_fn(|_| self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::Br(head));
@@ -1196,7 +1239,6 @@ impl Lower<'_> {
         let one = self.k(1);
         let up = self.b2(Bin::Add, n, one);
         self.set_slot(m.n, up);
-        let most = self.k(MOST_STEPS);
         let below = self.is(pred::IULT, n, most);
         self.s.m.terminate(head, Term::CondBr(below, ask, over));
 
@@ -1257,21 +1299,35 @@ impl Lower<'_> {
         self.set_slot(m.ci, i);
         self.set_slot(m.cp, p);
         self.set_slot(m.ct, t);
+        let dropped = self.keep_steps(m, before);
         if self.x.mac.hw_rays == HwRays::Auto {
             let [same, other] = [SAME_INSTANCE, OTHER_INSTANCE].map(|x| self.k(-x as u32));
             let x = self.s.m.select(take, visiting, same, other);
+            let x = self.b2(Bin::Sub, x, dropped);
             self.count_walk(x, false);
         }
         self.s.m.terminate(self.cur, Term::Br(join));
 
         // Too many: software from this node on.
         self.cur = over;
+        if self.x.mac.hw_rays == HwRays::Auto {
+            let x = self.k(TOO_MANY.wrapping_neg());
+            self.count_walk(x, false);
+        }
         self.change_w(m, MODE, 3);
         self.set_k(m.ci, NONE);
-        self.s.m.terminate(over, Term::Br(join));
+        self.s.m.terminate(self.cur, Term::Br(join));
 
         // The query is through: a nearest hit asked for, or none left.
         self.cur = end;
+        let dropped = self.keep_steps(m, before);
+        if self.x.mac.hw_rays == HwRays::Auto {
+            let some = self.is(pred::NE, dropped, zero);
+            self.when(some, |l| {
+                let x = l.b2(Bin::Sub, zero, dropped);
+                l.count_walk(x, false);
+            });
+        }
         let w = self.get_slot(m.w);
         let nearest = self.bits_are(w, PHASE, NEAREST);
         let at = self.begin_guarded(Some(nearest));
@@ -1296,6 +1352,19 @@ impl Lower<'_> {
         );
         self.s.m.terminate(self.cur, Term::Br(join));
         self.cur = join;
+    }
+
+    /// The steps so far, `before` this search and in it, put into the state;
+    /// how many triangles the search left out before its last step.
+    fn keep_steps(&mut self, m: &Made, before: V) -> V {
+        let (n, one, shift) = (self.get_slot(m.n), self.k(1), self.k(STEPS_SHIFT));
+        let (w, low) = (self.get_slot(m.w), self.k((1 << STEPS_SHIFT) - 1));
+        let w = self.and2(w, low);
+        let steps = self.b2(Bin::Shl, n, shift);
+        let w = self.or2(w, steps);
+        self.set_slot(m.w, w);
+        let all = self.b2(Bin::Sub, n, before);
+        self.b2(Bin::Sub, all, one)
     }
 
     /// At the top level's root: the pending triangle's instance, and the

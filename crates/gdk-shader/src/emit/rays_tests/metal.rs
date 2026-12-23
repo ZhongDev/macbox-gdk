@@ -1105,6 +1105,40 @@ fn queries_go_on_where_they_pay() {
     assert!((90.0..99.5).contains(&got[3]), "and few again: {got:?}");
 }
 
+/// A wall 10,000 deep that the program refuses for a mask the query is not
+/// told, before what its rays are after: no walk asks a query for all of it,
+/// and the program finds out that queries do not pay.
+#[test]
+#[ignore = "this Mac's GPU"]
+fn a_masked_wall_is_left_to_software() {
+    let s = layers(10_000);
+    let mut rng = Rng(3);
+    let r: Vec<Ray> = (0..1 << 15)
+        .map(|_| Ray { origin: [rng.within(-2.0, 2.0), 1.0, rng.within(-3.0, 2.0)], far: 1000.0, dir: [rng.within(-0.01, 0.01), -1.0, rng.within(-0.01, 0.01)] })
+        .collect();
+    let native = walk::with(&walk::walk(1, false), 0, &walk::MASK_TEST, &UNPROVEN);
+    let programs = [HwRays::Off, HwRays::First, HwRays::Auto].map(|h| (native.clone(), settings(h)));
+    let runs = [(0, 5), (1, 5), (2, 3), (2, 5)].map(|(program, times)| Run {
+        program,
+        rays: &r,
+        tops: [0, 0],
+        flags: mask(2),
+        walks: 1,
+        known: &[0],
+        data: Data::Whole,
+        times,
+        by_mesh: false,
+    });
+    let ran = run("wall", &s, &programs, &runs);
+    let least = |x: &Ran| x.ms.iter().copied().fold(f64::INFINITY, f64::min);
+    println!("off, first, auto at first and later: {:.3?} ms", [0, 1, 2, 3].map(|k| least(&ran[k])));
+    for x in &ran[1..] {
+        assert!(x.out.iter().zip(&ran[0].out).all(|(a, b)| a[..3] == b[..3]), "other hits");
+    }
+    let plain = ran[3].out.iter().zip(&ran[0].out).filter(|(a, b)| a[3] == b[3]).count();
+    assert!(plain * 100 > r.len() * 95, "{plain} of {} walks read their nodes", r.len());
+}
+
 /// Blades the rays run nearly along: a hit there has weights of little but
 /// rounding, and a distance made of them may be anything.
 #[test]
