@@ -182,6 +182,7 @@ const EARLY: Mac = Mac {
     no_class_runs: false,
     no_mask_join_dead: false,
     no_helper_waves: false,
+    native_image_minmax: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -485,6 +486,7 @@ const WRITERS: Mac = Mac {
     no_class_runs: false,
     no_mask_join_dead: false,
     no_helper_waves: false,
+    native_image_minmax: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a
@@ -645,6 +647,70 @@ fn only_lanes_that_can_change_the_texel_reach_the_lock() {
         let b = lowered_with(native, out.clone(), off, locks);
         assert_eq!(a.dxil, b.dxil, "locks {locks}");
         assert_eq!(lock_calls(&a)[0], 0);
+    }
+}
+
+/// With `Options::native_image_minmax` a program whose 64-bit image atomics
+/// are all `umax` or `umin` without glc is what it is with no locks at all;
+/// one with any other 64-bit atomic, or that reads an old value, keeps the
+/// locks for all of them. (On the GPU: gdk-gpu's
+/// `metal::tests::wide_atomics`.)
+#[test]
+fn maxima_and_minima_are_native_where_no_atomic_of_the_program_needs_a_lock() {
+    const UMIN: u32 = 0x15;
+    let native = Mac {
+        native_image_minmax: true,
+        ..Mac::default()
+    };
+    // A compute program with those image operations, one after the other,
+    // of v[1:4] at texel v[3:4] through s[0:7].
+    let program = |ops: &[[u32; 2]]| {
+        let mut p = atomic_compute(UMAX, 3, false);
+        let first = atomic_words(UMAX, 3, false, false).len() - 3;
+        p.code.truncate(4 * first);
+        let words = ops.iter().flatten().chain(&[S_ENDPGM]);
+        p.code.extend(words.flat_map(|w| w.to_le_bytes()));
+        p
+    };
+    let atomic = |op, dmask, glc| image_atomic(op, 1, 3, 0, dmask, glc);
+    let (load, store) = (atomic(0x00, 3, false), atomic(0x08, 3, false));
+    let (max, min) = (atomic(UMAX, 3, false), atomic(UMIN, 3, false));
+    let (max32, add32) = (atomic(UMAX, 1, true), atomic(0x11, 1, false));
+    let (old, swap, add) = (atomic(UMAX, 3, true), atomic(SWAP, 3, false), atomic(0x11, 3, false));
+    let (signed, exchange) = (atomic(0x16, 3, false), atomic(0x10, 0xF, false));
+
+    for ops in [&[max][..], &[min], &[max, min], &[max32, max, add32]] {
+        let p = program(ops);
+        let got = lowered_locked(&p, vec![], native);
+        assert_eq!(got.dxil, lowered_with(&p, vec![], Mac::default(), false).dxil);
+        assert_eq!(lock_calls(&got), [0; 3]);
+    }
+    let px = atomic_pixel(UMAX, 3, false);
+    assert_eq!(
+        lowered_locked(&px, vec![target()], native).dxil,
+        lowered_with(&px, vec![target()], Mac::default(), false).dxil
+    );
+    for ops in [
+        &[old][..],
+        &[swap],
+        &[add],
+        &[signed],
+        &[exchange],
+        &[max, old],
+        &[swap, max],
+        &[min, exchange],
+    ] {
+        let p = program(ops);
+        let got = lowered_locked(&p, vec![], native);
+        assert_eq!(got.dxil, lowered_locked(&p, vec![], Mac::default()).dxil);
+        assert_eq!(lock_calls(&got)[2], ops.len());
+    }
+    // Beside loads and stores of unordered views, between fences.
+    for ops in [[load, max], [max, store]] {
+        let p = program(&ops);
+        let got = lowered_locked(&p, vec![], native);
+        assert_eq!(lock_calls(&got), [0; 3]);
+        assert_ne!(got.dxil, lowered_with(&p, vec![], Mac::default(), false).dxil);
     }
 }
 

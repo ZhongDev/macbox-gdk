@@ -248,6 +248,10 @@ mod bvh_bench;
 // backend (ignored by default).
 #[cfg(all(windows, test, macbox_dxc_metal))]
 mod sync_bench;
+// mac: times 64-bit image maxima on the Metal backend, native and under
+// locks (ignored by default), and makes the programs of their tests.
+#[cfg(all(windows, test, macbox_dxc_metal))]
+mod atomics64_bench;
 // Whether the host opens heaps over process memory (ignored by default).
 #[cfg(all(windows, test))]
 mod inplace_probe;

@@ -31,6 +31,8 @@ mod float_exact;
 mod float_atomics;
 // Wide title-memory loads that wrap (`Options::bvh_wide_shift`).
 mod wide_wrap;
+#[cfg(macbox_dxc_metal)]
+mod wide_atomics;
 
 pub(super) fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();

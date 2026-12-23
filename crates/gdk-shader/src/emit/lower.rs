@@ -736,6 +736,9 @@ struct Lower<'a> {
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
     mode16: Option<u8>,
+    /// 64-bit image atomics are the host's own, not under locks
+    /// ([`atomics::native_minmax`]).
+    native_minmax: bool,
 }
 
 /// The 16/64-bit round mode (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1409,6 +1412,7 @@ impl<'a> Lower<'a> {
             rays: Default::default(),
             round16: round16(p),
             mode16: Some(0),
+            native_minmax: x.mac.native_image_minmax && atomics::native_minmax(p),
         }
     }
 

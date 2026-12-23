@@ -1598,7 +1598,8 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
     }
     // Never in `usage_for`: `texture_of` would remake an aliased texture
     // over it, losing what the GPU wrote.
-    usage |= atomic_usage(atomic_usage_on(), format, raw_format, samples, usage);
+    let atomics = [atomic_usage_on(), crate::mac_switches::native_image_minmax()];
+    usage |= atomic_usage(atomics, format, raw_format, samples, usage);
     let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
     let mips = crate::resource::mip_count(desc);
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
@@ -1692,6 +1693,22 @@ impl MetalTexture {
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
 pub(crate) fn note_unordered(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
+}
+
+/// Says (a few times) that `t`, viewed for shader writes in `format`, may
+/// take Metal's own 64-bit atomics though it was made as another 64-bit
+/// format, or before the title used that one here, so without the usage
+/// Metal asks for ([`atomic_usage`]). They are exact there too on the one
+/// GPU tested (`metal::tests::wide_atomics`, an M5 Max).
+pub(crate) fn note_atomic_view(t: &MetalTexture, format: u64) {
+    if format != mtl::RG32_UINT || t.usage & SHADER_ATOMIC != 0 || !crate::mac_switches::native_image_minmax() {
+        return;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::info!(made_as = t.format, console = t.console_format, w = t.width, h = t.height, samples = t.samples,
+            "metal: an R32G32_UINT unordered view of a texture without the atomic usage");
+    }
 }
 
 /// Marks `t` as GPU-written when a render pass targets it.
@@ -2105,20 +2122,23 @@ fn subresource_spans(layout: &gdk_formats::texture::Layout, slices: u32, mips: u
 pub(crate) const SHADER_ATOMIC: u64 = 0x20;
 
 /// The atomic usage a texture of Metal format `format` (made for
-/// `raw_format`), `samples` samples and usage `usage` takes, with
-/// `MACBOX_METAL_ATOMIC_USAGE=1` (`on`): `MTLTextureUsageShaderAtomic` for
-/// single-sample shader-writable R32Uint and R32Sint textures, the formats
-/// Metal takes texture atomics on in every GPU family (creating a texture
-/// of another format with it fails an always-on assertion: R32Float, so
-/// R32_TYPELESS and R32_FLOAT resources go without). RGB9E5 textures kept
+/// `raw_format`), `samples` samples and usage `usage` takes:
+/// `MTLTextureUsageShaderAtomic` for single-sample shader-writable
+/// textures, of R32Uint and R32Sint with `on[0]`
+/// (`MACBOX_METAL_ATOMIC_USAGE=1`), the formats Metal takes texture atomics
+/// on in every GPU family, and of RG32Uint with `on[1]`
+/// (`crate::mac_switches::native_image_minmax`), which takes 64-bit ones
+/// from family 9. Creating a texture of another format with it fails an
+/// always-on assertion (R32Float, RG32Float, RG32Sint), so R32_TYPELESS,
+/// R32_FLOAT and the other 64-bit resources go without. RGB9E5 textures kept
 /// as R32Uint are left out.
-fn atomic_usage(on: bool, format: u64, raw_format: u64, samples: u32, usage: u64) -> u64 {
-    let takes = on
-        && samples == 1
-        && usage & 2 != 0
-        && matches!(format, mtl::R32_UINT | mtl::R32_SINT)
-        && raw_format != mtl::RGB9E5_FLOAT;
-    if takes { SHADER_ATOMIC } else { 0 }
+fn atomic_usage(on: [bool; 2], format: u64, raw_format: u64, samples: u32, usage: u64) -> u64 {
+    let takes = match format {
+        mtl::R32_UINT | mtl::R32_SINT => on[0] && raw_format != mtl::RGB9E5_FLOAT,
+        mtl::RG32_UINT => on[1],
+        _ => false,
+    };
+    if takes && samples == 1 && usage & 2 != 0 { SHADER_ATOMIC } else { 0 }
 }
 
 #[cfg(test)]
@@ -3293,17 +3313,24 @@ mod tests {
     }
 
     #[test]
-    fn the_atomic_usage_goes_to_writable_single_sample_r32_integer_textures_only() {
+    fn the_atomic_usage_goes_to_writable_single_sample_integer_textures_only() {
         use mtl::*;
         let written = 1 | 2 | 0x10;
-        assert_eq!(atomic_usage(true, R32_UINT, R32_UINT, 1, written), SHADER_ATOMIC);
-        assert_eq!(atomic_usage(true, R32_SINT, R32_SINT, 1, written), SHADER_ATOMIC);
-        assert_eq!(atomic_usage(false, R32_UINT, R32_UINT, 1, written), 0, "MACBOX_METAL_ATOMIC_USAGE off");
-        assert_eq!(atomic_usage(true, R32_UINT, R32_UINT, 4, written), 0, "multisampled");
-        assert_eq!(atomic_usage(true, R32_UINT, R32_UINT, 1, 1 | 0x10), 0, "not written by shaders");
-        assert_eq!(atomic_usage(true, R32_FLOAT, R32_FLOAT, 1, written), 0, "Metal asserts on R32Float");
-        assert_eq!(atomic_usage(true, R32_UINT, RGB9E5_FLOAT, 1, written), 0, "RGB9E5 kept as R32Uint");
-        assert_eq!(atomic_usage(true, RG32_UINT, RG32_UINT, 1, written), 0);
+        let (r32, rg32) = ([true, false], [false, true]);
+        assert_eq!(atomic_usage(r32, R32_UINT, R32_UINT, 1, written), SHADER_ATOMIC);
+        assert_eq!(atomic_usage(r32, R32_SINT, R32_SINT, 1, written), SHADER_ATOMIC);
+        assert_eq!(atomic_usage([false, true], R32_UINT, R32_UINT, 1, written), 0, "MACBOX_METAL_ATOMIC_USAGE off");
+        assert_eq!(atomic_usage(r32, R32_UINT, R32_UINT, 4, written), 0, "multisampled");
+        assert_eq!(atomic_usage(r32, R32_UINT, R32_UINT, 1, 1 | 0x10), 0, "not written by shaders");
+        assert_eq!(atomic_usage(r32, R32_FLOAT, R32_FLOAT, 1, written), 0, "Metal asserts on R32Float");
+        assert_eq!(atomic_usage(r32, R32_UINT, RGB9E5_FLOAT, 1, written), 0, "RGB9E5 kept as R32Uint");
+        assert_eq!(atomic_usage(rg32, RG32_UINT, RG32_UINT, 1, written), SHADER_ATOMIC);
+        assert_eq!(atomic_usage(r32, RG32_UINT, RG32_UINT, 1, written), 0, "MACBOX_NATIVE_IMAGE_MINMAX=0, or before Apple family 9");
+        assert_eq!(atomic_usage(rg32, RG32_UINT, RG32_UINT, 4, written), 0, "multisampled");
+        assert_eq!(atomic_usage(rg32, RG32_UINT, RG32_UINT, 1, 1 | 0x10), 0, "not written by shaders");
+        for format in [RG32_SINT, RG32_FLOAT, RGBA16_UINT] {
+            assert_eq!(atomic_usage(rg32, format, format, 1, written), 0, "Metal asserts on format {format}");
+        }
     }
 
     /// With the atomic usage on, an R32_UINT texture with unordered access

@@ -40,7 +40,7 @@
 //! shortcut: at most [`IDS`] wraps and `CAPACITY` 256 MiB regions are
 //! named; past that, memory reads as missing.
 
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gdk_formats::pagetable::{BLOCK, CAPACITY, LEVEL1};
@@ -735,6 +735,17 @@ static VIEW_WRITES_BUF: OnceLock<Option<Ours>> = OnceLock::new();
 pub(crate) fn view_writes() -> Option<u64> {
     let bytes = (gdk_shader::emit::VIEW_WRITES_BYTES as usize).next_multiple_of(1 << 16);
     VIEW_WRITES_BUF.get_or_init(|| Ours::new(bytes)).as_ref().map(|w| w.gpu)
+}
+
+/// Lanes that went on without the lock of their 64-bit image atomic since
+/// the last call (`gdk_shader::emit::ATOMIC_LOCKS_GAVE_UP_AT`): each may
+/// have lost its update.
+pub(crate) fn take_locks_given_up() -> u32 {
+    let Some(Some(b)) = VIEW_WRITES_BUF.get() else { return 0 };
+    let at = gdk_shader::emit::ATOMIC_LOCKS_GAVE_UP_AT as usize / 4;
+    // SAFETY: a dword of the buffer (`VIEW_WRITES_BYTES` covers it), which
+    // the GPU adds to atomically.
+    unsafe { &*b.at.cast::<AtomicU32>().add(at) }.swap(0, Ordering::Relaxed)
 }
 
 /// A zeroed buffer nothing writes: what a vertex buffer slot the title left

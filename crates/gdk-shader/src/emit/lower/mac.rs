@@ -355,6 +355,10 @@ pub(crate) struct Mac {
     /// reductions and lane reads, as before
     /// (`emit::Options::no_helper_waves`).
     pub no_helper_waves: bool,
+    /// The host's own 64-bit image maxima and minima instead of locks, in
+    /// programs with no other 64-bit image atomic
+    /// (`emit::Options::native_image_minmax`).
+    pub native_image_minmax: bool,
 }
 
 thread_local! {

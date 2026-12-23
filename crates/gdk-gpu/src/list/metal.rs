@@ -36,6 +36,7 @@ use crate::metal::stream::{Attachment, RectClear, RenderStage};
 use crate::metal::texture::{self, MetalTexture};
 use crate::metal::{Handle, Stream, format};
 use crate::object::This;
+use crate::pipeline::metal::Atomics64;
 use crate::queue::Written;
 use crate::rays::{Did, note};
 use gdk_shader::emit::root::{ParamKind, Visibility};
@@ -377,6 +378,9 @@ pub(crate) struct Recording {
     /// A barrier that may order indirect arguments (one without
     /// `K_BARRIER_NO_IND`) was recorded inside the open render pass.
     pass_saw_ind_barrier: bool,
+    /// How the last pipeline with 64-bit image atomics makes them
+    /// ([`Recording::order_atomics64`]).
+    atomics64: Option<Atomics64>,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; `grow_epoch` clears only `root_entries`).
@@ -701,6 +705,33 @@ impl Recording {
             INDIRECT_PASS_BREAKS.fetch_add(1, Ordering::Relaxed);
             self.end_pass();
         }
+    }
+
+    /// Before a draw or a dispatch (`compute`) of a pipeline that makes
+    /// 64-bit image atomics as `kind` says: keeps Metal's own and those
+    /// under lock words apart. A lock's holder loads the texel and stores it
+    /// back, so an atomic of Metal's own on that texel in between is lost,
+    /// and the title may well have no barrier there, since it needs none
+    /// between atomics. Where the kind changes, everything before is waited
+    /// for: with a barrier between dispatches, with a new pass between
+    /// draws, because nothing in a pass waits for its earlier fragments. A
+    /// list's first such dispatch may follow another list's in one encoder,
+    /// so it takes the barrier too; a pass's fragments always wait for what
+    /// was recorded before it.
+    ///
+    /// Not kept apart: two stages of one pipeline that differ in kind, and
+    /// work on two queues with no fence between.
+    fn order_atomics64(&mut self, kind: Option<Atomics64>, compute: bool) {
+        let Some(kind) = kind else { return };
+        let last = self.atomics64.replace(kind);
+        if last == Some(kind) || last.is_none() && !compute {
+            return;
+        }
+        if last.is_some() {
+            ATOMICS64_TURNS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.end_pass();
+        self.current.stream.barrier();
     }
 
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
@@ -1819,6 +1850,7 @@ impl Recording {
             return None;
         };
         let p = self.quad_form(p)?;
+        self.order_atomics64(p.atomics64, false);
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -2675,6 +2707,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.before_walk(p);
         r.flush_pending_clears();
         r.end_pass();
+        r.order_atomics64(p.atomics64, true);
         r.thread_counts = threads;
         r.pending_twin_uses.clear();
         let heaps = r.heap_handles();
@@ -3205,6 +3238,7 @@ impl Recording {
             self.before_walk(p);
             self.flush_pending_clears();
             self.end_pass();
+            self.order_atomics64(p.atomics64, true);
             // Group counts come from the records: user data reads 0, every lane.
             self.thread_counts = [0; 3];
             self.pending_twin_uses.clear();
@@ -3615,6 +3649,15 @@ static INDIRECT_PASS_BREAKS: AtomicU64 = AtomicU64::new(0);
 /// Render passes ended before graphics indirect draws since the last call.
 pub(crate) fn take_indirect_pass_breaks() -> u64 {
     INDIRECT_PASS_BREAKS.swap(0, Ordering::Relaxed)
+}
+
+/// Times a list changed between Metal's own 64-bit image atomics and those
+/// under locks ([`Recording::order_atomics64`]).
+static ATOMICS64_TURNS: AtomicU64 = AtomicU64::new(0);
+
+/// [`ATOMICS64_TURNS`] since the last call.
+pub(crate) fn take_atomics64_turns() -> u64 {
+    ATOMICS64_TURNS.swap(0, Ordering::Relaxed)
 }
 
 /// A copy location's Metal texture, with the level and slice of
@@ -4668,6 +4711,42 @@ mod tests {
         // Outside a pass, a barrier leaves nothing to end.
         r.emit_indirect_barrier();
         assert!(!r.pass_saw_ind_barrier);
+    }
+
+    /// Between pipelines with Metal's own 64-bit image atomics and ones with
+    /// locks there is a barrier, and the open pass ends; between two of one
+    /// kind, and for pipelines without any, nothing.
+    #[test]
+    fn native_and_locked_atomics_are_kept_apart() {
+        use Atomics64::{Locked, Native};
+        const END: u64 = crate::metal::stream::Kind::EndPass as u64 | 1 << 16;
+        const BARRIER: u64 = Stream::BARRIER_WORD;
+        let recorded = |calls: &[(Option<Atomics64>, bool)]| {
+            let mut r = Recording::default();
+            for &(kind, compute) in calls {
+                if compute {
+                    r.end_pass();
+                } else {
+                    r.pass = Some(PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) });
+                }
+                r.order_atomics64(kind, compute);
+                // The draw or the dispatch itself.
+                r.current.stream.blend_color([0.0; 4]);
+            }
+            let words = r.current.stream.words();
+            words.iter().filter(|&&w| w == END || w == BARRIER).copied().collect::<Vec<_>>()
+        };
+        take_atomics64_turns();
+        // Draws, in one pass while the kind stays.
+        assert_eq!(recorded(&[(Some(Native), false), (None, false), (Some(Native), false)]), []);
+        assert_eq!(recorded(&[(Some(Native), false), (Some(Locked), false), (Some(Locked), false)]), [END, BARRIER]);
+        assert_eq!(recorded(&[(Some(Locked), false), (None, false), (Some(Native), false)]), [END, BARRIER]);
+        assert_eq!(take_atomics64_turns(), 2);
+        // Dispatches: the list's first too, which is no change of kind.
+        assert_eq!(recorded(&[(None, true), (Some(Native), true), (Some(Native), true)]), [BARRIER]);
+        assert_eq!(take_atomics64_turns(), 0);
+        assert_eq!(recorded(&[(Some(Locked), true), (Some(Native), true), (Some(Locked), false)]), [BARRIER, BARRIER, END, BARRIER]);
+        assert_eq!(take_atomics64_turns(), 2);
     }
 
     /// Enhanced barriers record what `ResourceBarrier` with no barriers

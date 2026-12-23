@@ -8340,13 +8340,15 @@ static NTSTATUS make_texture(void *p)
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
         MTLTextureUsage usage = (MTLTextureUsage)a->usage;
-        // MTLTextureUsageShaderAtomic (MACBOX_METAL_ATOMIC_USAGE): Metal
-        // asserts, always, on a texture of a format it takes no texture
-        // atomics on, so only single-sample R32Uint and R32Sint textures
-        // keep it; another usage asked with it is dropped and logged.
+        // MTLTextureUsageShaderAtomic (MACBOX_METAL_ATOMIC_USAGE,
+        // MACBOX_NATIVE_IMAGE_MINMAX): Metal asserts, always, on a texture
+        // of a format it takes no texture atomics on, so only single-sample
+        // R32Uint and R32Sint textures keep it, and from Apple family 9
+        // RG32Uint ones (not RG32Sint); another's is dropped and logged.
+        int atomics = a->format == MTLPixelFormatR32Uint || a->format == MTLPixelFormatR32Sint
+            || (gpu_family >= 1009 && a->format == MTLPixelFormatRG32Uint);
         if ((usage & MTLTextureUsageShaderAtomic)
-            && !((a->format == MTLPixelFormatR32Uint || a->format == MTLPixelFormatR32Sint)
-                 && (a->samples ? a->samples : 1) == 1 && a->type != MTLTextureTypeTextureBuffer)) {
+            && !(atomics && (a->samples ? a->samples : 1) == 1 && a->type != MTLTextureTypeTextureBuffer)) {
             static _Atomic int warned;
             if (atomic_fetch_add(&warned, 1) < 4)
                 fprintf(stderr, "macbox_metal: shader atomic usage dropped from a texture of format %llu\n", (unsigned long long)a->format);

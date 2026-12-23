@@ -223,6 +223,14 @@
 //!   the host frees all of them after a submission it ended. A lane that
 //!   gives up adds one to the dword at [`ATOMIC_LOCKS_GAVE_UP_AT`], which
 //!   the host reads, clears and logs after every submission.
+//!   With [`Options::native_image_minmax`] (mac) a program whose 64-bit
+//!   image atomics are all `umax` or `umin` without glc takes no locks:
+//!   Metal has those two, without the old value. It is all of a program's
+//!   or none, and the host keeps programs of the two kinds apart, because
+//!   a lock holder reads a texel and writes it back: a host atomic on that
+//!   texel in between would be lost. In a program that also loads from or
+//!   stores to unordered image views they stand between the same fences
+//!   as under a lock.
 //! * **Read marks** (with [`Options::view_marks`]; added):
 //!   every image instruction that reads a texture shader view the program
 //!   takes from the resource heap itself (not through a table, whose slots
@@ -730,6 +738,20 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+}
+
+/// Whether a translated container's program has 64-bit image atomics of
+/// the host's own (not under locks): its feature flags say so.
+pub fn has_native_atomics64(dxil: &[u8]) -> bool {
+    has_feature(dxil, 0x40_0000)
+}
+
+/// Whether a translated container's feature flags have `flag`.
+pub(crate) fn has_feature(dxil: &[u8], flag: u64) -> bool {
+    let c = Container::parse(dxil).ok();
+    let part = c.as_ref().and_then(|c| c.part(FourCC(*b"SFI0")));
+    let flags = part.and_then(|p| p.data.first_chunk::<8>());
+    flags.is_some_and(|&f| u64::from_le_bytes(f) & flag != 0)
 }
 
 /// [`UserData::dword`] of a root descriptor's entry that takes the heap
@@ -1344,6 +1366,12 @@ pub struct Options {
     /// value, as from a first-lane read (`lower::Lower::helper_reads_own`).
     /// The shader cache keys on it. Mac.
     pub no_helper_waves: bool,
+    /// With [`Options::atomic_locks`]: a program whose 64-bit image atomics
+    /// are all unsigned maxima and minima no one reads the old value of has
+    /// the host's own instead of the locks (module notes, "Atomic locks";
+    /// `MACBOX_NATIVE_IMAGE_MINMAX`). For a host GPU that has them: Metal's
+    /// from Apple family 9. The shader cache keys on it. Mac.
+    pub native_image_minmax: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1987,6 +2015,7 @@ fn emit_form_with(
             no_class_runs: options.no_class_runs,
             no_mask_join_dead: options.no_mask_join_dead,
             no_helper_waves: options.no_helper_waves,
+            native_image_minmax: options.native_image_minmax,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

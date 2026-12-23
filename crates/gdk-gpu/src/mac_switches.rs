@@ -1102,6 +1102,56 @@ pub(crate) fn no_helper_waves() -> bool {
     })
 }
 
+/// Whether 64-bit image maxima and minima no one reads the old value of are
+/// Metal's own texture atomics instead of locks, in programs with no other
+/// 64-bit image atomic (`gdk_shader::emit::Options::native_image_minmax`),
+/// and R32G32_UINT textures are made for them
+/// (`crate::metal::texture::atomic_usage`): by default on the Metal backend
+/// from Apple GPU family 9, the first that has them.
+/// `MACBOX_NATIVE_IMAGE_MINMAX=0`: under locks, as before.
+pub(crate) fn native_image_minmax() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MACBOX_NATIVE_IMAGE_MINMAX").ok();
+        let on = native_image_minmax_of(value.as_deref(), metal_family());
+        if on {
+            tracing::info!("64-bit image maxima and minima are Metal's own atomics (MACBOX_NATIVE_IMAGE_MINMAX=0: under locks)");
+        }
+        on
+    })
+}
+
+/// [`native_image_minmax`], from the setting and the Apple GPU family
+/// (1009 is family 9; 0 without the Metal backend).
+fn native_image_minmax_of(value: Option<&str>, family: u64) -> bool {
+    family >= 1009 && setting(value.map(str::trim), true)
+}
+
+#[test]
+fn native_image_minmax_is_for_apple_family_9_and_later() {
+    for (value, family, on) in [
+        (None, 1009, true),
+        (None, 1010, true),
+        (Some("1"), 1010, true),
+        (Some("0"), 1010, false),
+        (None, 1008, false),
+        (Some("1"), 1007, false),
+        (Some("1"), 0, false),
+    ] {
+        assert_eq!(native_image_minmax_of(value, family), on, "{value:?}, family {family}");
+    }
+}
+
+/// The Metal device's Apple GPU family (1010 is family 10), 0 without the
+/// Metal backend.
+fn metal_family() -> u64 {
+    #[cfg(windows)]
+    if crate::metal::on() {
+        return crate::metal::metal().map_or(0, |m| m.gpu_family());
+    }
+    0
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdk_shader::emit::Options::wide_loads`): bit 64 of
 /// `MACBOX_SHADER_OPT`, as in 64bitMango 759c4d6b and

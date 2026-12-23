@@ -436,7 +436,7 @@ impl<'a> Lower<'a> {
                     _ => self.s.m.i32(0),
                 });
             }
-            if wide && self.x.atomic_locks {
+            if wide && self.x.atomic_locks && !self.native_minmax {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x4000, 0x205))?;
                 // The umax reduction , before anything locks and
@@ -476,6 +476,11 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
             let at = self.begin_guarded(guard);
+            let fences =
+                wide && self.native_minmax && self.reaches_images_without_atomics();
+            if fences {
+                self.uav_fence(self.cur);
+            }
             let (ty, suffix) = if wide {
                 (i64t, "i64")
             } else {
@@ -508,6 +513,9 @@ impl<'a> Lower<'a> {
                     &args,
                 )
             };
+            if fences {
+                self.uav_fence(self.cur);
+            }
             let r = if wide {
                 let (lo, hi) = self.split64(r);
                 vec![lo, hi]

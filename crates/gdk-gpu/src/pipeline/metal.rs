@@ -91,6 +91,33 @@ pub(crate) struct MetalPipeline {
     /// (`crate::quad_mask::class`).
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    /// How its programs make 64-bit image atomics, if they do.
+    pub(crate) atomics64: Option<Atomics64>,
+}
+
+/// How a pipeline's 64-bit image atomics are made: programs of the two
+/// kinds must not run at the same time (`crate::list::metal`,
+/// `Recording::order_atomics64`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Atomics64 {
+    /// Metal's own (`crate::mac_switches::native_image_minmax`).
+    Native,
+    /// Under lock words (`gdk_shader::emit`, "Atomic locks").
+    Locked,
+}
+
+impl Atomics64 {
+    /// Of a pipeline of these translations. Without view marks, which Metal
+    /// runs without, only the locks bind their buffer.
+    fn of(host: &[(&gdk_shader::emit::HostShader, Visibility)]) -> Option<Atomics64> {
+        if host.iter().any(|(h, _)| h.view_marks) {
+            Some(Atomics64::Locked)
+        } else if host.iter().any(|(h, _)| gdk_shader::emit::has_native_atomics64(&h.dxil)) {
+            Some(Atomics64::Native)
+        } else {
+            None
+        }
+    }
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -380,6 +407,7 @@ impl MetalPipeline {
         }
         let host: Vec<(&gdk_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
+        let atomics64 = Atomics64::of(&host);
         let layout = layout(&host, compute.is_some(), true);
         let stage_samplers = |v: Visibility| {
             let s = layout.root.for_stage(v).samplers;
@@ -423,6 +451,7 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                     samples: 1,
                     sample_mask: u32::MAX,
+                    atomics64,
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -505,6 +534,7 @@ impl MetalPipeline {
             static_samplers,
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
+            atomics64,
         }))
     }
 }

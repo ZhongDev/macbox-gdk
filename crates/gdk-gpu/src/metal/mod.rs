@@ -456,11 +456,15 @@ impl Metal {
         a
     }
 
+    /// The device's Apple GPU family (1010 is family 10).
+    pub(crate) fn gpu_family(&self) -> u64 {
+        self.ir_flags(0, 0, None).device_family
+    }
+
     /// The shader converter's flags for GPU `family` (1007 is Apple 7) at
     /// `MACBOX_METAL_FAST_IR` level `fast` with `MACBOX_METAL_IR_FLAGS` set
     /// to `whole`; and the device's family and the flags this process
     /// converts with.
-    #[cfg(test)]
     pub(crate) fn ir_flags(&self, family: u32, fast: i32, whole: Option<&str>) -> bridge::IrFlagsArgs {
         let text = whole.map(|w| std::ffi::CString::new(w).expect("no NUL"));
         let mut a = bridge::IrFlagsArgs {
@@ -755,6 +759,10 @@ impl Metal {
                 skipped_compute = crate::pipeline::take_compute_skips(),
                 // Draws and dispatches of pipelines that were refused.
                 refused_uses = ?crate::pipeline::take_refused_uses(),
+                // 64-bit image atomics: changes between Metal's own and those
+                // under locks, and lanes that gave up waiting for a lock.
+                atomics64_turns = crate::list::metal::take_atomics64_turns(),
+                locks_given_up = pages::take_locks_given_up(),
                 lasting_waits = ?crate::pipeline::take_lasting_waits(),
                 prewarm = ?crate::pipeline::take_prewarms(),
                 gpu_errors = self.errors(),

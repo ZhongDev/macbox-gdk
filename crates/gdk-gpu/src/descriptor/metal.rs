@@ -2485,6 +2485,9 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         }
         return None;
     };
+    if unordered {
+        crate::metal::texture::note_atomic_view(&t, format);
+    }
     let min_lod_bits = if unordered {
         0u32
     } else {

@@ -2,7 +2,54 @@
 
 use super::*;
 
+/// Whether every 64-bit image atomic of `p` is an unsigned maximum or
+/// minimum whose old value no one reads (no glc), which Metal has itself
+/// (`emit::Options::native_image_minmax`).
+pub(super) fn native_minmax(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).all(|inst| {
+        let (Some(op), Fields::Image { dmask, cache, .. }) =
+            (inst.name().strip_prefix("image_atomic_"), &inst.fields)
+        else {
+            return true;
+        };
+        // Two dwords a value, of which a compare-exchange has two.
+        let wide = dmask.count_ones() > if op == "cmpswap" { 2 } else { 1 };
+        !wide || matches!(op, "umax" | "umin") && !cache.glc
+    })
+}
+
 impl<'a> Lower<'a> {
+    /// Whether the program also stores to images or loads from unordered
+    /// views of them: Metal orders those and its atomics only by a fence,
+    /// which a lock has.
+    pub(super) fn reaches_images_without_atomics(&self) -> bool {
+        self.x.p.blocks.iter().enumerate().any(|(b, block)| {
+            block.insts.iter().enumerate().any(|(i, inst)| {
+                inst.name().starts_with("image_store")
+                    || inst.name().starts_with("image_load")
+                        && self
+                            .descriptors
+                            .get(&((b, i), false))
+                            .and_then(|src| self.used_kind(src))
+                            .is_some_and(|u| u.kind == ResourceType::Uav)
+            })
+        })
+    }
+
+    /// The global unordered-access fence, with the group's where the
+    /// stage has groups: DXIL validation refuses mode 10 in a pixel
+    /// shader (found by evan-kolberg).
+    pub(super) fn uav_fence(&mut self, b: usize) {
+        let mode = if matches!(self.x.native.stage, HwStage::Cs | HwStage::Ms) {
+            2 | 8
+        } else {
+            2
+        };
+        let mode = self.s.m.i32(mode);
+        let void = self.s.t.void;
+        self.s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
     /// A 64-bit image atomic `op` of `value` (cmpswap: replacing
     /// `compare`) on the texel at `cs` of the globally coherent R32G32_UINT
     /// view `h`, under a lock word (`emit`, "Atomic locks"). The wave's
@@ -62,20 +109,11 @@ impl<'a> Lower<'a> {
             .op(c, "waveGetLaneCount", Attr::ReadNone, i32t, 112, &[]);
         let iu = self.s.m.undef(i32t);
         let (zero, one) = (k(self, 0), k(self, 1));
-        // The global unordered-access fence, with the group's where the
-        // stage has groups: DXIL validation refuses mode 10 in a pixel
-        // shader (found by evan-kolberg).
-        let fence_mode = if matches!(self.x.native.stage, HwStage::Cs | HwStage::Ms) {
-            2 | 8
-        } else {
-            2
-        };
-        let fence = k(self, fence_mode);
         // Under the lock, in block `b`: fence, read, write, fence, free (only
         // if `won`: past the bounded spin a lane goes on without it). The
         // old value's low and high dwords.
         let step = |l: &mut Self, b: usize, won: V| -> (V, V) {
-            l.s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            l.uav_fence(b);
             let mut args = vec![h, iu];
             args.extend(cs);
             args.extend([iu, iu, iu]);
@@ -122,7 +160,7 @@ impl<'a> Lower<'a> {
             // DXIL stores all four channels; an R32G32 view keeps two.
             args.extend([nlo, nhi, nlo, nhi, l.s.m.i8(0xF)]);
             l.s.op(b, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
-            l.s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            l.uav_fence(b);
             // One add either way: a lane that took the lock frees it (it
             // holds 1, so all ones brings it to 0), and a lane that gave up
             // counts itself at `ATOMIC_LOCKS_GAVE_UP_AT` instead.

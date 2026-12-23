@@ -839,6 +839,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And Metal's own 64-bit image maxima and minima instead of locks
+    // (`crate::mac_switches::native_image_minmax`); with locks, nothing.
+    let key = if locks && options.native_image_minmax {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native image minmax");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `MACBOX_READ_MARKS=0|host|verify`, `MACBOX_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -976,6 +986,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_class_runs: crate::mac_switches::no_class_runs(),
         no_mask_join_dead: crate::mac_switches::no_mask_join_dead(),
         no_helper_waves: crate::mac_switches::no_helper_waves(),
+        native_image_minmax: atomic_locks() && crate::mac_switches::native_image_minmax(),
         // mac (prep115): `MACBOX_READ_MARKS`, `MACBOX_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -2022,6 +2033,18 @@ mod tests {
         let own = gdk_shader::emit::Options::default();
         let before = gdk_shader::emit::Options { no_helper_waves: true, ..own };
         assert_ne!(translation_build(own), translation_build(before));
+    }
+
+    /// Native 64-bit image maxima and minima
+    /// (`Options::native_image_minmax`) change translations that would have
+    /// locks, so the cache keys on it there.
+    #[test]
+    fn the_cache_keys_on_native_image_minmax() {
+        let with = |atomic_locks, native_image_minmax| {
+            translation_build(gdk_shader::emit::Options { atomic_locks, native_image_minmax, ..Default::default() })
+        };
+        assert_ne!(with(true, true), with(true, false));
+        assert_eq!(with(false, true), with(false, false));
     }
 
     /// Each kind of mark left out (mac, prep115: `MACBOX_READ_MARKS=0`,

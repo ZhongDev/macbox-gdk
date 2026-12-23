@@ -44,7 +44,6 @@ pub(crate) enum Call {
     BufferView = 15,
     NewBuffer = 16,
     ArchiveStats = 17,
-    #[cfg(test)]
     IrFlags = 18,
     #[cfg(test)]
     FailSerials = 19,
@@ -446,7 +445,7 @@ pub(crate) struct ArchiveStatsArgs {
 /// at `MACBOX_METAL_FAST_IR` level `fast` with `MACBOX_METAL_IR_FLAGS`
 /// `whole` (NUL-terminated text, or 0 for unset); and the device's family
 /// and the flags this process converts with.
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct IrFlagsArgs {

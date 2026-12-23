@@ -124,36 +124,44 @@ fn image_atomics_are_exact_with_and_without_the_atomic_usage() {
 
 /// Views of R32Uint and R32Sint textures made with the atomic usage, in
 /// every 32-bit format the backend views such a texture in (R32Float for
-/// R32_TYPELESS, RGB9E5 for its R32Uint stand-in, colour formats), of one
-/// level, in 2D, 2D array and 3D textures: Metal makes them all, with the
-/// usage as without (a view it would not make stops the process,
-/// `MetalTexture::view`).
+/// R32_TYPELESS, RGB9E5 for its R32Uint stand-in, colour formats), and from
+/// Apple family 9 of RG32Uint ones in 64-bit formats; of one level, in 2D, 2D array and 3D textures, also render targets: Metal makes
+/// them all, with the usage as without (a view it would not make stops the
+/// process, `MetalTexture::view`).
 #[test]
 fn views_of_textures_with_the_atomic_usage_are_made() {
     let name = "views_of_textures_with_the_atomic_usage_are_made";
     let Some(m) = bridge(name) else { return };
     use crate::metal::texture::kind;
-    let usage = 1 | 2 | 0x10 | SHADER_ATOMIC;
-    for (kind, layers, depth) in [(kind::TWO, 1, 1), (kind::TWO_ARRAY, 4, 1), (kind::THREE, 1, 4)] {
-        for format in [mtl::R32_UINT, mtl::R32_SINT] {
-            let t = m
-                .texture(TextureArgs { kind, format, width: 16, height: 16, depth, layers, levels: 3, usage, storage: 2, ..Default::default() })
-                .unwrap_or_else(|| panic!("kind {kind} format {format} with the atomic usage"));
-            for view in [mtl::R32_UINT, mtl::R32_SINT, mtl::R32_FLOAT, mtl::RG16_FLOAT, mtl::RGBA8_UNORM, mtl::RGB10A2_UNORM, mtl::RGB9E5_FLOAT] {
-                let v = m.texture_view(ViewArgs { texture: t.handle, format: view, kind, level: 1, levels: 1, slice: 0, slices: 1, ..Default::default() });
-                let v = v.unwrap_or_else(|| panic!("kind {kind} format {format}: no view in {view}"));
-                m.release(v.handle);
+    let narrow = [mtl::R32_UINT, mtl::R32_SINT, mtl::R32_FLOAT, mtl::RG16_FLOAT, mtl::RGBA8_UNORM, mtl::RGB10A2_UNORM, mtl::RGB9E5_FLOAT];
+    let wide = [mtl::RG32_UINT, mtl::RG32_SINT, mtl::RG32_FLOAT, mtl::RGBA16_FLOAT];
+    let mut formats = vec![(mtl::R32_UINT, &narrow[..]), (mtl::R32_SINT, &narrow)];
+    if m.gpu_family() >= 1009 {
+        formats.push((mtl::RG32_UINT, &wide));
+    }
+    for usage in [1 | 2 | 0x10 | SHADER_ATOMIC, 1 | 2 | 4 | 0x10 | SHADER_ATOMIC] {
+        for (kind, layers, depth) in [(kind::TWO, 1, 1), (kind::TWO_ARRAY, 4, 1), (kind::THREE, 1, 4)] {
+            for &(format, views) in &formats {
+                let t = m
+                    .texture(TextureArgs { kind, format, width: 16, height: 16, depth, layers, levels: 3, usage, storage: 2, ..Default::default() })
+                    .unwrap_or_else(|| panic!("kind {kind} format {format} with the atomic usage"));
+                for &view in views {
+                    let v = m.texture_view(ViewArgs { texture: t.handle, format: view, kind, level: 1, levels: 1, slice: 0, slices: 1, ..Default::default() });
+                    let v = v.unwrap_or_else(|| panic!("kind {kind} format {format}: no view in {view}"));
+                    m.release(v.handle);
+                }
+                m.release(t.handle);
             }
-            m.release(t.handle);
         }
     }
     assert_eq!(m.errors(), 0);
 }
 
 /// The bridge keeps the atomic usage to single-sample R32Uint and R32Sint
-/// textures: asked for another format (R32Float here, or a multisampled
-/// texture), it makes the texture without it, where Metal would stop the
-/// process on a failed assertion.
+/// textures, and RG32Uint ones from Apple family 9: asked for another format
+/// (R32Float, RG32Float and RG32Sint here, or a multisampled texture), it
+/// makes the texture without it, where Metal would stop the process on a
+/// failed assertion.
 #[test]
 fn the_bridge_drops_the_atomic_usage_a_texture_cannot_take() {
     let name = "the_bridge_drops_the_atomic_usage_a_texture_cannot_take";
@@ -161,6 +169,8 @@ fn the_bridge_drops_the_atomic_usage_a_texture_cannot_take() {
     let usage = 1 | 2 | 0x10 | SHADER_ATOMIC;
     for (kind, format, samples, usage) in [
         (crate::metal::texture::kind::TWO, mtl::R32_FLOAT, 1, usage),
+        (crate::metal::texture::kind::TWO, mtl::RG32_FLOAT, 1, usage),
+        (crate::metal::texture::kind::TWO, mtl::RG32_SINT, 1, usage),
         (crate::metal::texture::kind::TWO_MULTISAMPLE, mtl::R32_UINT, 4, usage & !2),
     ] {
         let t = m
