@@ -267,8 +267,14 @@ unsafe extern "system" fn arrived(
     0 // EXCEPTION_CONTINUE_SEARCH
 }
 
-fn protects() -> (u64, u64) {
-    (TIMES[2].load(Relaxed), TIMES[3].load(Relaxed))
+/// Microseconds in protection calls, and their number.
+fn protects() -> (f64, f64) {
+    (us(&TIMES[2]), TIMES[3].load(Relaxed) as f64)
+}
+
+/// A sum of nanoseconds in us.
+fn us(ns: &AtomicU64) -> f64 {
+    ns.load(Relaxed) as f64 / 1e3
 }
 
 /// Part 1.
@@ -295,7 +301,7 @@ fn one_write(world: &World, tick: f64) {
         let (after, m) = (protects(), take_meter()[Role::Writer as usize]);
         r.each.push(vec![
             m[7] as f64 / m[6] as f64 / 1e3,
-            (after.0 - before.0) as f64 / (after.1 - before.1) as f64,
+            (after.0 - before.0) / (after.1 - before.1),
         ]);
         world.take_heap();
     }
@@ -325,10 +331,7 @@ fn one_write(world: &World, tick: f64) {
         "  {:8.2}           the guard lock's hold in it (with a look at the clock or two)",
         r.median(0)
     );
-    println!(
-        "  {:8.2}           its protection call (whole us)",
-        r.median(1)
-    );
+    println!("  {:8.2}           its protection call", r.median(1));
     println!(
         "  {:8.3}           a write to the page once it is open",
         mid(again).0 / 1e3
@@ -457,8 +460,8 @@ impl Rounds {
 }
 
 /// Microseconds waited for a stripe's lock and for the guard lock.
-fn waits_by_lock() -> (u64, u64) {
-    (super::DIAG[0].load(Relaxed), super::DIAG[1].load(Relaxed))
+fn waits_by_lock() -> (f64, f64) {
+    (us(&super::DIAG[0]), us(&super::DIAG[1]))
 }
 
 const BURST_PAGES: usize = 48;
@@ -562,7 +565,7 @@ fn flat_out(world: &World, tick: f64, rounds: usize) {
                         [Role::Writer, Role::Taker].map(|r| meter[r as usize].map(|v| v as f64));
                     ways[way].each.push(vec![
                         (w[1] + w[3]) / n / 1e3,
-                        (after.0 - before.0) as f64 / n,
+                        (after.0 - before.0) / n,
                         w[2] / n * 100.0,
                         w[7] / w[6].max(1.0) / 1e3,
                         n / wall,
@@ -593,7 +596,7 @@ fn flat_out(world: &World, tick: f64, rounds: usize) {
     }
     spin(0);
     println!(
-        "  (waits: a writer's for both locks. stripes: everybody's for stripes' locks, the taking thread's too, in whole us a write.\n   \
+        "  (waits: a writer's for both locks. stripes: everybody's for stripes' locks, the taking thread's too, us a write.\n   \
          The threads write in the same few stripes, so most of the wait here is for those; the title waits mostly for the guard lock, as in part 4.)"
     );
 }
@@ -753,15 +756,15 @@ fn made_up_frame(world: &World, tick: f64, frames: usize, writers: usize, when: 
                 writes.len() as f64,
                 writes.iter().map(|w| w[0]).sum::<f64>() / 1e3,
                 all.iter().map(|&r| wait(r)).sum(),
-                (locks.0 - locks_before.0) as f64 / 1e3,
+                (locks.0 - locks_before.0) / 1e3,
                 wait(Role::Writer),
                 wait(Role::Taker),
                 meter.iter().map(|m| m[2]).sum::<u64>() as f64,
                 hold(Role::Writer),
                 hold(Role::Taker),
                 hold(Role::Streamer),
-                (after.1 - before.1) as f64,
-                (after.0 - before.0) as f64 / 1e3,
+                after.1 - before.1,
+                (after.0 - before.0) / 1e3,
                 taken,
             ]);
             ways[way].writes.append(&mut writes);
@@ -1053,6 +1056,10 @@ fn guarded_pages() {
             when,
         );
     }
+    println!(
+        "The statistics' line of all that, as one frame{}",
+        super::frame_line(1.0)
+    );
     sets(tick);
     mappings(&world, tick);
 }

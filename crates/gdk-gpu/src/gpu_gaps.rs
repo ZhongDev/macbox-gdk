@@ -227,6 +227,12 @@ pub(crate) fn guard_wait(role: Stage, since: Instant, took: Duration) {
     }
 }
 
+/// Whether this thread is in `ExecuteCommandLists` (known with the
+/// statistics on only).
+pub(crate) fn executing() -> bool {
+    EXECUTING.get()
+}
+
 /// `free`, or what `wait` waits for, the wait noted as [`Stage::Lock`].
 pub(crate) fn locked<T>(free: Option<T>, wait: impl FnOnce() -> T) -> T {
     free.unwrap_or_else(|| {

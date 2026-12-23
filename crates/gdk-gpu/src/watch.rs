@@ -396,18 +396,72 @@ static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
     written_before: BTreeSet::new(),
 });
 
-/// mac: since the last frame line, microseconds threads waited for the
-/// guard lock (in the title's write faults, elsewhere), microseconds in
+/// mac: since the last frame line, nanoseconds threads waited for the
+/// guard lock (in the title's write faults, elsewhere), nanoseconds in
 /// protection calls and their number ([`frame_line`]). A lock taken at once
-/// is not timed; a clock read costs a Wine call.
+/// is not timed; a clock read costs a Wine call. (Not whole microseconds:
+/// many waits are shorter since they spin.)
 static TIMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Detailed per-frame breakdown (only formatted when `MACBOX_METAL_STATS` is active):
-/// `[0]` stripe-lock wait us, `[1]` GUARDS wait us, `[2]` VP from `on_write`,
+/// `[0]` stripe-lock wait ns, `[1]` GUARDS wait ns, `[2]` VP from `on_write`,
 /// `[3]` VP from `protect_ro_runs` (batch), `[4]` VP from `protect_ro_runs` (1-page fallback),
 /// `[5]` VP from `open_ranges`/`open_free`/`open_pages`, `[6]` read-ahead extra pages,
 /// `[7]` global heap fault delta == +1, `[8]` global heap fault delta in 2..=16,
 /// `[9]` global heap fault delta == -1, `[10]` global heap fault jump.
 static DIAG: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Of the waits in [`TIMES`], those of the thread in `ExecuteCommandLists`,
+/// nanoseconds (`MACBOX_METAL_STATS`): only they can hold up a frame by
+/// themselves.
+static SUBMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// How long things took, in ticks of [`stamp`]: eight steps to each doubling
+/// (12% apart at most) and the longest. Fixed: the write-fault handler adds.
+struct Spread {
+    steps: [AtomicU32; 256],
+    longest: AtomicU64,
+}
+
+/// What the write-fault handler took to open a guarded block, waits and
+/// protection call and all, since the last frame line (`MACBOX_METAL_STATS`).
+static FAULT_TICKS: Spread = Spread::new();
+
+impl Spread {
+    const fn new() -> Spread {
+        Spread { steps: [const { AtomicU32::new(0) }; 256], longest: AtomicU64::new(0) }
+    }
+
+    /// The step of `ticks`: below 8 its own, then by its upper four bits.
+    fn step(ticks: u64) -> usize {
+        let up = ticks.max(8).ilog2() - 3;
+        (up as usize * 8 + (ticks >> up) as usize).min(255)
+    }
+
+    /// Where step `n` ends.
+    fn end(n: usize) -> u64 {
+        if n < 16 { n as u64 } else { ((n % 8 + 9) as u64) << (n / 8 - 1) }
+    }
+
+    fn add(&self, ticks: u64) {
+        self.steps[Spread::step(ticks)].fetch_add(1, Ordering::Relaxed);
+        self.longest.fetch_max(ticks, Ordering::Relaxed);
+    }
+
+    /// The 99th percentile (the end of its step) and the longest since the
+    /// last call.
+    fn take(&self) -> (u64, u64) {
+        let steps = self.steps.each_ref().map(|n| u64::from(n.swap(0, Ordering::Relaxed)));
+        let longest = self.longest.swap(0, Ordering::Relaxed);
+        let mut over = steps.iter().sum::<u64>() / 100;
+        // From the longest down, until more than 1% are passed.
+        let p99 = steps.iter().enumerate().rev().find(|&(_, &n)| {
+            let here = n > over;
+            over = over.saturating_sub(n);
+            here
+        });
+        (p99.map_or(0, |(n, _)| Spread::end(n).min(longest)), longest)
+    }
+}
+
 /// `take_many` sub-phase breakdown (timed only when `MACBOX_METAL_STATS` is on):
 /// `[0..6]` = col/srt/rd/ask/prt/spl us, `[6]` = unknown pages asked, `[7]` = need_write pages,
 /// `[8]` = same-frame repeat heap faults, `[9]` = total heap faults,
@@ -477,7 +531,7 @@ thread_local! {
 fn timed_protect(f: impl FnOnce() -> bool) -> bool {
     let started = std::time::Instant::now();
     let done = f();
-    TIMES[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    TIMES[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     TIMES[3].fetch_add(1, Ordering::Relaxed);
     done
 }
@@ -616,7 +670,7 @@ thread_local! {
 /// exceptions, as they stand.
 pub(crate) fn sums() -> [u64; 3] {
     let t = |i: usize| TIMES[i].load(Ordering::Relaxed);
-    [t(0) + t(1), t(2), FAULTS.iter().map(|f| f.load(Ordering::Relaxed)).sum()]
+    [(t(0) + t(1)) / 1000, t(2) / 1000, FAULTS.iter().map(|f| f.load(Ordering::Relaxed)).sum()]
 }
 
 /// mac: the end of the frame line, per frame over `frames` frames: the
@@ -630,6 +684,9 @@ pub(crate) fn frame_line(frames: f64) -> String {
         FAULTS.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / f);
     let d = DIAG.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / f);
     let tm = TM_DIAG.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / f);
+    let submit = SUBMIT_WAITS.swap(0, Ordering::Relaxed) as f64 / f;
+    let (p99, longest) = FAULT_TICKS.take();
+    let us = |ticks: u64| ticks as f64 * 1e3 / ticks_a_ms() as f64;
     let mut top_held: Vec<(u32, bool, f64)> = GUARDS_HELD
         .iter()
         .filter_map(|s| {
@@ -649,15 +706,17 @@ pub(crate) fn frame_line(frames: f64) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "; guard lock waits {:.1} ms ({:.1} ms of it in write faults; stripe={:.1}ms guards={:.1}ms top=[{top_str}]), protection calls {:.1} ms ({calls:.0}: rw={:.0} ro={:.0}+fb{:.0} open={:.0}), {vetted:.0} pages guarded again unasked (MACBOX_VETTED_PAGES); \
+        "; guard lock waits {:.1} ms ({:.1} ms of it in write faults; stripe={:.1}ms guards={:.1}ms submit={:.2}ms top=[{top_str}]), protection calls {:.1} ms ({calls:.0}: rw={:.0} ro={:.0}+fb{:.0} open={:.0}), {vetted:.0} pages guarded again unasked (MACBOX_VETTED_PAGES); \
          tm(col={:.2} srt={:.2} rd={:.2} ask={:.2}({:.0}) prt={:.2}({:.0}) spl={:.2}) ra=+{:.0} heap_rep={:.0}/{:.0} strk(g1={:.0} g24={:.0} g5p={:.0}); \
          exceptions {:.0}: write faults {opened:.0} opened a guarded block, {writable:.0} found it writable, \
-         {foreign:.0} not ours, {found:.0} found it open (no lock, MACBOX_OPENED_FAULTS), {other:.0} others{}",
-        (faults + others) / 1e3,
-        faults / 1e3,
-        d[0] / 1e3,
-        d[1] / 1e3,
-        protect / 1e3,
+         {foreign:.0} not ours, {found:.0} found it open (no lock, MACBOX_OPENED_FAULTS), {other:.0} others; \
+         in our handler, a write fault that opened a block: 99th percentile {:.0} us, longest {:.0} us{}",
+        (faults + others) / 1e6,
+        faults / 1e6,
+        d[0] / 1e6,
+        d[1] / 1e6,
+        submit / 1e6,
+        protect / 1e6,
         d[2],
         d[3],
         d[4],
@@ -677,6 +736,8 @@ pub(crate) fn frame_line(frames: f64) -> String {
         tm[11],
         tm[12],
         opened + writable + foreign + other + found,
+        us(p99),
+        us(longest),
         open_line(frames)
     ) + &gdk_core::amd_traps::frame_line(frames)
 }
@@ -742,8 +803,7 @@ fn page_lock(stripe: usize) -> StripeLock {
     let guard = got(lock.try_lock()).unwrap_or_else(|| {
         let started = std::time::Instant::now();
         let guard = spun(|| got(lock.try_lock())).unwrap_or_else(|| lock.lock().unwrap_or_else(|e| e.into_inner()));
-        let us = waited_for_guards(started);
-        DIAG[0].fetch_add(us, Ordering::Relaxed);
+        DIAG[0].fetch_add(waited_for_guards(started), Ordering::Relaxed);
         guard
     });
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
@@ -894,14 +954,17 @@ fn got<G>(tried: std::sync::TryLockResult<G>) -> Option<G> {
 }
 
 /// A contended wait for the guard lock that began at `started`, timed
-/// ([`TIMES`]) and by thread (`crate::serial_clocks`).
+/// ([`TIMES`]) and by thread (`crate::serial_clocks`); its nanoseconds.
 fn waited_for_guards(started: std::time::Instant) -> u64 {
     let k = usize::from(!IN_FAULT.with(|f| f.get()));
     let took = started.elapsed();
-    let waited = took.as_micros() as u64;
+    let waited = took.as_nanos() as u64;
     #[cfg(test)]
     guard_bench::waited(took);
     TIMES[k].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+    if crate::gpu_gaps::executing() {
+        SUBMIT_WAITS.fetch_add(waited, Ordering::Relaxed);
+    }
     // mac: and by thread (`crate::serial_clocks`), log only.
     use crate::serial_clocks::Role;
     let role = if k == 0 {
@@ -932,8 +995,7 @@ fn guards() -> Held {
         let started = std::time::Instant::now();
         let guard =
             spun(|| got(GUARDS.try_write())).unwrap_or_else(|| GUARDS.write().unwrap_or_else(|e| e.into_inner()));
-        let us = waited_for_guards(started);
-        DIAG[1].fetch_add(us, Ordering::Relaxed);
+        DIAG[1].fetch_add(waited_for_guards(started), Ordering::Relaxed);
         guard
     });
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
@@ -1016,8 +1078,7 @@ fn guards_read() -> Look {
     let guard = got(GUARDS.try_read()).unwrap_or_else(|| {
         let started = std::time::Instant::now();
         let guard = spun(|| got(GUARDS.try_read())).unwrap_or_else(|| GUARDS.read().unwrap_or_else(|e| e.into_inner()));
-        let us = waited_for_guards(started);
-        DIAG[1].fetch_add(us, Ordering::Relaxed);
+        DIAG[1].fetch_add(waited_for_guards(started), Ordering::Relaxed);
         guard
     });
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
@@ -4088,6 +4149,7 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
+        let arrived = crate::metal::queue::stats_timing_on().then(stamp);
         #[cfg(feature = "diagnostics")]
         let _timed = Timed(std::time::Instant::now(), crate::copystat::C::HandlerUs);
         // From 64bitMango e4444060: another thread's fault opened the block
@@ -4274,6 +4336,9 @@ fn install() {
             // mac: who wrote a block of the title's view heap last
             // (`MACBOX_HEAP_REPORTS`; one load without it).
             crate::descriptor::reports::faulted(at, r.ExceptionAddress as usize);
+            if let Some(arrived) = arrived {
+                FAULT_TICKS.add(stamp().saturating_sub(arrived));
+            }
             #[cfg(test)]
             guard_bench::opened();
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -4626,6 +4691,61 @@ pub(crate) mod tests {
             drop(held);
             assert!(waiter.join().unwrap());
         });
+    }
+
+    /// The statistics' 99th percentile is that of the times themselves, to
+    /// the eighth of a doubling it counts in, and never past the longest;
+    /// each line starts anew.
+    #[test]
+    fn a_spread_gives_the_99th_percentile_and_the_longest() {
+        let spread = Spread::new();
+        assert_eq!(spread.take(), (0, 0));
+        for ticks in 0..100_000u64 {
+            let end = Spread::end(Spread::step(ticks));
+            assert!((ticks..=ticks + ticks / 8).contains(&end), "{ticks}: {end}");
+        }
+        assert_eq!(Spread::step(u64::MAX), 255);
+        // 5,000 times around 10,000 ticks, and of 100 some long ones.
+        for long in [0, 40, 60] {
+            let mut all: Vec<u64> = (0..5000 - long).map(|k| 5_000 + k * 7919 % 10_000).collect();
+            all.extend((0..long).map(|k| 1_000_000 + k));
+            all.iter().for_each(|&t| spread.add(t));
+            all.sort_unstable();
+            let exact = all[all.len() - all.len() / 100 - 1];
+            let (found, longest) = spread.take();
+            assert!(exact <= found && found <= exact + exact / 8, "{long} long: {found}, not {exact}");
+            assert_eq!(longest, *all.last().unwrap());
+        }
+        spread.add(9_999);
+        assert_eq!(spread.take(), (9_999, 9_999), "one time is its own percentile");
+        assert_eq!(spread.take(), (0, 0));
+    }
+
+    /// A wait of the thread in `ExecuteCommandLists` is counted as its own
+    /// too, nobody else's is; both to less than a microsecond.
+    #[test]
+    fn the_submitting_threads_waits_are_told_apart() {
+        use std::time::Duration;
+        let waits = |submitting: bool| {
+            let held = guards();
+            let (before, all) = (SUBMIT_WAITS.load(Ordering::Relaxed), TIMES[1].load(Ordering::Relaxed));
+            std::thread::scope(|s| {
+                let waiter = s.spawn(move || {
+                    if submitting {
+                        crate::gpu_gaps::enter(std::time::Instant::now(), 0);
+                    }
+                    drop(guards());
+                });
+                std::thread::sleep(Duration::from_millis(3));
+                drop(held);
+                waiter.join().unwrap();
+            });
+            (SUBMIT_WAITS.load(Ordering::Relaxed) - before, TIMES[1].load(Ordering::Relaxed) - all)
+        };
+        let (own, all) = waits(true);
+        assert!(own >= 1_000_000 && all >= own, "{own} of {all}");
+        let (own, all) = waits(false);
+        assert!(own == 0 && all >= 1_000_000, "{own} of {all}");
     }
 
     /// A lock held for longer than the spin is still waited for, and a

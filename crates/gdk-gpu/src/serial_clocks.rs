@@ -406,10 +406,10 @@ pub(crate) fn lock_wait(preparing: bool, holder: u8, waited: Duration) {
     }
 }
 
-/// A contended wait for the guard lock of `us` microseconds by `role`.
-pub(crate) fn guard_wait(role: Role, us: u64) {
+/// A contended wait for the guard lock of `ns` nanoseconds by `role`.
+pub(crate) fn guard_wait(role: Role, ns: u64) {
     if on() {
-        total(GUARD0 + role as usize, us.saturating_mul(1000));
+        total(GUARD0 + role as usize, ns);
     }
 }
 
