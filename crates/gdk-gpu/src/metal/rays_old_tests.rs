@@ -468,13 +468,13 @@ fn idle(w: &World, r: &Rays, n: usize) {
 
 /// Frames until a tree refused is due to be built again by the next recording.
 fn until_due(r: &Rays) {
-    for _ in 0..10 {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    // What other tests submitted has to be done too.
+    while r.state().again.is_empty() {
+        assert!(std::time::Instant::now() < until, "never due");
         r.frame();
-        if !r.state().again.is_empty() {
-            return;
-        }
+        std::thread::sleep(Duration::from_micros(200));
     }
-    panic!("never due");
 }
 
 /// While a tree waits to be built again by us its memory goes, or another is
