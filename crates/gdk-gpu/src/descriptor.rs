@@ -8,6 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
+use crate::parts::{self, PartLock};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
@@ -209,7 +210,7 @@ const SHADER_VISIBLE: u32 = 1;
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap.
 #[cfg(windows)]
-static SHADER_HEAPS: crate::parts::PartLock<Vec<Registration>> = crate::parts::PartLock::new(Vec::new());
+static SHADER_HEAPS: PartLock<Vec<Registration>> = PartLock::new(Vec::new());
 
 #[cfg(any(windows, test))]
 type Registration = (u64, u64, usize);
@@ -1246,7 +1247,7 @@ struct Views {
 /// title's threads at once; written when a view is first seen or its
 /// resource released. mac: taken through [`views_read`] and
 /// [`views_write`], which count the waits for it.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+static VIEWS: PartLock<Views> = PartLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -1260,8 +1261,8 @@ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// was not free, shared and alone, and their nanoseconds; new table
 /// entries; records written as entries and named whole
 /// (`MACBOX_VIEW_INLINE`). Always counted, so that both sides of an A/B
-/// show them: a free lock costs one try, as before.
-static VIEWS_METER: crate::parts::Counts<7> = crate::parts::Counts::new();
+/// show them.
+static VIEWS_METER: parts::Counts<7> = parts::Counts::new();
 const READ_WAITS: usize = 0;
 const WRITE_WAITS: usize = 2;
 const NEW_ENTRIES: usize = 4;
@@ -1273,35 +1274,27 @@ fn meter(at: usize, n: u64) {
 }
 
 /// [`VIEWS`] shared; a wait for it is counted.
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    use std::sync::TryLockError;
-    match VIEWS.try_read() {
-        Ok(views) => views,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let began = std::time::Instant::now();
-            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-            meter(READ_WAITS, 1);
-            meter(READ_WAITS + 1, began.elapsed().as_nanos() as u64);
-            views
-        }
-    }
+fn views_read() -> parts::Shared<'static, Views> {
+    VIEWS.try_read().unwrap_or_else(|| {
+        let began = std::time::Instant::now();
+        let views = VIEWS.read();
+        meter(READ_WAITS, 1);
+        meter(READ_WAITS + 1, began.elapsed().as_nanos() as u64);
+        views
+    })
 }
 
 /// [`VIEWS`] alone; a wait for it is counted.
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    use std::sync::TryLockError;
-    match VIEWS.try_write() {
-        Ok(views) => views,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let began = std::time::Instant::now();
-            let views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
-            meter(WRITE_WAITS, 1);
-            meter(WRITE_WAITS + 1, began.elapsed().as_nanos() as u64);
-            views
-        }
+fn views_write() -> parts::Alone<'static, Views> {
+    let began = std::time::Instant::now();
+    let views = VIEWS.write();
+    // All its parts take about a tenth of this when they are free.
+    let took = began.elapsed().as_nanos() as u64;
+    if took > 1000 {
+        meter(WRITE_WAITS, 1);
+        meter(WRITE_WAITS + 1, took);
     }
+    views
 }
 
 /// mac: with the frame line (`frames` since the last one): the view table's
