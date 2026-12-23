@@ -517,10 +517,13 @@ fn guarded(m: &Metal, heap: u64, native: &NativeProgram, [off, auto]: [&Program;
         (n, since.elapsed(), line)
     };
     let (first, ..) = frames(100, &|t| t == 0);
-    let (slow, took, line) = frames(100, &|t| t == 1);
-    if told() != 1 {
+    // (Now and then it is told so for a look at its software time alone.)
+    let (slow, took, line) = frames(100, &|_| seam::holds(k));
+    if !seam::holds(k) {
         // The structures were made right already (`MACBOX_HW_RAYS_ROOT_BOX=0`: they are not).
         println!("  guard: asks after {first} frames, not held in the {slow} after that ({:.0} ms, {line})", took.as_secs_f64() * 1e3);
+        // The next scene is timed as it asks.
+        frames(100, &|t| t == 0);
         return;
     }
     println!("  guard: asks after {first} frames, held after {slow} more ({:.0} ms, {line})", took.as_secs_f64() * 1e3);
@@ -537,4 +540,5 @@ fn guarded(m: &Metal, heap: u64, native: &NativeProgram, [off, auto]: [&Program;
     let (again, ..) = frames(4000, &|t| t == 0);
     let (_, took, line) = frames(60, &|_| false);
     println!("  guard: structures right: asks after {again} frames; 60 frames then {:.0} ms: {line}", took.as_secs_f64() * 1e3);
+    frames(100, &|t| t == 0);
 }

@@ -99,6 +99,11 @@ pub(crate) mod seam {
         guard().frame(last, |serial| m.completed() >= serial);
     }
 
+    /// Whether it is in a hold of the rule's, not told so for a look.
+    pub(crate) fn holds(k: u32) -> bool {
+        guard().rule.programs.get(&(k as usize)).is_some_and(|p| p.doing == Doing::Hold)
+    }
+
     /// The times since the last lines, by what the program was told (free,
     /// held, tried): frames and thread groups.
     pub(crate) fn seen(k: u32) -> [(u32, u64); 3] {
