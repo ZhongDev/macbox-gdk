@@ -4,7 +4,7 @@
 //!
 //! `tools/macos/test-metal.sh --release -p gdk-gpu --lib guard_bench -- --ignored --nocapture`
 //!
-//! Five parts:
+//! Six parts:
 //! 1. one guarded write from end to end, nothing else running: the way to
 //!    our handler (macOS, Rosetta, Wine), the handler with its lock and its
 //!    protection call, the way back;
@@ -17,7 +17,8 @@
 //! 5. the set of guarded pages, a table of bits (`crate::page_bits`), against
 //!    the tree it was;
 //! 6. mappings of 16 to 1,024 pages told to the guards in one hold of their
-//!    lock and in several, and what another thread waits for the lock then.
+//!    lock and in several, and takes of up to 4,096 pages that are changed but
+//!    still guarded: what another thread waits for the lock then.
 //!
 //! Parts 3 and 4 run each way of waiting in turn: asleep at once
 //! (`MACBOX_GUARD_SPIN=0`), and after a spin of 10 or of 50 us, which is what
