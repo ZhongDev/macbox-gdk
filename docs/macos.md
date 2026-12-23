@@ -237,6 +237,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
+One change of the shader translation on by default has no switch: code that runs in every lane for a while (`s_or_saveexec` with -1, up to where the saved mask is restored) is translated only where both words of its lane masks and the lane each value comes from are known, and a program it refuses for that says `a whole-wave section step the simulation does not follow` in the log. It only leaves out answers that were wrong before, so to compare with the old way, build without the commit `f50e5761`.
+
 ## Unattended Test Runs
 
 `tools/macos/test-run.sh` starts a title, presses A a set time after the title first asks for input (`MACBOX_KEYS`, with host controllers hidden), waits for the load, averages the Metal frame summaries over a measuring window and closes the title through its window (WM_CLOSE), so it ends normally and saves its caches. Each run appends a row to `target/test-runs/results.tsv`, flagged when the title crashed or the press did not take (macbox's `wraps` count stays still on a start screen):
