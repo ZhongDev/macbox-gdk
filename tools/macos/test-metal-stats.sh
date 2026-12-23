@@ -96,6 +96,14 @@ int main(int argc, char **argv)
 #define RAN_MS ((ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1e3 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1e-3)
     double from = RAN_MS;
     while (RAN_MS - from < 300) getrusage(RUSAGE_SELF, &ru);
+    // Three textures that share a heap of their own: the second and third
+    // find room in the first one asked.
+    for (int i = 0; i < 3; i++) {
+        struct texture_args t = { .type = MTLTextureType2D, .format = MTLPixelFormatRGBA8Unorm, .width = 64, .height = 64,
+                                  .usage = MTLTextureUsageShaderRead, .storage = MTLStorageModePrivate };
+        make_texture(&t);
+        if (!t.ok) { fprintf(stderr, "no texture\n"); return 1; }
+    }
     // The report as after 5 s of one frame.
     pthread_mutex_lock(&submit_lock);
     gstats.frames = 0;
@@ -119,6 +127,8 @@ threads=$(grep 'threads/frame' "$out/log") || fail "no threads line"
 printf '%s\n' "$threads" | grep -Eq ' \[presents\] #[0-9]+ 3[0-4][0-9]\.[0-9]+ms [56]%' || fail "expected 300 ms on the presenting thread"
 case "$threads" in *'idle #'*) fail "a thread that slept is listed as busy" ;; esac
 grep -q 'residency churn.*added wrap=0/0M buf=3/' "$out/log" || fail "expected three buffers added in the churn line"
+grep -Eq 'added .* heap=1/32M;.*texture heap search n=3 asked=2 search=[0-9.]+ms all=[0-9.]+ms max=' "$out/log" \
+    || fail "expected three textures in one new heap in the churn line"
 # Past one command buffer's timestamps (8192 or 4096 samples, two per
 # compute encoder): the rest is counted as dropped.
 MACBOX_METAL_STATS=3 "$out/stats-check" 3000 > "$out/log" 2>&1 || fail "wrong results past the sample cap"

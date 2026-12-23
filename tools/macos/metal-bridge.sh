@@ -573,6 +573,21 @@ static _Atomic u64 churn_n[2][4], churn_b[2][4];
 // heap pools, for the stats line (defined with the pools).
 static void heap_pool_usage(u64 used[3], u64 size[3]);
 
+// The search for room in the private texture heaps, oldest first under one
+// lock, for the stats line: textures that went looking, heaps asked, the time
+// to a place (the wait for the lock in it), and with the texture and a new heap
+// made, that time and the longest.
+static _Atomic u64 room_n, room_asked, room_ns, room_all_ns, room_max_ns;
+static void note_room(u64 asked, u64 found_ns, u64 all_ns)
+{
+    atomic_fetch_add(&room_n, 1);
+    atomic_fetch_add(&room_asked, asked);
+    atomic_fetch_add(&room_ns, found_ns);
+    atomic_fetch_add(&room_all_ns, all_ns);
+    u64 most = atomic_load(&room_max_ns);
+    while (all_ns > most && !atomic_compare_exchange_weak(&room_max_ns, &most, all_ns)) {}
+}
+
 // Host time of the last commit of title work, under `submit_lock`.
 static double last_commit_at;
 
@@ -1112,10 +1127,13 @@ static void stats_maybe_report_locked(void)
         fprintf(stderr,
                 "macbox_metal: residency churn (%.1fs): added wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM; "
                 "removed wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM; "
-                "heaps used tex=%.0f/%.0fM rt=%.0f/%.0fM buf=%.0f/%.0fM\n",
+                "heaps used tex=%.0f/%.0fM rt=%.0f/%.0fM buf=%.0f/%.0fM; "
+                "texture heap search n=%llu asked=%llu search=%.2fms all=%.2fms max=%.2fms\n",
                 dt_ns * 1e-9, n[0][0], b[0][0] * m, n[0][1], b[0][1] * m, n[0][2], b[0][2] * m, n[0][3], b[0][3] * m,
                 n[1][0], b[1][0] * m, n[1][1], b[1][1] * m, n[1][2], b[1][2] * m, n[1][3], b[1][3] * m,
-                hu[0] * m, hs[0] * m, hu[1] * m, hs[1] * m, hu[2] * m, hs[2] * m);
+                hu[0] * m, hs[0] * m, hu[1] * m, hs[1] * m, hu[2] * m, hs[2] * m,
+                atomic_exchange(&room_n, 0), atomic_exchange(&room_asked, 0), atomic_exchange(&room_ns, 0) * 1e-6,
+                atomic_exchange(&room_all_ns, 0) * 1e-6, atomic_exchange(&room_max_ns, 0) * 1e-6);
     }
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
@@ -8307,6 +8325,8 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
     NSMutableArray *gone = nil;
+    int st = stats_enabled();
+    u64 asked = 0, since = st ? now_ns() : 0, found = 0;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
@@ -8315,15 +8335,20 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
-    // and newer heaps empty out cleanly after loading bursts.
+    // and newer heaps empty out cleanly after loading bursts. A heap answers
+    // in about 20 ns: with 370 full ones a search takes some 7 us
+    // (crates/gdk-gpu/src/heap_bench.rs), so none is remembered as full.
     for (NSUInteger k = 0; k < count; k++) {
         id<MTLHeap> h = pool[k];
+        asked++;
         if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+            if (st) found = now_ns();
             t = [h newTextureWithDescriptor:d];
             if (t) break;
         }
     }
     if (!t) {
+        if (st) found = now_ns();
         gone = [NSMutableArray new];
         prune_heap_pool_locked(pool, is_rt ? 1 : 2, is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes, gone);
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
@@ -8347,6 +8372,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     os_unfair_lock_unlock(&tex_heap_lock);
+    if (st) note_room(asked, found - since, now_ns() - since);
     [gone removeAllObjects];
     return t;
 }

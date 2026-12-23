@@ -264,6 +264,10 @@ mod sync_bench;
 // locks (ignored by default), and makes the programs of their tests.
 #[cfg(all(windows, test, macbox_dxc_metal))]
 mod atomics64_bench;
+// mac: times the search for room in the Metal backend's texture heaps
+// (ignored by default).
+#[cfg(all(windows, test))]
+mod heap_bench;
 // Whether the host opens heaps over process memory (ignored by default).
 #[cfg(all(windows, test))]
 mod inplace_probe;
