@@ -14,7 +14,7 @@ use std::process::Command;
 
 use super::*;
 use crate::rays::scene::{Instance, Leaf, Part, Rng, Scene, V3, add, apply, meet, placed};
-use crate::rays::{AT_TOPS, LEAF_POINTER, RAY_DATA, RAY_FIRST, TOP_BYTES};
+use crate::rays::{AT_HELD, AT_TOPS, LEAF_POINTER, RAY_DATA, RAY_FIRST, SCORES, TOP_BYTES};
 
 #[cfg(test)]
 mod speed;
@@ -92,6 +92,8 @@ struct Ray {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Data {
     Whole,
+    /// The host holds every program back.
+    Held,
     /// Every entry is being changed: no root pointer.
     Invalid,
     /// The view of it is empty.
@@ -327,6 +329,9 @@ fn run_with(
             if r.data == Data::Invalid {
                 (0..r.known.len()).for_each(|k| data[(AT_TOPS as usize + TOP_BYTES as usize * k) / 4 + 2] = 0);
             }
+            if r.data == Data::Held {
+                data[AT_HELD as usize / 4..][..SCORES as usize].fill(1);
+            }
             let rays = put(&data);
             let rays = buffer(&mut script, 0, rays);
             let heap = buffer(&mut script, HEAP_VIEWS as usize * 24, (0, 0));
@@ -343,7 +348,7 @@ fn run_with(
                 entry(k, "b", nulls, 0, 0);
                 entry(k + 1, "b", nulls, 0, 0);
             }
-            if matches!(r.data, Data::Whole | Data::Invalid) {
+            if matches!(r.data, Data::Whole | Data::Held | Data::Invalid) {
                 entry(RAY_DATA, "b", rays, 0, 4 * data.len());
             } else if r.data == Data::Other {
                 entry(RAY_DATA, "b", memory[1], most * 32, BEHIND);
@@ -1137,6 +1142,32 @@ fn a_masked_wall_is_left_to_software() {
     }
     let plain = ran[3].out.iter().zip(&ran[0].out).filter(|(a, b)| a[3] == b[3]).count();
     assert!(plain * 100 > r.len() * 95, "{plain} of {} walks read their nodes", r.len());
+}
+
+/// A program the host holds back takes the plain walk's steps to the plain
+/// walk's hits in every thread group, those that keep trying too; one with
+/// no register left to choose a copy of its loop by as well.
+#[test]
+#[ignore = "this Mac's GPU"]
+fn a_program_held_back_asks_no_query() {
+    let side = 60.0;
+    let s = town(side, 300, Split::Some);
+    let r = rays(1 << 17, side, 23);
+    let full = walk::no_register_left(&walk::walk(1, false));
+    let programs: Vec<_> = [walk::walk(1, false), walk::walk(2, false), full]
+        .into_iter()
+        .flat_map(|native| [HwRays::Off, HwRays::Auto].map(|h| (native.clone(), settings(h))))
+        .collect();
+    let runs: Vec<Run> = (0..programs.len())
+        .flat_map(|program| {
+            [Data::Whole, Data::Held].map(|data| Run { program, rays: &r, tops: [0, 0], flags: EVERY | refuse(1), walks: 1, known: &[0], data, times: 5, by_mesh: false })
+        })
+        .collect();
+    for (n, x) in run("held", &s, &programs, &runs).chunks(4).enumerate() {
+        let [off, _, free, held] = x else { unreachable!() };
+        assert!(held.out == off.out, "program {n}: held back it is not as without queries");
+        assert!(free.out != off.out, "program {n}: it asks queries where it may");
+    }
 }
 
 /// Blades the rays run nearly along: a hit there has weights of little but

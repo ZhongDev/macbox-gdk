@@ -68,8 +68,11 @@
 //!   queries whatever the score is, so that it can change again. Only those
 //!   write to it. A score is one of [`crate::rays::SCORES`], by the
 //!   program's code: two programs that share one choose alike, and lose
-//!   time at worst. No other memory is written: without
-//!   [`crate::rays::MARK`] a lane asks and counts nothing.
+//!   time at worst. No other memory is written, but for a few counts beside
+//!   it: without [`crate::rays::MARK`] a lane asks and counts nothing;
+//! * the host can hold a program back ([`crate::rays::AT_HELD`]): it times
+//!   them, and sees what no score does, a query that is slow inside Metal.
+//!   Then no group asks.
 //!
 //! What the score does not see: a program with many values to hold through
 //! its walk pays for them at each step of a query. With 96 dwords held, near
@@ -83,12 +86,24 @@ use super::*;
 use crate::emit::{EmitInput, HostShader, Options, emit_form};
 use crate::structure::skipped::{self, Mask};
 use crate::rays::{
-    AT_LIMIT, AT_MARK, AT_SCORES, AT_TOPS, HwRays, LEAF_PAIR, LEAF_POINTER, MARK, RAY_DATA, RAY_TOPS,
-    ROW_BYTES, SCORES, TOP_BYTES,
+    AT_HELD, AT_LIMIT, AT_MARK, AT_SCORES, AT_TALLIES, AT_TOPS, HwRays, LEAF_PAIR, LEAF_POINTER, MARK,
+    RAY_DATA, RAY_TOPS, ROW_BYTES, TALLY, TOP_BYTES, score_of,
 };
 
 // Read with one load.
 const _: () = assert!(AT_MARK == AT_LIMIT + 4);
+
+/// What stands for the score of a program the host holds back.
+const HELD: u32 = 1 << 31;
+
+/// The dwords of [`crate::rays::AT_TALLIES`].
+#[derive(Clone, Copy)]
+enum Tally {
+    Walks = 0,
+    Given = 1,
+    Dropped = 2,
+    TooMany = 3,
+}
 
 /// No instance, primitive or node.
 const NONE: u32 = u32::MAX;
@@ -177,9 +192,8 @@ struct Choice {
     counts: V,
     /// The score on entry.
     score: V,
-    /// The ray data to write to, and the score's byte there.
+    /// The ray data to write to.
     data: V,
-    at: V,
 }
 
 /// The query and the lane state, made in the entry block.
@@ -599,10 +613,12 @@ impl Lower<'_> {
         let data = self.s.heap_handle(e, slot, false, false, (11 | 0x1000, 0));
         self.s.view_index.remove(&data);
         let code = &self.x.native.code;
-        let key = code.iter().fold(0x811C_9DC5u32, |k, &b| (k ^ u32::from(b)).wrapping_mul(0x0100_0193));
-        let (zero, at) = (self.k(0), self.k(AT_SCORES + 4 * ((key ^ key >> 16) % SCORES)));
+        let (zero, at) = (self.k(0), self.k(4 * score_of(code)));
         let [limit, mark] = self.ray_data(&m, zero, AT_LIMIT);
-        let [score] = self.ray_data(&m, at, 0);
+        let [score] = self.ray_data(&m, at, AT_SCORES);
+        let [held] = self.ray_data(&m, at, AT_HELD);
+        let (free, stop) = (self.is(pred::EQ, held, zero), self.k(HELD));
+        let score = self.s.m.select(e, free, score, stop);
         // One value for the wave, whatever is added meanwhile.
         self.s.flags |= flags::WAVE_OPS;
         let t = self.s.t.i32;
@@ -633,27 +649,37 @@ impl Lower<'_> {
         let k = self.k(MARK);
         let ours = self.is(pred::EQ, mark, k);
         let some = self.and2(some, ours);
+        let free = self.is(pred::NE, score, stop);
+        let some = self.and2(some, free);
         let on = self.and2(on, some);
         let counts = self.and2(sampled, some);
         let on = self.s.m.cast(e, Cast::ZExt, on, t);
         self.cur = back;
-        let c = Choice { on, counts, score, data, at };
+        let c = Choice { on, counts, score, data };
         self.rays.choice = Some(c);
         c
     }
 
-    /// Adds `x` to the program's score (`up`: it is above 0), if the lane
-    /// counts and the score has not come to its end on that side.
-    fn count_walk(&mut self, x: V, up: bool) {
+    /// Adds `x` to the program's score (`up`: it is above 0) where the score
+    /// has not come to its end on that side, and to its tallies, if the lane
+    /// counts.
+    fn count_walk(&mut self, x: V, up: bool, tallies: &[(Tally, V)]) {
         let c = self.choice();
-        let end = self.k(if up { MOST_SCORE } else { MOST_SCORE.wrapping_neg() });
-        let within = self.is(if up { pred::SLT } else { pred::SGT }, c.score, end);
-        let add = self.and2(c.counts, within);
-        self.when(add, |l| {
-            let (sum, u) = (l.k(0), l.s.m.undef(l.s.t.i32));
-            let b = l.cur;
-            l.atomic_bin_op(b, &[c.data, sum, c.at, u, u, x]);
+        let k = score_of(&self.x.native.code);
+        self.when(c.counts, |l| {
+            let end = l.k(if up { MOST_SCORE } else { MOST_SCORE.wrapping_neg() });
+            let within = l.is(if up { pred::SLT } else { pred::SGT }, c.score, end);
+            l.when(within, |l| l.add_to(c.data, AT_SCORES + 4 * k, x));
+            for &(of, x) in tallies {
+                l.add_to(c.data, AT_TALLIES + 4 * (TALLY * k + of as u32), x);
+            }
         });
+    }
+
+    fn add_to(&mut self, data: V, at: u32, x: V) {
+        let (sum, at, u) = (self.k(0), self.k(at), self.s.m.undef(self.s.t.i32));
+        let b = self.cur;
+        self.atomic_bin_op(b, &[data, sum, at, u, u, x]);
     }
 
     /// The entry of the top levels that `w` names.
@@ -915,7 +941,7 @@ impl Lower<'_> {
         self.cur = begin;
         if self.x.mac.hw_rays == HwRays::Auto {
             let x = self.k(WALK as u32);
-            self.count_walk(x, true);
+            self.count_walk(x, true, &[(Tally::Walks, one)]);
         }
         let (phase, flags) = if self.x.mac.hw_rays == HwRays::All {
             (IN_TURN, FORCE_NON_OPAQUE)
@@ -949,7 +975,7 @@ impl Lower<'_> {
         self.cur = missing;
         if self.x.mac.hw_rays == HwRays::Auto {
             let x = self.k(-WALK as u32);
-            self.count_walk(x, false);
+            self.count_walk(x, false, &[]);
         }
         let (two, keep) = (self.k(2), self.k(!AFRESH));
         let state = self.or2(w, two);
@@ -1234,6 +1260,9 @@ impl Lower<'_> {
             std::array::from_fn(|_| self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::Br(head));
 
+        // What each way out counts: one add where they meet, as an add in
+        // each cost 5% where nearly all hits are taken.
+        let mut counts = Vec::new();
         self.cur = head;
         let n = self.get_slot(m.n);
         let one = self.k(1);
@@ -1304,7 +1333,7 @@ impl Lower<'_> {
             let [same, other] = [SAME_INSTANCE, OTHER_INSTANCE].map(|x| self.k(-x as u32));
             let x = self.s.m.select(take, visiting, same, other);
             let x = self.b2(Bin::Sub, x, dropped);
-            self.count_walk(x, false);
+            counts.push((self.cur, [x, one, dropped, zero]));
         }
         self.s.m.terminate(self.cur, Term::Br(join));
 
@@ -1312,7 +1341,7 @@ impl Lower<'_> {
         self.cur = over;
         if self.x.mac.hw_rays == HwRays::Auto {
             let x = self.k(TOO_MANY.wrapping_neg());
-            self.count_walk(x, false);
+            counts.push((self.cur, [x, zero, zero, one]));
         }
         self.change_w(m, MODE, 3);
         self.set_k(m.ci, NONE);
@@ -1321,13 +1350,7 @@ impl Lower<'_> {
         // The query is through: a nearest hit asked for, or none left.
         self.cur = end;
         let dropped = self.keep_steps(m, before);
-        if self.x.mac.hw_rays == HwRays::Auto {
-            let some = self.is(pred::NE, dropped, zero);
-            self.when(some, |l| {
-                let x = l.b2(Bin::Sub, zero, dropped);
-                l.count_walk(x, false);
-            });
-        }
+        let off = self.b2(Bin::Sub, zero, dropped);
         let w = self.get_slot(m.w);
         let nearest = self.bits_are(w, PHASE, NEAREST);
         let at = self.begin_guarded(Some(nearest));
@@ -1351,7 +1374,20 @@ impl Lower<'_> {
             },
         );
         self.s.m.terminate(self.cur, Term::Br(join));
+        counts.push((self.cur, [off, zero, dropped, zero]));
         self.cur = join;
+        if self.x.mac.hw_rays == HwRays::Auto {
+            let i32t = self.s.t.i32;
+            let [x, given, dropped, many] = std::array::from_fn(|k| {
+                let of: Vec<_> = counts.iter().map(|c| (c.1[k], c.0)).collect();
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, of);
+                phi
+            });
+            let some = self.is(pred::NE, x, zero);
+            let tallies = [(Tally::Given, given), (Tally::Dropped, dropped), (Tally::TooMany, many)];
+            self.when(some, |l| l.count_walk(x, false, &tallies));
+        }
     }
 
     /// The steps so far, `before` this search and in it, put into the state;

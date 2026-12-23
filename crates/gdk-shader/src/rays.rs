@@ -29,9 +29,10 @@
 //! | 28 | 0 |
 //!
 //! Before the entries come how many are in use ([`AT_LIMIT`]) and
-//! [`MARK`]. Between them and the rows ([`AT_SCORES`]) the programs keep
-//! their scores, the one thing here that they write, and only where they
-//! find the mark.
+//! [`MARK`]. Between them and the rows the programs keep their scores
+//! ([`AT_SCORES`]) and count what became of their walks ([`AT_TALLIES`]),
+//! the only things here that they write, and only where they find the mark;
+//! and the host says there which programs are not to ask ([`AT_HELD`]).
 //!
 //! A leaf table is one dword per Metal primitive: the triangle's own node
 //! pointer ([`LEAF_POINTER`]), with [`LEAF_PAIR`].
@@ -71,8 +72,19 @@ pub const TOP_BYTES: u32 = 32;
 /// themselves ([`HwRays::Auto`]), 0 at first. The host leaves them alone.
 pub const AT_SCORES: u32 = 0x400;
 pub const SCORES: u32 = 256;
+/// Byte offset of a dword for each score that the host alone writes: a
+/// program that finds another number than 0 there ([`HwRays::Auto`]) reads
+/// its nodes in every thread group, those that keep trying too, and counts
+/// nothing.
+pub const AT_HELD: u32 = 0x800;
+/// Byte offset of [`TALLY`] dwords for each score, which the thread groups
+/// that write the score add to and the host reads: walks that asked a query,
+/// triangles they were given, triangles the query found that they were not
+/// given, and walks that went on in software for too many of those.
+pub const AT_TALLIES: u32 = 0x1000;
+pub const TALLY: u32 = 4;
 /// Rows and leaf tables lie from here on, aligned to 256 bytes.
-pub const AT_REST: u32 = 0x1000;
+pub const AT_REST: u32 = 0x2000;
 pub const ROW_BYTES: u32 = 32;
 pub const RAY_DATA_BYTES: u32 = 128 << 20;
 /// Instances of one top level.
@@ -90,7 +102,8 @@ const _: () = {
     assert!(RAY_FIRST + RAY_STRUCTURES == NULL_BUFFER_VIEW - 1);
     assert!(AT_MARK == AT_LIMIT + 4 && AT_MARK < AT_TOPS);
     assert!(AT_TOPS + RAY_TOPS * TOP_BYTES <= AT_SCORES);
-    assert!(AT_SCORES + 4 * SCORES <= AT_REST);
+    assert!(AT_SCORES + 4 * SCORES <= AT_HELD && AT_HELD + 4 * SCORES <= AT_TALLIES);
+    assert!(AT_TALLIES + 4 * TALLY * SCORES <= AT_REST);
 };
 
 /// How box tests of a walk are answered by a Metal ray query.
@@ -108,6 +121,20 @@ pub enum HwRays {
     First,
     /// Every triangle the ray meets, in the query's order.
     All,
+}
+
+/// Which score a program with this code keeps, of [`SCORES`].
+pub(crate) fn score_of(code: &[u8]) -> u32 {
+    let key = code.iter().fold(0x811C_9DC5u32, |k, &b| (k ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    (key ^ key >> 16) % SCORES
+}
+
+/// The same for the compute program of a title's container.
+pub fn score_of_container(container: &[u8]) -> Option<u32> {
+    let c = crate::Container::parse(container).ok()?;
+    let part = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+    let native = crate::native_programs(part.data).ok()?.into_iter().find(|p| p.stage == crate::native::HwStage::Cs)?;
+    Some(score_of(&native.code))
 }
 
 /// Whether a translated container's program makes a ray query: its feature
