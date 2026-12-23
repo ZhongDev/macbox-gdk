@@ -73,7 +73,7 @@ mod wide;
 pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
 pub(crate) use halves::Local as HalvesLocal;
 pub(crate) use mac::Mac;
-pub(crate) use exchange::wanted as exchanges_wanted;
+pub(crate) use exchange::{want as want_exchanges, wanted as exchanges_wanted};
 #[cfg(test)]
 pub(crate) use compare::class_run;
 #[cfg(test)]
@@ -84,7 +84,7 @@ pub(crate) use mac::take_uav_size_queries;
 #[cfg(test)]
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
-pub(crate) use uav_order::take_halves_order;
+pub(crate) use uav_order::{set_halves_order, take_halves_order};
 use super::LdsBarriers;
 use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
 use mesh::prune_signature;

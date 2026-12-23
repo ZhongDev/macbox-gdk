@@ -1771,14 +1771,64 @@ fn emit_pruned(
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
-        if let Some(exact) = walk::exact(input, options) {
+        let mut asked = Asked::default();
+        if let Some(exact) = walk::exact(input, options, &mut asked) {
             return Ok(exact);
         }
-        if let Some(exact) = lockstep::exact(input, options) {
+        if let Some(exact) = lockstep::exact(input, options, &mut asked) {
             return Ok(exact);
         }
+        return asked.get(input, options).clone();
     }
     emit_form(input, options, keep)
+}
+
+/// The lowerings of one program as it stands, by their options, while
+/// [`emit_pruned`] looks for the form to keep: the walk, the lockstep plan
+/// and the program as it is each ask for some of the same ones, and a
+/// lowering is the program's and the options' alone.
+///
+/// What a lowering leaves on its thread for others is kept with it and left
+/// again: where it asked for hand-overs ([`lower::exchanges_wanted`]) and
+/// what [`halves_order_sites`] gives. The other counts for the log
+/// ([`code_table_loads`], [`uav_size_queries`]) mean none or some, and stay
+/// as the first lowering left them.
+#[derive(Default)]
+struct Asked(Vec<Lowering>);
+
+struct Lowering {
+    options: Options,
+    made: Result<HostShader, ShaderError>,
+    wanted: Vec<usize>,
+    order: Option<[u32; 2]>,
+}
+
+impl Asked {
+    /// [`emit_form`] of `input`, which must be the same program each time.
+    fn get(&mut self, input: &EmitInput<'_>, options: Options) -> &Result<HostShader, ShaderError> {
+        #[cfg(test)]
+        if LOWER_AGAIN.get() {
+            self.0.clear();
+        }
+        let at = self.0.iter().position(|l| l.options == options).unwrap_or_else(|| {
+            let (made, wanted) = lower::exchanges_wanted(|| emit_form(input, options, None));
+            let order = lower::take_halves_order();
+            self.0.push(Lowering { options, made, wanted, order });
+            self.0.len() - 1
+        });
+        let l = &self.0[at];
+        lower::want_exchanges(&l.wanted);
+        lower::set_halves_order(l.order);
+        &l.made
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`Asked`] keeps nothing, as before there was one.
+    static LOWER_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the lowerings [`emit_form_with`] made on this thread.
+    static LOWERINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`emit_pruned`] of the program as `input` has it.
@@ -1796,6 +1846,8 @@ fn emit_form_with(
     keep: Option<&lower::KeptOutputs>,
     lockstep: Option<&lockstep::Plan>,
 ) -> Result<HostShader, ShaderError> {
+    #[cfg(test)]
+    LOWERINGS.set(LOWERINGS.get() + 1);
     let EmitInput {
         c,
         native,

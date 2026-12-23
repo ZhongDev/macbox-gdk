@@ -624,6 +624,164 @@ fn the_appends_translate_in_halves_with_run_sh_settings() {
     }
 }
 
+/// Each lane stores its id and loads what another lane stored, with no
+/// barrier between: a program [`super::halves_order_sites`] reports.
+fn store_then_load() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(V16_IS_32_TIMES_V0);
+    w.extend(store(0, 0));
+    w.extend([
+        0xE030_1000,
+        0x800A_0410, // buffer_load_dword v4, v16, s[40:43], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    ]);
+    w.extend(store(4, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The walk, the lockstep plan and the form kept in the end share the
+/// lowerings they ask for alike ([`super::Asked`]): never more of them than
+/// when each made its own, fewer where the walk gives up or finds the
+/// program exact as it stands, and the same shader and reports either way.
+#[test]
+fn a_program_is_lowered_once_for_each_set_of_options() {
+    let base = run_sh();
+    let settings = [
+        ("run.sh", base),
+        ("no half-local reads", super::Options { halves_local: false, ..base }),
+        ("no shared LDS", super::Options { halves_shared_lds: false, ..base }),
+        ("no whole-wave code", super::Options { halves_whole_wave: false, ..base }),
+        ("no walk", super::Options { halves_walk: false, ..base }),
+        ("paired", super::Options { paired_waves: true, ..base }),
+        ("one wave64", super::Options { host_wave32: false, ..base }),
+    ];
+    let programs = [
+        ("store then load", store_then_load()),
+        ("if", in_an_if()),
+        ("loop", in_a_loop()),
+        ("read after", whole_wave_value_read_after()),
+        ("append", append()),
+        ("append in an if", append_in_an_if()),
+    ];
+    let mut fewer = Vec::new();
+    for (what, words) in &programs {
+        for threads in [32, 64, 128] {
+            for (setting, options) in settings {
+                let run = |again| {
+                    let _ = (super::halves_order_sites(), super::walk_stall_sites());
+                    super::LOWER_AGAIN.set(again);
+                    super::LOWERINGS.set(0);
+                    let made = emitted(words, threads, options);
+                    super::LOWER_AGAIN.set(false);
+                    let reports = (super::halves_order_sites(), super::walk_stall_sites());
+                    (made, reports, super::LOWERINGS.get())
+                };
+                let (want, want_reports, each) = run(true);
+                let (got, reports, once) = run(false);
+                let case = format!("{what}, {threads} threads, {setting}");
+                assert!(got == want, "{case}: another shader");
+                assert_eq!(reports, want_reports, "{case}");
+                assert!(once <= each, "{case}: {once} lowerings instead of {each}");
+                if once < each {
+                    fewer.push(case);
+                }
+            }
+        }
+    }
+    assert!(fewer.contains(&"store then load, 64 threads, run.sh".to_owned()), "{fewer:#?}");
+    assert!(fewer.contains(&"read after, 128 threads, run.sh".to_owned()), "{fewer:#?}");
+}
+
+/// A lowering used again leaves its thread as the one that made it did: the
+/// blocks it asked for hand-overs in, and the order it found, whatever
+/// another program left there since.
+#[test]
+fn a_lowering_used_again_leaves_the_same_reports() {
+    let read_after = whole_wave_value_read_after();
+    for (what, words) in [("store then load", store_then_load()), ("read after", read_after)] {
+        let n = native(&words, 64, 0);
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::Container::parse(&bytes).expect("an empty container");
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &n).expect("io::raise");
+        let input = super::EmitInput { c: &c, native: &n, p: &p, st: &st, io: &io, res: &res };
+        let mut asked = super::Asked::default();
+        super::LOWERINGS.set(0);
+        let mut ask = || {
+            super::lower::set_halves_order(Some([7, 7]));
+            let (dxil, wanted) = lower::exchanges_wanted(|| {
+                asked.get(&input, run_sh()).as_ref().expect("translates").dxil.clone()
+            });
+            (dxil, wanted, super::halves_order_sites())
+        };
+        let first = ask();
+        assert_eq!(first.2.is_some(), what == "store then load");
+        assert_eq!(first.1.is_empty(), what == "store then load");
+        assert!(ask() == first, "{what}");
+        assert_eq!(super::LOWERINGS.get(), 1, "{what}");
+    }
+}
+
+/// `words` with `rounds` additions and stores before their end, a program
+/// as long as a title's.
+fn longer(mut words: Vec<u32>, rounds: u32) -> Vec<u32> {
+    assert_eq!(words.pop(), Some(S_ENDPGM));
+    for i in 0..rounds {
+        words.extend([0x4A06_0700, 0x4A08_0903, 0x4A06_0704]); // v_add_nc_u32 v3, v0, v3; v4, v3, v4; v3, v4, v3
+        words.extend(store(3, 8 + 4 * (i % 4)));
+    }
+    words.push(S_ENDPGM);
+    words
+}
+
+/// What [`super::Asked`] saves of the CPU time of a translation, with
+/// `run.sh`'s settings. No GPU, host or title needed:
+///
+/// `cargo test --release -p gdk-shader --lib lower_once_benchmark -- --ignored --nocapture`
+///
+/// Three wave64 programs, each made longer with plain arithmetic: one that
+/// is exact as it stands, one the walk gives up on, and one the walk opens
+/// (whose forms are all different programs, so nothing is saved). Each is
+/// translated both ways in turn, the first way changing every round; the
+/// median of the rounds, and their quarters. Real programs have more
+/// blocks and phis, which a lowering starts over for, so theirs take
+/// longer for their length; what share of them is of which kind only a
+/// title's programs show.
+#[test]
+#[ignore = "a benchmark (--ignored --nocapture)"]
+fn lower_once_benchmark() {
+    println!("program              words  lowerings       before ms (quarters)          now ms (quarters)");
+    for (what, words) in [
+        ("exact as it stands", store_then_load()),
+        ("the walk gives up", whole_wave_value_read_after()),
+        ("the walk opens it", in_an_if()),
+    ] {
+        let words = longer(words, 2000);
+        let mut times = [Vec::new(), Vec::new()];
+        let mut lowerings = [0; 2];
+        for round in 0..41 {
+            for again in [round % 2 == 0, round % 2 != 0] {
+                super::LOWER_AGAIN.set(again);
+                super::LOWERINGS.set(0);
+                let start = std::time::Instant::now();
+                std::hint::black_box(emitted(&words, 128, run_sh()).expect("translates"));
+                times[usize::from(!again)].push(start.elapsed().as_secs_f64() * 1e3);
+                lowerings[usize::from(!again)] = super::LOWERINGS.get();
+            }
+        }
+        super::LOWER_AGAIN.set(false);
+        let [before, now] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            format!("{:8.2} ({:.2} to {:.2})", t[t.len() / 2], t[t.len() / 4], t[t.len() * 3 / 4])
+        });
+        let [each, once] = lowerings;
+        println!("{what:<20} {:>5}  {each} to {once}  {before:>28}  {now:>28}", words.len());
+    }
+}
+
 /// What is wrong with one group's slots from [`append`] (`got[l]` from
 /// lane `l`), for a group of whole console waves of 64 whose waves take
 /// their runs from the counter in whatever order they reach it: one line

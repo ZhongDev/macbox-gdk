@@ -137,12 +137,22 @@ thread_local! {
 /// Runs `lowering` (of one program, on this thread) and returns, with what
 /// it returns, the IR blocks where it asked for an exchange that could not
 /// be made because only some lanes run the block, or run it more than once:
-/// the places `emit::walk` opens to every lane.
+/// the places `emit::walk` opens to every lane. One inside another keeps
+/// its blocks to itself.
 pub(crate) fn wanted<T>(lowering: impl FnOnce() -> T) -> (T, Vec<usize>) {
-    WANTED.with(|w| *w.borrow_mut() = Some(Vec::new()));
+    let outer = WANTED.with(|w| w.replace(Some(Vec::new())));
     let made = lowering();
-    let blocks = WANTED.with(|w| w.borrow_mut().take()).unwrap_or_default();
+    let blocks = WANTED.with(|w| w.replace(outer)).unwrap_or_default();
     (made, blocks)
+}
+
+/// Asks for exchanges in `blocks`, for a lowering that did and is used again.
+pub(crate) fn want(blocks: &[usize]) {
+    WANTED.with(|w| {
+        if let Some(wanted) = w.borrow_mut().as_mut() {
+            wanted.extend_from_slice(blocks);
+        }
+    });
 }
 
 /// Mac ([`Mac::whole_wave`]): while [`wanted`] runs a lowering of a one-wave

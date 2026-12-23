@@ -121,7 +121,7 @@ pub(crate) struct Plan {
 /// `input`'s program translated with single-console-wave regions lowered in
 /// group lockstep, if that makes every cross-half read and intra-wave LDS
 /// access exact; `None` otherwise.
-pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
+pub(super) fn exact(input: &EmitInput<'_>, options: Options, asked: &mut Asked) -> Option<HostShader> {
     let native = input.native;
     if !(options.host_wave32 && native.wave64 && native.stage == HwStage::Cs) {
         return None;
@@ -138,7 +138,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
 
-    if emit_form_with(input, strict(options, false), None, None).is_ok() {
+    if asked.get(input, strict(options, false)).is_ok() {
         return None;
     }
 
@@ -147,7 +147,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     } else if threads <= 64 {
         one_wave_exact(input, options, cs, threads)
     } else {
-        spine_exact(input, options, cs)
+        spine_exact(input, options, cs, asked)
     };
     // Mac (`Options::paired_waves`): what the forms above leave, paired.
     made.or_else(|| {
@@ -178,13 +178,16 @@ fn spine_exact(
     input: &EmitInput<'_>,
     options: Options,
     cs: &crate::native::ComputeIo,
+    asked: &mut Asked,
 ) -> Option<HostShader> {
     let native = input.native;
     let strict_opts = |local: bool| strict(options, local);
     // Find which blocks still need cross-half hand-overs.
     let (made, wanted) =
-        lower::exchanges_wanted(|| emit_form_with(input, strict_opts(true), None, None));
-    made.ok()?;
+        lower::exchanges_wanted(|| asked.get(input, strict_opts(true)).is_ok());
+    if !made {
+        return None;
+    }
     if wanted.is_empty() {
         return None;
     }

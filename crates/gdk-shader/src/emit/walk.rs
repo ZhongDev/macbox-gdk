@@ -147,7 +147,7 @@ pub(super) struct Form {
 /// `input`'s program translated with the skips around its hand-overs left
 /// out, if that makes every read across the halves exact (the module
 /// notes); `None`: translate it as it is.
-pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
+pub(super) fn exact(input: &EmitInput<'_>, options: Options, asked: &mut Asked) -> Option<HostShader> {
     let native = input.native;
     if !(options.halves_walk
         && options.halves_exchange
@@ -183,6 +183,10 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
             halves_shared_lds: race,
             ..options
         };
+        // The program as it stands is asked for again after the walk.
+        if std::ptr::eq(p, input.p) {
+            return asked.get(input, options).clone();
+        }
         emit_form(&form, options, None)
     })
 }
