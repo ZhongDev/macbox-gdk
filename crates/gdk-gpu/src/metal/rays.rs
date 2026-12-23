@@ -129,6 +129,9 @@ const FLUSH: u64 = 32 << 20;
 const STRAYED: u32 = 120;
 /// Frames a title has to build a top level again before we do.
 const TOP_AGAIN: u32 = 3;
+/// Frames until trees to be built again are looked for once more, while there
+/// are any.
+const SEEK_AGAIN: u32 = 60;
 /// Trees looked at whose build's work is not done, and the frames after which
 /// one is given up: its list never ran.
 const LOOKS: u32 = 4096;
@@ -652,6 +655,9 @@ struct State {
     /// which their records are looked for.
     refused: u32,
     seek: u32,
+    /// Some were found the last time: they are looked for again, as a
+    /// recording that was to build one may never run.
+    wanting: bool,
     /// With [`Rays::looks`]: the trees looked at, and those due once more.
     looked: Vec<Looked>,
     due: Vec<Looked>,
@@ -1751,18 +1757,23 @@ impl Rays {
         if std::mem::replace(&mut s.refused, refused) != refused {
             s.seek = 3;
         }
+        if s.wanting && s.frame.is_multiple_of(SEEK_AGAIN) {
+            s.seek = s.seek.max(1);
+        }
         if s.seek != 0 {
             s.seek -= 1;
             let rec = |b: &Bottom, at: usize| self.rec_word(b.rec, at);
             let bad = s.standing.iter().filter(|&&d| {
                 s.bottoms.get(&d).is_some_and(|b| {
                     rec(b, std::mem::offset_of!(Rec, base)) == (d >> 8) as u32 && rec(b, std::mem::offset_of!(Rec, why)) & LOOK_AGAIN != 0
-                }) && !s.looks.iter().any(|l| l.1 == d)
-                    && !s.again.iter().any(|a| a.dest() == d)
+                })
             });
+            let bad: Vec<u64> = bad.copied().collect();
+            s.wanting = !bad.is_empty();
             // All that is on its way to the GPU now: what built it is of that.
             let token = super::queue::pending_token();
-            let bad: Vec<_> = bad.map(|&d| (token, d)).collect();
+            let waits = |d: u64| s.looks.iter().any(|l| l.1 == d) || s.again.iter().any(|a| a.dest() == d);
+            let bad: Vec<_> = bad.into_iter().filter(|&d| !waits(d)).map(|d| (token, d)).collect();
             for (_, d) in &bad {
                 if let Some(b) = s.bottoms.get_mut(d) {
                     b.strayed = Some(s.frame);

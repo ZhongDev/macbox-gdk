@@ -462,6 +462,41 @@ fn a_tree_that_waits_to_be_built_again_can_be_forgotten() {
     }
 }
 
+/// The recording that was to build a tree again never runs: another does.
+#[test]
+fn a_rebuild_that_never_ran_is_asked_for_again() {
+    let Some(m) = bridge("a_rebuild_that_never_ran_is_asked_for_again") else { return };
+    let r = small(m, SMALL);
+    let mut rng = Rng(98);
+    let mut w = World::new(m, 2 << 20);
+    let of = model(&mut rng, 700, false);
+    let at = w.put(&of.words);
+    let on: Vec<_> = (0..6).map(|i| Instance::of(&of, at, placed(&mut rng, 5.0), i)).collect();
+    let top_at = w.put(&top(&on, &mut rng));
+    let asks = [Ask::Bottom { dest: at, triangles: of.triangles }, Ask::Top { dest: top_at, instances: 6 }];
+    w.write(at, &strayed(&of, 100..400, 6.5).0);
+    w.build(&r, &asks);
+    w.write(at, &of.words);
+    until_due(&r);
+    // No recording for a while, and then one that is dropped.
+    (0..5).for_each(|_| r.frame());
+    drop(w.list(&r, &[]));
+    assert!(r.state().again.is_empty());
+    let mut frames = 0;
+    while !valid(&r, top_at) {
+        frames += 1;
+        assert!(frames <= SEEK_AGAIN as usize + 10, "{:?}", r.counts());
+        r.frame();
+        // The title builds its top level each frame.
+        w.build(&r, &asks[1..]);
+    }
+    println!("right after {frames} frames");
+    assert_eq!(r.counts().old.again, [1, 1]);
+    // And nothing is looked for once all are right.
+    idle(&w, &r, 2 * SEEK_AGAIN as usize);
+    assert!(!r.state().wanting && r.counts().old.again == [1, 1]);
+}
+
 /// What the looks tell of a tree in memory with a second buffer: nothing
 /// where it stays as it was read, and one that has other words under the same
 /// root once its work is done is built again; another tree by then is not
