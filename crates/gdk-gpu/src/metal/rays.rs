@@ -733,6 +733,22 @@ pub(crate) fn any_top() -> bool {
     rays().is_some_and(Rays::any_top)
 }
 
+/// Tests: `n` rays at `of` (origin, farthest, direction, mask) through the
+/// structure of the top level at `top` alone, no walk of a program's round
+/// it: 4 dwords each at `out`, distance, leaf word, instance node and the
+/// triangles met on the way (0 unless `all` of them are looked at in turn).
+/// `memory`, 256 bytes, is the dispatch's own.
+#[cfg(test)]
+pub(crate) fn trace(stream: &mut Stream, memory: SharedBuffer, top: u64, [of, out]: [u64; 2], n: u32, all: bool) {
+    let r = rays().expect("ready");
+    let k = r.state().tops[&top].k;
+    let two = |x: u64| [x as u32, (x >> 32) as u32];
+    let args = [two(of), two(out), two(r.data.gpu), two(r.headers.gpu), [k, u32::from(all)], [RAY_FIRST, 0]].concat();
+    // SAFETY: the caller's memory, which no work on the GPU uses yet.
+    unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), memory.cpu as *mut u32, args.len()) };
+    stream.ray_kernels((memory.handle, 0), (0, 0), &[beside(Kernel::Trace, n)]);
+}
+
 /// Title memory `[at, at + len)` is unmapped: structures over any of it are
 /// forgotten by the next list recorded.
 pub(crate) fn unmapped(at: u64, len: u64) {

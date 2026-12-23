@@ -35,6 +35,8 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE
 
 use crate::metal::{ComputePipeline, Metal, memory, pages, stream::Stream};
 
+mod hard;
+
 type V3 = [f32; 3];
 
 const NONE: u32 = u32::MAX;
@@ -525,13 +527,18 @@ fn address(of: &[u32]) -> u64 {
 
 /// The city's models and where each stands; its random numbers go on.
 fn plan() -> (Rng, Vec<Vec<Quad>>, Vec<Instance>) {
+    plan_of([240, 40, 24])
+}
+
+/// The same of as many different buildings, cars and trees.
+fn plan_of(kinds: [usize; 3]) -> (Rng, Vec<Vec<Quad>>, Vec<Instance>) {
     let mut rng = Rng(0xC17);
     let mut models: Vec<Vec<Quad>> = Vec::new();
-    models.extend((0..240).map(|_| building(&mut rng)));
+    models.extend((0..kinds[0]).map(|_| building(&mut rng)));
     let cars = models.len();
-    models.extend((0..40).map(|_| car(&mut rng)));
+    models.extend((0..kinds[1]).map(|_| car(&mut rng)));
     let plants = models.len();
-    models.extend((0..24).map(|_| tree(&mut rng)));
+    models.extend((0..kinds[2]).map(|_| tree(&mut rng)));
     let ground = models.len();
     let mut q = Vec::new();
     patch(&mut q, [-20.0, 0.0, -20.0], [40.0, 0.0, 0.0], [0.0, 0.0, 40.0], [16, 16], |p| {
