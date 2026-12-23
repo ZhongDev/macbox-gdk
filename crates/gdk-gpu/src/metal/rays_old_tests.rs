@@ -376,3 +376,57 @@ fn a_tree_read_half_old_is_built_again_and_right() {
     let c = r.counts();
     assert!(valid(&r, top_at) && c.old.again == [1, 0] && c.bottoms_invalid == 1, "{c:?}");
 }
+
+/// What the looks tell of a tree in memory with a second buffer: nothing
+/// where it stays as it was read, and one that has other words under the same
+/// root once its work is done is built again; another tree by then is not
+/// taken for it.
+#[test]
+fn looks_tell_a_tree_that_was_read_half_old() {
+    let Some(m) = bridge("looks_tell_a_tree_that_was_read_half_old") else { return };
+    let r = with(m, ROOM, |r| r.looks = true);
+    let mut t = Spanned::new(m, false);
+    let mut rng = Rng(94);
+    let on: Vec<_> = (0..4).map(|i| Instance::of(&t.models[0], t.at, placed(&mut rng, 5.0), i)).collect();
+    let top_at = t.w.put(&top(&on, &mut rng));
+    let ask = Ask::Top { dest: top_at, instances: 4 };
+    let to = rays(&mut rng, 1000, 10.0);
+    let later = |then: &dyn Fn()| {
+        let before = r.counts().old;
+        let (mut s, mut keep) = (Stream::default(), Vec::new());
+        t.w.write(t.at, &t.models[1].words);
+        t.put(&mut s, 0, By::Copy);
+        r.record(&mut s, &mut keep, t.w.tables(), &[t.ask(0), ask]);
+        t.w.run(&mut s);
+        then();
+        for _ in 0..8 {
+            r.frame();
+            t.w.build(&r, &[]);
+        }
+        r.counts().old.since(&before)
+    };
+    let same = later(&|| ());
+    // The top level lies in the same span; the CPU wrote that long before.
+    assert_eq!((same.looked, same.before[1], same.later, same.again), ([1, 1], 0, [1, 0, 0], [0, 0]), "{same:?}");
+    println!("old before the caches were pushed out: {} of 1", same.before[0]);
+    // A triangle is another now, as if it had come late.
+    let mut words = t.models[0].words.clone();
+    words[32 + 16 * 1000] ^= 1;
+    let late = later(&|| t.w.write(t.at, &words));
+    assert_eq!((late.later, late.again), ([1, 1, 0], [1, 1]), "{late:?}");
+    assert_eq!(r.counts().bottoms_invalid, 0);
+    assert!(valid(&r, top_at), "the top level is built again too: {:?}", r.counts());
+    t.w.same(&r, top_at, &to, &t.w.walks(top_at, &to));
+    let other = later(&|| t.w.write(t.at, &t.models[1].words));
+    assert_eq!((other.later, other.again), ([0, 0, 1], [0, 0]), "{other:?}");
+    assert!(r.state().looked.is_empty() && r.state().due.is_empty());
+    // Nothing of that without the stats.
+    let r = small(m, ROOM);
+    t.w.write(t.at, &t.models[0].words);
+    t.w.build(&r, &[t.ask(0)]);
+    r.frame();
+    let s = r.state();
+    assert!(s.looked.is_empty() && s.due.is_empty() && s.again.is_empty());
+    drop(s);
+    assert_eq!((r.counts().old.looked, r.counts().old.doubled), ([0, 0], 1));
+}

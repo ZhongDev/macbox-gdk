@@ -38,7 +38,10 @@
 //! ([`FLUSH`]). That goes by the size of the caches, so what was built is held
 //! against the tree too: a triangle outside the root's box is left out, and a
 //! tree with more than a few of those is not valid and is built again once the
-//! work of then is done ([`State::looks`]).
+//! work of then is done ([`State::looks`]). With `MACBOX_METAL_STATS=2` such
+//! trees are also read before the caches are pushed out, after it, and when
+//! the build's work is done, which tells in the log whether any was old
+//! ([`Look`]).
 //!
 //! shortcut: an older tree is found under a new one's address only by the
 //! nodes it was seen to have, and only the nearest one before it.
@@ -61,8 +64,8 @@ const _: () = {
     assert!(LEAF_POINTER == 0x1FFF_FFFF && LEAF_PAIR == 1 << 31 && ROOT_POINTER == 0x3FFF_FFFF);
     assert!(gdk_formats::pagetable::LEVEL1 == 4096 && gdk_formats::pagetable::BLOCK == 4096 && size_of::<Entry>() == 24);
     assert!(size_of::<Miss>() == 32 && MISSES == 16);
-    assert!(size_of::<Args>() == 208 && size_of::<Job>() == 48 && size_of::<Rec>() == 48 && size_of::<Forget>() == 16);
-    assert!(Book::MISSES - Book::STATS == 512);
+    assert!(size_of::<Args>() == 216 && size_of::<Job>() == 48 && size_of::<Rec>() == 48 && size_of::<Forget>() == 16 && size_of::<Look>() == 32);
+    assert!(LOOKS == 4096 && Book::MISSES - Book::STATS == 512);
 };
 
 /// What the title's builder was asked for, once its dispatches are recorded.
@@ -104,14 +107,14 @@ fn top_nodes(instances: u32) -> u32 {
 }
 
 /// Why a structure is not valid, by bit of `why` in the kernels.
-pub(crate) const WHY: [&str; 11] = [
+pub(crate) const WHY: [&str; 12] = [
     "unknown", "stale", "overflow", "levels", "unnamed page", "split mismatch", "matrix", "odd node", "evicted", "part of a tree",
-    "outside its root box",
+    "outside its root box", "read half old",
 ];
 const UNKNOWN: u32 = 1;
 const EVICTED: u32 = 1 << 8;
-/// The reason of a tree that is built again by us.
-const LOOK_AGAIN: u32 = 1 << 10;
+/// The reasons of a tree that is built again by us.
+const LOOK_AGAIN: u32 = 1 << 10 | 1 << 11;
 
 /// Bytes copied to push the GPU's caches out: each is read and written, so
 /// twice as much goes through them. On an M5 Max 8 MiB were enough, in a
@@ -126,6 +129,10 @@ const FLUSH: u64 = 32 << 20;
 const STRAYED: u32 = 120;
 /// Frames a title has to build a top level again before we do.
 const TOP_AGAIN: u32 = 3;
+/// Trees looked at whose build's work is not done, and the frames after which
+/// one is given up: its list never ran.
+const LOOKS: u32 = 4096;
+const LOOK_FRAMES: u32 = 600;
 
 /// Bottom levels with a record, and bottom-level structures at once.
 const MOST_BOTTOMS: u32 = 65_536;
@@ -195,6 +202,7 @@ struct Args {
     rows_most: u32,
     forgets: u32,
     pad: u32,
+    looks: u64,
 }
 
 /// One tree to walk.
@@ -202,6 +210,7 @@ struct Args {
 #[derive(Clone, Copy, Default)]
 struct Job {
     va: u64,
+    /// Of a look, its number.
     structure_id: u64,
     /// Its first slot among the batch's corners.
     slot0: u32,
@@ -217,11 +226,28 @@ struct Job {
 
 /// Of a [`Job`]'s flags: its memory has a second buffer; its corners are held
 /// against the root box; it is taken whatever falls out; it is built again by
-/// us.
+/// us; a look's tree is a top level.
 const DOUBLED: u32 = 1;
 const GUARD: u32 = 2;
 const TAKE: u32 = 4;
 const AGAIN: u32 = 8;
+const TOP: u32 = 16;
+/// Which look it is, from bit 8 of the flags.
+const BEFORE: u32 = 0;
+const AFTER: u32 = 1 << 8;
+const LATER: u32 = 2 << 8;
+
+/// What the GPU found of a tree it looked at, by number modulo [`LOOKS`].
+#[repr(C)]
+struct Look {
+    number: u32,
+    /// 1: looked at before the caches were pushed out; 2: after.
+    state: u32,
+    before: u32,
+    after: u32,
+    root: u32,
+    pad: [u32; 3],
+}
 
 /// What is known of a bottom level, written by the GPU.
 #[repr(C)]
@@ -318,11 +344,15 @@ impl Book {
     /// second buffer; box nodes for a root that no walk gets past at 54; the
     /// farthest coordinate outside (as bits), without and with a second
     /// buffer, at 55. Trees built
-    /// again by us at 59, those then whole at 60.
+    /// again by us at 59, those then whole at 60. Bottom and top levels looked
+    /// at before and after the caches were pushed out at 61, those that
+    /// differed at 63; looked at later at 65, those that differed at 66, and
+    /// those of which another tree was there by then at 67.
     const STATS: usize = Self::OWNERS + RAY_TOPS as usize * 16;
     /// The places that could not be read ([`Miss`]), in turn.
     const MISSES: usize = Self::STATS + 512;
-    const BYTES: usize = Self::MISSES + MISSES as usize * size_of::<Miss>();
+    const LOOKS: usize = Self::MISSES + MISSES as usize * size_of::<Miss>();
+    const BYTES: usize = Self::LOOKS + LOOKS as usize * size_of::<Look>();
 }
 
 const _: () = assert!(Book::NAMES_EACH == 2048 * 4);
@@ -350,10 +380,11 @@ enum Kernel {
     Place = 11,
     Crown = 12,
     Stand = 13,
+    Look = 14,
     #[cfg(test)]
-    Trace = 14,
+    Trace = 15,
     #[cfg(test)]
-    Put = 15,
+    Put = 16,
 }
 
 /// Beside the dispatch before.
@@ -548,6 +579,18 @@ struct Bottom {
     strayed: Option<u32>,
 }
 
+/// A tree looked at whose build's work is not known to be done.
+struct Looked {
+    number: u32,
+    dest: u64,
+    structure: Arc<Structure>,
+    rec: u32,
+    hold: Arc<()>,
+    frame: u32,
+    /// The work that wrote it, once it was seen to have run.
+    done: Option<u64>,
+}
+
 struct Top {
     k: u32,
     generation: u32,
@@ -609,6 +652,10 @@ struct State {
     /// which their records are looked for.
     refused: u32,
     seek: u32,
+    /// With [`Rays::looks`]: the trees looked at, and those due once more.
+    looked: Vec<Looked>,
+    due: Vec<Looked>,
+    look: u32,
     flusher: Option<Arc<Buffer>>,
     logged: Counts,
     counts: Counts,
@@ -709,6 +756,13 @@ pub(crate) struct Old {
     pub(crate) no_box: u32,
     /// Built again by us, and those that were whole then.
     pub(crate) again: [u32; 2],
+    /// Bottom and top levels looked at, and those that were old before the
+    /// caches were pushed out.
+    pub(crate) looked: [u32; 2],
+    pub(crate) before: [u32; 2],
+    /// Bottom levels looked at when their work was done, those that had been
+    /// read half old in spite of it, and those gone by then.
+    pub(crate) later: [u32; 3],
 }
 
 impl Old {
@@ -721,14 +775,25 @@ impl Old {
             farthest: self.farthest,
             no_box: self.no_box.wrapping_sub(was.no_box),
             again: two(self.again, was.again),
+            looked: two(self.looked, was.looked),
+            before: two(self.before, was.before),
+            later: std::array::from_fn(|i| self.later[i].wrapping_sub(was.later[i])),
         }
     }
 
     pub(crate) fn line(&self) -> String {
         let [one, two] = self.outside;
         let far = |i: usize| f32::from_bits(self.farthest[i]);
+        let looked = match (self.looked, self.later) {
+            ([0, 0], [0, 0, 0]) => String::new(),
+            ([bottoms, tops], [later, old, gone]) => format!(
+                "; looked at {bottoms}+{tops} of them: old before that {}+{}, looked at {later} again when the work was done: \
+                 still old after it {old}, another tree by then {gone}",
+                self.before[0], self.before[1]
+            ),
+        };
         format!(
-            "trees at memory with a second Metal buffer {}, GPU caches pushed out for them {} times; \
+            "trees at memory with a second Metal buffer {}, GPU caches pushed out for them {} times{looked}; \
              triangles outside their tree's root box, left out: {} in {} trees with a second buffer (farthest coordinate {:.4e}), \
              {} in {} others ({:.4e}); trees whose root has no box to go by {}; built again for that {}, whole then {}",
             self.doubled, self.flushes, two[0], two[1], far(1), one[0], one[1], far(0), self.no_box, self.again[0], self.again[1],
@@ -788,6 +853,9 @@ pub(crate) struct Rays {
     flush: bool,
     /// Corners are held against the root box (`MACBOX_HW_RAYS_GUARD`).
     guard: bool,
+    /// Such trees are looked at before, after and later
+    /// (`MACBOX_METAL_STATS=2`).
+    looks: bool,
 }
 
 static RAYS: OnceLock<Option<Rays>> = OnceLock::new();
@@ -879,7 +947,7 @@ pub(crate) fn record(stream: &mut Stream, keep: &mut Vec<Arc<Lease>>, tables: (u
 pub(crate) fn owes() -> bool {
     rays().is_some_and(|r| {
         let s = r.state();
-        !s.pending.is_empty() || !s.owed.is_empty() || !s.again.is_empty()
+        !s.pending.is_empty() || !s.owed.is_empty() || !s.again.is_empty() || !s.due.is_empty()
     })
 }
 
@@ -955,6 +1023,7 @@ impl Rays {
             }),
             flush: crate::mac_switches::hw_rays_flush(),
             guard: crate::mac_switches::hw_rays_guard(),
+            looks: crate::pipeline::profile_id::on(),
         };
         // SAFETY: inside the ray data, which nothing else has yet.
         unsafe { &*((r.data.cpu + AT_MARK as usize) as *const AtomicU32) }.store(MARK, Ordering::Relaxed);
@@ -1319,8 +1388,8 @@ impl Rays {
             }
         }
         let (mut bottoms, mut tops) = (Vec::new(), Vec::new());
-        // Whether one is at memory with a second buffer.
-        let mut old = false;
+        // Those at memory with a second buffer, to look at.
+        let (mut old, mut looks) = (false, Vec::new());
         for (i, &ask) in asks.iter().enumerate() {
             let dest = ask.dest();
             if last[&dest] != i {
@@ -1372,11 +1441,20 @@ impl Rays {
             } else if doubled[i] {
                 s.counts.old.doubled += 1;
                 old = true;
+                if self.looks && i >= ours {
+                    looks.push(dest);
+                }
             }
         }
         // A top level that made way for another of the same recording.
         tops.retain(|(dest, ..)| s.tops.contains_key(dest));
-        if forgets.is_empty() && bottoms.is_empty() && tops.is_empty() {
+        let mut looks = if tables.0 == 0 {
+            [Vec::new(), Vec::new()]
+        } else {
+            let tops: Vec<_> = tops.iter().map(|t| (t.0, t.4)).collect();
+            self.look_jobs(s, &looks, &bottoms, &tops, &last, &mut holds)
+        };
+        if forgets.is_empty() && bottoms.is_empty() && tops.is_empty() && looks[1].is_empty() {
             return;
         }
 
@@ -1384,6 +1462,7 @@ impl Rays {
         // and one more for what is forgotten, the jobs, which job each 64
         // slots of corners are of.
         let mut batches = batches(&mut bottoms);
+        let mut look_batches = looks.each_mut().map(|l| self::batches(l));
         // Room to work in for the largest of them, before anything says that
         // they are built.
         let (mut work_len, mut scratch_len) = (0, 0);
@@ -1392,15 +1471,21 @@ impl Rays {
             work_len = work_len.max(BatchRoom::of(batch.len() as u32, slots).bytes);
             scratch_len = scratch_len.max(holds.structures[batch.clone()].iter().map(|l| align(l.scratch)).sum());
         }
+        for (jobs, batches) in looks.iter().zip(&look_batches) {
+            for batch in batches {
+                let slots = jobs[batch.clone()].iter().map(|j| j.most).sum();
+                work_len = work_len.max(BatchRoom::of(batch.len() as u32, slots).corners);
+            }
+        }
         for (.., nodes, object) in &tops {
             work_len = work_len.max(TopRoom::of(*nodes, object.most).bytes);
             scratch_len = scratch_len.max(object.scratch);
         }
         let none = SharedBuffer { handle: 0, gpu: 0, cpu: 0 };
         let (mut work, mut scratch) = (none, none);
-        if !bottoms.is_empty() || !tops.is_empty() {
+        if work_len != 0 {
             let rooms = self.room(&mut s.work, &mut s.work_len, work_len, &mut holds);
-            match (rooms, self.room(&mut s.scratch, &mut s.scratch_len, scratch_len, &mut holds)) {
+            match (rooms, self.room(&mut s.scratch, &mut s.scratch_len, scratch_len.max(1), &mut holds)) {
                 (Some(w), Some(b)) => (work, scratch) = (w, b),
                 _ => {
                     tracing::warn!(work_len, scratch_len, "metal rays: no memory to build structures in");
@@ -1408,12 +1493,13 @@ impl Rays {
                         self.forget(s, dest, Gone::NoRoom, &mut forgets);
                     }
                     batches.clear();
+                    look_batches = Default::default();
                 }
             }
         }
         let args_each = align(size_of::<Args>() as u64) as usize;
-        let jobs_at = args_each * (batches.len() + tops.len() + 1);
-        let forgets_at = jobs_at + (bottoms.len() + tops.len()) * size_of::<Job>();
+        let jobs_at = args_each * (batches.len() + tops.len() + look_batches.iter().map(Vec::len).sum::<usize>() + 1);
+        let forgets_at = jobs_at + (bottoms.len() + tops.len() + looks.iter().map(Vec::len).sum::<usize>()) * size_of::<Job>();
         let groups_at = forgets_at + forgets.len() * size_of::<Forget>();
         let groups: usize = bottoms.iter().map(|j| j.most as usize / 64).sum();
         let Some((len, memory)) = self.pool.take(groups_at + groups * 4) else {
@@ -1443,6 +1529,7 @@ impl Rays {
             names: book(Book::NAMES),
             owners: book(Book::OWNERS),
             stats: book(Book::STATS),
+            looks: book(Book::LOOKS),
             dir_mask: DIRECTORY - 1,
             frame: s.frame,
             ..Default::default()
@@ -1462,8 +1549,32 @@ impl Rays {
         let (mut job_at, mut group_at) = (jobs_at, groups_at);
         // Everything read from here on is read after the caches are pushed
         // out: the trees asked for, and the roots of those a top level names.
-        if self.flush && old {
-            self.push_out(s, stream, &mut holds);
+        for (turn, (jobs, batches)) in looks.iter().zip(look_batches).enumerate() {
+            if turn == 1 && self.flush && (old || !jobs.is_empty()) {
+                self.push_out(s, stream, &mut holds);
+            }
+            for batch in batches {
+                let jobs = &jobs[batch];
+                let n = jobs.len() as u32;
+                let slots: u32 = jobs.iter().map(|j| j.most).sum();
+                let BatchRoom { counts, queue, .. } = BatchRoom::of(n, slots);
+                write(job_at, bytes_of(jobs));
+                let args = place(&Args {
+                    jobs: memory.gpu + job_at as u64,
+                    tail: work.gpu,
+                    counts: work.gpu + counts,
+                    queue: work.gpu + queue,
+                    queue_most: slots,
+                    kind: 2,
+                    ..base
+                });
+                job_at += size_of_val(jobs);
+                let mut steps = vec![beside(Kernel::Begin, 1), after(Kernel::Seed, n)];
+                levels(&mut steps);
+                steps.push(after(Kernel::Look, n));
+                stream.ray_kernels(args, (work.handle, LEVEL_GROUPS), &steps);
+                stream.barrier();
+            }
         }
         for batch in batches {
             // A job's structure is held at the same index.
@@ -1551,9 +1662,67 @@ impl Rays {
         }
     }
 
-    /// Once a frame: which trees are to be built again.
+    /// The looks a recording takes: at the trees of `dests` before the caches
+    /// are pushed out, and after it at them and at those looked at before whose
+    /// work is done.
+    fn look_jobs(
+        &self,
+        s: &mut State,
+        dests: &[u64],
+        bottoms: &[Job],
+        tops: &[(u64, u32)],
+        asked: &std::collections::HashMap<u64, usize>,
+        holds: &mut Holds,
+    ) -> [Vec<Job>; 2] {
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for l in std::mem::take(&mut s.due) {
+            // Another is there by now, or is built there by this recording.
+            let same = s.bottoms.get(&l.dest).and_then(|b| b.live.as_ref()).is_some_and(|b| b.serial == l.structure.serial);
+            if !same || asked.contains_key(&l.dest) {
+                continue;
+            }
+            after.push(Job {
+                va: l.dest,
+                structure_id: l.number.into(),
+                most: l.structure.most,
+                nodes_most: l.structure.most,
+                rec: l.rec,
+                serial: l.structure.serial,
+                flags: LATER,
+                ..Default::default()
+            });
+            holds.structures.push(l.structure);
+            holds.recs.push(l.hold);
+        }
+        for &dest in dests {
+            if s.looked.len() >= LOOKS as usize / 2 {
+                break;
+            }
+            s.look = s.look.wrapping_add(1).max(1);
+            let number = s.look;
+            let of = |most: u32, flags: u32| Job { va: dest, structure_id: number.into(), most, nodes_most: most, flags, ..Default::default() };
+            let job = if let Some(j) = bottoms.iter().find(|j| j.va == dest) {
+                if let Some(b) = s.bottoms.get(&dest)
+                    && let Some(structure) = b.live.clone()
+                {
+                    s.looked.push(Looked { number, dest, structure, rec: b.rec, hold: b.hold.clone(), frame: s.frame, done: None });
+                }
+                of(j.most, 0)
+            } else if let Some(t) = tops.iter().find(|t| t.0 == dest) {
+                of(t.1, TOP)
+            } else {
+                continue;
+            };
+            before.push(Job { flags: job.flags | BEFORE, ..job });
+            after.push(Job { flags: job.flags | AFTER, ..job });
+        }
+        [before, after]
+    }
+
+    /// Once a frame: which trees are to be built again, and which looked at
+    /// once more.
     fn look_again(&self, s: &mut State) {
-        let refused = self.stat(2 + 10);
+        let refused = self.stat(2 + 10).wrapping_add(self.stat(66));
         // A count may be seen before the record it is of.
         if std::mem::replace(&mut s.refused, refused) != refused {
             s.seek = 3;
@@ -1593,6 +1762,20 @@ impl Rays {
             }
             wait
         });
+        for mut l in std::mem::take(&mut s.looked) {
+            let at = |field: usize| {
+                let at = Book::LOOKS + (l.number % LOOKS) as usize * size_of::<Look>() + field;
+                self.word(at).load(Ordering::Acquire)
+            };
+            if l.done.is_none() && at(std::mem::offset_of!(Look, state)) == 2 && at(std::mem::offset_of!(Look, number)) == l.number {
+                l.done = Some(super::queue::pending_token());
+            }
+            match l.done {
+                Some(token) if super::queue::token_finished(token) => s.due.push(l),
+                None if frame.wrapping_sub(l.frame) > LOOK_FRAMES => {}
+                _ => s.looked.push(l),
+            }
+        }
     }
 
     fn frame(&self) {
@@ -1772,6 +1955,9 @@ impl Rays {
                 no_box: stat(54),
                 farthest: two(55),
                 again: two(59),
+                looked: two(61),
+                before: two(63),
+                later: [stat(65), stat(66), stat(67)],
                 ..s.counts.old
             },
             ..s.counts

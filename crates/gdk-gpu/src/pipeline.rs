@@ -1561,7 +1561,7 @@ mod make;
 // mac: the bridge profiler's compute pipeline id (`MACBOX_METAL_STATS=2`);
 // plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
-mod profile_id;
+pub(crate) mod profile_id;
 #[cfg(windows)]
 pub(crate) mod no_depth_write;
 #[cfg(any(windows, test))]
