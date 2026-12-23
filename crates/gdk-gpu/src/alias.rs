@@ -1346,7 +1346,7 @@ mod tests {
 
     #[test]
     fn aliased_gpu_writes_notify_overlapping_texture_tracker() {
-        if !crate::watch::rosetta() || !crate::watch::fault_tracking() {
+        if !crate::watch::rosetta() || !crate::watch::fault_tracking() || host().is_none() {
             return;
         }
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
@@ -1540,7 +1540,7 @@ mod tests {
 
     #[test]
     fn aliased_shadow_refreshes_widened_rgb32_view() {
-        if !crate::watch::rosetta() {
+        if !crate::watch::rosetta() || host().is_none() {
             return;
         }
         let len = PAGE;
