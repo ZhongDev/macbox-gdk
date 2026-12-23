@@ -16,13 +16,14 @@
 # that touches next to no memory, so that the GPU hardly ever comes to rest;
 # the last line says for how much of the time that queue had work.
 #
-# What it gave on an M5 Max with macOS 27.2, in 500 rounds a column of each
-# table, the other queue at work 99.5% of the time: every barrier, fence and
-# event of Metal 3 leaves most words old, 54 to 100% by the size, and so do
+# What it gave on an M5 Max with macOS 27.2, in 900 rounds a column of each
+# table, the other queue at work 99% of the time: every barrier, fence and
+# event of Metal 3 leaves half to all of the words old (half where 4 MiB are
+# read in another command buffer and the GPU has no other work), and so do
 # 2.6 ms of other work. None is old once the GPU has waited for a shared event,
 # whether it had other work or not (0.14 to 0.23 ms from idle, 0.05 to 0.07 ms
 # beside other work, and it splits the command buffer), after a copy of 16 MiB
-# (0.03 to 0.07 ms; 8 MiB left a few old in 4 of 6000 rounds), after a wait of
+# (0.03 to 0.07 ms; 8 MiB left a few old in 6 of 10800 rounds), after a wait of
 # the CPU, and behind Metal 4's barrier for resource aliases.
 #
 # How to read it: the share of words that were still the old ones, and in how
