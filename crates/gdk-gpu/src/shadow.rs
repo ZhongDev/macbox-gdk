@@ -2751,6 +2751,16 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     drop(gone);
 }
 
+/// Where of its 256 entries [`buffer_holding`]'s exact cache keeps
+/// `[address, end)`. By the top byte of the product, which every bit of the
+/// address reaches: its low byte is only the address's low byte, the same for
+/// all aligned addresses.
+#[inline]
+fn exact_slot(address: u64, end: u64) -> usize {
+    let len = end.wrapping_sub(address);
+    ((address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) ^ (len & 255)) as usize
+}
+
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.
 pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     const RANGE_SETS: usize = 32;
@@ -2815,7 +2825,7 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
         static HOLD_CACHE: std::cell::RefCell<HoldCache> = const { std::cell::RefCell::new(HoldCache::new()) };
     }
     let set_idx = ((address >> 16) as usize) & (RANGE_SETS - 1);
-    let slot = (address.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ end) as usize & 255;
+    let slot = exact_slot(address, end);
     let cached = HOLD_CACHE.with(|c| {
         let mut g = c.borrow_mut();
         if let Some(hit) = g.mru.matches(epoch, address, end) {
@@ -5886,6 +5896,21 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(ranges_disjoint(&[(0x1000, 0x1000), (0x2000, 0x1000)]));
         assert!(ranges_disjoint(&[(0x2000, 0x1000), (0x1000, 0x1000)]));
         assert!(!ranges_disjoint(&[(0x1000, 0x1500), (0x2000, 0x1000)]));
+    }
+
+    /// Aligned addresses do not share an entry of the exact cache, whatever
+    /// their alignment, nor do two lengths at one address.
+    #[test]
+    fn aligned_addresses_have_cache_entries_of_their_own() {
+        for align in [16u64, 256, 0x1000, 0x1_0000] {
+            let slots: std::collections::BTreeSet<usize> =
+                (0..10).map(|n| 0x1_4000_0000 + n * align).map(|a| exact_slot(a, a + 256)).collect();
+            assert_eq!(slots.len(), 10, "{align} bytes apart");
+            assert!(slots.iter().all(|&s| s < 256));
+        }
+        let a = 0x1_4000_0000u64;
+        assert_ne!(exact_slot(a, a + 16), exact_slot(a, a + 64));
+        assert!(exact_slot(u64::MAX, u64::MAX) < 256);
     }
 
     #[test]
