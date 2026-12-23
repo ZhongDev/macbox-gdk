@@ -423,7 +423,7 @@ fn looks_tell_a_tree_that_was_read_half_old() {
     assert_eq!((other.later, other.again), ([0, 0, 1], [0, 0]), "{other:?}");
     assert!(r.state().looked.is_empty() && r.state().due.is_empty());
     // Nothing of that without the stats.
-    let r = small(m, ROOM);
+    let r = with(m, ROOM, |r| r.looks = false);
     t.w.write(t.at, &t.models[0].words);
     t.w.build(&r, &[t.ask(0)]);
     r.frame();
