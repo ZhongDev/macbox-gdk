@@ -134,6 +134,8 @@ struct List {
     /// mac: what the list recorded for Metal (`MACBOX_GPU=metal`, [`metal`]).
     #[cfg(windows)]
     metal: std::sync::Mutex<Option<metal::Recording>>,
+    /// What it recorded since it was last closed or reset.
+    counts: Counts,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -581,6 +583,7 @@ fn new_list(
             (!pipeline.is_null() && metal_lists())
                 .then(|| metal::recording_with_pipeline(pipeline)),
         ),
+        counts: Default::default(),
     });
     #[cfg(windows)]
     take_side(&list);
@@ -635,6 +638,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 #[cfg(windows)]
 extern "system" fn close(this: This) -> HRESULT {
+    add_counts(this);
     if let Some(host) = host_list(this) {
         end_hoist(this);
         host.close();
@@ -642,7 +646,8 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 #[cfg(not(windows))]
-extern "system" fn close(_: This) -> HRESULT {
+extern "system" fn close(this: This) -> HRESULT {
+    add_counts(this);
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -653,6 +658,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if crate::mask_count::on() {
         crate::mask_count::reset(this, pipeline);
     }
+    add_counts(this);
     // A queue may still hold what the list recorded (`restart`, `leave`).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -1392,8 +1398,8 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     state::dispatch_x(this, x, y, z, flags);
     #[cfg(not(windows))]
     {
-        let _ = (this, x, y, z, flags);
-        count_dispatch();
+        let _ = (x, y, z, flags);
+        count_dispatch(this);
     }
 }
 
@@ -1886,25 +1892,25 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
-        super::count_draw();
+        super::count_draw(this);
         super::count_masked(this);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        super::count_dispatch();
+        super::count_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z));
     }
     /// `DispatchX` with its console flags (`State::dispatch_x`).
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
-        super::count_dispatch();
+        super::count_dispatch(this);
         with_state(this, |list, s| s.dispatch_x(list, x, y, z, flags));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        super::count_draw();
+        super::count_draw(this);
         super::count_masked(this);
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1922,7 +1928,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
-        super::count_draw();
+        super::count_draw(this);
         super::count_masked(this);
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1939,7 +1945,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
-        super::count_draw();
+        super::count_draw(this);
         super::count_masked(this);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
@@ -1976,9 +1982,47 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
-fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TITLE_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// Draws and dispatches recorded into a list and not yet in the totals
+/// ([`take_counts`], [`title_draws`]): added there when it is closed, reset or
+/// freed. Threads that record at once would otherwise pass the totals' cache
+/// line around with every call.
+#[derive(Default)]
+struct Counts {
+    draws: std::sync::atomic::AtomicU64,
+    dispatches: std::sync::atomic::AtomicU64,
+}
+
+impl Counts {
+    fn add_up(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let draws = self.draws.swap(0, Relaxed);
+        if draws != 0 {
+            DRAWS.fetch_add(draws, Relaxed);
+            TITLE_DRAWS.fetch_add(draws, Relaxed);
+        }
+        let dispatches = self.dispatches.swap(0, Relaxed);
+        if dispatches != 0 {
+            DISPATCHES.fetch_add(dispatches, Relaxed);
+        }
+    }
+}
+
+impl Drop for Counts {
+    fn drop(&mut self) {
+        self.add_up();
+    }
+}
+
+fn counts(this: This) -> &'static Counts {
+    // SAFETY: the title passes one of our lists, which outlives the call; no
+    // caller keeps the reference past it.
+    unsafe { &(*this.cast::<List>()).counts }
+}
+fn add_counts(this: This) {
+    counts(this).add_up();
+}
+fn count_draw(this: This) {
+    counts(this).draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// mac: a draw recorded into `list`, for `MACBOX_MASK_COUNT=1`
@@ -1994,8 +2038,8 @@ fn count_masked(list: This) {
 /// dispatches, counted per frame for the log.
 /// shortcut: dropped until their shaders translate.
 #[cfg(not(windows))]
-extern "system" fn draw(_: This) {
-    count_draw();
+extern "system" fn draw(this: This) {
+    count_draw(this);
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2016,7 +2060,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    count_draw();
+    count_draw(this);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2088,25 +2132,25 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn count_dispatch(this: This) {
+    counts(this).dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(not(windows))]
-extern "system" fn dispatch(_: This) {
-    count_dispatch();
+extern "system" fn dispatch(this: This) {
+    count_dispatch(this);
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TITLE_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
-/// recorded since the last call.
+/// in lists closed (or reset, or freed) since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
 }
 
-/// Cumulative draws recorded by the title (used under `MACBOX_GPU=metal`
+/// Cumulative draws of the title's closed lists (used under `MACBOX_GPU=metal`
 /// where D3D12's `draw::drawn` stays 0).
 #[cfg(windows)]
 pub(crate) fn title_draws() -> u64 {
@@ -2388,6 +2432,37 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Draws and dispatches are counted in their list and added up once: when
+    /// it is closed, or reset or freed without that.
+    #[test]
+    fn a_lists_draws_are_added_up_when_it_closes_or_goes() {
+        let null = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        // Other tests only ever add to this one.
+        let total = || TITLE_DRAWS.load(Ordering::Relaxed);
+        let own = || (counts(list).draws.load(Ordering::Relaxed), counts(list).dispatches.load(Ordering::Relaxed));
+        let record = || {
+            (0..3).for_each(|_| count_draw(list));
+            count_dispatch(list);
+            assert_eq!(own(), (3, 1));
+            total()
+        };
+        let before = record();
+        assert_eq!(close(list), S_OK);
+        assert_eq!(own(), (0, 0), "added up at close, and not again");
+        assert!(total() >= before + 3);
+        let before = record();
+        assert_eq!(reset(list, allocator, null), S_OK);
+        assert_eq!(own(), (0, 0), "added up at a reset without a close");
+        assert!(total() >= before + 3);
+        let before = record();
+        assert_eq!(list_release(list), 0);
+        assert!(total() >= before + 3, "added up when freed");
+        allocator_release(allocator);
     }
 
     #[test]

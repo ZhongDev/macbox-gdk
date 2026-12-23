@@ -2177,12 +2177,14 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 }
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
+    super::add_counts(this);
     let uploads = list_uploads(this);
     with_state(this, |r| r.close_with(uploads));
     crate::object::S_OK
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
+    super::add_counts(this);
     // Drop the list's upload references; any segments already submitted retain
     // their own `Arc<Upload>` clones until the GPU finishes running them.
     // SAFETY: called from the list's own methods.
@@ -2453,7 +2455,7 @@ impl Recording {
 }
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
-    super::count_draw();
+    super::count_draw(this);
     super::count_masked(this);
     with_snap(this, "draw", |r| {
         if r.topology == RECTANGLE_LIST
@@ -2482,7 +2484,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
-    super::count_draw();
+    super::count_draw(this);
     super::count_masked(this);
     with_snap(this, "draw_indexed", |r| {
         if r.topology == RECTANGLE_LIST
@@ -2539,7 +2541,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 /// one-dimensional and the title's mesh programs take `x` groups only, so
 /// it runs (x, 1, 1), as the D3D12 path does (`list::dispatch_mesh`).
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-    super::count_draw();
+    super::count_draw(this);
     super::count_masked(this);
     if y.wrapping_mul(z) != 1 {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2736,13 +2738,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
 }
 
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    super::count_dispatch();
+    super::count_dispatch(this);
     dispatch_with(this, [x, y, z], 0);
 }
 
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     crate::sync_census::note(crate::sync_census::Site::DispatchX, flags, 0, 0, 0);
-    super::count_dispatch();
+    super::count_dispatch(this);
     dispatch_with(this, [x, y, z], flags);
 }
 
@@ -3553,7 +3555,7 @@ impl Recording {
 }
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
-    super::count_draw();
+    super::count_draw(this);
     // A draw or mesh signature is one draw under the mask, as on the D3D12
     // path (`list::run_indirect`); dispatches (2, the console's 105) are none.
     if let Some((_, [[kind, ..]])) = crate::signature::layout(signature)
@@ -5438,6 +5440,33 @@ mod tests {
                 crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
             }
         }
+    }
+
+    /// Every kind of draw and dispatch counts in its list, and the list's
+    /// close and reset add them up.
+    #[test]
+    fn draws_count_in_their_list_until_it_closes() {
+        let Some((_, list)) = TestList::new("draws_count_in_their_list_until_it_closes") else { return };
+        let (list, null) = (list.list, std::ptr::null());
+        let own = || {
+            let c = super::super::counts(list);
+            (c.draws.load(Ordering::Relaxed), c.dispatches.load(Ordering::Relaxed))
+        };
+        let record = || {
+            draw(list, 3, 1, 0, 0);
+            draw_indexed(list, 3, 1, 0, 0, 0);
+            dispatch_mesh(list, 1, 1, 1);
+            execute_indirect(list, null, 1, null, 0, null, 0);
+            dispatch(list, 1, 1, 1);
+            dispatch_x(list, 1, 1, 1, 0);
+            assert_eq!(own(), (4, 2));
+        };
+        record();
+        close(list);
+        assert_eq!(own(), (0, 0));
+        record();
+        reset(list, null, null);
+        assert_eq!(own(), (0, 0));
     }
 
     /// The 4-byte texels of one slice of `tex`'s level 0.

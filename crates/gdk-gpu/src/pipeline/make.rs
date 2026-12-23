@@ -515,6 +515,14 @@ pub(crate) fn take_lasting() -> [u64; 3] {
     [kept, lost, us / 1000]
 }
 
+/// Whether this is the first use of `p`. Every draw asks, so it is only
+/// written the first time: a write takes the flag, and what lies beside it,
+/// from the other threads that draw with `p`.
+#[inline]
+fn first_use(p: &Pending) -> bool {
+    !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed)
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -526,7 +534,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn ready_in(p: &Arc<Pending>, frame: u64, lasting_cap: Option<Duration>) -> Option<&HostPipeline> {
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
-    if !p.used.swap(true, Ordering::Relaxed) {
+    if first_use(p) {
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);
@@ -572,7 +580,7 @@ pub(crate) fn made_metal(p: &Pending) -> Option<&super::metal::MetalPipeline> {
 /// [`ready`] notes for the pipelines it gives: listed for an early start in
 /// later runs.
 pub(crate) fn note_use(p: &Pending) {
-    if !p.used.swap(true, Ordering::Relaxed) {
+    if first_use(p) {
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);
@@ -1150,6 +1158,23 @@ mod tests {
         let p = Arc::new(Pending::new(vec![shader], None, &[]));
         p.make_delay_ms.store(delay_ms, Ordering::Relaxed);
         p
+    }
+
+    /// Of all the uses of a pipeline, on any threads, one is the first.
+    #[test]
+    fn a_pipeline_has_one_first_use() {
+        let p = slow("cs", 0);
+        let firsts = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let n = (0..1000).filter(|_| first_use(&p)).count();
+                    firsts.fetch_add(n, Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(firsts.into_inner(), 1);
+        assert!(p.used.load(Ordering::Relaxed));
     }
 
     /// Waits until `p` is made, for tests that leave it being made.
