@@ -2,7 +2,8 @@
 //! pass the same few words from core to core with every call.
 //!
 //! `MACBOX_SPLIT_LOCKS=0` (`crate::mac_switches::split_locks`) puts every
-//! thread and every key in the first part: one lock for all, as before.
+//! thread and every key in the first part, and who changes something takes
+//! that part alone: one lock for all, as before.
 
 use std::cell::{Cell, UnsafeCell};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -68,6 +69,8 @@ const PARTS: usize = 32;
 /// is a lock for each part: who reads shares its thread's part, who changes
 /// the value holds them all.
 ///
+/// Without the switch the first part is all there is, and no gate.
+///
 /// Who wants it alone closes the gate first, so that it waits for those who
 /// read now and not for each part's next reader too: without that an
 /// unmapping while eight threads copied views waited four times as long as
@@ -88,7 +91,8 @@ pub(crate) struct PartLock<T> {
 }
 
 // SAFETY: as for `RwLock`. The value is read only while a part is held shared
-// and changed only while all are held alone.
+// and changed only while all that readers use are held alone: without the
+// switch the first, as `part` gives nobody another then.
 unsafe impl<T: Send + Sync> Sync for PartLock<T> {}
 
 /// A [`PartLock`] held shared.
@@ -102,9 +106,13 @@ pub(crate) struct Shared<'a, T> {
 pub(crate) struct Alone<'a, T> {
     lock: &'a PartLock<T>,
     // Let go of in this order.
-    _parts: [RwLockWriteGuard<'a, ()>; PARTS],
-    _open: Open<'a>,
-    _gate: RwLockWriteGuard<'a, ()>,
+    _first: RwLockWriteGuard<'a, ()>,
+    /// The other parts and the gate, with the switch.
+    _others: Option<(
+        [RwLockWriteGuard<'a, ()>; PARTS - 1],
+        Open<'a>,
+        RwLockWriteGuard<'a, ()>,
+    )>,
     _once: Once,
 }
 
@@ -162,18 +170,28 @@ impl<T> PartLock<T> {
 
     pub(crate) fn write(&self) -> Alone<'_, T> {
         let _once = Once::enter(self);
+        if !crate::mac_switches::split_locks() {
+            // Read once, so every reader there is or will be is in this part.
+            let _first = self.parts[0].0.write().unwrap_or_else(|e| e.into_inner());
+            return Alone {
+                lock: self,
+                _first,
+                _others: None,
+                _once,
+            };
+        }
         let (closed, gate) = &self.gate.0;
         // One at a time from here.
-        let _gate = gate.write().unwrap_or_else(|e| e.into_inner());
+        let gate = gate.write().unwrap_or_else(|e| e.into_inner());
         closed.store(true, Relaxed);
-        let _open = Open(closed);
+        let open = Open(closed);
         let mut patience = Patience::default();
-        let _parts = std::array::from_fn(|i| patience.alone(&self.parts[i].0));
+        let _first = patience.alone(&self.parts[0].0);
+        let others = std::array::from_fn(|i| patience.alone(&self.parts[i + 1].0));
         Alone {
             lock: self,
-            _parts,
-            _open,
-            _gate,
+            _first,
+            _others: Some((others, open, gate)),
             _once,
         }
     }
@@ -192,14 +210,14 @@ impl<T> Deref for Alone<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        // SAFETY: we hold every part alone.
+        // SAFETY: we hold every part that readers use alone.
         unsafe { &*self.lock.value.get() }
     }
 }
 
 impl<T> DerefMut for Alone<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: we hold every part alone.
+        // SAFETY: we hold every part that readers use alone.
         unsafe { &mut *self.lock.value.get() }
     }
 }
@@ -443,6 +461,28 @@ mod tests {
         std::thread::scope(|s| _ = s.spawn(|| assert!(lock.try_read().is_none())));
         drop(alone);
         assert!(lock.try_read().is_some());
+    }
+
+    /// Who changes the value holds every part, or without the switch the one
+    /// that all readers share, and no more: the one lock there was before.
+    #[test]
+    fn a_writer_holds_the_parts_that_readers_use() {
+        let lock = PartLock::new(0);
+        let used = if crate::mac_switches::split_locks() {
+            PARTS
+        } else {
+            1
+        };
+        let held = lock.write();
+        let taken = |p: &Apart<RwLock<()>>| p.0.try_read().is_err();
+        assert!((0..PARTS).all(|i| taken(&lock.parts[i]) == (i < used)));
+        drop(held);
+        assert!(!lock.parts.iter().any(taken) && !lock.gate.0.0.load(SeqCst));
+        let parts = Mutex::new(std::collections::BTreeSet::new());
+        std::thread::scope(|s| {
+            (0..PARTS).for_each(|_| _ = s.spawn(|| parts.lock().unwrap().insert(part())));
+        });
+        assert!(parts.lock().unwrap().iter().all(|&part| part < used));
     }
 
     /// Asking again could wait for ever, so the tests must never do it.

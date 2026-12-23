@@ -22,9 +22,8 @@
 //! while no, four or eight threads write constant views.
 //!
 //! `MACBOX_SPLIT_LOCKS=0` runs the first part with one lock for all threads,
-//! as it was. The second part's lock in parts is then one lock too, and who
-//! takes one alone still pays for all its parts, some 80 ns more than for the
-//! lock there was before.
+//! as it was. The second part's lock in parts is then one lock too, for who
+//! reads and for who takes it alone.
 //!
 //! Not modelled: what a title does between two calls (here nothing, so the
 //! threads meet at the locks far more often than a title's do), and how many
