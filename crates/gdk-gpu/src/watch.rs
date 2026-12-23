@@ -738,18 +738,14 @@ impl Drop for StripeLock {
 }
 
 fn page_lock(stripe: usize) -> StripeLock {
-    let guard = match PAGE_LOCKS[stripe].try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let g = spun(|| PAGE_LOCKS[stripe].try_lock().ok())
-                .unwrap_or_else(|| PAGE_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner()));
-            let us = waited_for_guards(started);
-            DIAG[0].fetch_add(us, Ordering::Relaxed);
-            g
-        }
-    };
+    let lock = &PAGE_LOCKS[stripe];
+    let guard = got(lock.try_lock()).unwrap_or_else(|| {
+        let started = std::time::Instant::now();
+        let guard = spun(|| got(lock.try_lock())).unwrap_or_else(|| lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let us = waited_for_guards(started);
+        DIAG[0].fetch_add(us, Ordering::Relaxed);
+        guard
+    });
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
     StripeLock { guard: Some(guard) }
 }
@@ -801,13 +797,86 @@ struct Held {
     line: u32,
 }
 
-/// A lock found taken is tried a while longer before the thread sleeps on
-/// it: not here, only where the guards' benchmark compares the two.
-#[cfg(test)]
-use guard_bench::spun;
-#[cfg(not(test))]
-fn spun<T>(_: impl Fn() -> Option<T>) -> Option<T> {
-    None
+/// The processor's time stamp: a few nanoseconds to read, with no call and no
+/// lock, so in the write-fault handler too.
+fn stamp() -> u64 {
+    // SAFETY: every x86-64 processor has it.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Ticks of [`stamp`] in a millisecond, measured once against the clock
+/// (0.3 ms). The middle of three: a thread put aside in one spoils that one.
+fn ticks_a_ms() -> u64 {
+    use std::time::{Duration, Instant};
+    static TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TICKS.get_or_init(|| {
+        let mut found = [(); 3].map(|()| {
+            let (at, from) = (Instant::now(), stamp());
+            while at.elapsed() < Duration::from_micros(100) {
+                std::hint::spin_loop();
+            }
+            let ticks = stamp().wrapping_sub(from);
+            (u128::from(ticks) * 1_000_000 / at.elapsed().as_nanos().max(1)) as u64
+        });
+        found.sort_unstable();
+        found[1]
+    })
+}
+
+/// How long a thread that finds the guard lock or a stripe's taken tries it
+/// again before it sleeps on it (`MACBOX_GUARD_SPIN`), in ticks of [`stamp`];
+/// 0: not at all. Set by [`install`]: the handler must not read a variable.
+static SPIN: AtomicU64 = AtomicU64::new(0);
+
+/// The spin's microseconds from the variable's value: 50 unless it says
+/// otherwise, a millisecond at most. A thread that sleeps needs 6.5 us to
+/// wake for a hold of 0.5 us, and waking it costs the one that lets go
+/// another. Most holds are over in a few us; 50 also outlasts a stripe's
+/// protection call that waits for others in Wine. A wait costs no more of a
+/// core than it lasted.
+fn spin_us(var: Option<&str>) -> u64 {
+    var.and_then(|v| v.trim().parse().ok()).unwrap_or(50).min(1000)
+}
+
+/// A lock found taken is tried for [`SPIN`] before the thread sleeps on it.
+/// (The standard library looks at it 100 times first: 25 ns under Rosetta,
+/// where a pause costs next to nothing.)
+fn spun<T>(try_lock: impl Fn() -> Option<T>) -> Option<T> {
+    spun_for(SPIN.load(Ordering::Relaxed), try_lock)
+}
+
+/// `try_lock` until it has the lock or `ticks` of [`stamp`] are over. No call
+/// and no allocation: write faults wait here too.
+fn spun_for<T>(ticks: u64, try_lock: impl Fn() -> Option<T>) -> Option<T> {
+    if ticks == 0 {
+        return None;
+    }
+    let from = stamp();
+    let mut next = 0;
+    loop {
+        let waited = stamp().wrapping_sub(from);
+        if waited >= ticks {
+            return None;
+        }
+        // A try takes the lock's cache line from its holder: not all the time
+        // (64 ticks are 64 ns under Rosetta).
+        if waited >= next {
+            if let Some(guard) = try_lock() {
+                return Some(guard);
+            }
+            next = waited + 64;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// The guard a try got, a poisoned lock's too.
+fn got<G>(tried: std::sync::TryLockResult<G>) -> Option<G> {
+    match tried {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// A contended wait for the guard lock that began at `started`, timed
@@ -845,18 +914,14 @@ fn waited_for_guards(started: std::time::Instant) -> u64 {
 fn guards() -> Held {
     use std::sync::atomic::Ordering::AcqRel;
     // mac: a wait for the lock is timed ([`TIMES`]).
-    let guard = match GUARDS.try_write() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let guard = spun(|| GUARDS.try_write().ok())
-                .unwrap_or_else(|| GUARDS.write().unwrap_or_else(|e| e.into_inner()));
-            let us = waited_for_guards(started);
-            DIAG[1].fetch_add(us, Ordering::Relaxed);
-            guard
-        }
-    };
+    let guard = got(GUARDS.try_write()).unwrap_or_else(|| {
+        let started = std::time::Instant::now();
+        let guard =
+            spun(|| got(GUARDS.try_write())).unwrap_or_else(|| GUARDS.write().unwrap_or_else(|e| e.into_inner()));
+        let us = waited_for_guards(started);
+        DIAG[1].fetch_add(us, Ordering::Relaxed);
+        guard
+    });
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
     let caller_line = std::panic::Location::caller().line();
     let mut held = Held {
@@ -932,18 +997,13 @@ fn guards_read() -> Look {
     if !crate::nmt_copies::locks() {
         return Look::Sole(guards());
     }
-    let guard = match GUARDS.try_read() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let guard = spun(|| GUARDS.try_read().ok())
-                .unwrap_or_else(|| GUARDS.read().unwrap_or_else(|e| e.into_inner()));
-            let us = waited_for_guards(started);
-            DIAG[1].fetch_add(us, Ordering::Relaxed);
-            guard
-        }
-    };
+    let guard = got(GUARDS.try_read()).unwrap_or_else(|| {
+        let started = std::time::Instant::now();
+        let guard = spun(|| got(GUARDS.try_read())).unwrap_or_else(|| GUARDS.read().unwrap_or_else(|e| e.into_inner()));
+        let us = waited_for_guards(started);
+        DIAG[1].fetch_add(us, Ordering::Relaxed);
+        guard
+    });
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
     Look::Shared(Shared {
         guard: Some(guard),
@@ -4181,6 +4241,8 @@ fn install() {
     ONCE.call_once(|| unsafe {
         // mac: read before any fault: the handler must not allocate.
         crate::nmt_pages::mode();
+        let spin = spin_us(std::env::var("MACBOX_GUARD_SPIN").ok().as_deref());
+        SPIN.store(spin * ticks_a_ms() / 1000, Ordering::Relaxed);
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }
@@ -4461,6 +4523,106 @@ pub(crate) mod tests {
             record_guard_hold(line, true, Some(Instant::now()));
         }
         assert!(recorded(line) > 0, "short holds count for nothing");
+    }
+
+    #[test]
+    fn the_spin_follows_the_variable() {
+        assert_eq!(spin_us(None), 50);
+        assert_eq!(spin_us(Some("0")), 0);
+        assert_eq!(spin_us(Some(" 10 ")), 10);
+        assert_eq!(spin_us(Some("fast")), 50);
+        assert_eq!(spin_us(Some("5000000")), 1000);
+        // Set with the first tracker, before anything is guarded.
+        let p = pool(1);
+        drop(track(p, PAGE, true));
+        let us = spin_us(std::env::var("MACBOX_GUARD_SPIN").ok().as_deref());
+        assert_eq!(SPIN.load(Ordering::Relaxed), us * ticks_a_ms() / 1000);
+        assert_eq!(SPIN.load(Ordering::Relaxed) == 0, us == 0);
+        free(p);
+    }
+
+    /// A lock let go within the spin is had without sleeping, one held longer
+    /// is given up for the caller to sleep on, and with the switch at 0 it is
+    /// not tried at all.
+    #[test]
+    fn a_taken_lock_is_tried_for_the_spin_and_no_longer() {
+        use std::time::{Duration, Instant};
+        let tries = std::cell::Cell::new(0u32);
+        let never = || {
+            tries.set(tries.get() + 1);
+            None::<()>
+        };
+        assert!(spun_for(0, never).is_none());
+        assert_eq!(tries.get(), 0, "0 tries nothing");
+        let started = Instant::now();
+        assert!(spun_for(30 * ticks_a_ms(), never).is_none());
+        let took = started.elapsed();
+        assert!(tries.get() > 10, "{} tries in 30 ms", tries.get());
+        // The measured rate against the clock (upwards the system decides).
+        assert!(took >= Duration::from_millis(27), "{took:?} for 30 ms");
+        let lock = std::sync::RwLock::new(());
+        std::thread::scope(|s| {
+            let held = lock.write().unwrap();
+            let waiter = s.spawn(|| {
+                // A minute: only the lock ends it.
+                spun_for(ticks_a_ms() * 60_000, || got(lock.try_write())).is_some()
+            });
+            std::thread::sleep(Duration::from_millis(1));
+            drop(held);
+            assert!(waiter.join().unwrap());
+        });
+    }
+
+    /// A lock held for longer than the spin is still waited for, and a
+    /// poisoned one is had at the first try, not after a spin.
+    #[test]
+    fn a_long_hold_is_slept_through_and_a_poisoned_lock_is_had() {
+        use std::time::{Duration, Instant};
+        for shared in [false, true] {
+            let held = guards();
+            let started = Instant::now();
+            std::thread::scope(|s| {
+                let waiter = s.spawn(move || {
+                    if shared {
+                        drop(guards_read());
+                    } else {
+                        drop(guards());
+                    }
+                    started.elapsed()
+                });
+                std::thread::sleep(Duration::from_millis(3));
+                drop(held);
+                assert!(waiter.join().unwrap() >= Duration::from_millis(3));
+            });
+        }
+        // A stripe's lock: a test with a page there waits as long.
+        let held = page_lock(PAGE_STRIPES - 1);
+        std::thread::scope(|s| {
+            let started = Instant::now();
+            let waiter = s.spawn(move || {
+                drop(page_lock(PAGE_STRIPES - 1));
+                started.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(3));
+            drop(held);
+            assert!(waiter.join().unwrap() >= Duration::from_millis(3));
+        });
+        let lock = Mutex::new(());
+        std::thread::scope(|s| {
+            let poisons = s.spawn(|| {
+                let _held = lock.lock().unwrap();
+                panic!("a panic that poisons the test's lock");
+            });
+            assert!(poisons.join().is_err());
+        });
+        assert!(lock.is_poisoned());
+        assert!(got(lock.try_lock()).is_some());
+        let tries = std::cell::Cell::new(0u32);
+        let had = spun_for(1000 * ticks_a_ms(), || {
+            tries.set(tries.get() + 1);
+            got(lock.try_lock())
+        });
+        assert!(had.is_some() && tries.get() == 1);
     }
 
     #[test]

@@ -9,16 +9,16 @@
 //!    our handler (macOS, Rosetta, Wine), the handler with its lock and its
 //!    protection call, the way back;
 //! 2. the lock itself: how long the standard library spins before it sleeps,
-//!    and how long a sleeper needs to wake;
+//!    how long a sleeper needs to wake, and a thread that spins to have it;
 //! 3. several threads writing guarded pages as fast as they can, alone and
 //!    beside a thread that takes them again without a pause;
 //! 4. a made-up frame at a busy frame's rate, the threads writing each at
 //!    times of its own, then all at once;
 //! 5. the set of guarded pages as it is (a tree) against a table of bits.
 //!
-//! Parts 3 and 4 run each way of waiting in turn: as it is, and with a spin
-//! of 10 or 50 us before a thread sleeps on the lock ([`spun`]), which no
-//! build but this one does.
+//! Parts 3 and 4 run each way of waiting in turn: asleep at once
+//! (`MACBOX_GUARD_SPIN=0`), and after a spin of 10 or of 50 us, which is what
+//! runs unless the switch says otherwise.
 //!
 //! The made-up frame has the counts of 108 windows of 5 s in 19 play logs in
 //! which the GPU waited 4 ms a frame or more for the CPU (medians; upper
@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{BTreeMap, BTreeSet, PAGE, TIMES, Tracked};
+use super::{BTreeMap, BTreeSet, PAGE, TIMES, Tracked, stamp};
 
 /// Who waits for the lock or holds it.
 #[derive(Clone, Copy, PartialEq)]
@@ -73,10 +73,17 @@ thread_local! {
 /// nanoseconds, waits that slept and theirs, holds shared and theirs, holds
 /// alone and theirs.
 static METER: [[AtomicU64; 8]; ROLES] = [const { [const { AtomicU64::new(0) }; 8] }; ROLES];
-/// A wait longer than this slept (nanoseconds; part 2 measures it).
+/// A wait longer than this slept (nanoseconds; part 2 measures it), and our
+/// own spin before that ([`spin`]).
 static SPINS_FOR: AtomicU64 = AtomicU64::new(1000);
-/// How long to spin before sleeping on a lock (nanoseconds; 0: as it is).
 static SPIN: AtomicU64 = AtomicU64::new(0);
+
+/// Threads spin `us` before they sleep on a lock, as with
+/// `MACBOX_GUARD_SPIN=us`.
+fn spin(us: u64) {
+    SPIN.store(us * 1000, Relaxed);
+    super::SPIN.store(us * super::ticks_a_ms() / 1000, Relaxed);
+}
 
 fn meter(at: usize, took: Duration) {
     let m = &METER[ROLE.get() as usize];
@@ -101,38 +108,10 @@ pub(super) fn opened() {
     SEEN.with(|s| s.set((s.get().0, now)));
 }
 
-/// Tries a taken lock for [`SPIN`] before its thread sleeps on it.
-pub(super) fn spun<T>(try_lock: impl Fn() -> Option<T>) -> Option<T> {
-    let limit = SPIN.load(Relaxed);
-    if limit == 0 {
-        return None;
-    }
-    let started = Instant::now();
-    loop {
-        // The clock costs more than a look at the lock.
-        for _ in 0..32 {
-            if let Some(guard) = try_lock() {
-                return Some(guard);
-            }
-            std::hint::spin_loop();
-        }
-        if started.elapsed().as_nanos() as u64 >= limit {
-            return None;
-        }
-    }
-}
-
 fn take_meter() -> [[u64; 8]; ROLES] {
     METER
         .each_ref()
         .map(|m| m.each_ref().map(|n| n.swap(0, Relaxed)))
-}
-
-/// The processor's time stamp: a few ns to read where the clock costs a call
-/// of Wine's.
-fn stamp() -> u64 {
-    // SAFETY: every x86-64 processor has it.
-    unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 /// Nanoseconds a tick of [`stamp`].
@@ -352,9 +331,6 @@ fn one_write(world: &World, tick: f64) {
 
 /// Part 2: also sets [`SPINS_FOR`].
 fn sleeping(tick: f64) {
-    let lock = std::sync::RwLock::new(());
-    let freed = AtomicU64::new(0);
-    let asks = AtomicUsize::new(0);
     // What the standard library's own spin takes: 100 looks at a taken lock.
     let word = AtomicU32::new(1);
     let word = std::hint::black_box(&word);
@@ -371,16 +347,46 @@ fn sleeping(tick: f64) {
         })
         .collect());
     SPINS_FOR.store(((spins.0 + 1.0) * 1e3) as u64, Relaxed);
+    println!("2. the lock (us, median and 99th percentile)");
+    println!(
+        "  {:8.2} {:8.2}  its own spin before it sleeps",
+        spins.0, spins.1
+    );
+    let row = |of: Vec<f64>, name: &str| {
+        let (m, p) = mid(of);
+        println!("  {m:8.2} {p:8.2}  {name}");
+    };
+    let (wakes, lets_go) = handed_over(tick, &|lock| lock.write().unwrap());
+    row(wakes, "from its release until a thread asleep on it has it");
+    row(lets_go, "that release, for the thread that wakes the other");
+    let minute = super::ticks_a_ms() * 60_000;
+    let (has, lets_go) = handed_over(tick, &|lock| {
+        super::spun_for(minute, || lock.try_write().ok()).unwrap()
+    });
+    row(has, "from its release until a thread that spins has it");
+    row(lets_go, "that release");
+}
+
+type Lock = std::sync::RwLock<()>;
+
+/// A lock let go 300 times while another thread waits for it by `take`: us
+/// until that one has it, and us to let it go.
+fn handed_over(
+    tick: f64,
+    take: &(dyn Fn(&Lock) -> std::sync::RwLockWriteGuard<'_, ()> + Sync),
+) -> (Vec<f64>, Vec<f64>) {
+    let lock = Lock::new(());
+    let (freed, asks) = (AtomicU64::new(0), AtomicUsize::new(0));
     let got = AtomicUsize::new(0);
     let mut lets_go = Vec::new();
-    let wakes = std::thread::scope(|s| {
+    let has = std::thread::scope(|s| {
         let waiter = s.spawn(|| {
             let mut v = Vec::new();
             for n in 1..=300 {
                 while asks.load(Ordering::Acquire) < n {
                     std::hint::spin_loop();
                 }
-                let guard = lock.write().unwrap();
+                let guard = take(&lock);
                 let now = stamp();
                 drop(guard);
                 v.push(now.saturating_sub(freed.load(Ordering::Acquire)) as f64 * tick / 1e3);
@@ -403,22 +409,11 @@ fn sleeping(tick: f64) {
         }
         waiter.join().unwrap()
     });
-    let (w, wp) = mid(wakes);
-    let (l, lp) = mid(lets_go);
-    println!("2. the lock (us, median and 99th percentile)");
-    println!(
-        "  {:8.2} {:8.2}  its own spin before it sleeps",
-        spins.0, spins.1
-    );
-    println!("  {w:8.2} {wp:8.2}  from its release until a thread asleep on it has it");
-    println!("  {l:8.2} {lp:8.2}  that release, for the thread that wakes the other");
+    (has, lets_go)
 }
 
-const WAYS: [(&str, u64); 3] = [
-    ("as it is", 0),
-    ("spin 10 us", 10_000),
-    ("spin 50 us", 50_000),
-];
+/// `MACBOX_GUARD_SPIN`, the last the default.
+const WAYS: [(&str, u64); 3] = [("no spin", 0), ("spin 10 us", 10), ("spin 50 us", 50)];
 
 /// A guarded write by its parts, in us: all of it, until our handler has it,
 /// in our handler, until the write is done.
@@ -497,7 +492,7 @@ fn flat_out(world: &World, tick: f64, rounds: usize) {
                     } else {
                         WAYS.len() - 1 - way
                     };
-                    SPIN.store(WAYS[way].1, Relaxed);
+                    spin(WAYS[way].1);
                     world.take_heap();
                     take_meter();
                     let before = waits_by_lock();
@@ -589,7 +584,7 @@ fn flat_out(world: &World, tick: f64, rounds: usize) {
             }
         }
     }
-    SPIN.store(0, Relaxed);
+    spin(0);
     println!(
         "  (waits: a writer's for both locks. stripes: everybody's for stripes' locks, the taking thread's too, in whole us a write.\n   \
          The threads write in the same few stripes, so most of the wait here is for those; the title waits mostly for the guard lock, as in part 4.)"
@@ -710,7 +705,7 @@ fn made_up_frame(world: &World, tick: f64, frames: usize, writers: usize, when: 
             } else {
                 WAYS.len() - 1 - way
             };
-            SPIN.store(WAYS[way].1, Relaxed);
+            spin(WAYS[way].1);
             take_meter();
             let (before, locks_before) = (protects(), waits_by_lock());
             let start = Instant::now() + Duration::from_micros(500);
@@ -765,7 +760,7 @@ fn made_up_frame(world: &World, tick: f64, frames: usize, writers: usize, when: 
             ways[way].writes.append(&mut writes);
         }
     }
-    SPIN.store(0, Relaxed);
+    spin(0);
     println!(
         "4. the made-up frame, {writers} threads writing {} ({frames} frames each way; medians)",
         if when == When::Together {
