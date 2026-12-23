@@ -26,7 +26,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::object::{Iid, S_OK, This, guid, slot};
+use crate::object::{Iid, S_OK, This, guid};
 
 mod gfx10;
 
@@ -79,7 +79,7 @@ const PIPELINE: Iid = guid(
 );
 
 // DXGI formats.
-const RGBA8: u32 = 28;
+pub(crate) const RGBA8: u32 = 28;
 const D32: u32 = 40;
 const RG32F: u32 = 16;
 const RGB32F: u32 = 6;
@@ -92,10 +92,10 @@ const RENDER_TARGET: u32 = 0x4;
 const UNORDERED: u32 = 0x8;
 const DEPTH_WRITE: u32 = 0x10;
 const NON_PIXEL: u32 = 0x40;
-const PIXEL: u32 = 0x80;
-const GENERIC_READ: u32 = 0xAC3;
+pub(crate) const PIXEL: u32 = 0x80;
+pub(crate) const GENERIC_READ: u32 = 0xAC3;
 
-const VIEW: u64 = 32;
+pub(crate) const VIEW: u64 = 32;
 /// Views each thread owns in the shader-visible heap, from
 /// `THREAD_VIEWS * (thread + 1)`: its compute table (frame, texture shown,
 /// output), its ring of per-draw constant views, its ring of copied
@@ -105,15 +105,16 @@ const DRAW_RING: u32 = 4096;
 const COPY_RING: u32 = 1024;
 const COPIES_AT: u32 = 16 + DRAW_RING;
 /// Bytes of constants per draw view.
-const CONSTANTS: u64 = 256;
+pub(crate) const CONSTANTS: u64 = 256;
 
 /// Calls `$obj`'s method at byte offset `$at`.
 macro_rules! call {
     ($obj:expr, $at:expr, fn($($t:ty),* $(,)?) $(-> $r:ty)?, $($arg:expr),* $(,)?) => {{
-        let obj: This = $obj;
-        slot::<extern "system" fn(This $(, $t)*) $(-> $r)?>(obj, $at)(obj $(, $arg)*)
+        let obj: $crate::object::This = $obj;
+        $crate::object::slot::<extern "system" fn($crate::object::This $(, $t)*) $(-> $r)?>(obj, $at)(obj $(, $arg)*)
     }};
 }
+pub(crate) use call;
 
 #[repr(C)]
 struct HeapProperties {
@@ -125,7 +126,7 @@ struct HeapProperties {
 }
 
 #[repr(C)]
-struct ResourceDesc {
+pub(crate) struct ResourceDesc {
     dimension: u32,
     alignment: u64,
     width: u64,
@@ -140,7 +141,7 @@ struct ResourceDesc {
 }
 
 #[repr(C)]
-struct ClearValue {
+pub(crate) struct ClearValue {
     format: u32,
     value: [f32; 4],
 }
@@ -206,7 +207,7 @@ fn pointer(p: *const u8, size: usize) -> Vec<u8> {
     out
 }
 
-fn buffer(width: u64, flags: u32) -> ResourceDesc {
+pub(crate) fn buffer(width: u64, flags: u32) -> ResourceDesc {
     ResourceDesc {
         dimension: 1,
         alignment: 0,
@@ -222,7 +223,7 @@ fn buffer(width: u64, flags: u32) -> ResourceDesc {
     }
 }
 
-fn texture(format: u32, flags: u32) -> ResourceDesc {
+pub(crate) fn texture(format: u32, flags: u32) -> ResourceDesc {
     ResourceDesc {
         dimension: 3,
         alignment: 0,
@@ -239,7 +240,7 @@ fn texture(format: u32, flags: u32) -> ResourceDesc {
 }
 
 /// A committed resource: `(heap type, description, state, clear)`.
-fn resource(heap: u32, desc: ResourceDesc, state: u32, clear: Option<ClearValue>) -> This {
+pub(crate) fn resource(heap: u32, desc: ResourceDesc, state: u32, clear: Option<ClearValue>) -> This {
     let device = crate::device::device();
     let props = HeapProperties {
         kind: heap,
@@ -274,11 +275,11 @@ fn resource(heap: u32, desc: ResourceDesc, state: u32, clear: Option<ClearValue>
     out
 }
 
-fn address(resource: This) -> u64 {
+pub(crate) fn address(resource: This) -> u64 {
     call!(resource, 0x58, fn() -> u64,)
 }
 
-fn heap(kind: u32, count: u32, visible: bool) -> (This, u64, u64) {
+pub(crate) fn heap(kind: u32, count: u32, visible: bool) -> (This, u64, u64) {
     // The description, then no placement: newer titles pass memory of
     // their own for the descriptors after it, and the device reads it.
     let desc = [kind, count, u32::from(visible), 0, 0, 0, 0, 0];
@@ -404,7 +405,7 @@ unsafe impl Sync for Thread {}
 // SAFETY: as for `Thread`; the objects are only read.
 unsafe impl Sync for Shared {}
 
-fn env(name: &str, default: u32) -> u32 {
+pub(crate) fn env(name: &str, default: u32) -> u32 {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())

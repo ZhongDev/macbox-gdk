@@ -268,6 +268,9 @@ tools/macos/test-metal.sh --release -p gdk-gpu --lib sync_bench -- --ignored --n
 # What a write to a guarded page costs, and waiting for the guards' lock (idle machine)
 tools/macos/test-metal.sh --release -p gdk-gpu --lib guard_bench -- --ignored --nocapture
 
+# What the locks all threads share cost those that write views and record lists (idle machine)
+tools/macos/test-metal.sh --release -p gdk-gpu --lib lock_bench -- --ignored --nocapture
+
 # The bridge's MACBOX_METAL_STATS report (no Wine needed)
 tools/macos/test-metal-stats.sh
 

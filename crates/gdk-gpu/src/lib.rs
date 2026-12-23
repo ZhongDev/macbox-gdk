@@ -105,6 +105,10 @@ mod indirect;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
+// mac: times what recording threads share, on the Metal backend (ignored by
+// default).
+#[cfg(all(windows, test))]
+mod lock_bench;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
