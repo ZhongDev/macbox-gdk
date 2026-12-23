@@ -1,0 +1,97 @@
+ntdll: a waiter for the wait-on-address lock sleeps after a short spin.
+
+RtlWaitOnAddress, RtlWakeAddressSingle and RtlWakeAddressAll keep their
+waiters in 256 queues, each behind a lock that is held for a few
+instructions. The lock only spun. A thread that loses its core while it
+holds one gets it back late when the threads that wait for the lock keep
+every core busy, and a thread of idle priority may not get it back at all.
+Wine's critical sections, SRW locks and condition variables, and Rust's
+Mutex, Condvar and parking, all take this lock when they have to wait.
+
+A waiter now tries 1024 times and then sleeps, 50 us at first and at most
+200 us, with 256 tries after each sleep. A free lock and a short wait are as
+before. With only one try after a sleep, as in the change this follows,
+threads that take the lock all the time kept a sleeper out for longer than
+the spin did. The sleep is not alertable, so it cannot take an alert meant
+for the wait itself, and the order in which ntdll-wake-address-race.patch
+lets go of a queue entry does not depend on how the lock is waited for.
+
+MACBOX_WAKE_LOCK_SLEEP=0 spins without end again. It is read once, before the
+process has a second thread: reading it at the lock would take the
+environment's own lock, which waits here.
+
+After sahib453/WinMac (070161c, by Andrés Pizá Bückmann), written anew.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4797,6 +4797,7 @@
+  */
+ static void load_global_options(void)
+ {
++    WCHAR env_str[16];
+     OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING bootstrap_mode_str = RTL_CONSTANT_STRING( L"WINEBOOTSTRAPMODE" );
+     UNICODE_STRING wow6432bit_prefix_mode_str = RTL_CONSTANT_STRING( L"WINEWOW6432BPREFIXMODE" );
+@@ -4812,6 +4813,9 @@
+     val_str.MaximumLength = 0;
+     wow64_using_32bit_prefix =
+         RtlQueryEnvironmentVariable_U( NULL, &wow6432bit_prefix_mode_str, &val_str ) != STATUS_VARIABLE_NOT_FOUND;
++
++    if (get_env( L"MACBOX_WAKE_LOCK_SLEEP", env_str, sizeof(env_str) ) && !wcscmp( env_str, L"0" ))
++        futex_lock_sleeps = FALSE;
+ 
+     InitializeObjectAttributes( &attr, &session_manager_str, OBJ_CASE_INSENSITIVE, 0, NULL );
+     if (!NtOpenKey( &hkey, KEY_QUERY_VALUE, &attr ))
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -101,6 +101,8 @@
+ 
+ extern struct _KUSER_SHARED_DATA *user_shared_data;
+ 
++extern BOOL futex_lock_sleeps;
++
+ #ifdef _WIN64
+ static inline TEB64 *NtCurrentTeb64(void) { return NULL; }
+ #else
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -844,11 +844,32 @@
+ 
+     return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
+ }
++
++/* macbox-gdk: MACBOX_WAKE_LOCK_SLEEP=0 clears it when the process starts. */
++BOOL futex_lock_sleeps = TRUE;
+ 
++/* The lock is held for a few instructions, so a short spin nearly always gets
++ * it. If not, its holder has likely lost its core, and may wait long for
++ * another while the waiters keep them all busy. They sleep then, 50 us at
++ * first and 200 us at most, and spin a little after each sleep: with a single
++ * try, threads that take the lock all the time would keep a sleeper out. The
++ * sleep is not alertable, so it takes no wake meant for the wait itself. */
+ static void spin_lock( LONG *lock )
+ {
++    LARGE_INTEGER delay = {.QuadPart = -500};
++    int spins = 1024;
++
+     while (InterlockedCompareExchange( lock, -1, 0 ))
+-        YieldProcessor();
++    {
++        if (!futex_lock_sleeps || spins-- > 0)
++        {
++            YieldProcessor();
++            continue;
++        }
++        NtDelayExecution( FALSE, &delay );
++        delay.QuadPart = max( delay.QuadPart * 2, -2000 );
++        spins = 256;
++    }
+ }
+ 
+ static void spin_unlock( LONG *lock )

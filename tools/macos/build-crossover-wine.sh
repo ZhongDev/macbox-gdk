@@ -95,6 +95,7 @@ if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
   outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' |
     grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/ntdll/sync\.c$' \
+      -e '^dlls/ntdll/loader\.c$' -e '^dlls/ntdll/ntdll_misc\.h$' \
       -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' -e '^dlls/mmdevapi/spatialaudio\.c$' \
       -e '^dlls/dbghelp/dwarf\.c$' -e '^dlls/setupapi/devinst\.c$' \
       -e '^dlls/win32u/sysparams\.c$' -e '^dlls/winemac\.drv/display\.c$' || true))
