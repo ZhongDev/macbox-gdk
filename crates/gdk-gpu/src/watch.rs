@@ -3159,6 +3159,8 @@ fn protect_ro_runs(to_guard: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usi
             }
         }
     }
+    #[cfg(test)]
+    tests::before_telling();
     (succeeded, unmapped)
 }
 
@@ -3758,11 +3760,16 @@ fn remapped(at: usize, len: usize, at_once: usize) {
         return;
     }
     let_takes_finish(first, last);
+    remapped_in_pieces((first, last), at_once);
+}
+
+/// The pages `[first, last)`, which the runtime remapped, piece by piece.
+fn remapped_in_pieces((first, last): (usize, usize), at_once: usize) {
     let at_once = at_once.max((last - first).div_ceil(64).next_multiple_of(1 << PAGE_STRIPE_SHIFT));
     let mut from = first;
     while from < last {
         let to = (from / at_once + 1).saturating_mul(at_once).min(last);
-        remapped_piece((from, to), (first, last));
+        remapped_piece((from, to), last);
         from = to;
         if from < last {
             let_others_in();
@@ -3770,11 +3777,17 @@ fn remapped(at: usize, len: usize, at_once: usize) {
     }
 }
 
-/// The pages `[first, last)` of `whole`, which the runtime remapped.
-fn remapped_piece((first, last): (usize, usize), whole: (usize, usize)) {
+/// The pages `[first, last)`, which the runtime remapped with those up to
+/// `end`, told next.
+fn remapped_piece((first, last): (usize, usize), end: usize) {
     let (need_open_mask, orphan_free) = {
         let mut g = guards();
-        if !in_guards(&g, first, last) {
+        // Only lock `PAGE_LOCKS[s]` for stripes that currently hold protected
+        // pages in `[first, last)` or have a concurrent `protect_*` in flight.
+        // Such a one may guard a page here that the guards do not know (yet):
+        // it was linked to one in the piece before.
+        let mut mask = protecting_stripes(first, last);
+        if !in_guards(&g, first, last) && mask == [0; STRIPE_MASK_WORDS] {
             return;
         }
         // What it showed is gone already: nothing to keep.
@@ -3792,9 +3805,9 @@ fn remapped_piece((first, last): (usize, usize), whole: (usize, usize)) {
             g.vetted.remove(&page);
         }
         // What it showed is not what it shows now: its links go, both ways.
-        // Any former alias outside `whole` that lost its last watched partner
-        // is unguarded so no orphan guards remain in `g.protected`; those in
-        // it are opened with their own piece.
+        // Any former alias that lost its last watched partner is unguarded so
+        // no orphan guards remain in `g.protected`; those in this piece and the
+        // next are opened with their own.
         let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
         // mac: under the guard lock, as [`LINKS_MADE`] (`MACBOX_FLIGHTS_FOOTPRINT`).
         if !stale.is_empty() {
@@ -3804,26 +3817,11 @@ fn remapped_piece((first, last): (usize, usize), whole: (usize, usize)) {
         for page in stale {
             g.remove_alias_page_into(page, &mut unlinked);
         }
-        unlinked.retain(|p| !(whole.0..whole.1).contains(p));
+        unlinked.retain(|p| !(first..end).contains(p));
         let orphan_free = collect_unwatched_pages(&mut g, unlinked);
-        // Only lock `PAGE_LOCKS[s]` for stripes that currently hold protected
-        // pages in `[first, last)` or have a concurrent `protect_*` in flight.
-        let mut mask = [0u64; STRIPE_MASK_WORDS];
         for p in g.protected.range(first..last) {
             let s = page_stripe(p);
             mask[s >> 6] |= 1u64 << (s & 63);
-        }
-        let overlapped = stripe_mask_for_ranges(&[(first, last)]);
-        for (wi, &w) in overlapped.iter().enumerate() {
-            let mut rem = w & !mask[wi];
-            while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                let s = wi * 64 + bit;
-                if PROTECTING_STRIPES[s].load(Ordering::Acquire) != 0 {
-                    mask[wi] |= 1u64 << bit;
-                }
-            }
         }
         (mask, orphan_free)
     };
@@ -3833,6 +3831,24 @@ fn remapped_piece((first, last): (usize, usize), whole: (usize, usize)) {
     if !orphan_free.is_empty() {
         open_free_pages_by_stripe(&orphan_free);
     }
+}
+
+/// The stripes of the pages `[first, last)` with a `protect_*` in flight
+/// ([`PROTECTING_STRIPES`]). Under the guard lock: all that looked at the
+/// guards before are among them, or have told what they guarded.
+fn protecting_stripes(first: usize, last: usize) -> [u64; STRIPE_MASK_WORDS] {
+    let mut mask = stripe_mask_for_ranges(&[(first, last)]);
+    for (wi, word) in mask.iter_mut().enumerate() {
+        let mut rem = *word;
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if PROTECTING_STRIPES[wi * 64 + bit].load(Ordering::Acquire) == 0 {
+                *word &= !(1u64 << bit);
+            }
+        }
+    }
+    mask
 }
 
 /// Whether the guards know anything of the pages `[first, last)`.
@@ -5853,6 +5869,15 @@ pub(crate) mod tests {
         pub(crate) static OPENING_FAULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Times this thread held the guard lock for writing.
         pub(crate) static HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// What this thread does once before it tells the guards of the pages
+        /// it has just made read-only.
+        static BEFORE_TELLING: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_telling() {
+        if let Some(f) = BEFORE_TELLING.take() {
+            f();
+        }
     }
 
     /// `single` views of one page each side by side, as the runtime's page
@@ -6587,5 +6612,75 @@ pub(crate) mod tests {
             assert!(one.0 == pieces.0 && one.1 == pieces.1, "whole: {whole}");
             assert!(pieces.2 >= one.2 + 3 && pieces.3 >= one.3 + 3, "{} {}, {} {}", one.2, pieces.2, one.3, pieces.3);
         }
+    }
+
+    /// A page watched only for the sake of one in an earlier piece of a
+    /// mapping, while a take is guarding it: the earlier piece cuts the link,
+    /// and the guards know nothing of the page when its own piece comes. It
+    /// waits for the take all the same, and leaves no guard behind.
+    #[test]
+    fn a_take_under_way_leaves_no_guard_in_a_later_piece() {
+        const PIECE: usize = 1 << PAGE_STRIPE_SHIFT;
+        for at_once in [usize::MAX, PIECE] {
+            let p = pool(5 * PIECE);
+            let base = p.next_multiple_of(PIECE * PAGE);
+            let (first, other) = (base / PAGE, base + 2 * PIECE * PAGE);
+            let t = track(base, PAGE, true).expect("tracked");
+            title_memory_aliased(other, &[base]);
+            let (guarding, guards_it) = std::sync::mpsc::channel();
+            let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+            std::thread::scope(|s| {
+                let t = &t;
+                s.spawn(move || {
+                    BEFORE_TELLING.set(Some(Box::new(move || {
+                        guarding.send(()).unwrap();
+                        let _ = goes_on.recv();
+                    })));
+                    t.take(base, base + PAGE);
+                });
+                guards_it.recv().unwrap();
+                assert!(read_only(other) && !read_only(base), "the page's other address goes first");
+                let told = s.spawn(|| remapped_in_pieces((first, first + 4 * PIECE), at_once));
+                // Right, it is not through before the take is.
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+                while !told.is_finished() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                go_on.send(()).unwrap();
+            });
+            let left = |g: &Guards| {
+                let pages = first..first + 4 * PIECE;
+                let guarded: Vec<usize> = g.protected.range(pages.clone()).filter(|p| !g.is_watched(*p)).collect();
+                let vetted: Vec<usize> = g.vetted.range(pages).map(|(&p, _)| p).filter(|&p| !g.is_watched(p)).collect();
+                (guarded, vetted)
+            };
+            assert_eq!(left(&guards()), (vec![], vec![]), "guarded and vetted with nobody watching, {at_once} pages at once");
+            assert!(!read_only(other), "{at_once} pages at once");
+            drop(t);
+            free(p);
+        }
+    }
+
+    /// A page of an earlier piece that is linked again to one of a later
+    /// piece before that is told: the later piece cuts the link, and opens it.
+    #[test]
+    fn a_link_made_between_two_pieces_leaves_no_guard_in_the_earlier() {
+        const PIECE: usize = 1 << PAGE_STRIPE_SHIFT;
+        let p = pool(3 * PIECE);
+        let base = p.next_multiple_of(PIECE * PAGE);
+        let (first, held) = (base / PAGE, base + PIECE * PAGE);
+        let t = track(held, PAGE, true).expect("tracked");
+        let end = first + 2 * PIECE;
+        remapped_piece((first, first + PIECE), end);
+        title_memory_aliased(base, &[held]);
+        t.take(held, held + PAGE);
+        assert!(read_only(base) && read_only(held));
+        remapped_piece((first + PIECE, end), end);
+        assert!(!read_only(held) && !read_only(base));
+        let g = guards();
+        assert!(!g.protected.contains(&first) && !g.vetted.contains_key(&first));
+        drop(g);
+        drop(t);
+        free(p);
     }
 }
