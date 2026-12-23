@@ -82,6 +82,8 @@ pub(crate) enum Kind {
     RayBottoms = 34,
     /// A top-level one ([`Stream::ray_top`]).
     RayTop = 35,
+    /// The end of a Metal command buffer ([`Stream::commit`]).
+    Commit = 36,
 }
 
 /// What [`Stream::clear_rects`] writes.
@@ -836,6 +838,12 @@ impl Stream {
             Kind::RayTop,
             &[structure, u64::from(most), instances.0, instances.1, count.0, count.1, scratch.0, scratch.1],
         );
+    }
+
+    /// What was recorded so far goes to the GPU as a command buffer of its
+    /// own, and what follows as another after it.
+    pub(crate) fn commit(&mut self) {
+        self.push(Kind::Commit, &[]);
     }
 
     /// Commands recorded.

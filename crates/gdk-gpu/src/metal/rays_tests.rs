@@ -13,6 +13,9 @@ use super::*;
 use crate::metal::tests::{Memory, bridge};
 use crate::metal::{memory, pages};
 
+#[path = "rays_old_tests.rs"]
+mod old;
+
 type V3 = [f64; 3];
 /// Rows of a matrix with the offset last.
 type M34 = [[f64; 4]; 3];

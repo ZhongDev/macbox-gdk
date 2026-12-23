@@ -31,6 +31,12 @@
 //! [`RAY_STRUCTURES`], kept for the run, and given to another address once no
 //! entry names them and no recording holds them.
 //!
+//! Trees read half old. A title's builder may write a tree through a second
+//! buffer over its memory ([`super::memory::doubled_in`]), and the GPU shows
+//! that at the addresses the kernels read only once its caches have been
+//! pushed out: a large copy of ours does that before such a tree is read
+//! ([`FLUSH`]).
+//!
 //! shortcut: an older tree is found under a new one's address only by the
 //! nodes it was seen to have, and only the nearest one before it.
 
@@ -98,6 +104,14 @@ pub(crate) const WHY: [&str; 10] =
     ["unknown", "stale", "overflow", "levels", "unnamed page", "split mismatch", "matrix", "odd node", "evicted", "part of a tree"];
 const UNKNOWN: u32 = 1;
 const EVICTED: u32 = 1 << 8;
+
+/// Bytes copied to push the GPU's caches out: each is read and written, so
+/// twice as much goes through them. On an M5 Max 8 MiB were enough, in a
+/// command buffer that starts with the copy. In the one that wrote the tree,
+/// beside another program's work on the GPU, about 1 tree in 20 had some old
+/// nodes, with four times the copy too; and a new one without a copy had none
+/// in one run and 2 in 5 in another. Measured, not promised by Metal.
+const FLUSH: u64 = 32 << 20;
 
 /// Bottom levels with a record, and bottom-level structures at once.
 const MOST_BOTTOMS: u32 = 65_536;
@@ -309,6 +323,8 @@ enum Kernel {
     Stand = 13,
     #[cfg(test)]
     Trace = 14,
+    #[cfg(test)]
+    Put = 15,
 }
 
 /// Beside the dispatch before.
@@ -551,6 +567,7 @@ struct State {
     /// Misses there were at the last frame, and those told: tree and page.
     missed: u32,
     told: BTreeSet<(u32, u64)>,
+    flusher: Option<Arc<Buffer>>,
     logged: Counts,
     counts: Counts,
 }
@@ -624,6 +641,7 @@ pub(crate) struct Counts {
     pub(crate) of_bad: u32,
     pub(crate) of_bad_last: u32,
     pub(crate) evicted: u32,
+    pub(crate) old: Old,
     /// Now: structures standing, their bytes, the bytes of those waiting to
     /// go, and of ray data in use.
     pub(crate) standing: u32,
@@ -631,6 +649,25 @@ pub(crate) struct Counts {
     pub(crate) bytes: u64,
     pub(crate) retired_bytes: u64,
     pub(crate) data_bytes: u64,
+}
+
+/// Trees that may have been read half old.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Old {
+    /// Trees read at memory with a second buffer, and how often the caches
+    /// were pushed out for some.
+    pub(crate) doubled: u32,
+    pub(crate) flushes: u32,
+}
+
+impl Old {
+    fn since(&self, was: &Old) -> Old {
+        Old { doubled: self.doubled.wrapping_sub(was.doubled), flushes: self.flushes.wrapping_sub(was.flushes) }
+    }
+
+    pub(crate) fn line(&self) -> String {
+        format!("trees at memory with a second Metal buffer {}, GPU caches pushed out for them {} times", self.doubled, self.flushes)
+    }
 }
 
 impl Counts {
@@ -653,7 +690,7 @@ impl Counts {
         };
         format!(
             "bottom levels valid {}, {}; top levels valid {}, {}, given up {} as a tree of theirs changed; {unknown}{bad}\
-             not taken: too large {}, odd address {}, no room {}; forgotten {}, evicted {}; standing {}+{}, {} MiB",
+             not taken: too large {}, odd address {}, no room {}; forgotten {}, evicted {}; {}; standing {}+{}, {} MiB",
             self.bottoms,
             not(self.bottoms_invalid, &self.bottoms_not),
             self.tops,
@@ -664,6 +701,7 @@ impl Counts {
             self.no_room,
             self.forgotten,
             self.evicted,
+            self.old.line(),
             self.standing,
             self.standing_tops,
             (self.bytes + self.retired_bytes + self.data_bytes) >> 20,
@@ -679,6 +717,9 @@ pub(crate) struct Rays {
     book: SharedBuffer,
     pool: Arc<Pool>,
     state: Mutex<State>,
+    /// The caches are pushed out before trees with a second buffer are read
+    /// (`MACBOX_HW_RAYS_FLUSH`).
+    flush: bool,
 }
 
 static RAYS: OnceLock<Option<Rays>> = OnceLock::new();
@@ -844,6 +885,7 @@ impl Rays {
                 space: Some(Space(BTreeMap::from([(AT_REST, limits.data - AT_REST)]))),
                 ..Default::default()
             }),
+            flush: crate::mac_switches::hw_rays_flush(),
         };
         // SAFETY: inside the ray data, which nothing else has yet.
         unsafe { &*((r.data.cpu + AT_MARK as usize) as *const AtomicU32) }.store(MARK, Ordering::Relaxed);
@@ -1159,7 +1201,27 @@ impl Rays {
         Some(b.0)
     }
 
+    /// Copies [`FLUSH`] bytes of our own in a command buffer that starts here:
+    /// what the GPU wrote at any address before it is in memory then, and
+    /// nothing older is left in its caches.
+    fn push_out(&self, s: &mut State, stream: &mut Stream, holds: &mut Holds) {
+        if s.flusher.is_none() {
+            s.flusher = self.m.new_buffer_unzeroed(2 * FLUSH as usize).map(|b| Arc::new(Buffer(b)));
+        }
+        let Some(b) = &s.flusher else {
+            tracing::warn!("metal rays: no memory to push the GPU's caches out with");
+            return;
+        };
+        stream.commit();
+        stream.copy((b.0.handle, 0), (b.0.handle, FLUSH), FLUSH);
+        stream.barrier();
+        holds.buffers.push(b.clone());
+        s.counts.old.flushes += 1;
+    }
+
     fn record(&self, stream: &mut Stream, keep: &mut Vec<Arc<Lease>>, tables: (u64, u64), asks: &[Ask]) {
+        // Before our lock: the memory's own is held where memory is unmapped.
+        let doubled: Vec<bool> = asks.iter().map(|a| super::memory::doubled_in(a.dest(), a.most_bytes())).collect();
         let mut state = self.state();
         let s = &mut *state;
         let mut last = std::collections::HashMap::new();
@@ -1173,6 +1235,8 @@ impl Rays {
             }
         }
         let (mut bottoms, mut tops) = (Vec::new(), Vec::new());
+        // Whether one is at memory with a second buffer.
+        let mut old = false;
         for (i, &ask) in asks.iter().enumerate() {
             let dest = ask.dest();
             if last[&dest] != i {
@@ -1211,6 +1275,9 @@ impl Rays {
             if taken.is_none() {
                 let gone = if matches!(ask, Ask::Forget { .. }) { Gone::Asked } else { Gone::NoRoom };
                 self.forget(s, dest, gone, &mut forgets);
+            } else if doubled[i] {
+                s.counts.old.doubled += 1;
+                old = true;
             }
         }
         // A top level that made way for another of the same recording.
@@ -1299,6 +1366,11 @@ impl Rays {
             stream.barrier();
         }
         let (mut job_at, mut group_at) = (jobs_at, groups_at);
+        // Everything read from here on is read after the caches are pushed
+        // out: the trees asked for, and the roots of those a top level names.
+        if self.flush && old {
+            self.push_out(s, stream, &mut holds);
+        }
         for batch in batches {
             // A job's structure is held at the same index.
             let first = batch.start;
@@ -1564,6 +1636,7 @@ impl Rays {
             forgotten = since(now.forgotten, was.forgotten),
             evicted = since(now.evicted, was.evicted),
             inverted_matrices = since(now.inverted, was.inverted),
+            old = %now.old.since(&was.old).line(),
             standing = format_args!("{}+{}", now.standing, now.standing_tops),
             structures_mib = now.bytes >> 20,
             retired_mib = now.retired_bytes >> 20,

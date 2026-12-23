@@ -419,8 +419,8 @@ static OUTSIDE: AtomicU64 = AtomicU64::new(0);
 static NOT_TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Structures recorded, and those at memory that a second buffer of Metal's
 /// covers too, any of it (`crate::metal::memory::doubled_in`): if the builder
-/// writes through that one, our kernels read what was there before, and the
-/// structure is not valid or out of date.
+/// writes through that one, the GPU's caches have to be pushed out before our
+/// kernels read it (`crate::metal::rays`).
 static PLACES: AtomicU64 = AtomicU64::new(0);
 static DOUBLED: AtomicU64 = AtomicU64::new(0);
 

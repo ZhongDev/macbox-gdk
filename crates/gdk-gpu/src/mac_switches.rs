@@ -1258,6 +1258,21 @@ pub(crate) fn hw_rays_mask() -> bool {
     })
 }
 
+/// With [`hw_rays`]: the GPU's caches are pushed out before a tree is read
+/// that the title's builder may have written through a second buffer
+/// (`crate::metal::rays`): by default. `MACBOX_HW_RAYS_FLUSH=0`: such a tree
+/// may be read as it was before.
+pub(crate) fn hw_rays_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_HW_RAYS_FLUSH").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_HW_RAYS_FLUSH=0: trees written through a second buffer are read without pushing the GPU's caches out");
+        }
+        on
+    })
+}
+
 /// Whether the steps of the IEEE f32 division sequence refuse a program,
 /// as before (`gdk_shader::emit::Options::no_ieee_div`):
 /// `MACBOX_IEEE_DIV=0`. By default they are lowered.

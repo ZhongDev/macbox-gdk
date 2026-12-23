@@ -4001,6 +4001,7 @@ enum {
                      // its triangles, their offset in the corners, its offset in the scratch
     K_RAY_TOP = 35,  // structure, most instances, instances buffer, offset, count buffer, offset,
                      // scratch buffer, offset
+    K_COMMIT = 36,   // (nothing): what was recorded so far goes to the GPU as a command buffer of its own
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects (a record) | records << 32, elems_len, elems...
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
@@ -5144,10 +5145,14 @@ static const char *RAYS_TRACE_SOURCE =
     "        }\n"
     "    }\n"
     "    ((device uint4 *)a.out)[id] = o;\n"
+    "}\n"
+    "// Tests: a compute write of words, as a title's builder makes them.\n"
+    "kernel void rays_put(constant Args &a [[buffer(0)]], uint id [[thread_position_in_grid]]) {\n"
+    "    ((device uint *)a.out)[id] = ((device const uint *)a.rays)[id];\n"
     "}\n";
 
-enum { RAY_KERNELS = 14, RAY_TRACE = 14, RAY_WALK_THREADS = 32 };
-static __strong id<MTLComputePipelineState> ray_pipelines[RAY_KERNELS + 1];
+enum { RAY_KERNELS = 14, RAY_TRACE = 14, RAY_TESTS = 2, RAY_WALK_THREADS = 32 };
+static __strong id<MTLComputePipelineState> ray_pipelines[RAY_KERNELS + RAY_TESTS];
 
 static int make_ray_pipelines(const char *source, NSString *const __strong *names, int first, int count, char *err, size_t errlen)
 {
@@ -5178,7 +5183,7 @@ static NTSTATUS rays_init(void *p)
         @"rays_begin", @"rays_seed", @"rays_step", @"rays_walk", @"rays_rest", @"rays_corners", @"rays_finish",
         @"rays_forget", @"rays_open", @"rays_clear", @"rays_pick", @"rays_place", @"rays_crown", @"rays_stand",
     };
-    static NSString *trace[1] = { @"rays_trace" };
+    static NSString *trace[RAY_TESTS] = { @"rays_trace", @"rays_put" };
     @autoreleasepool {
         if (!device.supportsRaytracing) {
             SAY(a->err, "the device has no ray tracing");
@@ -5187,7 +5192,7 @@ static NTSTATUS rays_init(void *p)
         pthread_mutex_lock(&lock);
         a->ok = ray_pipelines[RAY_KERNELS - 1] || make_ray_pipelines(RAYS_SOURCE, names, 0, RAY_KERNELS, a->err, sizeof(a->err));
         if (a->ok && a->trace && !ray_pipelines[RAY_TRACE])
-            a->ok = make_ray_pipelines(RAYS_TRACE_SOURCE, trace, RAY_TRACE, 1, a->err, sizeof(a->err));
+            a->ok = make_ray_pipelines(RAYS_TRACE_SOURCE, trace, RAY_TRACE, RAY_TESTS, a->err, sizeof(a->err));
         pthread_mutex_unlock(&lock);
     }
     return 0;
@@ -7595,7 +7600,7 @@ static NTSTATUS submit(void *p)
                 [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
                 for (const u64 *x = o + 4; x < o + len - 1; x += 2) {
                     u64 k = x[0] & 0xff;
-                    __unsafe_unretained id<MTLComputePipelineState> cp = k <= RAY_TRACE ? ray_pipelines[k] : nil;
+                    __unsafe_unretained id<MTLComputePipelineState> cp = k < RAY_KERNELS + RAY_TESTS ? ray_pipelines[k] : nil;
                     if (!cp) { ok = 0; break; }
                     if ((x[0] >> 8 & 1) || (x == o + 4 && compute_dirty))
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -7626,6 +7631,9 @@ static NTSTATUS submit(void *p)
                 ACCEL
                 [accel buildAccelerationStructure:OBJ(o[0]) descriptor:ray_top(OBJ(o[2]), o[3], o[1], OBJ(o[4]), o[5])
                                     scratchBuffer:OBJ(o[6]) scratchBufferOffset:o[7]];
+                break;
+            case K_COMMIT:
+                FLUSH_PRE_MFX();
                 break;
             default:
                 ok = 0;
