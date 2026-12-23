@@ -123,15 +123,17 @@ const LOOK_AGAIN: u32 = 1 << 10 | 1 << 11;
 /// nodes, with four times the copy too; and a new one without a copy had none
 /// in one run and 2 in 5 in another. Measured, not promised by Metal.
 const FLUSH: u64 = 32 << 20;
-/// Frames in which a tree that had triangles outside its root box and is
-/// built again by the title is taken as it is: one that is built every frame
-/// would never be valid.
+/// Frames in which a tree that the title builds where another had many
+/// triangles outside its root box, and still had them when it was read once
+/// more, is taken as it is: one that is built every frame would never be
+/// valid. It may be another that was read half old, so it is built again by us
+/// too, once in [`SEEK_AGAIN`] frames at most.
 const STRAYED: u32 = 120;
 /// Frames a title has to build a top level again before we do.
 const TOP_AGAIN: u32 = 3;
 /// Frames until trees to be built again are looked for once more, while there
 /// are any.
-const SEEK_AGAIN: u32 = 60;
+const SEEK_AGAIN: u32 = 30;
 /// Trees looked at whose build's work is not done, and the frames after which
 /// one is given up: its list never ran.
 const LOOKS: u32 = 4096;
@@ -267,9 +269,14 @@ struct Rec {
     why: u32,
     /// The end of its last node seen, in units of 64 bytes from its start.
     reach: u32,
-    /// Its triangles outside the root box.
+    /// Its triangles outside the root box; [`MANY`], [`CHECK`].
     outside: u32,
 }
+
+/// Of a [`Rec`]'s `outside`: more than a few; the tree was taken in spite of
+/// it, and is to be built again to see whether those are its own.
+const MANY: u32 = 1 << 31;
+const CHECK: u32 = 1 << 30;
 
 /// A place in title memory a kernel could not read, for the log.
 #[repr(C)]
@@ -350,7 +357,8 @@ impl Book {
     /// again by us at 59, those then whole at 60. Bottom and top levels looked
     /// at before and after the caches were pushed out at 61, those that
     /// differed at 63; looked at later at 65, those that differed at 66, and
-    /// those of which another tree was there by then at 67.
+    /// those of which another tree was there by then at 67. Trees taken with
+    /// many triangles outside ([`CHECK`]) at 68.
     const STATS: usize = Self::OWNERS + RAY_TOPS as usize * 16;
     /// The places that could not be read ([`Miss`]), in turn.
     const MISSES: usize = Self::STATS + 512;
@@ -655,6 +663,8 @@ struct State {
     /// which their records are looked for.
     refused: u32,
     seek: u32,
+    /// Trees that were taken with many triangles outside, by then.
+    checks: u32,
     /// Some were found the last time: they are looked for again, as a
     /// recording that was to build one may never run.
     wanting: bool,
@@ -1222,7 +1232,9 @@ impl Rays {
         if self.root_box {
             flags |= GUARD;
         }
-        if flags & AGAIN != 0 || b.strayed.is_some_and(|f| frame.wrapping_sub(f) < STRAYED) {
+        let word = |at: usize| self.rec_word(b.rec, at);
+        let whole = word(std::mem::offset_of!(Rec, why)) == 0 && word(std::mem::offset_of!(Rec, outside)) & MANY == 0;
+        if flags & AGAIN != 0 || (!whole && b.strayed.is_some_and(|f| frame.wrapping_sub(f) < STRAYED)) {
             flags |= TAKE;
         }
         let (rec, hold) = (b.rec, b.hold.clone());
@@ -1757,6 +1769,8 @@ impl Rays {
         if std::mem::replace(&mut s.refused, refused) != refused {
             s.seek = 3;
         }
+        let checks = self.stat(68);
+        s.wanting |= std::mem::replace(&mut s.checks, checks) != checks;
         if s.wanting && s.frame.is_multiple_of(SEEK_AGAIN) {
             s.seek = s.seek.max(1);
         }
@@ -1765,7 +1779,9 @@ impl Rays {
             let rec = |b: &Bottom, at: usize| self.rec_word(b.rec, at);
             let bad = s.standing.iter().filter(|&&d| {
                 s.bottoms.get(&d).is_some_and(|b| {
-                    rec(b, std::mem::offset_of!(Rec, base)) == (d >> 8) as u32 && rec(b, std::mem::offset_of!(Rec, why)) & LOOK_AGAIN != 0
+                    let why = rec(b, std::mem::offset_of!(Rec, why));
+                    let check = why == 0 && rec(b, std::mem::offset_of!(Rec, outside)) & CHECK != 0;
+                    rec(b, std::mem::offset_of!(Rec, base)) == (d >> 8) as u32 && (why & LOOK_AGAIN != 0 || check)
                 })
             });
             let bad: Vec<u64> = bad.copied().collect();
@@ -1773,7 +1789,13 @@ impl Rays {
             // All that is on its way to the GPU now: what built it is of that.
             let token = super::queue::pending_token();
             let waits = |d: u64| s.looks.iter().any(|l| l.1 == d) || s.again.iter().any(|a| a.dest() == d);
-            let bad: Vec<_> = bad.into_iter().filter(|&d| !waits(d)).map(|d| (token, d)).collect();
+            // One that was taken all the same waits until some frames after the
+            // last time; one that is refused does not.
+            let due = |d: u64| {
+                let b = &s.bottoms[&d];
+                rec(b, std::mem::offset_of!(Rec, why)) != 0 || b.strayed.is_none_or(|f| s.frame.wrapping_sub(f) >= SEEK_AGAIN)
+            };
+            let bad: Vec<_> = bad.into_iter().filter(|&d| !waits(d) && due(d)).map(|d| (token, d)).collect();
             for (_, d) in &bad {
                 if let Some(b) = s.bottoms.get_mut(d) {
                     b.strayed = Some(s.frame);

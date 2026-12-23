@@ -409,6 +409,55 @@ fn a_small_tree_read_half_old_is_built_again_too() {
     }
 }
 
+/// Another tree is built where one was read half old, and is read half old
+/// too: it is refused as the first. Where the first had such triangles of its
+/// own, the other is taken for as good at first, and is right soon after.
+#[test]
+fn another_tree_in_the_same_place_is_not_taken_for_the_first() {
+    let Some(m) = bridge("another_tree_in_the_same_place_is_not_taken_for_the_first") else { return };
+    let mut rng = Rng(99);
+    let mut w = World::new(m, 2 << 20);
+    let of = [700, 690].map(|n| model(&mut rng, n, false));
+    let at = w.put(&of[0].words);
+    let to = rays(&mut rng, 2000, 5.0);
+    let tops = of.each_ref().map(|of| {
+        let on: Vec<_> = (0..6).map(|i| Instance::of(of, at, placed(&mut rng, 5.0), i)).collect();
+        let words = top(&on, &mut rng);
+        (w.put(&words), words)
+    });
+    let top_at = tops[0].0;
+    let torn = of.each_ref().map(|of| strayed(of, 100..400, 6.5).0);
+    let asks = |k: usize| [Ask::Bottom { dest: at, triangles: of[k].triangles }, Ask::Top { dest: top_at, instances: 6 }];
+    for own in [false, true] {
+        let r = small(m, SMALL);
+        w.write(top_at, &tops[0].1);
+        w.write(at, &torn[0]);
+        w.build(&r, &asks(0));
+        assert!(!valid(&r, top_at));
+        if !own {
+            w.write(at, &of[0].words);
+        }
+        idle(&w, &r, 8);
+        assert!(valid(&r, top_at) && r.counts().old.again == [1, u32::from(!own)], "{:?}", r.counts());
+        w.write(top_at, &tops[1].1);
+        w.write(at, &torn[1]);
+        w.build(&r, &asks(1));
+        assert_eq!(valid(&r, top_at), own, "{:?}", r.counts());
+        w.write(at, &of[1].words);
+        let mut frames = 0;
+        while r.counts().old.again[1] != 1 + u32::from(!own) || !valid(&r, top_at) {
+            frames += 1;
+            assert!(frames <= if own { 2 * SEEK_AGAIN as usize + 10 } else { 8 }, "{own}: {:?}", r.counts());
+            idle(&w, &r, 1);
+        }
+        println!("own triangles outside: {own}, right after {frames} frames");
+        w.same(&r, top_at, &to, &w.walks(top_at, &to));
+        let again = r.counts().old.again;
+        idle(&w, &r, 3 * SEEK_AGAIN as usize);
+        assert_eq!((r.counts().old.again, r.state().wanting), (again, false));
+    }
+}
+
 /// `n` frames without an ask of the title's.
 fn idle(w: &World, r: &Rays, n: usize) {
     for _ in 0..n {
