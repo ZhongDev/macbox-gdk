@@ -15,7 +15,9 @@
 //! 4. a made-up frame at a busy frame's rate, the threads writing each at
 //!    times of its own, then all at once;
 //! 5. the set of guarded pages, a table of bits (`crate::page_bits`), against
-//!    the tree it was.
+//!    the tree it was;
+//! 6. mappings of 16 to 1,024 pages told to the guards in one hold of their
+//!    lock and in several, and what another thread waits for the lock then.
 //!
 //! Parts 3 and 4 run each way of waiting in turn: asleep at once
 //! (`MACBOX_GUARD_SPIN=0`), and after a spin of 10 or of 50 us, which is what
@@ -78,6 +80,8 @@ static METER: [[AtomicU64; 8]; ROLES] = [const { [const { AtomicU64::new(0) }; 8
 /// own spin before that ([`spin`]).
 static SPINS_FOR: AtomicU64 = AtomicU64::new(1000);
 static SPIN: AtomicU64 = AtomicU64::new(0);
+/// By role: the longest hold and the longest wait, nanoseconds.
+static LONGEST: [[AtomicU64; 2]; ROLES] = [const { [const { AtomicU64::new(0) }; 2] }; ROLES];
 
 /// Threads spin `us` before they sleep on a lock, as with
 /// `MACBOX_GUARD_SPIN=us`.
@@ -96,11 +100,13 @@ fn meter(at: usize, took: Duration) {
 pub(super) fn waited(took: Duration) {
     let slept = took.as_nanos() as u64 > SPINS_FOR.load(Relaxed) + SPIN.load(Relaxed);
     meter(if slept { 2 } else { 0 }, took);
+    LONGEST[ROLE.get() as usize][1].fetch_max(took.as_nanos() as u64, Relaxed);
 }
 
 /// The guard lock was held.
 pub(super) fn held(alone: bool, took: Duration) {
     meter(if alone { 6 } else { 4 }, took);
+    LONGEST[ROLE.get() as usize][0].fetch_max(took.as_nanos() as u64, Relaxed);
 }
 
 /// The handler opened a page and is about to return.
@@ -887,6 +893,124 @@ fn sets(tick: f64) {
     });
 }
 
+/// `work` done while another thread wants the guard lock every 2 us: what it
+/// gives, and the other's waits in all and the longest, in us.
+fn beside_another(tick: f64, work: impl FnOnce() -> Vec<f64>) -> Vec<f64> {
+    let (ready, done) = (AtomicBool::new(false), AtomicBool::new(false));
+    let other = Role::Writer as usize;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            ROLE.set(Role::Writer);
+            while !done.load(Ordering::Acquire) {
+                drop(super::guards());
+                ready.store(true, Ordering::Release);
+                let a = stamp();
+                while (stamp() - a) as f64 * tick < 2000.0 {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        while !ready.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        take_meter();
+        LONGEST[other][1].store(0, Relaxed);
+        let mut row = work();
+        let waits = take_meter()[other];
+        row.push((waits[1] + waits[3]) as f64 / 1e3);
+        row.push(LONGEST[other][1].load(Relaxed) as f64 / 1e3);
+        done.store(true, Ordering::Release);
+        row
+    })
+}
+
+/// Part 6.
+fn mappings(world: &World, tick: f64) {
+    const ROUNDS: usize = 40;
+    /// `work`'s us and its longest hold.
+    fn held_by(tick: f64, work: impl FnOnce()) -> [f64; 2] {
+        LONGEST[Role::Streamer as usize][0].store(0, Relaxed);
+        ROLE.set(Role::Streamer);
+        let a = stamp();
+        work();
+        let took = (stamp() - a) as f64 * tick / 1e3;
+        ROLE.set(Role::Other);
+        [
+            took,
+            LONGEST[Role::Streamer as usize][0].load(Relaxed) as f64 / 1e3,
+        ]
+    }
+    let us = |k: usize, r: &Rounds| {
+        print!(" {:>8.1}", r.median(k));
+    };
+    println!(
+        "6. while another thread wants the guard lock every 2 us ({ROUNDS} rounds; us, medians)"
+    );
+    println!(
+        "  pages mapped anew where another address shows them: {:>14} {:>17} {:>17}",
+        "remapped", "linked", "the other waits"
+    );
+    println!(
+        "  {:>5} {:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "pages", "told in", "all", "a hold", "all", "a hold", "all", "longest"
+    );
+    spin(50);
+    for pages in [16usize, 64, 256, 1024] {
+        let mut ways = vec![Rounds::default(); 2];
+        for round in 0..2 * ROUNDS {
+            let way = (round + round / 2) % 2;
+            let at_once = [usize::MAX, super::pages_a_hold()][way];
+            let from = round * 311 % (TWICE - pages);
+            let items: Vec<_> = (from..from + pages)
+                .map(|k| {
+                    (
+                        world.second + k * PAGE,
+                        vec![world.texture_memory + k * PAGE],
+                    )
+                })
+                .collect();
+            let row = beside_another(tick, || {
+                let remapped = held_by(tick, || {
+                    super::remapped(world.second + from * PAGE, pages * PAGE, at_once);
+                });
+                let linked = held_by(tick, || super::aliased_many(&items, at_once));
+                [remapped, linked].concat()
+            });
+            ways[way].each.push(row);
+            world.take_textures();
+        }
+        for (r, name) in ways.iter().zip(["one hold", "pieces"]) {
+            print!("  {pages:>5} {name:<12}");
+            (0..6).for_each(|k| us(k, r));
+            println!();
+        }
+    }
+    println!("  a take of pages changed and still guarded:");
+    println!(
+        "  {:>5} {:<12} {:>8} {:>8} {:>8} {:>8}",
+        "pages", "waiting", "all", "a hold", "waits", "longest"
+    );
+    for pages in [256usize, 1024, 4096] {
+        let changed: Vec<usize> = (0..pages)
+            .map(|k| world.texture_memory + (TWICE + 64 + k) * PAGE)
+            .collect();
+        let mut ways = vec![Rounds::default(); WAYS.len()];
+        for round in 0..WAYS.len() * ROUNDS {
+            let way = (round + round / WAYS.len()) % WAYS.len();
+            spin(WAYS[way].1);
+            super::title_memory_written_pages(&changed);
+            let row = beside_another(tick, || held_by(tick, || world.take_textures()).to_vec());
+            ways[way].each.push(row);
+        }
+        for (r, (name, _)) in ways.iter().zip(WAYS) {
+            print!("  {pages:>5} {name:<12}");
+            (0..4).for_each(|k| us(k, r));
+            println!();
+        }
+    }
+    spin(0);
+}
+
 #[test]
 #[ignore = "a benchmark: an idle machine, in release, run alone"]
 fn guarded_pages() {
@@ -930,4 +1054,5 @@ fn guarded_pages() {
         );
     }
     sets(tick);
+    mappings(&world, tick);
 }

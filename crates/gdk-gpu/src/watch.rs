@@ -870,6 +870,20 @@ fn spun_for<T>(ticks: u64, try_lock: impl Fn() -> Option<T>) -> Option<T> {
     }
 }
 
+/// Between two holds of the guard lock in a row: lets the threads that spin
+/// for it have it, two tries long (0.1 us). Taken again at once it comes back
+/// to the thread that let it go, whose core has it. Nothing without the spin
+/// (`MACBOX_GUARD_SPIN=0`): a thread asleep on the lock takes 6 us to wake.
+fn let_others_in() {
+    if SPIN.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let from = stamp();
+    while stamp().wrapping_sub(from) < 128 {
+        std::hint::spin_loop();
+    }
+}
+
 /// The guard a try got, a poisoned lock's too.
 fn got<G>(tried: std::sync::TryLockResult<G>) -> Option<G> {
     match tried {
@@ -923,6 +937,8 @@ fn guards() -> Held {
         guard
     });
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
+    #[cfg(test)]
+    tests::HOLDS.with(|n| n.set(n.get() + 1));
     let caller_line = std::panic::Location::caller().line();
     let mut held = Held {
         guard: Some(guard),
@@ -2449,7 +2465,10 @@ impl Tracked {
                 let mut unknown: Vec<usize> = Vec::new();
                 let mut read_taken: Vec<usize> = Vec::new();
                 let mut hot_idx = 0usize;
-                for chunk in all_pages.chunks(READ_CHUNK) {
+                for (n, chunk) in all_pages.chunks(READ_CHUNK).enumerate() {
+                    if n > 0 {
+                        let_others_in();
+                    }
                     read_taken.clear();
                     let g = guards_read();
                     let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
@@ -3653,26 +3672,48 @@ pub(crate) fn allocation_len(at: usize) -> usize {
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    remapped(at, len, pages_a_hold());
+}
+
+/// The most pages of a mapping told to the guards in one hold of their lock:
+/// one takes up to 0.4 us, and every write fault waits for the hold. A
+/// stripe's worth; all of them without the spin (`MACBOX_GUARD_SPIN=0`): a
+/// thread asleep on the lock is not awake before the next hold.
+fn pages_a_hold() -> usize {
+    if SPIN.load(Ordering::Relaxed) == 0 { usize::MAX } else { 1 << PAGE_STRIPE_SHIFT }
+}
+
+/// [`title_memory_remapped`], `at_once` pages in a hold: as if the runtime
+/// had told of each piece by itself. A range of more than 64 pieces (a
+/// reservation let go, mostly with nothing guarded in it) has bigger ones.
+fn remapped(at: usize, len: usize, at_once: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     forget_opened(first, last);
     forget_faulted(first, last);
     // First (before the guard lock): a texture copy-back landing there now
     // is let finish, and none pending lands after (`crate::texback`).
     crate::texback::remapped(at, len);
-    let touches = |g: &Guards| {
-        g.protected.range(first..last).next().is_some()
-            || g.holders.range(first..last).next().is_some()
-            || g.alias_of.range(first..last).next().is_some()
-            || g.vetted.range(first..last).next().is_some()
-            || (OPEN_PAGES.load(Ordering::Relaxed) > 0 && g.open.range(first..last).next().is_some())
-    };
-    if crate::nmt_copies::locks() && !touches(&guards_read()) {
+    if crate::nmt_copies::locks() && !in_guards(&guards_read(), first, last) {
         return;
     }
     let_takes_finish(first, last);
+    let at_once = at_once.max((last - first).div_ceil(64).next_multiple_of(1 << PAGE_STRIPE_SHIFT));
+    let mut from = first;
+    while from < last {
+        let to = (from / at_once + 1).saturating_mul(at_once).min(last);
+        remapped_piece((from, to), (first, last));
+        from = to;
+        if from < last {
+            let_others_in();
+        }
+    }
+}
+
+/// The pages `[first, last)` of `whole`, which the runtime remapped.
+fn remapped_piece((first, last): (usize, usize), whole: (usize, usize)) {
     let (need_open_mask, orphan_free) = {
         let mut g = guards();
-        if !touches(&g) {
+        if !in_guards(&g, first, last) {
             return;
         }
         // What it showed is gone already: nothing to keep.
@@ -3690,8 +3731,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
             g.vetted.remove(&page);
         }
         // What it showed is not what it shows now: its links go, both ways.
-        // Any former alias outside `[first, last)` that lost its last watched
-        // partner is unguarded so no orphan guards remain in `g.protected`.
+        // Any former alias outside `whole` that lost its last watched partner
+        // is unguarded so no orphan guards remain in `g.protected`; those in
+        // it are opened with their own piece.
         let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
         // mac: under the guard lock, as [`LINKS_MADE`] (`MACBOX_FLIGHTS_FOOTPRINT`).
         if !stale.is_empty() {
@@ -3701,7 +3743,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         for page in stale {
             g.remove_alias_page_into(page, &mut unlinked);
         }
-        unlinked.retain(|&p| p < first || p >= last);
+        unlinked.retain(|p| !(whole.0..whole.1).contains(p));
         let orphan_free = collect_unwatched_pages(&mut g, unlinked);
         // Only lock `PAGE_LOCKS[s]` for stripes that currently hold protected
         // pages in `[first, last)` or have a concurrent `protect_*` in flight.
@@ -3730,6 +3772,15 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     if !orphan_free.is_empty() {
         open_free_pages_by_stripe(&orphan_free);
     }
+}
+
+/// Whether the guards know anything of the pages `[first, last)`.
+fn in_guards(g: &Guards, first: usize, last: usize) -> bool {
+    g.protected.range(first..last).next().is_some()
+        || g.holders.range(first..last).next().is_some()
+        || g.alias_of.range(first..last).next().is_some()
+        || g.vetted.range(first..last).next().is_some()
+        || (OPEN_PAGES.load(Ordering::Relaxed) > 0 && g.open.range(first..last).next().is_some())
 }
 
 /// The runtime committed title memory `[at, at + len)`: every tracker sees
@@ -3854,17 +3905,25 @@ pub(crate) fn retake_textures(at: usize, len: usize) {
 }
 
 /// Batched [`title_memory_aliased`] for multi-page `XMem` view mappings:
-/// links all `(at, others)` pages under one `GUARDS.write()` hold and guards
-/// newly-aliased pages per stripe outside `GUARDS`.
+/// links the `(at, others)` pages, [`pages_a_hold`] in each `GUARDS.write()`
+/// hold, and guards newly-aliased pages per stripe outside `GUARDS`.
 pub fn title_memory_aliased_many(items: &[(usize, Vec<usize>)]) {
+    aliased_many(items, pages_a_hold());
+}
+
+/// [`title_memory_aliased_many`], `at_once` pages in a hold.
+fn aliased_many(items: &[(usize, Vec<usize>)], at_once: usize) {
     if items.is_empty() || items.iter().all(|(_, others)| others.is_empty()) {
         return;
     }
     let mut to_protect: Vec<usize> = Vec::new();
-    {
+    for (n, piece) in items.chunks(at_once).enumerate() {
+        if n > 0 {
+            let_others_in();
+        }
         let mut g = guards();
         let open_any = OPEN_PAGES.load(Ordering::Relaxed) > 0;
-        for (at, others) in items {
+        for (at, others) in piece {
             if others.is_empty() {
                 continue;
             }
@@ -5656,6 +5715,8 @@ pub(crate) mod tests {
         pub(crate) static PROTECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Write faults of this thread that opened a guarded block.
         pub(crate) static OPENING_FAULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Times this thread held the guard lock for writing.
+        pub(crate) static HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// `single` views of one page each side by side, as the runtime's page
@@ -6334,5 +6395,57 @@ pub(crate) mod tests {
         assert!(!guards().protected.contains(&(alias_c / PAGE)));
         drop(tc2);
         title_memory_remapped(alias_c, PAGE);
+    }
+
+    /// A mapping of many pages told to the guards a stripe's worth in a hold
+    /// comes to what it did in one: the same pages changed, guarded and
+    /// linked, whether the pages that show the same memory are in the mapping
+    /// or outside it.
+    #[test]
+    fn a_mapping_told_in_pieces_comes_to_the_same() {
+        const N: usize = 200;
+        let told = |at_once: usize, whole: bool| {
+            // The first half tracked, the second its other address.
+            let base = pool(2 * N);
+            let (first, second) = (base / PAGE, base / PAGE + N);
+            let t = track(base, N * PAGE, true).expect("tracked");
+            let holds = |f: &dyn Fn()| {
+                let before = HOLDS.get();
+                f();
+                HOLDS.get() - before
+            };
+            let state = || {
+                let g = guards();
+                let guarded: Vec<usize> = g.protected.range(first..second + N).map(|p| p - first).collect();
+                let links: Vec<(usize, Vec<usize>)> = g
+                    .alias_of
+                    .range(first..second + N)
+                    .map(|(p, others)| (p - first, others.iter().map(|o| o - first).collect()))
+                    .collect();
+                drop(g);
+                let open: Vec<usize> = (0..2 * N).filter(|k| !read_only(base + k * PAGE)).collect();
+                let changed: Vec<usize> = (0..N).filter(|k| t.changed(first + k)).collect();
+                (guarded, links, open, changed)
+            };
+            assert_eq!(t.take(base, base + N * PAGE).len(), 1);
+            let items: Vec<_> = (0..N).map(|k| (base + (N + k) * PAGE, vec![base + k * PAGE])).collect();
+            let linking = holds(&|| aliased_many(&items, at_once));
+            let linked = state();
+            assert_eq!((linked.0.len(), linked.1.len()), (2 * N, 2 * N), "guarded at both addresses");
+            assert!(linked.2.is_empty() && linked.3.is_empty());
+            let (at, pages) = if whole { (base, 2 * N) } else { (base + N * PAGE, N) };
+            let remapping = holds(&|| remapped(at, pages * PAGE, at_once));
+            let after = state();
+            assert_eq!(after.3.len(), N, "what a page's other address showed is new");
+            assert!(after.1.is_empty() && after.2.len() == pages);
+            drop(t);
+            free(base);
+            (linked, after, linking, remapping)
+        };
+        for whole in [false, true] {
+            let (one, pieces) = (told(usize::MAX, whole), told(1 << PAGE_STRIPE_SHIFT, whole));
+            assert!(one.0 == pieces.0 && one.1 == pieces.1, "whole: {whole}");
+            assert!(pieces.2 >= one.2 + 3 && pieces.3 >= one.3 + 3, "{} {}, {} {}", one.2, pieces.2, one.3, pieces.3);
+        }
     }
 }
