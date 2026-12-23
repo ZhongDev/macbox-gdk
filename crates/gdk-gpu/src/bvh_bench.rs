@@ -510,7 +510,7 @@ struct Instance {
 }
 
 /// Committed memory the GPU reads as title memory, kept to the process's end.
-fn title_memory(len: usize) -> &'static mut [u32] {
+pub(super) fn title_memory(len: usize) -> &'static mut [u32] {
     let len = len.next_multiple_of(64 << 10);
     // SAFETY: a plain allocation of fresh pages, never freed.
     let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -521,7 +521,7 @@ fn title_memory(len: usize) -> &'static mut [u32] {
     unsafe { std::slice::from_raw_parts_mut(at.cast(), len / 4) }
 }
 
-fn address(of: &[u32]) -> u64 {
+pub(super) fn address(of: &[u32]) -> u64 {
     of.as_ptr() as u64
 }
 
@@ -633,17 +633,17 @@ fn city(copies: usize) -> (u64, u32) {
 
 // ---- the program ----
 
-struct Program {
-    pipeline: ComputePipeline,
+pub(super) struct Program {
+    pub(super) pipeline: ComputePipeline,
     /// What each root parameter takes: the header's address, the page table
     /// or the written-pages bitmap.
-    arguments: Vec<u8>,
+    pub(super) arguments: Vec<u8>,
 }
 
 /// The settings `tools/macos/run.sh` gives a translation, as far as they
 /// reach this program (`cfg!(test)` turns their defaults off), and whatever
 /// else the environment sets.
-fn settings() -> Options {
+pub(super) fn settings() -> Options {
     Options {
         wide_loads: true,
         shader_clean: emit::clean::ALL,
@@ -677,7 +677,7 @@ fn native(live: bool) -> NativeProgram {
 }
 
 /// `native`, which takes the header's address in its root constants.
-fn translated(m: &Metal, native: &NativeProgram, options: Options, bounds: bool, header: u64, table: u64) -> Program {
+pub(super) fn translated(m: &Metal, native: &NativeProgram, options: Options, bounds: bool, header: u64, table: u64) -> Program {
     let mut empty = b"DXBC".to_vec();
     empty.extend([0; 16]);
     for w in [1u32, 32, 0] {
@@ -729,7 +729,7 @@ fn run_some(m: &Metal, heap: u64, p: &Program, rays: usize) -> f64 {
 }
 
 /// Runs `s`; the GPU's milliseconds.
-fn timed(m: &Metal, s: &mut Stream) -> f64 {
+pub(super) fn timed(m: &Metal, s: &mut Stream) -> f64 {
     crate::metal::take_gpu_ns();
     let serial = m.submit(s).expect("submit");
     assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
@@ -801,7 +801,7 @@ fn bounced(rays: &mut [u32], out: &[u32], each: usize) {
 // ---- the figures ----
 
 /// The median of `x`, and the 95% interval of it over resamples.
-fn median(x: &[f64]) -> [f64; 3] {
+pub(super) fn median(x: &[f64]) -> [f64; 3] {
     let mid = |mut v: Vec<f64>| {
         v.sort_by(f64::total_cmp);
         (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
@@ -851,6 +851,7 @@ fn walks_of_a_synthetic_city() {
             ("no bounds checks: MACBOX_BVH_RECORD_LOOKUP=1", make(record, false), false),
             ("no bounds checks: MACBOX_BVH_WIDE_SHIFT=1", make(shift, false), false),
             ("no bounds checks: MACBOX_BVH_RECORD_LOOKUP=1 MACBOX_BVH_WIDE_SHIFT=1", make(both, false), false),
+            ("no bounds checks: MACBOX_RCP_EXACT_SHORT=0", make(Options { short_rcp: false, ..base }, false), false),
             ("bounds checks against none", make(base, true), false),
         ];
         (live, checked, unchecked, programs)

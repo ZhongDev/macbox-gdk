@@ -256,6 +256,10 @@ mod widened;
 // default).
 #[cfg(all(windows, test))]
 mod bvh_bench;
+// mac: times shading arithmetic on the Metal backend under settings of the
+// translator (ignored by default).
+#[cfg(all(windows, test, macbox_dxc_metal))]
+mod shading_bench;
 // mac: times barriers, encoder changes and indirect dispatches on the Metal
 // backend (ignored by default).
 #[cfg(all(windows, test, macbox_dxc_metal))]
