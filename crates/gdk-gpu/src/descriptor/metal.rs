@@ -3496,6 +3496,26 @@ mod tests {
     fn an_unused_slot_table_takes_no_memory() {
         use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // What the whole process has is asked, so in one of its own: other
+        // tests take and free as much meanwhile. (Wine on macOS answers the
+        // question for single pages, `QueryWorkingSetEx`, with none.)
+        const CHILD: &str = "MACBOX_TEST_SLOT_TABLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "descriptor::metal::tests::an_unused_slot_table_takes_no_memory";
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the test in a child");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "the child, {}: {stdout}{}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
         let resident = || {
             let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
             // SAFETY: a counter struct of its size, for this process.
@@ -3510,6 +3530,10 @@ mod tests {
         assert_eq!((table.len(), table[n - 1].load(Ordering::Relaxed)), (n, 0));
         table[n / 2].store(7, Ordering::Relaxed);
         assert_eq!([n / 2 - 1, n / 2, n / 2 + 1].map(|i| table[i].load(Ordering::Relaxed)), [0, 7, 0]);
+        // A quarter of it touched shows.
+        (0..n / 4).step_by(512).for_each(|i| table[i].store(1, Ordering::Relaxed));
+        let took = resident().saturating_sub(before);
+        assert!(took >= 2 * n, "{took} bytes with {} written", 2 * n);
         assert!(zeros(0).is_empty());
     }
 
