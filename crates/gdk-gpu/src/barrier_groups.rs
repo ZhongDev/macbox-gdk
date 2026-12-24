@@ -1,10 +1,12 @@
 //! mac: the title's enhanced barriers (`ID3D12GraphicsCommandList7::Barrier`,
 //! list slot 146) on the Metal backend (`MACBOX_METAL_BARRIER_GROUPS`).
 //!
-//! By default (`global`) each call is one barrier over everything, as
+//! By default each call is one barrier over everything, as
 //! `ResourceBarrier` records for no barriers: every deferred clear flushed
 //! into a pass of its own, the open render pass ended and a full
 //! `K_BARRIER`, which stops the bridge's indirect-argument clamp batches.
+//! The entries are read only for the depth textures' writable twins (last
+//! point below). `global` leaves that out too.
 //!
 //! `parse` reads the call's `D3D12_BARRIER_GROUP`s ([`analyze`]) and records
 //! what `ResourceBarrier` records for the same transitions, except buffer
@@ -37,7 +39,8 @@
 //!   never make one. A move in from UNDEFINED copies nothing (the contents
 //!   are undefined) but marks the twin as written, so what heap-indexed
 //!   views write there, which the list does not see, reaches the depth
-//!   texture at the move out.
+//!   texture at the move out. One that names only some subresources copies
+//!   as from a defined layout: the others keep their contents.
 //! - Global entries, entries naming no resource and calls that cannot be
 //!   read (a null or misaligned pointer, more than [`MOST_GROUPS`] groups or
 //!   [`MOST_RECORDS`] records in one, an unknown kind) are the default's
@@ -47,8 +50,8 @@
 //! clamp batches, the open pass and the deferred clears see a difference.
 //!
 //! The frame summary's `barrier_groups` field counts what the calls cost on
-//! the Metal stream ([`Counts`]): calls, entries by kind (`g/t/b`, read
-//! only under `parse`), entries that emitted nothing, full barriers (which
+//! the Metal stream ([`Counts`]): calls, entries by kind (`g/t/b`, not read
+//! under `global`), entries that emitted nothing, full barriers (which
 //! stop the clamp batches and, in compute, start a new encoder under
 //! `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE=2`), texture-only ones, calls that
 //! emitted none, render passes the calls ended, deferred clears they
@@ -67,23 +70,40 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Whether calls are read (`MACBOX_METAL_BARRIER_GROUPS=parse`) rather than
-/// made one barrier over everything (`global`, the default).
-pub(crate) fn parse() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_setting(std::env::var("MACBOX_METAL_BARRIER_GROUPS").ok().as_deref());
-        if on {
-            tracing::info!(
+/// What is made of a call (`MACBOX_METAL_BARRIER_GROUPS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// One barrier over everything, and depth twins kept in step (default).
+    Twins,
+    /// `global`: one barrier over everything, nothing read.
+    Global,
+    /// `parse`: each entry recorded as `ResourceBarrier` records it.
+    Parse,
+}
+
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = setting(std::env::var("MACBOX_METAL_BARRIER_GROUPS").ok().as_deref());
+        match mode {
+            Mode::Twins => {}
+            Mode::Global => tracing::info!(
+                "MACBOX_METAL_BARRIER_GROUPS=global: enhanced barriers are not read; depth textures that heap-indexed views write are not copied back at them"
+            ),
+            Mode::Parse => tracing::info!(
                 "MACBOX_METAL_BARRIER_GROUPS=parse: enhanced barriers are read and recorded as ResourceBarrier records the same transitions (buffer entries full only where they may order indirect arguments)"
-            );
+            ),
         }
-        on
+        mode
     })
 }
 
-fn parse_setting(value: Option<&str>) -> bool {
-    value == Some("parse")
+fn setting(value: Option<&str>) -> Mode {
+    match value {
+        Some("parse") => Mode::Parse,
+        Some("global") => Mode::Global,
+        _ => Mode::Twins,
+    }
 }
 
 /// `D3D12_BARRIER_GROUP.Type`.
@@ -216,7 +236,7 @@ impl<T> Default for Plan<T> {
 }
 
 impl<T> Plan<T> {
-    fn everything(&mut self) {
+    pub(crate) fn everything(&mut self) {
         self.emit = true;
         self.global = true;
         self.indirect = true;
@@ -335,7 +355,12 @@ pub(crate) fn analyze<T>(
                     let [from, to] = r.layout;
                     if r.resource != 0 && r.sync[1] != sync::SPLIT {
                         let (was, will) = (unordered(from, r.access[0]), unordered(to, r.access[1]));
-                        let twin = if !was && will && from == layout::UNDEFINED {
+                        // IndexOrFirstMipLevel ~0 with NumMipLevels 0: all of them.
+                        let whole = r.subresources[..2] == [u32::MAX, 0];
+                        // shortcut: a twin is one unit, so unseen writes to one subresource are lost
+                        // if another is drawn or cleared as depth before the first moves out;
+                        // track sides per subresource when a title does this.
+                        let twin = if !was && will && from == layout::UNDEFINED && whole {
                             // Nothing to bring over, but the twin is
                             // written next and must be marked newer.
                             if let Some(t) = into(r.resource) {
@@ -414,7 +439,7 @@ pub(crate) struct Outcome {
     pub(crate) pass_ended: bool,
     /// Deferred clears the call flushed.
     pub(crate) clears: u32,
-    /// Entries read (`parse`): global, texture, buffer.
+    /// Entries read (not under `global`): global, texture, buffer.
     pub(crate) entries: [u32; 3],
     /// Entries that emitted nothing.
     pub(crate) elided: u32,
@@ -574,10 +599,11 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_reads_parse_and_nothing_else() {
-        assert!(parse_setting(Some("parse")));
-        for v in [None, Some("global"), Some("1"), Some(""), Some("Parse")] {
-            assert!(!parse_setting(v), "{v:?}");
+    fn the_switch_reads_its_two_words_and_nothing_else() {
+        assert_eq!(setting(Some("parse")), Mode::Parse);
+        assert_eq!(setting(Some("global")), Mode::Global);
+        for v in [None, Some("1"), Some(""), Some("Parse")] {
+            assert_eq!(setting(v), Mode::Twins, "{v:?}");
         }
     }
 
@@ -753,6 +779,13 @@ mod tests {
         assert_eq!(p.fresh, [depth]);
         assert!(p.syncs.is_empty() && !p.emit && !p.global);
         assert_eq!(p.elided, 1);
+
+        // One subresource of it: the others' contents are brought over.
+        let mut one = texture([sync::NONE, COMPUTE], [access::NO_ACCESS, UAV], [layout::UNDEFINED, l_uav], depth);
+        one.subresources = [0, 1, 2, 1, 0, 1];
+        let p = run(&[one]);
+        assert_eq!(p.syncs, [(depth, false)]);
+        assert!(p.fresh.is_empty() && p.global);
 
         // No lookups: depth write to shader resource, read to read, to
         // UNDEFINED, staying in unordered access, a split's begin half.

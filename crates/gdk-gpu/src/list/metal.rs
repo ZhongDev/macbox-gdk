@@ -847,8 +847,10 @@ impl Recording {
     /// [`barrier`] records the same transitions, except buffer entries:
     /// texture-only (`K_BARRIER_NO_IND`) unless they may order indirect
     /// arguments, where [`barrier`] makes any buffer transition full.
-    fn barrier_groups(&mut self, count: u32, groups: *const u8) -> crate::barrier_groups::Outcome {
-        let plan = crate::barrier_groups::analyze(
+    /// Without `parse`: a barrier over everything, plus what the groups ask
+    /// of depth twins.
+    fn barrier_groups(&mut self, count: u32, groups: *const u8, parse: bool) -> crate::barrier_groups::Outcome {
+        let mut plan = crate::barrier_groups::analyze(
             count,
             groups,
             // Into UNORDERED_ACCESS: the twin the title's UAV writes reach.
@@ -862,6 +864,9 @@ impl Recording {
                 (format::has_depth(t.format) && t.twin_newer().is_some()).then_some(t)
             },
         );
+        if !parse {
+            plan.everything();
+        }
         let mut o = crate::barrier_groups::Outcome {
             entries: plan.entries,
             elided: plan.elided,
@@ -898,10 +903,7 @@ impl Recording {
             self.current.stream.barrier_no_indirect();
             o.no_indirect = true;
         }
-        for (t, to_depth) in plan.syncs {
-            let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
-            self.use_depth_twin(&t, side, !to_depth);
-        }
+        self.move_twins(&plan.syncs);
         o.pass_ended = had_pass && self.pass.is_none();
         o.clears = clears.saturating_sub(self.pending_clears.len()) as u32;
         o
@@ -1191,6 +1193,24 @@ impl Recording {
             .and_modify(|u| u.last = Some(TWIN))
             // First side BOTH: the prelude copies nothing into either side.
             .or_insert_with(|| TwinUse { depth: t.clone(), first: BOTH, late: None, last: Some(TWIN) });
+    }
+
+    /// Depth/stencil textures a barrier moves into unordered access or
+    /// (true) out of it. Heap-indexed views may have written the twin in
+    /// this list with the move in recorded in another, so a move out counts
+    /// as a write first: the copy lands here, not before the list.
+    fn move_twins(&mut self, moves: &[(Arc<MetalTexture>, bool)]) {
+        use crate::metal::texture::{DEPTH, TWIN};
+        for (i, (t, out)) in moves.iter().enumerate() {
+            // One copy takes every subresource a call moves out.
+            if *out && moves[..i].iter().any(|(u, o)| *o && Arc::ptr_eq(u, t)) {
+                continue;
+            }
+            self.use_depth_twin(t, TWIN, true);
+            if *out {
+                self.use_depth_twin(t, DEPTH, false);
+            }
+        }
     }
 
     /// Applies depth/stencil descriptor uses collected by `arguments`.
@@ -3017,26 +3037,25 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 r.emit_indirect_barrier();
             }
         }
-        for (t, to_depth) in syncs {
-            let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
-            r.use_depth_twin(&t, side, !to_depth);
-        }
+        r.move_twins(&syncs);
     });
     0
 }
 
 /// `ID3D12GraphicsCommandList7::Barrier`: by default a full barrier, as
 /// [`barrier`] makes for no barriers (every deferred clear flushed, the
-/// pass ended); with `MACBOX_METAL_BARRIER_GROUPS=parse` the groups read
-/// ([`Recording::barrier_groups`]). Counted in the frame summary
-/// (`crate::barrier_groups`).
+/// pass ended) that also keeps depth twins in step
+/// ([`Recording::barrier_groups`], [`crate::barrier_groups::Mode`]).
+/// Counted in the frame summary (`crate::barrier_groups`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    use crate::barrier_groups::{Mode, mode};
     let mut outcome = crate::barrier_groups::Outcome::default();
-    if crate::barrier_groups::parse() {
-        with_state(this, |r| outcome = r.barrier_groups(count, groups));
-    } else {
-        with_state(this, |r| outcome = r.barrier_all());
-    }
+    with_state(this, |r| {
+        outcome = match mode() {
+            Mode::Global => r.barrier_all(),
+            m => r.barrier_groups(count, groups, m == Mode::Parse),
+        }
+    });
     crate::barrier_groups::COUNTS.note(&outcome);
 }
 
@@ -5021,7 +5040,7 @@ mod tests {
         };
         let call = |list: This, groups: &[Group]| {
             let mut o = Outcome::default();
-            with_state(list, |r| o = r.barrier_groups(groups.len() as u32, groups.as_ptr().cast()));
+            with_state(list, |r| o = r.barrier_groups(groups.len() as u32, groups.as_ptr().cast(), true));
             o
         };
         let buffers = |b: &[BufferRecord]| Group { kind: bg::BUFFER, count: b.len() as u32, records: b.as_ptr().cast() };
@@ -5114,8 +5133,8 @@ mod tests {
         crate::metal::memory::unwrap(memory as usize, 0);
     }
 
-    /// `MACBOX_METAL_BARRIER_GROUPS=parse` keeps a depth texture and its
-    /// writable twin in step: SHADER_RESOURCE -> UNORDERED_ACCESS makes the
+    /// Enhanced barriers, parsed or over everything, keep a depth texture and
+    /// its writable twin in step: SHADER_RESOURCE -> UNORDERED_ACCESS makes the
     /// twin, and what is written to it (a UAV clear standing in for a
     /// shader) reaches the depth texture at UNORDERED_ACCESS ->
     /// SHADER_RESOURCE, read back on the GPU; the same after a move in
@@ -5123,9 +5142,15 @@ mod tests {
     /// shader-resource barrier, and a move out of unordered access on a
     /// texture without a twin, make none.
     #[test]
-    fn parsed_enhanced_barriers_keep_depth_twins_in_step() {
+    fn enhanced_barriers_keep_depth_twins_in_step() {
+        for parse in [false, true] {
+            enhanced_barriers_and_depth_twins(parse);
+        }
+    }
+
+    fn enhanced_barriers_and_depth_twins(parse: bool) {
         use crate::barrier_groups::{self as bg, Group, Outcome, TextureRecord};
-        let name = "parsed_enhanced_barriers_keep_depth_twins_in_step";
+        let name = "enhanced_barriers_keep_depth_twins_in_step";
         let Some(m) = crate::metal::metal() else {
             println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
             return;
@@ -5140,7 +5165,7 @@ mod tests {
                 flags: 0,
             }];
             let g = [Group { kind: bg::TEXTURE, count: 1, records: t.as_ptr().cast() }];
-            r.barrier_groups(1, g.as_ptr().cast())
+            r.barrier_groups(1, g.as_ptr().cast(), parse)
         };
         const UAV: u32 = 0x10;
         const SRV: u32 = 0x80;
@@ -5198,19 +5223,85 @@ mod tests {
             flags: 0,
         }];
         let g = [Group { kind: bg::TEXTURE, count: 1, records: acquire.as_ptr().cast() }];
-        assert_eq!(r.barrier_groups(1, g.as_ptr().cast()), Outcome { entries: [0, 1, 0], elided: 1, ..Default::default() });
-        assert!(r.current.stream.is_empty(), "the acquire records nothing");
+        assert_eq!(
+            r.barrier_groups(1, g.as_ptr().cast(), parse),
+            Outcome { full: !parse, entries: [0, 1, 0], elided: 1, ..Default::default() }
+        );
+        assert_eq!(r.current.stream.is_empty(), parse, "parsed, the acquire records nothing");
         r.current.stream.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [0x1234, 0, 0, 0]);
         assert_eq!(call(&mut r, [UAV, SRV], [L_UAV, L_SRV], res), synced);
         run(m, r);
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         assert_eq!(depth_rows(), [0x1234; 2], "depth after a move in from UNDEFINED");
+
+        // The move in recorded in one list, the unseen write and the move
+        // out in the next: the copy comes after the write.
+        let mut r = Recording::default();
+        call(&mut r, [SRV, UAV], [L_SRV, L_UAV], res);
+        run(m, r);
+        let mut r = Recording::default();
+        r.current.stream.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [0x5678, 0, 0, 0]);
+        assert_eq!(call(&mut r, [UAV, SRV], [L_UAV, L_SRV], res), synced);
+        run(m, r);
+        assert_eq!(depth_rows(), [0x5678; 2], "depth written and moved out in another list");
+        m.release(out.handle);
+
+        // One layer of two moves in from UNDEFINED and out: the other keeps
+        // the depth only the depth texture holds (the twin's is older).
+        let res = crate::resource::test_texture_layers(16, 16, 55, 1, 2);
+        let mt = crate::metal::texture::texture(res).expect("depth array");
+        let p0 = &mt.depth_twin().expect("depth twin").planes[0];
+        let views = [0, 1].map(|slice| p0.view((p0.format, crate::metal::texture::kind::TWO, 0, 1, slice, 1, 0)).expect("twin view"));
+        let fill = |s: &mut Stream, slice: usize, bits: u32| s.clear_uav(2, views[slice].handle, 0, 16 | (16 << 32), 1, [bits, 0, 0, 0]);
+        let mut s = Stream::default();
+        fill(&mut s, 1, 0x4321);
+        s.barrier();
+        assert!(mt.record_twin_sync(true, &mut s));
+        s.barrier();
+        fill(&mut s, 1, 0x1111);
+        s.barrier();
+        m.submit(&mut s).expect("submit");
+        let layer0 = |r: &mut Recording, access, layout| {
+            let t = [TextureRecord {
+                sync: [0x80 | 0x10; 2],
+                access,
+                layout,
+                resource: res as usize,
+                subresources: [0, 1, 0, 1, 0, 1],
+                flags: 0,
+            }];
+            let g = [Group { kind: bg::TEXTURE, count: 1, records: t.as_ptr().cast() }];
+            r.barrier_groups(1, g.as_ptr().cast(), parse)
+        };
+        let mut r = Recording::default();
+        // Drawn to in this list, so the copy is recorded here, not left to the submission.
+        r.use_depth_twin(&mt, crate::metal::texture::DEPTH, true);
+        assert_eq!(layer0(&mut r, [SRV, UAV], [u32::MAX, L_UAV]).twin_syncs, 1);
+        fill(&mut r.current.stream, 0, 0x2222);
+        assert_eq!(layer0(&mut r, [UAV, SRV], [L_UAV, L_SRV]).twin_syncs, 1);
+        run(m, r);
+        let out = m.new_buffer(65536).expect("readback");
+        let mut s = Stream::default();
+        fill(&mut s, 0, 0);
+        fill(&mut s, 1, 0);
+        s.barrier();
+        assert!(mt.record_twin_sync(false, &mut s));
+        s.barrier();
+        for slice in 0..2u32 {
+            s.download(p0.handle, 0, slice, [0, 0, 0], [16, 16, 1], out.handle, u64::from(slice) * 4096, 256, 4096);
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0);
+        // SAFETY: the GPU is done; two layers of 16 rows of 256 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 8192) };
+        assert_eq!([0usize, 4096].map(|at| u16::from_le_bytes([bytes[at], bytes[at + 1]])), [0x2222, 0x4321]);
         m.release(out.handle);
 
         // No twin from a depth-write barrier or a move out without one.
         let res = test_texture(16, 16, 55, 1);
         let mut r = Recording::default();
-        assert_eq!(call(&mut r, [DS_WRITE, SRV], [L_DS_WRITE, L_SRV], res), Outcome { no_indirect: true, entries: [0, 1, 0], ..Default::default() });
+        assert_eq!(call(&mut r, [DS_WRITE, SRV], [L_DS_WRITE, L_SRV], res), Outcome { full: !parse, no_indirect: parse, entries: [0, 1, 0], ..Default::default() });
         assert_eq!(call(&mut r, [UAV, SRV], [L_UAV, L_SRV], res).twin_syncs, 0);
         let mt = crate::metal::texture::texture(res).expect("depth texture");
         assert!(mt.twin_newer().is_none(), "no twin made");
