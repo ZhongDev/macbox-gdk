@@ -158,3 +158,69 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
     m.release(producer.handle);
     m.release(consumer.handle);
 }
+
+/// Arguments written through a span over two wraps and read through one of
+/// them, at another GPU address, and the other way round: a wait goes before the first dispatch that
+/// reads them (`two_addresses::Order`) and each runs the groups just written.
+#[test]
+fn arguments_written_at_another_address_are_waited_for() {
+    use crate::metal::{memory, two_addresses};
+    let Some(m) = bridge("arguments_written_at_another_address_are_waited_for") else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    }
+    .serialize();
+    let pipeline = |code| {
+        let container = with_root_signature(code, &layout).expect("shader container");
+        m.compute_pipeline(&container, false).unwrap_or_else(|e| panic!("compute pipeline: {e}"))
+    };
+    let (producer, consumer) = (pipeline(PRODUCER), pipeline(COUNT));
+    const HALF: usize = 1 << 16;
+    let title = Memory::new(2 * HALF);
+    let upper = title.at as u64 + HALF as u64;
+    memory::wrap(title.at as usize, HALF);
+    memory::wrap(upper as usize, HALF);
+    let across = memory::translate(upper - 64, 128).expect("a span");
+    let wrap = memory::translate(upper, 12).expect("a wrap");
+    assert_ne!(across.handle, wrap.handle, "two buffers over the memory");
+    let errors = m.errors();
+    let mut order = two_addresses::Order::default();
+
+    // Read where it was written: nothing to wait for. Else once, not again
+    // for what is read again.
+    let (by_span, by_wrap) = (across.gpu + 64, wrap.gpu);
+    for (written, from, waits, rounds) in [(by_span, &across, 0, 1), (by_wrap, &wrap, 0, 1), (by_span, &wrap, 1, 64), (by_wrap, &across, 1, 64)] {
+        let output = (written + 0x200).to_le_bytes();
+        for round in 0..rounds {
+            // Groups an old read finds.
+            title.words()[HALF / 4..].fill(1);
+            let mut list = Stream::default();
+            list.written.push(two_addresses::Written { gpu: written, len: 0x400, step: 0 });
+            list.dispatch(producer.handle, producer.threads, (0, 0), &written.to_le_bytes(), [1, 1, 1]);
+            list.barrier();
+            for _ in 0..2 {
+                let (pipeline, threads) = (consumer.handle, consumer.threads);
+                let what = stream::Indirect::Dispatch { pipeline, threads, heaps: (0, 0), arguments: &output };
+                let at = from.offset + if from.handle == across.handle { 64 } else { 0 };
+                list.indirect(what, (from.handle, at), 12, 1, None, 1 << 20);
+                list.reads_arguments(1, upper, 12);
+            }
+            let words = list.sealed().to_vec();
+            order.begin(|_| true);
+            let found = order.waits(&list, &words);
+            assert_eq!(found.len(), waits, "waits");
+            let mut ordered = Vec::new();
+            two_addresses::append(&mut ordered, &words, &found);
+            let serial = m.submit_words(&ordered).unwrap_or_else(|word| panic!("stream rejected at word {word}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish");
+            assert_eq!(m.errors(), errors, "GPU command error");
+            assert_eq!(title.words()[HALF / 4 + OUTPUT_WORD], 6, "round {round}: two dispatches of the 3 groups just written");
+            order.sent(1);
+        }
+    }
+    memory::unwrap(title.at as usize, 2 * HALF);
+    m.release(producer.handle);
+    m.release(consumer.handle);
+}

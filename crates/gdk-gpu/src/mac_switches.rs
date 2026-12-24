@@ -110,6 +110,22 @@ pub(crate) fn own_span_cache() -> bool {
     })
 }
 
+/// Whether an indirect call waits for unfinished work that may have written
+/// its arguments at another GPU address (`crate::metal::two_addresses::Order`):
+/// by default. `MACBOX_ORDER_ARGUMENTS=0`: not, as before. Not a translation
+/// switch.
+#[cfg(windows)]
+pub(crate) fn order_arguments() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_ORDER_ARGUMENTS").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_ORDER_ARGUMENTS=0: indirect calls may read arguments older than the work before them wrote");
+        }
+        on
+    })
+}
+
 #[cfg(all(test, windows))]
 thread_local! {
     /// [`empty_dispatches`] is on for lists this thread records.

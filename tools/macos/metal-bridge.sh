@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 32
+#define ABI 33
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -93,6 +93,9 @@ static id<MTLSharedEvent> event;
 // vertex/mesh tiling with the prior pass's fragment stage on Apple Silicon TBDR.
 static id<MTLFence> fence;
 static id<MTLFence> rfence;
+// K_BARRIER_ADDRESSES, under `submit_lock`: signalled and waited for on the GPU only.
+static id<MTLSharedEvent> address_event;
+static u64 address_waits;
 static int rfence_armed;
 static int render_barrier_pending;
 static id<MTLResidencySet> residency;
@@ -554,7 +557,7 @@ struct stream_stats {
     u64 compute_enc, render_enc, blit_enc, render_pipelined;
     u64 dispatches, draws, mesh_draws;
     u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls, ind_r_unclamped;
-    u64 barriers_c, barriers_c_imp, barriers_r, sync_depth, clear_uav, res_commits;
+    u64 barriers_c, barriers_c_imp, barriers_r, address_waits, sync_depth, clear_uav, res_commits;
     u64 res_commit_ns;
     u64 enc_cpu_ns;
     u64 last_report_ns;
@@ -1109,7 +1112,7 @@ static void stats_maybe_report_locked(void)
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f unclamped=%.1f) "
-            "bar(c=%.1f+%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
+            "bar(c=%.1f+%.1f r=%.1f waits=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG rh=%llu/%.2fG bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
             "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu)\n",
@@ -1118,7 +1121,7 @@ static void stats_maybe_report_locked(void)
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
             gstats.ind_c_batches / f, gstats.ind_c_calls / f, gstats.ind_c_u1 / f,
             gstats.ind_r_batches / f, gstats.ind_r_calls / f, gstats.ind_r_unclamped / f,
-            gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_r / f,
+            gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_r / f, gstats.address_waits / f,
             gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f,
             gstats.res_commits / f, (gstats.res_commit_ns * 1e-6) / f,
             (gstats.enc_cpu_ns * 1e-6) / f, (gap_ns * 1e-6) / f,
@@ -4080,6 +4083,10 @@ enum {
 // indirect argument buffers, so clamp look-ahead may batch across it while
 // the barrier itself still executes at its exact stream position.
 static const u64 K_BARRIER_NO_IND = 1ull << 32;
+// Header bit 33 on K_BARRIER, outside a render pass: earlier writes are also
+// visible at the other GPU addresses of the memory they went to, which no
+// barrier or fence of Metal 3 gives (tools/macos/tests/two-addresses.sh).
+static const u64 K_BARRIER_ADDRESSES = 1ull << 33;
 // Header bit 32 on K_UPLOAD and K_DOWNLOAD: the copy is of a combined
 // depth-stencil texture's stencil plane, not its depth plane.
 static const u64 K_COPY_STENCIL_PLANE = 1ull << 32;
@@ -5869,7 +5876,7 @@ static NTSTATUS submit(void *p)
         u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0, st_irun = 0;
-        u64 st_bc = 0, st_bc_imp = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
+        u64 st_bc = 0, st_bc_imp = 0, st_br = 0, st_bw = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
         int depth_scratch_dirty = 0, cb_encoded = 0, sub_cb_committed = 0;
         static int tbdr_pipeline = -1;
@@ -6471,6 +6478,17 @@ static NTSTATUS submit(void *p)
                 compute_wrote_since_enc = 1;
                 break;
             case K_BARRIER:
+                if (header & K_BARRIER_ADDRESSES) {
+                    // The blit waits for all encoded before, in earlier
+                    // command buffers too, and ends what is open.
+                    BLIT
+                    END_BLIT
+                    if (!address_event) address_event = [device newSharedEvent];
+                    [commands encodeSignalEvent:address_event value:++address_waits];
+                    [commands encodeWaitForEvent:address_event value:address_waits];
+                    st_bw++;
+                    break;
+                }
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
@@ -8198,6 +8216,7 @@ static NTSTATUS submit(void *p)
             gstats.barriers_c += st_bc;
             gstats.barriers_c_imp += st_bc_imp;
             gstats.barriers_r += st_br;
+            gstats.address_waits += st_bw;
             gstats.sync_depth += st_sdepth;
             gstats.clear_uav += st_cuav;
             gstats.res_commits += st_rcom;

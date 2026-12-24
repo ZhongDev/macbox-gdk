@@ -1,6 +1,8 @@
 //! mac: how often a program may read, at one GPU address, what another may
 //! have written at another address of the same memory just before
-//! (`MACBOX_METAL_STATS=2` and up; only counted, nothing is changed).
+//! (`MACBOX_METAL_STATS=2` and up; only counted). Of these reads only the
+//! arguments of indirect calls are put right, by [`Order`], at any level; the
+//! count does not know of its waits.
 //!
 //! A range of title memory over two wraps gets a Metal buffer of its own (a
 //! span, `super::memory`), beside the wraps', so its memory has two GPU
@@ -33,8 +35,12 @@
 //! - a slot of a table written again between two draws of the same stretch,
 //!   and addresses that moved between recording and submission.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+use super::memory::OwnSpans;
+use crate::parts::ShortHash;
 
 /// Whether they are counted.
 pub(crate) fn on() -> bool {
@@ -293,6 +299,140 @@ impl Book {
     }
 }
 
+/// A buffer a program may write, by its GPU address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Written {
+    pub(crate) gpu: u64,
+    pub(crate) len: u64,
+    /// The barriers recorded before it in its segment.
+    pub(crate) step: u32,
+}
+
+/// What an indirect call reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Arguments {
+    pub(crate) va: u64,
+    pub(crate) len: u64,
+    /// The word of its stream that names the buffer they are read in.
+    pub(crate) buffer: usize,
+    pub(crate) step: u32,
+    /// The word a wait for them goes before.
+    pub(crate) at: usize,
+}
+
+/// A segment and the barriers before a place in it.
+type When = (u64, u32);
+
+/// Writes of one range whose work is not known to be done.
+struct Late {
+    /// In title addresses for one through a span, else GPU addresses.
+    start: u64,
+    end: u64,
+    /// The span's.
+    handle: super::Handle,
+    first: When,
+    last: When,
+    token: u64,
+}
+
+/// By GPU address and length.
+type Lates = HashMap<(u64, u64), Late, ShortHash>;
+
+/// Finds the indirect calls whose arguments unfinished work may have written
+/// at another GPU address: a culling program's list over two pages goes
+/// through a span while its thread group count, in one page, is read through
+/// the wrap, so whether far scenery was drawn hung on where the list lay.
+/// Each such call gets a wait for all work before it, on the GPU
+/// (`Stream::BARRIER_ADDRESSES_WORD`), which costs 0.05 to 0.15 ms.
+///
+/// shortcut: a view counts as written whole, so calls that each may write
+/// the next one's arguments each wait; if `waits=` in the statistics gets
+/// high, see what is really written. Not ordered: other reads at another
+/// address (views, root views, vertices), writes by root views, copies,
+/// clears or an index into the heap, and a list run again after its memory
+/// moved; order them too if a fault is traced to one.
+#[derive(Default)]
+pub(crate) struct Order {
+    spans: OwnSpans,
+    through_spans: Lates,
+    through_wraps: Lates,
+    segment: u64,
+}
+
+pub(crate) static ORDER: LazyLock<Mutex<Order>> = LazyLock::new(Mutex::default);
+
+impl Order {
+    /// Before the segments of a submission: lets go of the writes whose work
+    /// is done.
+    pub(crate) fn begin(&mut self, done: impl Fn(u64) -> bool) {
+        self.spans.refresh();
+        let mut last = (UNSENT, false);
+        for lates in [&mut self.through_spans, &mut self.through_wraps] {
+            lates.retain(|_, w| {
+                if w.token != last.0 {
+                    last = (w.token, done(w.token));
+                }
+                !last.1
+            });
+        }
+    }
+
+    /// A segment goes to the GPU next, as `words`: before which of them it
+    /// has to wait, in order.
+    pub(crate) fn waits(&mut self, stream: &super::Stream, words: &[u64]) -> Vec<usize> {
+        self.segment += 1;
+        for w in &stream.written {
+            let after = self.spans.spans.partition_point(|s| s.gpu <= w.gpu);
+            let span = after.checked_sub(1).map(|i| &self.spans.spans[i]).filter(|s| w.gpu < s.gpu + s.len);
+            let (lates, start, handle) = match span {
+                Some(s) => (&mut self.through_spans, s.va + (w.gpu - s.gpu), s.handle),
+                None => (&mut self.through_wraps, w.gpu, 0),
+            };
+            let when = (self.segment, w.step);
+            let new = Late { start, end: start + w.len, handle, first: when, last: when, token: UNSENT };
+            let late = lates.entry((w.gpu, w.len)).or_insert(new);
+            (late.last, late.token) = (when, UNSENT);
+        }
+        let mut waits = Vec::new();
+        for a in &stream.arguments {
+            let (now, buffer) = ((self.segment, a.step), words[a.buffer]);
+            let over = |w: &Late, start: u64, len: u64| w.first < now && w.start < start + len && start < w.end;
+            let old = self.through_spans.values().any(|w| w.handle != buffer && over(w, a.va, a.len))
+                || self.spans.handles.contains(&buffer)
+                    && super::memory::wrap_pieces(a.va, a.len)
+                        .iter()
+                        .any(|&(gpu, len)| self.through_wraps.values().any(|w| over(w, gpu, len)));
+            if old {
+                waits.push(a.at);
+                for lates in [&mut self.through_spans, &mut self.through_wraps] {
+                    lates.retain(|_, w| {
+                        w.first = w.first.max(now);
+                        w.last >= now
+                    });
+                }
+            }
+        }
+        waits
+    }
+
+    /// What was looked at since the last call is submitted under `token`.
+    pub(crate) fn sent(&mut self, token: u64) {
+        let lates = self.through_spans.values_mut().chain(self.through_wraps.values_mut());
+        lates.filter(|w| w.token == UNSENT).for_each(|w| w.token = token);
+    }
+}
+
+/// Appends `words` to `to`, with a wait before each word `waits` names.
+pub(crate) fn append(to: &mut Vec<u64>, words: &[u64], waits: &[usize]) {
+    let mut from = 0;
+    for &at in waits {
+        to.extend_from_slice(&words[from..at]);
+        to.push(super::Stream::BARRIER_ADDRESSES_WORD);
+        from = at;
+    }
+    to.extend_from_slice(&words[from..]);
+}
+
 static NOW: Mutex<Book> = Mutex::new(Book::new());
 
 /// `logs`' segments go to the GPU next, in order, under a submission
@@ -401,6 +541,53 @@ pub(crate) mod tests {
             "two_addresses/frame: looked_at=2 writes=1.0 read_elsewhere(sure+maybe)[root=0.0+1.0 view=1.5+0.0 indirect=1.0+0.0] \
              unseen_readers[table=1.5 heap=1.0] unseen_writers[table=2.0 heap=0.0] lost=0+0"
         );
+    }
+
+    /// A draw's wait stands before its pass, so it leaves what the pass
+    /// itself writes to be waited for later; a dispatch's own write after its
+    /// arguments were read is waited for by the next.
+    #[test]
+    fn a_wait_covers_only_what_is_written_before_it() {
+        use crate::metal::memory::OwnSpan;
+        use crate::metal::stream::{Indirect, Stream};
+        let (span, wrap) = (7, 8);
+        let mut order = Order::default();
+        order.spans.spans = vec![OwnSpan { gpu: SPAN, len: 1 << 20, va: AT, handle: span }];
+        let write = |s: &mut Stream, at: u64| s.written.push(Written { gpu: SPAN + at, len: 64, step: s.barriers });
+        let read = |s: &mut Stream, what: Indirect<'_>, at: u64| {
+            s.indirect(what, (wrap, at), 12, 1, None, 1);
+            s.reads_arguments(1, AT + at, 12);
+        };
+        let dispatch = || Indirect::Dispatch { pipeline: 1, threads: [1; 3], heaps: (0, 0), arguments: &[] };
+        let mut s = Stream::default();
+        write(&mut s, 0);
+        s.barrier();
+        let pass = s.words().len();
+        s.pass(&[], None, None, (1, 1), 1, 1);
+        write(&mut s, 256);
+        s.barrier_no_indirect();
+        read(&mut s, Indirect::Draw { primitive: 3 }, 0);
+        s.end_pass();
+        s.barrier();
+        let first = s.words().len();
+        read(&mut s, dispatch(), 256);
+        write(&mut s, 0);
+        read(&mut s, dispatch(), 0);
+        s.barrier();
+        let second = s.words().len();
+        read(&mut s, dispatch(), 0);
+        let words = s.words().to_vec();
+        assert_eq!(order.waits(&s, &words), [pass, first, second]);
+        // The next segment, with the last write still under way, then done.
+        let mut next = Stream::default();
+        write(&mut next, 512);
+        next.barrier();
+        read(&mut next, dispatch(), 0);
+        let words = next.words().to_vec();
+        assert_eq!(order.waits(&next, &words), [], "waited for in the segment before");
+        order.sent(5);
+        order.begin(|token| token == 5);
+        assert!(order.through_spans.is_empty());
     }
 
     /// Clean ones do not: the same address, memory beside it, memory with

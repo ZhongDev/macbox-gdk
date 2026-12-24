@@ -619,6 +619,16 @@ impl MetalHeap {
         if index < self.count { unsafe { (&raw const (*self.entries.add(index as usize)).gpu).read_volatile() } } else { 0 }
     }
 
+    /// The GPU address and bytes of the buffer slot `index` views (address 0: none).
+    pub(crate) fn entry_range(&self, index: u32) -> (u64, u64) {
+        if index >= self.count {
+            return (0, 0);
+        }
+        // SAFETY: inside our entries.
+        let len = unsafe { (&raw const (*self.entries.add(index as usize)).metadata).read_volatile() };
+        (self.entry_gpu(index), len & u64::from(u32::MAX))
+    }
+
     /// The Metal buffer of its entries, to bind at buffer 0 or 1.
     pub(crate) fn handle(&self) -> Handle {
         self.handle

@@ -1546,10 +1546,32 @@ impl Recording {
                 }
             }
         }
+        if crate::mac_switches::order_arguments() {
+            self.note_written(p, stage, compute);
+        }
         if crate::metal::two_addresses::looking() {
             self.note_addresses(p, stage, compute, out, arg_fixes);
         }
         true
+    }
+
+    /// Notes the buffers a stage of `p` may write through its tables
+    /// (`crate::metal::two_addresses::Order`).
+    fn note_written(&mut self, p: &crate::pipeline::metal::MetalPipeline, stage: usize, compute: bool) {
+        use gdk_shader::native::ResourceType;
+        let (Some(translated), Some((start, end, step, twin))) = (p.stages[stage].0.translated(), self.heap_spans[0]) else { return };
+        for u in translated.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Uav) {
+            let Some(&Root::Table(table)) = self.roots[usize::from(compute)].get(usize::from(u.slot)) else { continue };
+            let slot = table + u64::from(u.table_offset_dwords) * 4;
+            if slot < start || slot >= end {
+                continue;
+            }
+            let (gpu, len) = twin.entry_range(((slot - start) / step) as u32);
+            if gpu != 0 {
+                let stream = &mut self.current.stream;
+                stream.written.push(crate::metal::two_addresses::Written { gpu, len, step: stream.barriers });
+            }
+        }
     }
 
     /// Notes the title memory a stage of `p` names, whose root arguments are
@@ -3377,6 +3399,12 @@ impl Recording {
             s.fix_place(1, 2, records_va, len);
             if let Some(va) = count_va {
                 s.fix_place(5, 6, va, 4);
+            }
+            if crate::mac_switches::order_arguments() {
+                s.reads_arguments(1, records_va, len);
+                if let Some(va) = count_va {
+                    s.reads_arguments(5, va, 4);
+                }
             }
         };
         let widest = crate::indirect::widest();
@@ -7836,6 +7864,9 @@ mod tests {
             with_state(list, |r| *r = Recording::default());
             heaps(list, 1, &views);
             topology(list, TRIANGLE_LIST);
+            let v = windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT { Width: 1.0, Height: 1.0, MaxDepth: 1.0, ..Default::default() };
+            viewports(list, 1, &v);
+            scissors(list, 1, &RECT { left: 0, top: 0, right: 1, bottom: 1 });
             graphics_constants(list, 0, 4, [1, 1, 0, 0].as_ptr(), 0);
             graphics_table(list, 3, slots);
             for (p, uav, srv) in [(write.0, write.1, single), (reader, single, read)] {
@@ -7881,6 +7912,21 @@ mod tests {
         // Its records, and a root view.
         view_of(false, other, 0, 64);
         assert_eq!(record((writer, single), single, Some((doubled, HALF as u64 + 128)), true).0, [[0, 0], [0, 0], [1, 0]], "as indirect arguments");
+        // Those are waited for, before the pass that reads them, and once.
+        let waits = || {
+            let mut order = crate::metal::two_addresses::Order::default();
+            order.begin(|_| false);
+            let of = |s: &Arc<Segment>| {
+                let words = s.stream.words();
+                order.waits(&s.stream, words).iter().map(|&at| words[at] & 0xffff).collect::<Vec<_>>()
+            };
+            segments(list).iter().flat_map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(waits(), [crate::metal::stream::Kind::Pass as u64], "a wait before the pass");
+        record((writer, single), single, Some((doubled, HALF as u64 + 128)), false);
+        assert_eq!(waits(), [], "without a barrier");
+        record((writer, single), single, Some((other, 128)), true);
+        assert_eq!(waits(), [], "arguments elsewhere");
         assert_eq!(record((writer, single), upper, None, true).0, [[0, 1], [0, 0], [0, 0]], "by a root view, whose end is a guess");
         // Written by a root view.
         assert_eq!(record((reader, at), single, Some((doubled, HALF as u64 + 128)), true).0, [[0, 0], [0, 0], [0, 1]], "after a root view");

@@ -486,6 +486,8 @@ fn pump(s: &mut State) -> u32 {
         if looks {
             super::two_addresses::submitting(items.iter().map(|(segment, _)| &segment.addresses));
         }
+        let mut order = super::two_addresses::ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        order.begin(token_finished);
         // Hold `BUILDING.read` across `move_epoch` / address resolution AND
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
@@ -540,11 +542,11 @@ fn pump(s: &mut State) -> u32 {
                     res
                 };
                 segment.expand_rects();
-                if let Some((w, b)) = resolved {
-                    batch_words.extend_from_slice(&w);
+                let words = resolved.as_ref().map_or(segment.stream.words(), |(w, _)| w);
+                let waits = order.waits(&segment.stream, words);
+                super::two_addresses::append(&mut batch_words, words, &waits);
+                if let Some((_, b)) = resolved {
                     keep_bytes.push(b);
-                } else {
-                    batch_words.extend_from_slice(segment.stream.words());
                 }
                 any_commands = true;
             }
@@ -555,6 +557,7 @@ fn pump(s: &mut State) -> u32 {
             o.pending_ids.push(pid);
         }
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o, asked: Asked::lists() });
+        order.sent(pending_token());
         if looks {
             super::two_addresses::sent(pending_token());
         }

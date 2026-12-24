@@ -288,6 +288,11 @@ pub(crate) struct Stream {
     trimmed: bool,
     /// Barriers recorded (`super::two_addresses`).
     pub(crate) barriers: u32,
+    /// The word its last render pass begins at, and the barriers before it.
+    pass_at: (usize, u32),
+    /// For [`super::two_addresses::Order`].
+    pub(crate) written: Vec<super::two_addresses::Written>,
+    pub(crate) arguments: Vec<super::two_addresses::Arguments>,
 }
 
 /// What a stream is recorded in.
@@ -406,6 +411,9 @@ impl Stream {
     /// synchronize indirect argument buffers (`metal-bridge.sh::K_BARRIER_NO_IND`).
     pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
+    /// A barrier between all GPU addresses of the same memory, outside a
+    /// render pass (`metal-bridge.sh::K_BARRIER_ADDRESSES`).
+    pub(crate) const BARRIER_ADDRESSES_WORD: u64 = Self::BARRIER_WORD | 1u64 << 33;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.begin();
@@ -717,6 +725,7 @@ impl Stream {
         }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
         self.push(Kind::Pass, &o);
+        self.pass_at = (self.last_op - 1, self.barriers);
     }
 
     pub(crate) fn end_pass(&mut self) {
@@ -1032,6 +1041,21 @@ impl Stream {
     pub(crate) fn fix_place(&mut self, handle: usize, offset: usize, va: u64, len: u64) {
         let fix = Fix::Place { handle: self.last_op + handle, offset: self.last_op + offset };
         self.fixups.push(Fixup { va, len, fix });
+    }
+
+    /// The last command, an indirect call, reads the `len` bytes at `va` in
+    /// the buffer its operand `handle` names. A draw's are read as its pass
+    /// begins.
+    pub(crate) fn reads_arguments(&mut self, handle: usize, va: u64, len: u64) {
+        let dispatch = self.words[self.last_op] == 2;
+        let (at, step) = if dispatch { (self.last_op - 1, self.barriers) } else { self.pass_at };
+        self.arguments.push(super::two_addresses::Arguments {
+            va,
+            len,
+            buffer: self.last_op + handle,
+            step,
+            at,
+        });
     }
 
     /// The last command's operand `operand` holds title address `va`'s GPU

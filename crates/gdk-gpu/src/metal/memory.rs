@@ -483,7 +483,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         }
     };
     if need_pair_upgrade {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        let mut spans = spans_changing();
         if let Some(key) = find_key(&spans, run_end) {
             let w = spans.get_mut(&key).unwrap();
             if w.id.is_none() {
@@ -604,7 +604,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         )
     };
     let existing = {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        let mut spans = spans_changing();
         if let Some(key) = find_key(&spans, cur) {
             let w = spans.get_mut(&key).unwrap();
             if w.id.is_none() {
@@ -732,7 +732,7 @@ fn remove_cold_spans(frame: u64, keys: &[(usize, usize)]) {
     {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
         let _building = BUILDING.write();
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        let mut spans = spans_changing();
         for key in keys {
             let Some(w) = spans.get(key) else { continue };
             let min_age = if w.owned { 4 } else { 30 };
@@ -785,6 +785,14 @@ fn remove_cold_spans(frame: u64, keys: &[(usize, usize)]) {
 /// released with the first of their wraps that goes. Changed under `WRAPS`'
 /// lock.
 static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new());
+/// Raised under [`SPANS`]' lock whenever they may change ([`OwnSpans`]).
+static SPANS_TURN: AtomicU64 = AtomicU64::new(1);
+
+fn spans_changing() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(usize, usize), Wrap>> {
+    let spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+    SPANS_TURN.fetch_add(1, Ordering::Release);
+    spans
+}
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
 
@@ -930,6 +938,53 @@ pub(crate) fn doubled_in(va: u64, len: u64) -> bool {
     let (va, end) = (va as usize, va.saturating_add(len) as usize);
     let lowest = va.saturating_sub(SPAN_MAX.load(Ordering::Relaxed) as usize);
     spans.range((lowest, 0)..(end, 0)).any(|(&(start, len), w)| w.owned && start + len > va)
+}
+
+/// A span that is a buffer of its own ([`doubled_in`]).
+pub(crate) struct OwnSpan {
+    pub(crate) gpu: u64,
+    pub(crate) len: u64,
+    pub(crate) va: u64,
+    pub(crate) handle: Handle,
+}
+
+/// A copy of all of them.
+#[derive(Default)]
+pub(crate) struct OwnSpans {
+    turn: u64,
+    /// By GPU address.
+    pub(crate) spans: Vec<OwnSpan>,
+    pub(crate) handles: HashSet<Handle, ShortHash>,
+}
+
+impl OwnSpans {
+    /// Copies them again if they may have changed.
+    pub(crate) fn refresh(&mut self) {
+        if self.turn == SPANS_TURN.load(Ordering::Acquire) {
+            return;
+        }
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        self.turn = SPANS_TURN.load(Ordering::Acquire);
+        self.spans.clear();
+        let own = spans.iter().filter(|(_, w)| w.owned);
+        self.spans.extend(own.map(|(&(va, len), w)| OwnSpan { gpu: w.gpu, len: len as u64, va: va as u64, handle: w.handle }));
+        self.spans.sort_unstable_by_key(|s| s.gpu);
+        self.handles.clear();
+        self.handles.extend(self.spans.iter().map(|s| s.handle));
+    }
+}
+
+/// The GPU addresses and lengths of the pieces of the `len` bytes at `va` in
+/// each wrap they lie in.
+pub(crate) fn wrap_pieces(va: u64, len: u64) -> Vec<(u64, u64)> {
+    let map = WRAPS.read();
+    let end = va.saturating_add(len);
+    let first = map.range(..=va as usize).next_back().map_or(va as usize, |(&at, _)| at);
+    let piece = |(&at, w): (&usize, &Wrap)| {
+        let (from, to) = (va.max(at as u64), end.min((at + w.len) as u64));
+        (from < to).then(|| (w.gpu + (from - at as u64), to - from))
+    };
+    map.range(first..(end as usize).max(first)).filter_map(piece).collect()
 }
 
 /// Like [`translate`], also reporting whether the returned `Place` is a single
@@ -1175,7 +1230,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
     let (w_handle, w_base, w_gpu, w_len, w_wrap_id) = (wrap.handle, wrap.base_offset, wrap.gpu, wrap.len, wrap.wrap_id);
     let owned = wrap.owned;
     let existing = {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        let mut spans = spans_changing();
         if let Some(p) = find_span(&spans) {
             Some(p)
         } else if let Some(w) = spans.get(&(run_start, run_len)) {
@@ -2390,7 +2445,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
     {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        let mut spans = spans_changing();
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
         let mut gone: Vec<(usize, usize)> = Vec::new();
         for &(at, end) in intervals {
