@@ -904,6 +904,9 @@ impl Recording {
             o.no_indirect = true;
         }
         self.move_twins(&plan.syncs);
+        if crate::metal::snap::armed() {
+            self.snap_written(&plan.written);
+        }
         o.pass_ended = had_pass && self.pass.is_none();
         o.clears = clears.saturating_sub(self.pending_clears.len()) as u32;
         o
@@ -3674,6 +3677,34 @@ impl Recording {
         }
         self.end_pass();
         if let Some(dump) = snap::record(m, &mut self.current.stream, seq, label, parts, notes) {
+            self.current.snaps.push(dump);
+        }
+    }
+
+    /// `MACBOX_SNAP_DIR` dumps by size (`size:<W>x<H>`): copies of those of
+    /// the resources a barrier call moves on from a write that are textures
+    /// of a size named, labelled with the pipeline bound last.
+    fn snap_written(&mut self, written: &[usize]) {
+        use crate::metal::snap;
+        let Some(m) = crate::metal::metal() else { return };
+        let (mut parts, mut notes) = (Vec::new(), Vec::new());
+        for (i, &res) in written.iter().enumerate() {
+            if !written[..i].contains(&res)
+                && let Some(t) = crate::metal::texture::existing(res as This)
+                && snap::wants_size(t.width, t.height)
+            {
+                self.snap_view(&crate::descriptor::View::Unordered(res, 0, None), format!("t{:x}", t.handle), &mut parts, &mut notes);
+            }
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let Some(seq) = snap::claim_written() else { return };
+        let last = crate::pipeline::metal_pipeline(self.pipeline as This)
+            .map(|p| p.stages.iter().map(|(s, _)| s.hash.as_str()).collect::<Vec<_>>().join("+"))
+            .unwrap_or_default();
+        self.end_pass();
+        if let Some(dump) = snap::record(m, &mut self.current.stream, seq, format!("barrier after {last}"), parts, notes) {
             self.current.snaps.push(dump);
         }
     }
@@ -7311,6 +7342,53 @@ mod tests {
         assert_eq!(dump.item(0), want, "the view's range of title memory");
         assert!(dump.item(1).chunks(256).all(|row| row[..32].chunks(4).all(|t| t == 77u32.to_le_bytes())), "slice 1");
         crate::metal::memory::unwrap(at as usize, 0);
+    }
+
+    /// `size:` snapshots: a texture of that size written through a view the
+    /// list does not see is dumped, with what was written, at the barrier
+    /// that moves it on; one of another size, or not written before it, is not.
+    #[test]
+    fn a_barrier_dumps_the_written_textures_of_the_size_named() {
+        use crate::barrier_groups::{self as bg, Group, TextureRecord};
+        use crate::metal::snap;
+        let name = "a_barrier_dumps_the_written_textures_of_the_size_named";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let _guard = snap::test_guard();
+        snap::arm(crate::snap_image::Filter::parse("size:24x12").expect("a filter"));
+        const R32_UINT: u32 = 42;
+        let made = |w, h| {
+            let res = crate::resource::test_texture_flagged(w, h, R32_UINT, 1, 1, 1, 4);
+            (res, crate::metal::texture::texture(res).expect("texture"))
+        };
+        let ((sized, t), (other, _)) = (made(24, 12), made(16, 12));
+        let v = t.view((t.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("view");
+        let mut r = new_recording();
+        r.current.stream.clear_uav(2, v.handle, 0, 24 | (12 << 32), 1, [77, 0, 0, 0]);
+        let mut call = |access: [u32; 2], layout: [u32; 2]| {
+            let t = [other, sized].map(|res| TextureRecord {
+                sync: [0x80, 0x80],
+                access,
+                layout,
+                resource: res as usize,
+                subresources: [u32::MAX, 0, 0, 0, 0, 0],
+                flags: 0,
+            });
+            let g = [Group { kind: bg::TEXTURE, count: 2, records: t.as_ptr().cast() }];
+            r.barrier_groups(1, g.as_ptr().cast(), false);
+        };
+        call([0x10, 0x80], [3, 6]); // UNORDERED_ACCESS to SHADER_RESOURCE
+        call([0x80, 0x80], [6, 6]); // read to read
+        call([0x80, 0x10], [6, 3]); // read to write
+        call([0x10, 0x10], [u32::MAX, 3]); // from UNDEFINED
+        run(m, r);
+        assert_eq!(m.errors(), 0);
+        let dumps = snap::disarm();
+        assert_eq!(dumps.len(), 1, "one texture, at one barrier");
+        assert!(dumps[0].ran());
+        assert!(dumps[0].item(0).chunks(256).all(|row| row[..96].chunks(4).all(|t| t == 77u32.to_le_bytes())));
     }
 
     /// Runs a list's segments on the GPU.

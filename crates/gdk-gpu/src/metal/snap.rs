@@ -18,9 +18,12 @@
 //! its writable twin, is newer) and the unordered-access views its shaders declare
 //! (textures, and buffers' title memory) into a readback buffer its list
 //! segment holds ([`PassDump`]). At the next present they are saved with
-//! the presented image as `frame-<n>-pass<k>-<item>.png` (buffers `.bin`),
+//! the presented image as `frame-<n>-pass<k>-<item>.png` (its texels as
+//! read back beside it as `.raw`, since the PNG clamps; buffers `.bin`),
 //! a line each in `summary.txt`; a pass whose list did not run before that
-//! present is listed as such, not saved as zeros.
+//! present is listed as such, not saved as zeros. `size:<W>x<H>` also
+//! copies every texture of about that size at each enhanced barrier that
+//! moves it on from a write, which finds what heap-indexed views wrote.
 //!
 //! The copies are encoded on the submit worker right before the present,
 //! so they follow the frame's work on the GPU; decoding, hashing and
@@ -46,7 +49,7 @@ const EVERY: Duration = Duration::from_millis(500);
 /// How long the writer waits for the copies.
 const WAIT: Duration = Duration::from_secs(10);
 /// Passes one snapshot dumps at most.
-const PASSES: u32 = 64;
+const PASSES: u32 = 256;
 /// Slices (or depth layers) of one view dumped at most.
 const LAYERS: u32 = 16;
 /// Bytes of one buffer view dumped at most.
@@ -493,6 +496,17 @@ struct Capture {
     matched: u32,
 }
 
+impl Capture {
+    /// The next dump's number, up to [`PASSES`].
+    fn number(&mut self) -> Option<u32> {
+        self.matched += 1;
+        if self.matched == PASSES + 1 {
+            tracing::warn!("metal snapshot: more than {PASSES} passes matched; the rest are not dumped");
+        }
+        (self.matched <= PASSES).then(|| self.matched - 1)
+    }
+}
+
 /// Whether lists dump the passes they record: one atomic load.
 #[inline]
 pub(crate) fn armed() -> bool {
@@ -571,18 +585,22 @@ pub(crate) fn claim(call: &str, hashes: &[&str]) -> Option<(u32, String)> {
     if !c.filter.matches(hashes.iter().copied(), names.iter().map(String::as_str)) {
         return None;
     }
-    c.matched += 1;
-    if c.matched > PASSES {
-        if c.matched == PASSES + 1 {
-            tracing::warn!("metal snapshot: more than {PASSES} passes matched; the rest are not dumped");
-        }
-        return None;
-    }
+    let seq = c.number()?;
     let mut label = format!("{call} {}", hashes.join("+"));
     if !names.is_empty() {
         label.push_str(&format!(" ({})", names.join(", ")));
     }
-    Some((c.matched - 1, label))
+    Some((seq, label))
+}
+
+/// Whether the armed snapshot dumps textures of `width` by `height` texels.
+pub(crate) fn wants_size(width: u32, height: u32) -> bool {
+    CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| c.filter.wants_size(width, height))
+}
+
+/// The number of a dump of textures ([`wants_size`]) in the armed snapshot.
+pub(crate) fn claim_written() -> Option<u32> {
+    CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.number()
 }
 
 /// What a pass dump copies.
@@ -804,10 +822,16 @@ fn write_pass(dir: &Path, frame: u64, pass: &PassDump, summary: &mut String, fil
         let stem = format!("frame-{frame}-pass{:03}-{name}", pass.seq);
         let (path, bytes) = match *item {
             Item::Image { format, width, height, row } => {
-                let Some(image) = snap_image::convert(format, width, height, row, pass.bytes_at(*offset, row * height as usize)) else {
+                let raw = pass.bytes_at(*offset, row * height as usize);
+                let Some(image) = snap_image::convert(format, width, height, row, raw) else {
                     continue;
                 };
                 summary.push_str(&format!("  {}", snap_image::summary(name, &image)));
+                let path = dir.join(format!("{stem}.raw"));
+                match write(&path, raw) {
+                    Ok(()) => files.push(path),
+                    Err(error) => tracing::warn!(%error, path = %path.display(), "metal snapshot: not saved"),
+                }
                 (dir.join(format!("{stem}.png")), snap_image::png(image.width, image.height, &image.rgb))
             }
             Item::Buffer { len } => {

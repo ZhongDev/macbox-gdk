@@ -378,7 +378,8 @@ pub(crate) fn buffer_summary(name: &str, bytes: &[u8]) -> String {
 /// holds): `*` for every pass, shader hashes as the log gives them (16 hex
 /// digits; a shorter prefix matches every hash it starts), or
 /// `name:<text>` for shaders whose debug name ([`debug_name`]) holds that
-/// text (any case); comma- or space-separated. Other words (not hex
+/// text (any case); comma- or space-separated. `size:<W>x<H>` names
+/// textures instead ([`Filter::wants_size`]). Other words (not hex
 /// digits) are left out with a warning, so stray text in `go` does not
 /// arm a filter by accident. A pass matches when one of its stages does.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -386,6 +387,7 @@ pub(crate) struct Filter {
     all: bool,
     hashes: Vec<String>,
     names: Vec<String>,
+    sizes: Vec<[u32; 2]>,
 }
 
 impl Filter {
@@ -399,13 +401,15 @@ impl Filter {
                 if !name.is_empty() {
                     f.names.push(name.to_lowercase());
                 }
+            } else if let Some(size) = word.strip_prefix("size:").and_then(|s| s.split_once('x')).and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])) {
+                f.sizes.push(size);
             } else if word.chars().all(|c| c.is_ascii_hexdigit()) {
                 f.hashes.push(word.to_ascii_lowercase());
             } else {
-                tracing::warn!(word, "metal snapshot: a filter word that is neither hex digits, `*` nor `name:<text>`; left out");
+                tracing::warn!(word, "metal snapshot: a filter word that is neither hex digits, `*`, `name:<text>` nor `size:<W>x<H>`; left out");
             }
         }
-        (f.all || !f.hashes.is_empty() || !f.names.is_empty()).then_some(f)
+        (f.all || !f.hashes.is_empty() || !f.names.is_empty() || !f.sizes.is_empty()).then_some(f)
     }
 
     /// Whether a pass whose stages have shader hashes `hashes` and, those
@@ -418,6 +422,13 @@ impl Filter {
                     let n = n.to_lowercase();
                     self.names.iter().any(|w| n.contains(w.as_str()))
                 }))
+    }
+
+    /// Whether a texture of `width` by `height` texels that a barrier moves
+    /// on from a write is dumped: of a size named, or up to an eighth
+    /// larger (titles pad them).
+    pub(crate) fn wants_size(&self, width: u32, height: u32) -> bool {
+        self.sizes.iter().any(|&[w, h]| (w..=w.saturating_add(w / 8)).contains(&width) && (h..=h.saturating_add(h / 8)).contains(&height))
     }
 
     /// Whether it names passes by debug name.
@@ -874,6 +885,11 @@ mod tests {
         assert!(named.matches(["0011223344556677"], ["SceneBlurH"]), "any case, inside the name");
         assert!(!named.matches(["0011223344556677"], ["Tonemap"]));
         assert_eq!(Filter::parse("name:"), None, "an empty name names nothing");
+        let sized = Filter::parse("size:640x360").expect("a filter");
+        assert!(sized.wants_size(640, 360) && sized.wants_size(640, 368), "the size, padded too");
+        assert!(!sized.wants_size(320, 180) && !sized.wants_size(1280, 720) && !sized.wants_size(640, 720));
+        assert!(!sized.matches(["0011223344556677"], []) && !all.wants_size(640, 360), "textures and passes are named apart");
+        assert_eq!(Filter::parse("size:640"), None);
         assert_eq!(Filter::parse("go\nnow, please"), None, "words that are not hex digits name nothing");
         assert_eq!(Filter::parse("snap 00ff"), Filter::parse("00ff"), "and are left out");
     }

@@ -204,6 +204,8 @@ pub(crate) struct Plan<T> {
     pub(crate) indirect: bool,
     /// The resources named by the entries that emit.
     pub(crate) touched: Vec<usize>,
+    /// The textures among them that move on from a write (for snapshots).
+    pub(crate) written: Vec<usize>,
     /// Depth textures whose twin to sync, and whether towards the depth
     /// texture (out of UNORDERED_ACCESS) rather than the twin.
     pub(crate) syncs: Vec<(T, bool)>,
@@ -226,6 +228,7 @@ impl<T> Default for Plan<T> {
             global: false,
             indirect: false,
             touched: Vec::new(),
+            written: Vec::new(),
             syncs: Vec::new(),
             fresh: Vec::new(),
             entries: [0; 3],
@@ -389,6 +392,9 @@ pub(crate) fn analyze<T>(
                                 plan.everything();
                             } else {
                                 plan.touched.push(r.resource);
+                                if !read[0] && from != layout::UNDEFINED {
+                                    plan.written.push(r.resource);
+                                }
                             }
                         }
                     }

@@ -2521,10 +2521,15 @@ fn a_pass_dump_saves_the_unordered_textures_and_slices_it_copied() {
     assert_eq!(
         names,
         [
+            "frame-5-pass003-u0.raw",
             "frame-5-pass003-u0.png",
+            "frame-5-pass003-u1-s0.raw",
             "frame-5-pass003-u1-s0.png",
+            "frame-5-pass003-u1-s1.raw",
             "frame-5-pass003-u1-s1.png",
+            "frame-5-pass003-u1-s2.raw",
             "frame-5-pass003-u1-s2.png",
+            "frame-5-pass003-u2.raw",
             "frame-5-pass003-u2.png",
             "summary.txt"
         ]
