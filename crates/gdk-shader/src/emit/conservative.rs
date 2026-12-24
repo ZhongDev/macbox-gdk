@@ -493,13 +493,35 @@ mod tests {
         for mode in 2..=7 {
             assert!(of(element("COLOUR", 0, 9, mode, 1, 0b0001)).is_some(), "interpolated, mode {mode}");
         }
-        for (name, kind, comp) in [("SV_IsFrontFace", 13, 1), ("SV_PrimitiveID", 10, 5), ("SV_Coverage", 14, 5), ("SV_Barycentrics", 28, 9)] {
+        for (name, kind, comp) in [("SV_IsFrontFace", 13, 1), ("SV_PrimitiveID", 10, 5), ("SV_Coverage", 14, 5)] {
             assert!(of(element(name, kind, comp, 1, 1, 0b0001)).is_some(), "{name}");
         }
         for usage in [0b0100, 0b1000, 0b1111] {
             assert!(same_over_a_box(&declares(true, vec![position_read(usage)], Vec::new())).is_some(), "position {usage:#b}");
         }
         assert!(same_over_a_box(b"").is_some());
+    }
+
+    /// A program is given barycentrics whether or not it uses them: only one
+    /// whose code still loads them when it is written reads them.
+    #[test]
+    fn barycentrics_count_where_the_code_reads_them() {
+        for read in [false, true] {
+            let mut s = Shader::new(true);
+            s.inputs = vec![SigElement { usage: 0b0011, ..position() }, SigElement { row: None, cols: 3, ..element("SV_Barycentrics", 28, 9, 2, 0, 0b010) }];
+            let b = s.entry;
+            let load = [s.m.i32(1), s.m.i32(0), s.m.i8(1), s.m.undef(s.t.i32)];
+            let i = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &load);
+            let half = s.m.f32(0.5f32.to_bits());
+            let below = s.m.cmp(b, pred::OLT, i, half);
+            let kill = if read { below } else { s.m.bool(false) };
+            s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[kill]);
+            s.m.terminate(b, Term::Ret);
+            let ps = s.finish();
+            let part = Container::parse(&ps).unwrap().part(FourCC::ISG1).unwrap().data.to_vec();
+            assert_eq!(part[8 + 32 + 25], if read { 0b010 } else { 0 }, "ISG1's mask, read: {read}");
+            assert_eq!(same_over_a_box(&ps), read.then_some("pixel inputs of the triangle itself"));
+        }
     }
 
     #[test]

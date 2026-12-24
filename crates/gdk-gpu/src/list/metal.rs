@@ -7750,7 +7750,11 @@ mod tests {
             }
             others.cast::<[u32; 4]>().write([count, 1, 0, 0]);
             others.add(64).cast::<[u32; 5]>().write([count, 1, 0, 0, 0]);
+            others.add(128).cast::<[u32; 4]>().write([count / 2, 2, 0, 3]);
+            others.add(192).cast::<[u32; 5]>().write([count / 2, 2, count / 2, 0, 3]);
         }
+        // Triangles in an instance.
+        let shapes = std::cell::Cell::new(0);
         let marks_len = scene.len() * words(grid);
         let run = |p: This, topology_kind: u32, corners: *mut u8, draw_it: &dyn Fn()| -> (Vec<Vec<u32>>, [u64; 2]) {
             // SAFETY: as above.
@@ -7762,7 +7766,7 @@ mod tests {
             let v = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: grid.0 as f32, Height: grid.1 as f32, MinDepth: 0.0, MaxDepth: 1.0 };
             viewports(list_at, 1, &v);
             scissors(list_at, 1, &RECT { left: 0, top: 0, right: grid.0 as i32, bottom: grid.1 as i32 });
-            graphics_constants(list_at, 0, 4, [grid.0, words(grid) as u32, 0, 0].as_ptr(), 0);
+            graphics_constants(list_at, 0, 4, [grid.0, words(grid) as u32, shapes.get(), 0].as_ptr(), 0);
             graphics_view(list_at, 1, corners as u64);
             graphics_view(list_at, 2, marks as u64);
             draw_it();
@@ -7804,6 +7808,36 @@ mod tests {
             assert!(same == cells, "{way}: without the switch it is drawn plainly");
             assert_eq!(draws, [0, 1], "{way}: and counted");
         }
+        // The scene in two instances, the first of them not 0, and its second
+        // half's indices: shapes are numbered by the instance's own number.
+        shapes.set(count / 6);
+        let direct = || draw(list_at, count / 2, 2, 0, 3);
+        let indexed = || {
+            index_buffer(list_at, &index);
+            draw_indexed(list_at, count / 2, 2, count / 2, 0, 3);
+        };
+        let indirect = || execute_indirect(list_at, crate::signature::test_signature(16, 0), 1, other, 128, null, 0);
+        let indirect_indexed = || {
+            index_buffer(list_at, &index);
+            execute_indirect(list_at, crate::signature::test_signature(20, 1), 1, other, 192, null, 0);
+        };
+        let ways: [(&str, *mut u8, &dyn Fn()); 4] =
+            [("direct", forth, &direct), ("indexed", back, &indexed), ("indirect", forth, &indirect), ("indexed indirect", back, &indirect_indexed)];
+        for (way, corners, draw_it) in ways {
+            let got = tally(&scene, &run(plain, TRIANGLE_LIST, corners, draw_it).0, grid, true);
+            assert!(got.missed > 0 && got.extra == 0, "{way}, instanced, plainly: {got:?}");
+            let got = tally(&scene, &run(asks, TRIANGLE_LIST, corners, draw_it).0, grid, true);
+            assert_eq!((got.missed, got.extra), (0, 0), "{way}, instanced: {got:?}");
+        }
+        // A base vertex counts the same in both.
+        let based = || {
+            index_buffer(list_at, &index);
+            draw_indexed(list_at, count / 2, 1, count / 2, 3, 0);
+        };
+        let [some, all] = [plain, asks].map(|p| run(p, TRIANGLE_LIST, back, &based).0.concat());
+        assert!(some.iter().any(|&w| w != 0) && some.iter().zip(&all).all(|(s, a)| s & !a == 0), "a base vertex");
+        shapes.set(0);
+        let direct = || draw(list_at, count, 1, 0, 0);
         let strip = |p| run(p, 5, forth, &direct);
         let ((asked, draws), (not, _)) = (strip(asks), strip(plain));
         assert_eq!(draws, [0, 1], "a strip is drawn plainly");

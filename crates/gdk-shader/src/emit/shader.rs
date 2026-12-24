@@ -734,6 +734,15 @@ impl Shader {
         ] {
             self.flags = if used { self.flags | flag } else { self.flags & !flag };
         }
+        // Most pixel programs are given barycentrics no written instruction
+        // loads, which `same_over_a_box` has to know. It is asked only about
+        // those without outputs; the others keep their bytes, and so what the
+        // host's caches hold for them.
+        for (id, e) in self.inputs.iter_mut().enumerate() {
+            if e.kind == 28 && self.outputs.is_empty() && uses.inputs >> (id & 63) & 1 == 0 {
+                e.usage = 0;
+            }
+        }
         // UAVs outside pixel and compute programs (the write and read marks
         // of vertex, geometry and mesh programs), as DXC counts them: UAV
         // ranges declared below, not UAVs indexed from the heap.

@@ -7,22 +7,25 @@
 cbuffer UserData : register(b0, space0) {
     uint width;    // cells in a row
     uint words;    // dwords of marks a triangle has
-    uint2 unused;
+    uint shapes;   // triangles in an instance
+    uint unused;
 };
 ByteAddressBuffer corners : register(t1, space1);
 RWByteAddressBuffer marks : register(u2, space1);
 
 struct V { float4 position : SV_Position; nointerpolation uint shape : SHAPE; };
 
-V vs_main(uint id : SV_VertexID)
+V vs_main(uint id : SV_VertexID, uint instance : SV_InstanceID)
 {
     V v;
+    id += instance * shapes * 3;
     v.position = asfloat(corners.Load4(id * 16));
     v.shape = id / 3;
     return v;
 }
 
-void ps_main(V v)
+// Translated programs are given barycentrics they do not read.
+void ps_main(V v, float3 unread : SV_Barycentrics)
 {
     uint2 p = (uint2)v.position.xy;
     uint cell = p.x + p.y * width;

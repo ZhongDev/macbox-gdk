@@ -667,6 +667,11 @@ impl Module {
                     u.heap |= !sampler;
                     u.sampler_heap |= sampler;
                 }
+                if name.starts_with("dx.op.loadInput") {
+                    // Arguments: opcode, element, row, column, vertex.
+                    let id = args.get(1).and_then(|&a| self.int_value(a));
+                    u.inputs |= id.map_or(u64::MAX, |id| 1 << (id as u32 & 63));
+                }
                 u.wave |= name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad");
             }
         }
@@ -1914,6 +1919,8 @@ pub struct Uses {
     pub wave: bool,
     /// 64-bit integers.
     pub int64: bool,
+    /// The signature inputs loaded, a bit for each id.
+    pub inputs: u64,
 }
 
 /// Kept globals/functions and 0-based live instruction offsets computed in one pass.
