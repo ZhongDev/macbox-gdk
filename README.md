@@ -6,7 +6,7 @@ User-supplied, unencrypted executables only. This repository contains no game fi
 
 ## What this fork adds
 
-This is a fork of [0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox-gdk). It adds nearly 400 commits on top of upstream `main` (5558f45). Each change was either built here or taken from another project (credited in parentheses and listed under Sources below). Most changes that can alter the picture or the timing have a `MACBOX_*` switch to go back to the old behaviour; every switch is listed in [docs/macos.md](docs/macos.md). The Wine patches below take effect once `setup.sh` rebuilds Wine, which it does when they change.
+This is a fork of [0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox-gdk). It adds nearly 500 commits on top of upstream `main` (5558f45). Each change was either built here or taken from another project (credited in parentheses and listed under Sources below). Most changes that can alter the picture or the timing have a `MACBOX_*` switch to go back to the old behaviour; every switch is listed in [docs/macos.md](docs/macos.md). The Wine patches below take effect once `setup.sh` rebuilds Wine, which it does when they change.
 
 ### Stability and title memory
 
@@ -18,7 +18,9 @@ This is a fork of [0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox
 - Buffer views of title memory no longer read zeros where they miss committed memory, and descriptor slots whose view was cut short are mirrored again (built here; from upstream PR #71).
 - Typed buffer views and idle spans are released when nothing uses them, and placed view records are kept in canonical form, which bounds memory and object growth over long sessions (from srt54558, larp, VIctory-xmem, upstream PR #87).
 - Fewer crashes and stalls under Rosetta: masked-store patching touches only real instructions, `rdpid` is emulated instead of ending the title, and `clwb` write-back loops are made no-ops on any build and in title DLLs, not only at one build's loop count (from srt54558, upstream PR #77, larp, victory-bogdy, vodka; the leaf-function case built here).
+- A buffer inside one mapped block of title memory gets the same GPU address whatever was looked up before it, and when the GPU gives up on a submission, its indirect draws and dispatches no longer run with counts left by an earlier one (from sahib453/WinMac; `MACBOX_OWN_SPAN_CACHE` for the address).
 - Wine patches fix a wait-on-address race that could leave threads asleep, and a dbghelp crash that stopped a title's crash handler from writing its minidump (from VIctory-xmem, srt54558).
+- More Wine patches, tested on their own but not yet tried in a title: threads can list controllers and other devices at the same time without a crash, coming back to the window no longer waits without limit for `explorer.exe`, threads that wait for Wine's wait-on-address lock sleep after a short spin instead of spinning without end, and full-screen black bars no longer cover the picture on a display left of the main one (from sahib453/WinMac; `MACBOX_DISPLAY_CHANGE_WAIT`, `MACBOX_WAKE_LOCK_SLEEP`).
 
 ### Saves and files
 
@@ -41,24 +43,30 @@ This is a fork of [0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox
 - Small lights no longer flicker: the copies behind typed buffer views that Metal cannot express are kept in step with title memory, at about 0.3 ms a frame (built here; `MACBOX_METAL_SHADOW_REFRESH`).
 - Copying GPU-written textures back to title memory, for textures the CPU reads (a height map used for water buoyancy, say), is on by default in `run.sh` (`MACBOX_TEXTURE_BACK`), and now covers the render-target layouts such data uses (built here; from upstream PR #97, victory-bogdy, VIctory-xmem).
 - Wave64 programs run correctly on 32-lane Apple GPUs in more cases: branches, shared-memory ordering and lane-uniform values follow the console (from VIctory-xmem, MiniXS, larp, larp-amd, srt54558, upstream PR #80).
-- More shaders translate instead of having their draws dropped: precise division, half-precision dot products, float atomics, clamped and offset samples, and several scalar instructions (from larp, VIctory-xmem, victory-bogdy, MiniXS, sahib453/WinMac).
-- Shaders no longer read title data from the tables in their own code when a register held such a table's address earlier (built here).
+- More shaders translate instead of having their draws dropped: precise division, half-precision dot products, float atomics, clamped and offset samples, several scalar instructions, and, in 32-lane programs, lane masks that share a register with a number no lane reads (`MACBOX_MASK_JOIN_DEAD`; from larp, VIctory-xmem, victory-bogdy, MiniXS, sahib453/WinMac).
+- Shaders no longer read title data from the tables in their own code when a register held such a table's address earlier (built here), and a load past the end of such a table reads 0; whether the console does the same is not proven (from sahib453/WinMac; `MACBOX_CODE_TABLE_SOFFSET`).
+- Two opt-in picture switches, both off by default and not yet tried in a title: `MACBOX_CONSERVATIVE_GRID=1` draws every pixel a triangle touches for some of the pipelines that ask for conservative rasterization, which Apple GPUs lack (triangle lists that draw into no target), and `MACBOX_METALFX_CLAMP=1` keeps negative and non-finite colours from MetalFX's temporal upscaler, where one non-finite pixel can turn a frame black (from sahib453/WinMac).
 - MetalFX frame generation (`MACBOX_METALFX_FG`, opt-in) reads only the rendered part under dynamic resolution, keeps the title's frame when a drawable is missing, and says why it is idle (from sahib453/WinMac).
 - Optional HDR10 output on HDR displays, tone-mapped to SDR otherwise (from VIctory-xmem, larp, MiniXS; `MACBOX_HDR`, off by default, not yet tried in a title).
 
-### Faster GPU work and translation
+### Faster recording, GPU work and translation
 
 Numbers below were measured on an M5 Max.
 
+- Threads that record at the same time wait for each other less: the locks they share are split into parts, a finished list's memory is used again, guarded pages are looked up in a table of bits, and a thread tries a page-guard lock for a moment before it sleeps. With eight threads, a draw with new tables takes 3 µs instead of 7 in the benchmark. In the heaviest scenes of one title threads waited about a quarter less for the page-guard locks, but frames were only about 2 ms shorter than with the old locks switched back on (19.2 instead of 18.6 fps), which is within the spread of the one run each way (from sahib453/WinMac; the wait before sleeping built here; `MACBOX_SPLIT_LOCKS`, `MACBOX_STREAM_REUSE`, `MACBOX_GUARD_SPIN`).
 - A shorter box test for software ray-tracing walks: 12-15% less walk time in the benchmark, 15-17% at a title's start spot (built here; `MACBOX_BVH_SHORT_BOX`).
 - Reads in a page just looked up reuse that lookup, and two- to four-dword reads lose their wrap branch: 7-9% less walk time in the benchmark (13% with many live values) and a further 15% at a title's start spot, with identical results (built here; `MACBOX_BVH_RECORD_LOOKUP`, `MACBOX_BVH_WIDE_SHIFT`).
 - Title-memory access in every translated shader is cheaper: page-table lookups are reused within a page, repeated write marks and page checks are dropped, read misses are left unmarked on Metal, and loads read four dwords a call (from srt54558).
 - The ray-tracing node test runs only the test a node needs; float min/max/med3 take fewer instructions and UNORM/SNORM conversion needs no division (from upstream PRs #79 and #81, srt54558, larp-amd).
+- On Apple 10 GPUs (M5), float reciprocals take four instructions instead of ten with the same bits for every input, which takes 3-4% off the GPU time of 270 real shaders in the benchmark (from sahib453/WinMac; the exact step built here; `MACBOX_RCP_EXACT_SHORT`).
+- On Apple 10 GPUs, shaders whose only 64-bit image atomics are unsigned maxima and minima use Metal's own atomics instead of a lock: in the benchmark 61 ms becomes 0.05 ms at worst, where many threads fight over a few texels, and 1.3 ms becomes 0.1 ms in a more usual case (from sahib453/WinMac; `MACBOX_NATIVE_IMAGE_MINMAX`).
+- Some pixel-shader loops no longer run up to 16,384 rounds for pixels just outside a triangle: 4.5-9 ms becomes 0.1 ms in the benchmark (from sahib453/WinMac; `MACBOX_HELPER_WAVES`).
 - Indirect compute dispatches overlap up to the title's own barrier (from upstream PR #83).
 - Cache trimming and object release run on their own thread, which removed periodic 8-17 ms hitches in a title (built here; `MACBOX_METAL_REAP_THREAD`).
 - Fewer cold-cache stalls: compute pipelines start building when the title creates them, the pipeline cache no longer breaks on a refused save, the shader cache follows the converter version, and runs of clears share one pass (from srt54558, sahib453/WinMac).
-- Shader translation is faster on a cold cache, and a panic over one shader costs only that shader (from larp, srt54558).
+- Shader translation is faster on a cold cache, and a panic over one shader costs only that shader (from larp, srt54558, sahib453/WinMac).
 - Converter bounds checks can be turned on for chosen compute shaders, and the converter's flags can be set whole (from upstream PRs #106 and #110 via srt54558; `MACBOX_METAL_BOUNDS_SHADERS`, `MACBOX_METAL_IR_FLAGS`).
+- An optional clean-up pass drops register values that nothing reads: about 2% less GPU time on average over 238 real shaders, but 25 of them got more than 3% slower, two of those three and five times as slow (from sahib453/WinMac; `MACBOX_NEED_PASS=1`, off by default).
 - Optional lower internal render scale for upscaled titles (from srt54558; `MACBOX_RENDER_SCALE`, off by default).
 - Experimental hardware ray tracing: Metal's ray-tracing hardware finds the triangles for some of a title's ray-tracing programs, and a program that gets slower with it goes back to its own walk (built here; `MACBOX_HW_RAYS=1`, off by default). In the benchmark such walks run up to 2.6 times as fast, but in the one title tried so far it was no gain: at a fixed spot the GPU took 31.4 ms a frame with it and 24.8 ms without.
 
@@ -86,7 +94,7 @@ Numbers below were measured on an M5 Max.
 
 ### Crash diagnostics
 
-- Crash reports show the faulting bytes and the memory the registers point at, and they reach the log even when the reporter itself hits trouble (from larp, larp-amd, srt54558, upstream PR #60).
+- Crash reports show the faulting bytes and the memory the registers point at, and they reach the log even when the reporter itself hits trouble or the thread was printing when it crashed (from larp, larp-amd, srt54558, upstream PR #60, sahib453/WinMac).
 - A stall watch dumps every thread's stack when frames stop, so hangs can be told apart from crashes (from larp, vodka; `MACBOX_STALL_S`).
 - Opt-in memory trace, free quarantine, minidumps, frame and per-pass snapshots, and labelled GPU errors (from srt54558, larp).
 
@@ -94,6 +102,8 @@ Numbers below were measured on an M5 Max.
 
 - `setup.sh` installs a newer Game Porting Toolkit over the installed one, keeping the old one if the copy fails, and the dependency build fetches FreeType from SourceForge before savannah (built here).
 - `tools/macos/test-run.sh` runs unattended A/B tests, the Metal frame summary carries frame-time percentiles, and a software ray-tracing benchmark runs without a title (built here; auto-advance from larp, VIctory-xmem and MiniXS; keep-awake from vodka and larp; percentiles from upstream PR #37 via srt54558).
+- With `MACBOX_METAL_STATS` on, the log says what the GPU's pauses over 1 ms were waiting for, and it always counts the draws and dispatches lost to a shader that does not translate (built here; the idea of timing the pauses from sahib453/WinMac).
+- Benchmarks that run without a title measure recording, the shared locks, the page guards, shader arithmetic, texture heaps and more; [docs/macos.md](docs/macos.md) lists the commands (built here; the ideas for two of them from sahib453/WinMac).
 
 ### Sources
 
