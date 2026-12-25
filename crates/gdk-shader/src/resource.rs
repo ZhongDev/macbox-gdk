@@ -1821,6 +1821,10 @@ impl<'a> Tracer<'a> {
         let Some(&Some(guard)) = lanes.guards.get(site.0).and_then(|g| g.get(site.1)) else {
             return Ok(());
         };
+        // The same mask: no need to search.
+        if known.contains(&(guard, true)) {
+            return Ok(());
+        }
         let mut skips = known.clone();
         skips.extend([(lanes.reach[site.0], true), (guard, false)]);
         if meet(lanes, &skips) {

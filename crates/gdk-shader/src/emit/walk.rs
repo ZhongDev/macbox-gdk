@@ -115,7 +115,6 @@ use super::*;
 use crate::gfx10::Fields;
 use crate::ir::walk::Skip;
 use crate::ir::{EXEC, Reg};
-use crate::structure::skipped::part;
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 /// How often a program is opened further before it is left as it was.
@@ -654,12 +653,21 @@ impl Vgprs {
     }
 }
 
+/// Whether a lane that runs `inst` may keep some of the VGPRs it writes, or
+/// makes their new value of the old one: a MAC, a 16-bit result, a byte or
+/// word (SDWA), a lane whose DPP source is not there.
+fn keeps_some(inst: &ir::Inst) -> bool {
+    lower::halves::reads_destination(inst.name())
+        || inst.name().contains("d16")
+        || matches!(&inst.fields, Fields::Valu(v) if v.sdwa.is_some_and(|s| s.dst_sel < 6) || v.dpp.is_some())
+}
+
 /// Whether no lane reads, from block `join` on, a VGPR of `written` before
 /// it writes it again itself (the module notes, "Whole-wave code"): what
 /// whole-wave code left there in a lane that went round the region before
 /// is never seen. A VGPR is read where an instruction names it as an
 /// operand ([`ir::walk::operand_vgprs`]) or makes its new value of the old
-/// one (a MAC, a write of a part of it); a lane writes it where an
+/// one ([`keeps_some`]); a lane writes it where an
 /// instruction runs in every lane that reaches it (no guard). A guarded
 /// write keeps the old value in the lanes it skips, so it ends nothing; nor
 /// does `v_writelane_b32`, which writes one lane whatever its guard.
@@ -684,7 +692,7 @@ fn unread_after(p: &ir::Program, st: &Structured, join: usize, written: &Vgprs) 
             let Some(mut operands) = ir::walk::operand_vgprs(inst, p.wave64) else {
                 return false;
             };
-            if lower::halves::reads_destination(inst.name()) || part(inst) {
+            if keeps_some(inst) {
                 operands.extend(inst.writes.iter().filter_map(|w| match w.0 {
                     Reg::V(v) => Some(v),
                     _ => None,

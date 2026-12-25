@@ -437,6 +437,9 @@ fn a_write_that_keeps_some_of_the_old_value_leaves_it_read() {
         ("v_fmac_f32 v2, v0, v0", &[0x5604_0100], false),
         ("v_mac_f32 v2, v0, v0", &[0x3E04_0100], false),
         ("v_mov_b32_sdwa v2, v0 (word 0, the rest kept)", &[0x7E04_02F9, 0x0004_1400], false),
+        ("v_cvt_f16_f32 v2, v0", &[0x7E04_1500], false),
+        ("v_mov_b32_dpp v2, v0 row_shr:1", &[0x7E04_02FA, 0xFF01_1100], false),
+        ("v_pk_add_f16 v2, v0, v0 op_sel:[1,0]", &[0xCC0F_4802, 0x1802_0100], true),
     ] {
         let words = written_before_the_read(write, false);
         let on = translated(&words, 64, true, false, walking(true));

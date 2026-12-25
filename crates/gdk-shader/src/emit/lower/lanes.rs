@@ -79,8 +79,9 @@ impl<'a> Lower<'a> {
             Atom::Opaque(v) if self.console_lanes => {
                 let hi = match self.pair_high(v) {
                     Some(h) => Some(self.get(h)?),
-                    // Lanes 32 to 63 would test the low dword.
-                    None if self.x.native.wave64 => return Err("an opaque lane mask"),
+                    // Lanes 32 to 63, if the group has any, would test the low
+                    // dword.
+                    None if self.x.native.wave64 && !self.one_host_wave() => return Err("an opaque lane mask"),
                     None => None,
                 };
                 let lo = self.get(v)?;

@@ -541,7 +541,7 @@ fn a_numeric_mask_written_a_dword_at_a_time_keeps_its_high_dword() {
 
 /// One low dword in two masks with different high ones: which one a lane of
 /// the upper half would test is not known, so the program is refused, not
-/// given the low dword's bit.
+/// given the low dword's bit; a group without such lanes has it.
 #[test]
 fn a_low_dword_in_two_masks_is_refused() {
     for host_wave32 in [true, false] {
@@ -550,6 +550,7 @@ fn a_low_dword_in_two_masks_is_refused() {
                 .err()
                 .expect("refused");
             assert!(e.to_string().contains("an opaque lane mask"), "{e}");
+            lowered(&two_high_dwords(), 32, 0, host_wave32, false, mac).expect("no upper half");
         }
     }
 }
