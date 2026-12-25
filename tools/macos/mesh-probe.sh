@@ -24,7 +24,7 @@ EXE="$(cargo test --no-run -p gdk-shader --lib --target "$TARGET" 2>&1 |
     sed -n 's/^ *Executable unittests src\/lib.rs (\(.*\))$/\1/p')"
 [ -f "$ROOT/$EXE" ] || { echo "the test binary did not build: cargo test --no-run -p gdk-shader --lib --target $TARGET" >&2; exit 1; }
 # A game running on the same GPU needs most of the memory: wait for it.
-while pgrep -f 'release/macbox\.exe' > /dev/null; do
+while pgrep -f 'gdk-run\.exe' > /dev/null; do
     echo "mesh-probe.sh: gdk-run.exe is running; waiting for it to end" >&2
     sleep 60
 done
