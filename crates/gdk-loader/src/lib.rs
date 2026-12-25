@@ -48,7 +48,7 @@ pub mod amd;
 #[cfg(windows)]
 mod clzero;
 #[cfg(windows)]
-pub use clzero::{host_supports_clzero, translate_clear_loops, translate_clear_loops_in_image};
+pub use clzero::{host_supports_clzero, translate_clear_loops_in_image};
 #[cfg(windows)]
 mod insertq;
 #[cfg(windows)]

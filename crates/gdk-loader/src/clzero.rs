@@ -182,39 +182,6 @@ pub fn translate_clear_loops_in_image(base: usize, info: &ImageInfo) -> usize {
     unsafe { install_kinds(base, info.size_of_image as usize, &sites) }
 }
 
-pub fn translate_clear_loops(base: usize, info: &ImageInfo, sites: &[u32]) -> usize {
-    let mut checked = Vec::new();
-    for &rva in sites {
-        let room = info.sections.iter().find_map(|s| {
-            if s.characteristics & MEM_EXECUTE == 0 {
-                return None;
-            }
-            let offset = rva.checked_sub(s.rva)? as u64;
-            let len = u64::from(s.virtual_size.min(s.file_size));
-            (offset < len).then_some((len - offset) as usize)
-        });
-        let Some(room) = room else { continue };
-        let site = (base + rva as usize) as *const u8;
-        if room >= LOOP_BYTES {
-            // SAFETY: `room >= LOOP_BYTES` inside the mapped executable section.
-            let arr = unsafe { site.cast::<[u8; LOOP_BYTES]>().read() };
-            if let Some(compare) = limit_compare(&arr) {
-                checked.push((rva, LoopKind::Direct { compare }));
-                continue;
-            }
-        }
-        if room >= LOOP2_BYTES {
-            // SAFETY: `room >= LOOP2_BYTES` inside the mapped executable section.
-            let arr = unsafe { site.cast::<[u8; LOOP2_BYTES]>().read() };
-            if let Some(kind) = copy_step_loop(&arr) {
-                checked.push((rva, kind));
-            }
-        }
-    }
-    // SAFETY: the loader supplies its own mapped image before any title thread runs.
-    unsafe { install_kinds(base, info.size_of_image as usize, &checked) }
-}
-
 unsafe fn install_kinds(base: usize, image_size: usize, sites: &[(u32, LoopKind)]) -> usize {
     if sites.is_empty() { return 0; }
     let Some(bytes) = sites.len().checked_mul(CODE_PER_LOOP) else { return 0 };
