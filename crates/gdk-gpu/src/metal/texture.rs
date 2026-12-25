@@ -720,8 +720,9 @@ pub(crate) fn has_untried() -> bool {
 }
 
 /// Records that an SRV (or copy/default view, `level = 0`) views mip `level`
-/// and coarser on `t`. If a previously uploaded texture gains a finer viewed
-/// mip, queues it for immediate upload before the next submission.
+/// and coarser on `t`. If a texture viewed before gains a finer viewed mip,
+/// queues it for immediate upload before the next submission, also one not
+/// uploaded yet: its first upload may be running and have passed this mip over.
 pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
     if t.target || t.gpu_written.load(Ordering::Relaxed) {
         return;
@@ -731,7 +732,7 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
         return;
     }
     let prev = t.min_viewed_mip.fetch_min(lvl, Ordering::AcqRel);
-    if prev != u8::MAX && lvl < prev && t.tried.load(Ordering::Acquire) {
+    if prev != u8::MAX && lvl < prev {
         t.needs_mip_upload.store(true, Ordering::Release);
         t.checked.store(u64::MAX, Ordering::Relaxed);
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
@@ -2023,6 +2024,9 @@ impl Drop for StagingChunk {
 thread_local! {
     /// This thread's next [`StagingBatch::alloc`] finds no memory.
     static TEST_NO_STAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Run once by this thread's next upload, after it looked up which levels
+    /// are viewed.
+    static TEST_AFTER_MIN_MIP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -2746,6 +2750,10 @@ impl MetalTexture {
             let v = self.min_viewed_mip.load(Ordering::Acquire);
             if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
         };
+        #[cfg(test)]
+        if let Some(then) = TEST_AFTER_MIN_MIP.take() {
+            then();
+        }
         let keep_unmapped = crate::mac_switches::keep_unmapped_texels();
         let note_unmapped = |hash: &mut u64| {
             if *hash > UNMAPPED_PAGE {
@@ -4215,6 +4223,30 @@ mod tests {
         assert!(p.refresh());
         assert_eq!((p.texels(0), p.texels(1)), ([0x31, 0x22, 0x23, 0x24], [0x20; 4]));
         assert!(!p.refresh());
+        assert_eq!(m.errors(), 0);
+    }
+
+    /// A finer level first viewed while the first upload runs, which passes
+    /// it over, is uploaded before the next submission.
+    #[test]
+    fn a_level_first_viewed_during_the_first_upload_is_uploaded() {
+        let name = "a_level_first_viewed_during_the_first_upload_is_uploaded";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let p = Paged::new(m, true, false);
+        p.view(1);
+        let tex = p.tex.clone();
+        TEST_AFTER_MIN_MIP.set(Some(Box::new(move || note_viewed_mip(&tex, 0))));
+        assert!(p.refresh());
+        assert_eq!((p.texels(0), p.texels(1)), ([0; 4], [0x10; 4]));
+        let queued = UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| Arc::ptr_eq(t, &p.tex));
+        p.unqueue();
+        assert!(queued, "for the next submission");
+        assert!(p.refresh());
+        assert_eq!(p.texels(0), [0x11, 0x12, 0x13, 0x14]);
+        assert!(!p.refresh(), "nothing is left to upload");
         assert_eq!(m.errors(), 0);
     }
 }
