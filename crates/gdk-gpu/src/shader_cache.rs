@@ -371,8 +371,7 @@ fn options_key(
 
 /// What the translations made with `options` are keyed by: [`build`], or
 /// with host workarounds [`options_build`], and over either the Mac line's
-/// settings (`crate::mac_switches::key`). Also what the pre-build's list of
-/// the host pipeline library holds for (`crate::pipeline::library`).
+/// settings (`crate::mac_switches::key`).
 pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static [u8; 32] {
     let locks = options.atomic_locks;
     let bias = options.bias_as_gradients;

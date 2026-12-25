@@ -4205,7 +4205,8 @@ mod tests {
         let p = Paged::new(m, true, false);
         TEST_NO_STAGING.set(true);
         assert!(p.refresh(), "level 1 is uploaded");
-        assert_eq!((p.texels(0), p.texels(1)), ([0; 4], [0x10; 4]));
+        // Level 0 holds whatever its memory held.
+        assert_eq!(p.texels(1), [0x10; 4]);
         assert!(p.refresh(), "level 0 is tried again");
         assert_eq!(p.texels(0), [0x11, 0x12, 0x13, 0x14]);
         assert!(!p.refresh(), "nothing is left to upload");
@@ -4240,7 +4241,8 @@ mod tests {
         let tex = p.tex.clone();
         TEST_AFTER_MIN_MIP.set(Some(Box::new(move || note_viewed_mip(&tex, 0))));
         assert!(p.refresh());
-        assert_eq!((p.texels(0), p.texels(1)), ([0; 4], [0x10; 4]));
+        // Level 0 holds whatever its memory held.
+        assert_eq!(p.texels(1), [0x10; 4]);
         let queued = UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| Arc::ptr_eq(t, &p.tex));
         p.unqueue();
         assert!(queued, "for the next submission");
