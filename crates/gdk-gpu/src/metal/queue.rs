@@ -922,6 +922,11 @@ pub(crate) fn holds(queue: usize) -> bool {
     state().held.holds_work(queue)
 }
 
+/// Tests: run once by the submit worker's next batch without commands,
+/// before it is paid.
+#[cfg(test)]
+pub(crate) static BEFORE_EMPTY: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -1003,6 +1008,10 @@ fn workers() {
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed, asked } => {
                         if words.is_empty() {
+                            #[cfg(test)]
+                            if let Some(then) = { BEFORE_EMPTY.lock().unwrap_or_else(|e| e.into_inner()).take() } {
+                                then();
+                            }
                             let paying = try_paying();
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());

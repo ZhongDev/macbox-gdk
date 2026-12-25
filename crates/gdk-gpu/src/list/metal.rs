@@ -6931,6 +6931,93 @@ mod tests {
         release(allocator);
     }
 
+    /// A list's large upload block whose last reference the submit worker
+    /// drops (the list ends in a wait and was reset since) is freed without
+    /// waiting for the work queued behind it, which only that worker submits.
+    #[test]
+    fn the_submit_worker_frees_a_large_upload_with_work_queued_behind_it() {
+        use crate::metal::{memory, queue};
+        use std::sync::atomic::AtomicU32;
+        let name = "the_submit_worker_frees_a_large_upload_with_work_queued_behind_it";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        // Static: a worker that is stuck may still write them after a failure.
+        static DONE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(super::super::create_allocator(null, 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), crate::object::S_OK);
+        let lists = [0, 1].map(|_| {
+            let mut list = null;
+            assert_eq!(super::super::create_list(null, 0, 0, allocator, null, &super::super::LIST_IIDS[1], &mut list), crate::object::S_OK);
+            list
+        });
+        const LEN: usize = 5 << 20;
+        let at = super::super::allocate_upload(lists[0], LEN as u32, 16) as u64;
+        assert!(memory::translate(at, 16).is_some(), "the GPU may use the block");
+        // Greater or equal to 0: met at once.
+        wait32(lists[0], DONE[0].as_ptr() as u64, 7, 0, u32::MAX, 0);
+        for (list, done) in lists.iter().zip(&DONE) {
+            write32(*list, done.as_ptr() as u64, 1, 0, 0);
+            close(*list);
+        }
+        // With the GPU idle, the worker pays a batch without commands itself.
+        memory::wait_for_serial(queue::pending_token());
+        let (paused, is_paused) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        *queue::BEFORE_EMPTY.lock().unwrap() = Some(Box::new(move || {
+            let _ = paused.send(());
+            let _ = may_go.recv();
+        }));
+        let on = DONE.as_ptr() as This;
+        queue::execute(on, &lists[..1]);
+        is_paused.recv_timeout(std::time::Duration::from_secs(5)).expect("the worker has the first list");
+        reset(lists[0], allocator, null);
+        queue::execute(on, &lists[1..]);
+        go.send(()).unwrap();
+        let since = std::time::Instant::now();
+        while DONE.iter().any(|d| d.load(Ordering::Acquire) == 0) || !memory::range_unwrapped(at as usize, at as usize + LEN) {
+            assert!(since.elapsed() < std::time::Duration::from_secs(10), "{name}: not done after 10 s, writes {DONE:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [lists[0], lists[1], allocator] {
+            release(object);
+        }
+    }
+
+    /// A view left in a heap can wrap an upload block again until its memory
+    /// is freed: a new block at the same address does not take that wrap,
+    /// which keeps the old pages.
+    #[test]
+    fn a_new_upload_does_not_take_a_wrap_of_freed_memory() {
+        use crate::metal::memory;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        let name = "a_new_upload_does_not_take_a_wrap_of_freed_memory";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const LEN: usize = 5 << 20;
+        let block = super::super::Upload::new(LEN).expect("a block");
+        let at = block.start() as u64;
+        let old = memory::translate(at, 16).expect("wrapped");
+        // Freed with its wrap left, as when a view made it anew.
+        std::mem::forget(block);
+        crate::shadow::unregister(at as usize, at);
+        // SAFETY: the block's memory, no longer used.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+        // Those that do not get the address are kept, so that one does.
+        let mut blocks = Vec::new();
+        while blocks.last().is_none_or(|b: &super::super::Upload| b.start() as u64 != at) {
+            assert!(blocks.len() < 32, "no block came back to {at:#x}");
+            blocks.push(super::super::Upload::new(LEN).expect("a block"));
+        }
+        let new = memory::translate(at, 16).expect("wrapped");
+        assert_ne!(new.handle, old.handle, "the wrap of the freed memory");
+    }
+
     /// A depth resolve reads the source's depth and writes the
     /// destination's: a twin written before it is synced to the depth
     /// first, and a twin read after it is synced from the resolved depth.

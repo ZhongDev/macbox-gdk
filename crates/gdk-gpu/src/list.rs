@@ -1614,6 +1614,9 @@ impl Upload {
         }
         crate::shadow::register(at, at as u64, alloc_len as u64);
         if on_metal {
+            // A view left in a heap may have wrapped the block that was here
+            // once more before it was freed.
+            crate::metal::memory::unwrap_stale(at, alloc_len);
             crate::metal::memory::wrap(at, alloc_len);
             crate::metal::pages::name_buffer(at as u64, alloc_len as u64);
         }
@@ -1643,7 +1646,8 @@ impl Drop for Upload {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         UPLOADS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS[1].fetch_sub(self.len as u64, std::sync::atomic::Ordering::Relaxed);
-        if crate::metal::on() {
+        let on_metal = crate::metal::on();
+        if on_metal {
             const MAX_BLOCK: usize = 4 << 20;
             const MAX_POOL: usize = 64 << 20;
             if self.len <= MAX_BLOCK {
@@ -1654,11 +1658,18 @@ impl Drop for Upload {
                     return;
                 }
             }
-            crate::metal::memory::unwrap(self.at, self.len);
+            // Waits for nothing: the submit worker may drop the last reference,
+            // and work queued behind it would never be submitted.
+            crate::metal::memory::unwrap_deferred(self.at, self.len);
         }
         crate::shadow::unregister(self.at, self.at as u64);
         // Not guarded any more: memory allocated here next is new.
         crate::watch::title_memory_remapped(self.at, self.len);
+        if on_metal {
+            // Freed once the GPU has run what may still find it by address.
+            crate::metal::memory::bury_memory(self.at as *mut u8);
+            return;
+        }
         // SAFETY: our allocation; lists that still use its copy hold that.
         unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) };
     }
