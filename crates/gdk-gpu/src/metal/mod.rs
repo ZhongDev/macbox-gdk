@@ -790,6 +790,7 @@ impl Metal {
                 lasting_waits = ?crate::pipeline::take_lasting_waits(),
                 prewarm = ?crate::pipeline::take_prewarms(),
                 gpu_errors = self.errors(),
+                refused_streams = queue::refused_streams(),
                 drains_given_up,
                 long_drains_after_error,
                 fences_outlived = crate::fence::take_outlived(),

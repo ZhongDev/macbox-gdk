@@ -1026,6 +1026,13 @@ impl Stream {
         self.push(Kind::Commit, &[]);
     }
 
+    /// A word the bridge refuses.
+    #[cfg(test)]
+    pub(crate) fn no_command(&mut self) {
+        self.words.push(0);
+        self.commands += 1;
+    }
+
     /// Commands recorded.
     #[cfg(test)]
     pub(crate) fn commands(&self) -> usize {

@@ -232,7 +232,20 @@ fn try_paying() -> Option<std::sync::MutexGuard<'static, ()>> {
 static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
 /// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
+/// Streams the bridge refused so far.
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn refused_streams() -> u64 {
+    STREAM_ERRORS.load(Ordering::Relaxed)
+}
+
+/// A stream was refused at word `word`: what it was to draw or upload is
+/// missing, though its fences and writes are paid. The first few are logged.
+fn note_refused(word: u64, uploads: bool) {
+    if STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::error!(word, uploads, "metal: a recorded stream did not decode");
+    }
+}
 
 /// While work stays held, the completion thread tests it again this often: a
 /// title's CPU store may let it go with no call of ours (titles wait for the GPU
@@ -1045,9 +1058,7 @@ fn workers() {
                                 Some(serial)
                             }
                             Err(bad) => {
-                                if STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0 {
-                                    tracing::error!(word = bad, "metal: a recorded stream did not decode");
-                                }
+                                note_refused(bad, false);
                                 None
                             }
                         };
@@ -1080,7 +1091,10 @@ fn workers() {
                                     OWING.notify_one();
                                     serial
                                 }
-                                Err(_) => c.last,
+                                Err(bad) => {
+                                    note_refused(bad, true);
+                                    c.last
+                                }
                             }
                         };
                         record_committed_token(seq, s);
@@ -1209,6 +1223,26 @@ mod tests {
         note_present_on_submit(1);
         note_present_on_submit(2);
         assert_eq!(seam::with(|s| s.frames), Some(2));
+    }
+
+    /// Every stream the bridge refuses is counted, uploads as well as lists.
+    #[test]
+    fn refused_streams_are_counted_whatever_they_hold() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED refused_streams_are_counted_whatever_they_hold: no Metal bridge");
+            return;
+        }
+        let before = refused_streams();
+        let mut stream = crate::metal::Stream::default();
+        stream.no_command();
+        let words = stream.sealed().to_vec();
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging: Vec::new(), asked: Asked::lists() });
+        flush_submits();
+        assert_eq!(refused_streams() - before, 1, "uploads");
+        let owed = Owed::default();
+        enqueue_submit(SubmitJob::Batch { seq: 0, words, keep_bytes: Vec::new(), owed, asked: Asked::lists() });
+        flush_submits();
+        assert_eq!(refused_streams() - before, 2, "lists");
     }
 
     #[test]
