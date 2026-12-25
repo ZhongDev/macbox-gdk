@@ -42,13 +42,16 @@ This is a fork of [0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox
 - Textures keep their picture when the title unmaps part of their memory, instead of getting black bands or levels, and finer levels streamed in later are uploaded (from sahib453/WinMac; `MACBOX_KEEP_UNMAPPED_TEXELS`).
 - Distant scenery no longer flickers dark: an indirect draw or dispatch waits, on the GPU, for counts that were just written at another GPU address of the same memory. A title needed 1-3 such waits a frame, at 0.05-0.15 ms each (the fault and the wait reported by srt54558 and sahib453/WinMac; finding the calls that need it built here; `MACBOX_ORDER_ARGUMENTS`).
 - Small lights no longer flicker: the copies behind typed buffer views that Metal cannot express are kept in step with title memory, at about 0.3 ms a frame (built here; `MACBOX_METAL_SHADOW_REFRESH`).
+- Depth that shaders write is read back up to date: when an enhanced barrier marks the change, the copy those writes went to is brought back into the depth texture (built here; `MACBOX_METAL_BARRIER_GROUPS`).
 - Copying GPU-written textures back to title memory, for textures the CPU reads (a height map used for water buoyancy, say), is on by default in `run.sh` (`MACBOX_TEXTURE_BACK`), and now covers the render-target layouts such data uses (built here; from upstream PR #97, victory-bogdy, VIctory-xmem).
 - Wave64 programs run correctly on 32-lane Apple GPUs in more cases: branches, shared-memory ordering and lane-uniform values follow the console (from VIctory-xmem, MiniXS, larp, larp-amd, srt54558, upstream PR #80).
+- An opt-in mode runs each 64-lane console wave in one 32-lane Apple wave, so shaders that otherwise have to guess from half a wave get the exact answer. It now also takes the lane counts some lighting shaders make as 64-bit floats. In one run of one title it changed nothing visible and looked slower (from srt54558; the lane counts built here; `MACBOX_PAIRED_WAVES=1`, off by default).
 - More shaders translate instead of having their draws dropped: precise division, half-precision dot products, float atomics, clamped and offset samples, several scalar instructions, and, in 32-lane programs, lane masks that share a register with a number no lane reads (`MACBOX_MASK_JOIN_DEAD`; from larp, VIctory-xmem, victory-bogdy, MiniXS, sahib453/WinMac).
 - Shaders no longer read title data from the tables in their own code when a register held such a table's address earlier (built here), and a load past the end of such a table reads 0; whether the console does the same is not proven (from sahib453/WinMac; `MACBOX_CODE_TABLE_SOFFSET`).
 - Two opt-in picture switches, both off by default: `MACBOX_CONSERVATIVE_GRID=1` (tried in one title, without errors) draws every pixel a triangle touches for some of the pipelines that ask for conservative rasterization, which Apple GPUs lack (triangle lists that draw into no target), and `MACBOX_METALFX_CLAMP=1` (not yet tried in a title) keeps negative and non-finite colours from MetalFX's temporal upscaler, where one non-finite pixel can turn a frame black (from sahib453/WinMac).
 - MetalFX frame generation (`MACBOX_METALFX_FG`, opt-in) reads only the rendered part under dynamic resolution, keeps the title's frame when a drawable is missing, and says why it is idle (from sahib453/WinMac).
 - Optional HDR10 output on HDR displays, tone-mapped to SDR otherwise (from VIctory-xmem, larp, MiniXS; `MACBOX_HDR`, off by default, not yet tried in a title).
+- Known issue: in one title, the light in a room seen through a doorway flickers in soft patches. The cause has not been found, and it may be the title's own lighting noise.
 
 ### Faster recording, GPU work and translation
 
@@ -98,6 +101,7 @@ Numbers below were measured on an M5 Max.
 - Crash reports show the faulting bytes and the memory the registers point at, and they reach the log even when the reporter itself hits trouble or the thread was printing when it crashed (from larp, larp-amd, srt54558, upstream PR #60, sahib453/WinMac).
 - A stall watch dumps every thread's stack when frames stop, so hangs can be told apart from crashes (from larp, vodka; `MACBOX_STALL_S`).
 - Opt-in memory trace, free quarantine, minidumps, frame and per-pass snapshots, and labelled GPU errors (from srt54558, larp).
+- Per-pass snapshots can also pick textures by size, save 3D textures whole, and take up to 16 frames in a row, with the texels as read back (built here; `MACBOX_SNAP_PASSES`).
 
 ### Setup and tools
 
