@@ -48,3 +48,20 @@ jobs:
       # crates on Windows while full workspace unit tests run in test-host.
       - name: Non-D3D12 workspace tests (Windows)
         run: cargo test --workspace --exclude gdk-gpu --exclude gdk-shader --locked
+
+  # The native half of the default backend, which no other job compiles.
+  macos-tools:
+    # Not macos-latest: the bridge is built with this image's Xcode 26.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Script tests that need no Wine
+        run: |
+          zsh tools/macos/tests/controller-build.sh
+          sh tools/macos/tests/run-wine-stamp.sh
+          sh tools/macos/tests/mesh-probe-waits.sh
+      - name: Metal bridge
+        run: |
+          brew install llvm lld mingw-w64
+          sh tools/macos/metal-bridge.sh target/metal "$PWD/tools/macos/gnullvm-cc.sh"
