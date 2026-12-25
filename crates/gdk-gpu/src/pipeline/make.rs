@@ -828,19 +828,7 @@ fn wait_long(p: &Pending) -> bool {
         return false;
     };
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done
-            .wait_timeout(held, rest)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-    }
-    drop(held);
+    until_made(p, left);
     let made = p.made.get().is_some();
     if !made {
         screen::ran_out();
