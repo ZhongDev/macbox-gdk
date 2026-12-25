@@ -1743,6 +1743,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // A range past the end of the address space wraps to a wrong one.
+    if n.checked_mul(PAGE).and_then(|len| base.checked_add(len)).is_none() {
+        return std::ptr::null_mut();
+    }
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
     // The last token waited for: the ones up to it go on the next look.
@@ -4106,6 +4110,31 @@ mod tests {
         // The first page is untouched; the second maps once the heap takes it.
         assert_eq!(XMemMapPhysicalPages(second, 1, pages[1..].as_ptr()), second);
         assert_eq!(query(a).host.State, MEM_COMMIT);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A page count whose bytes pass the end of the address space fails and
+    /// changes nothing; it wrapped to a range that ended before it began,
+    /// and the search for its views stopped the process.
+    #[test]
+    fn a_page_count_past_the_address_space_fails() {
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        // The last one's bytes are 2^64, which wraps to none.
+        for n in [usize::MAX, usize::MAX / PAGE, usize::MAX / PAGE + 1] {
+            assert!(XMemMapPhysicalPages(a, n, std::ptr::null()).is_null(), "{n:#x}");
+        }
+        for page in [a, a.wrapping_byte_add(PAGE)] {
+            assert_eq!(query(page).host.State, MEM_COMMIT);
+        }
         assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
