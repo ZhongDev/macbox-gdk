@@ -1311,7 +1311,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 (i, w)
             })
             .collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        order.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         let mut loads = vec![0u64; workers];
         for (idx, weight) in order {
@@ -1397,7 +1397,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     let host = crate::resource::pc_format(desc.format);
     if desc.flags & DEPTH_FLAG != 0 {
         return match host {
-            39 | 40 | 41 => mtl::DEPTH32_FLOAT,
+            39..=41 => mtl::DEPTH32_FLOAT,
             53 | 55 | 56 => mtl::DEPTH16_UNORM,
             19..=22 | 44..=47 => mtl::DEPTH32_FLOAT_STENCIL8,
             f => format::pixel(f),
@@ -2069,10 +2069,10 @@ impl StagingBatch {
     }
 
     fn finish(mut self) -> Option<Staging> {
-        if let Some((chunk, used)) = self.current.take() {
-            if used > 0 {
-                self.done.push(chunk);
-            }
+        if let Some((chunk, used)) = self.current.take()
+            && used > 0
+        {
+            self.done.push(chunk);
         }
         (!self.done.is_empty()).then_some(Staging { _chunks: self.done, _late: None })
     }
@@ -2665,7 +2665,7 @@ impl MetalTexture {
         let is_tracked = self.ensure_tracked();
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(t) = g.as_ref() else { return None };
+            let t = g.as_ref()?;
             if tried && !mip_needed && t.clean() {
                 return None;
             }

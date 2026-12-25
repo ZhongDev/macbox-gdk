@@ -413,6 +413,7 @@ struct Met {
 }
 
 impl World {
+    #[allow(clippy::too_many_arguments)]
     fn visit(&self, base: u64, p: u32, from: V3, to: V3, ray: &Ray, index: u32, met: &mut Met) {
         let p = p & LEAF_POINTER;
         let w = self.node(base, p);
@@ -499,7 +500,7 @@ impl World {
         // SAFETY: a fresh shared buffer of ours, used by the GPU below only.
         let words = unsafe { std::slice::from_raw_parts_mut(b.cpu as *mut u32, out_at / 4 + of.len() * 4 + 64) };
         let args_at = out_at / 4 + of.len() * 4;
-        for (w, ray) in words.chunks_exact_mut(8).zip(of) {
+        for (w, ray) in words.as_chunks_mut::<8>().0.iter_mut().zip(of) {
             let (f, t) = (ray.from.map(|x| (x as f32).to_bits()), ray.to.map(|x| (x as f32).to_bits()));
             w.copy_from_slice(&[f[0], f[1], f[2], (ray.far as f32).to_bits(), t[0], t[1], t[2], ray.mask]);
         }
@@ -513,7 +514,7 @@ impl World {
         let mut s = Stream::default();
         s.ray_kernels((b.handle, args_at as u64 * 4), (0, 0), &[beside(Kernel::Trace, of.len() as u32)]);
         self.run(&mut s);
-        let out = words[out_at / 4..].chunks_exact(4).take(of.len()).map(|w| [w[0], w[1], w[2], w[3]]).collect();
+        let out = words[out_at / 4..].as_chunks::<4>().0.iter().take(of.len()).copied().collect();
         self.m.release(b.handle);
         out
     }

@@ -880,7 +880,7 @@ fn in_a_leaf(section: &[u8], section_at: u64, at: u64) -> bool {
     };
     let start = floor + pad + 1;
     let from = section_at + start as u64;
-    from % 16 == 0 && !covered(from) && decodes_to(&section[start..offset], from, at)
+    from.is_multiple_of(16) && !covered(from) && decodes_to(&section[start..offset], from, at)
 }
 
 /// Whether decoding `code` (at address `from`) instruction by instruction

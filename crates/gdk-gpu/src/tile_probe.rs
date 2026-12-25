@@ -890,7 +890,7 @@ fn remap_checks(device: &ID3D12Device, pages: usize) -> String {
     // SAFETY: a fresh allocation of ours, released below.
     let title = unsafe { mem::VirtualAlloc(std::ptr::null(), span * TILE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as usize;
     if title == 0 {
-        return format!("{pages} pages: VirtualAlloc of {} MB failed", span * TILE >> 20);
+        return format!("{pages} pages: VirtualAlloc of {} MB failed", (span * TILE) >> 20);
     }
     let mut rng = Rng(0x5eed_0f0a_11a5_0004 ^ pages as u64);
     let order = rng.pick(span, pages);

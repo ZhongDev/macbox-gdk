@@ -2723,7 +2723,7 @@ fn spatial_upscale_interpolates_the_active_input_region() {
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
     let mut output = [0; 16];
     m.texture_region(dst.handle, false, (4, 1), output.as_mut_ptr(), 16);
-    for (p, red) in output.chunks_exact(4).zip([0u8, 64, 191, 255]) {
+    for (p, red) in output.as_chunks::<4>().0.iter().zip([0u8, 64, 191, 255]) {
         assert!(p[0].abs_diff(red) <= 1 && p[1..] == [0, 0, 255], "{p:?}");
     }
 }
@@ -2785,7 +2785,7 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
 
     // Constant HDR color (1.0, 0.5, 0.25, 1.0), constant depth 0.5, zero motion.
     let mut color_px = vec![0u16; (in_w * in_h * 4) as usize];
-    for px in color_px.chunks_exact_mut(4) {
+    for px in color_px.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0x3c00, 0x3800, 0x3400, 0x3c00]);
     }
     let mut depth_px = vec![0.5f32; (in_w * in_h) as usize];
@@ -2864,7 +2864,7 @@ fn temporal_upscale_held_exposure_survives_inf_texel() {
 
     // Gray 0.5 everywhere but one +Inf texel at (5, 5); depth 0.5, no motion.
     let mut color_px = vec![0u16; (in_w * in_h * 4) as usize];
-    for px in color_px.chunks_exact_mut(4) {
+    for px in color_px.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0x3800, 0x3800, 0x3800, 0x3c00]);
     }
     let inf = ((5 * in_w + 5) * 4) as usize;
@@ -2963,7 +2963,7 @@ fn temporal_upscale_clamps_what_is_no_colour() {
     assert_eq!(m.errors(), errors_before, "MetalFX temporal upscale made GPU errors");
     let mut got = vec![0u16; (out * out * 4) as usize];
     m.texture_region(dst, false, (out, out), got.as_mut_ptr().cast(), (out * 8) as usize);
-    for (i, texel) in got.chunks_exact(4).enumerate() {
+    for (i, texel) in got.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (i as u32 % out, i as u32 / out);
         for &half in &texel[..3] {
             assert!(half < 0x7c00 || half == 0x8000, "{half:#06x} at ({x}, {y})");
@@ -3579,8 +3579,11 @@ fn metalfx_frame_interpolator_works() {
         let curr_x0 = 120 + frame * 24;
         // SAFETY: previous submit completed via `m.wait`.
         let prev_s = unsafe { std::slice::from_raw_parts_mut(up_prev.cpu as *mut u16, (c_img / 2) as usize) };
+        // SAFETY: as above.
         let curr_s = unsafe { std::slice::from_raw_parts_mut(up_curr.cpu as *mut u16, (c_img / 2) as usize) };
+        // SAFETY: as above.
         let d_s = unsafe { std::slice::from_raw_parts_mut(up_d.cpu as *mut f32, (d_img / 4) as usize) };
+        // SAFETY: as above.
         let m_s = unsafe { std::slice::from_raw_parts_mut(up_m.cpu as *mut u16, (m_img / 2) as usize) };
         for y in 0..H {
             for x in 0..W {
@@ -3739,7 +3742,9 @@ fn metalfx_temporal_to_interpolator_chain_works() {
         let bx1 = bx0 + 40;
         // SAFETY: previous submit completed via `m.wait`.
         let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
+        // SAFETY: as above.
         let d_s = unsafe { std::slice::from_raw_parts_mut(stg_d.cpu as *mut f32, (d_img / 4) as usize) };
+        // SAFETY: as above.
         let m_s = unsafe { std::slice::from_raw_parts_mut(stg_m.cpu as *mut u16, (m_img / 2) as usize) };
         for y in 0..IH {
             for x in 0..IW {

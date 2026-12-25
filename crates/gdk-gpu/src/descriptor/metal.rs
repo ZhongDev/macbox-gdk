@@ -2786,7 +2786,7 @@ fn write_shadow(src: &[u8], dst_cpu: usize, widen_w: Option<u32>) -> bool {
     // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `count * 16` bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut [u32; 4], count) };
     let mut changed = false;
-    for (texel, b) in dst.iter_mut().zip(src.chunks_exact(12)) {
+    for (texel, b) in dst.iter_mut().zip(src.as_chunks::<12>().0) {
         let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         let now = [word(0), word(4), word(8), w];
         if *texel != now {
@@ -2917,6 +2917,7 @@ pub(crate) fn take_shadow_stats(frames: f64) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shadow_typed_view(
     wrap_id: u64,
     address: u64,
@@ -4396,9 +4397,11 @@ mod tests {
             h.note_use_chunk(meta.wrap_id, 2 >> WRAP_CHUNK_SHIFT);
             h
         });
+        // SAFETY: inside the entries.
         let before = unsafe { placed.entries.add(2).read() };
         assert_ne!(before.gpu, 0, "live entry found before unwrap");
         crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: inside the entries.
         let after = unsafe { placed.entries.add(2).read() };
         assert_eq!((after.gpu, after.view, after.metadata), (0, 7, 0), "slot forgotten after moving twin");
         // SAFETY: ours, no longer used.

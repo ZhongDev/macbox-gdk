@@ -595,8 +595,8 @@ impl Recorder {
         };
         let subs = gpu::subresources(&desc);
         let is_buffer = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-        // SAFETY: a live buffer.
         let va = if is_buffer {
+            // SAFETY: a live buffer.
             unsafe { object.GetGPUVirtualAddress() }
         } else {
             0

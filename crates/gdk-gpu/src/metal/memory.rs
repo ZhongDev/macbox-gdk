@@ -878,8 +878,8 @@ thread_local! {
 #[cfg(test)]
 pub(crate) static KEEP_OWN_SPANS: AtomicBool = AtomicBool::new(false);
 
-/// Scoped guard activating the thread-local wrap translation cache (1-entry MRU
-/// + 64-entry 2-way set-associative, generation-stamped). It keeps wraps and
+/// Scoped guard activating the thread-local wrap translation cache (1-entry MRU +
+/// 64-entry 2-way set-associative, generation-stamped). It keeps wraps and
 /// spans that are slices of one buffer, whose addresses are the wraps' own. A
 /// span that is a buffer of its own is left out: it would answer for every
 /// range inside it, also one that a single wrap holds, at its own address and
@@ -1017,8 +1017,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         }
         if let Some(p) = c.sets[set_idx][1].lookup(stamp, va, end_need) {
             let e = c.sets[set_idx][1];
-            c.sets[set_idx][1] = c.sets[set_idx][0];
-            c.sets[set_idx][0] = e;
+            c.sets[set_idx].swap(0, 1);
             c.mru = e;
             return Some(p);
         }
@@ -1133,22 +1132,18 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
     let mut next_base = w.base_offset + w.len;
     let mut run_end = first + w.len;
     while run_end < end {
-        match map.get(&run_end) {
-            Some(next) => {
-                if !next.touched.load(Ordering::Relaxed) {
-                    next.touched.store(true, Ordering::Release);
-                }
-                if next.owned {
-                    all_slices = false;
-                }
-                if next.handle != first_handle || next.base_offset != next_base {
-                    same_section = false;
-                }
-                next_base = next.base_offset + next.len;
-                run_end += next.len;
-            }
-            None => return None,
+        let next = map.get(&run_end)?;
+        if !next.touched.load(Ordering::Relaxed) {
+            next.touched.store(true, Ordering::Release);
         }
+        if next.owned {
+            all_slices = false;
+        }
+        if next.handle != first_handle || next.base_offset != next_base {
+            same_section = false;
+        }
+        next_base = next.base_offset + next.len;
+        run_end += next.len;
     }
     let mut run_start = first;
     let orig_start = first;
@@ -1414,6 +1409,7 @@ fn committed_range(va: u64, len: u64) -> Option<(usize, usize)> {
     }
     let va_usz = va as usize;
     let need_end = va_usz.saturating_add((len.max(1)) as usize);
+    // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a query of our own address space; it does not read `va`.
     if unsafe { VirtualQuery(va_usz as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
@@ -2767,8 +2763,8 @@ mod tests {
                             pinned.pin(handle(k));
                             assert!(!pinned.unpin(handle(k)), "not the last pin");
                         }
-                        for k in 0..HANDLES {
-                            held[k].fetch_sub(1, Ordering::SeqCst);
+                        for (k, held) in held.iter().enumerate() {
+                            held.fetch_sub(1, Ordering::SeqCst);
                             if pinned.unpin(handle(k)) {
                                 give(k);
                             }
@@ -3197,6 +3193,7 @@ mod tests {
         assert_ne!(reserve, 0);
         let base = reserve + (1 << 16);
         assert_eq!(
+            // SAFETY: the middle four of the pages just reserved.
             unsafe { VirtualAlloc(base as *const _, 4 << 16, MEM_COMMIT, PAGE_READWRITE) } as usize,
             base
         );

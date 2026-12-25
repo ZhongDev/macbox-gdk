@@ -2141,8 +2141,8 @@ void main(uint3 id : SV_DispatchThreadID)
         assert_ne!(at, 0);
         reserved(at, len);
         let line = at + crate::tile_plan::PIECE;
-        // SAFETY: inside the reservation above.
         assert!(
+            // SAFETY: inside the reservation above.
             !unsafe {
                 VirtualAlloc(
                     (line - PAGE) as *const _,

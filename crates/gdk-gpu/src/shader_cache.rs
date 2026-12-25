@@ -2322,8 +2322,8 @@ mod tests {
             Ok((ms.clone(), Some(ps.clone())))
         };
         let key_a = linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 0);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, false);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, true);
+        assert!(!cached_linked(&cache, &key_a, translate).1);
+        assert!(cached_linked(&cache, &key_a, translate).1);
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));

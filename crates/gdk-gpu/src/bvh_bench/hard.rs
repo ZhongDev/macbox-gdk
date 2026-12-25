@@ -372,7 +372,7 @@ fn hardware_walks_of_hard_scenes() {
             let (a, b) = (&s.models[model], &s.models[other]);
             // The triangle nodes come first, the box nodes after them.
             let end = 32 + 16 * (a.triangles.len() / 2);
-            let half = (32 + end) / 2 & !31;
+            let half = ((32 + end) / 2) & !31;
             if model == other || b.bytes / 4 < end {
                 continue;
             }
@@ -414,7 +414,7 @@ fn hardware_walks_of_hard_scenes() {
         }
         for (n, (set, rays_of)) in sets.iter().enumerate() {
             of.copy_from_slice(rays_of);
-            for r in of.chunks_exact_mut(8) {
+            for r in of.as_chunks_mut::<8>().0 {
                 (0..3).for_each(|k| r[k] = (f32::from_bits(r[k]) + case.shift[k]).to_bits());
                 if let Some(far) = case.far {
                     r[3] = far.to_bits();
@@ -436,7 +436,7 @@ fn hardware_walks_of_hard_scenes() {
                 }
                 let (ms, rays) = time(|n| run_some(m, heap.handle(), p, n));
                 (took[k], took_rays) = (ms, rays);
-                steps[k] = out[..8 * rays].chunks_exact(8).map(|o| u64::from(o[3])).sum::<u64>() as f64 / rays as f64;
+                steps[k] = out[..8 * rays].as_chunks::<8>().0.iter().map(|o| u64::from(o[3])).sum::<u64>() as f64 / rays as f64;
                 found.push(out[..8 * rays].to_vec());
             }
             let mut sum = 0;
@@ -447,12 +447,12 @@ fn hardware_walks_of_hard_scenes() {
                     timed(m, &mut s)
                 });
                 took[4 + usize::from(all)] = ms;
-                sum = met[..4 * rays].chunks_exact(4).map(|o| u64::from(o[3])).sum::<u64>() * 100 / rays as u64;
+                sum = met[..4 * rays].as_chunks::<4>().0.iter().map(|o| u64::from(o[3])).sum::<u64>() * 100 / rays as u64;
             }
             // Another distance by a thousandth.
             let compared = found[0].len().min(found[1].len()) / 8;
-            let t = |f: &[u32]| if f[1] == NONE { f32::MAX } else { f32::from_bits(f[0]) };
-            let differ = found[0].chunks_exact(8).zip(found[1].chunks_exact(8)).filter(|(a, b)| (t(a) - t(b)).abs() > 1e-3 * t(a).min(t(b)) + 1e-3).count();
+            let t = |f: &[u32; 8]| if f[1] == NONE { f32::MAX } else { f32::from_bits(f[0]) };
+            let differ = found[0].as_chunks::<8>().0.iter().zip(found[1].as_chunks::<8>().0).filter(|(a, b)| (t(a) - t(b)).abs() > 1e-3 * t(a).min(t(b)) + 1e-3).count();
             if base.len() == n {
                 base.push(took);
             }
@@ -533,7 +533,7 @@ fn guarded(m: &Metal, heap: u64, native: &NativeProgram, [off, auto]: [&Program;
     // To where it is held for sure.
     let (_, _, _) = frames(100, &|t| t == 1);
     run(m, heap, auto);
-    let differ = out[..8 * RAYS].chunks_exact(8).zip(plain.chunks_exact(8)).filter(|(a, b)| a != b).count();
+    let differ = out[..8 * RAYS].as_chunks::<8>().0.iter().zip(plain.as_chunks::<8>().0).filter(|(a, b)| a != b).count();
     println!("  guard: {differ} of {RAYS} results of a held program are not software's");
     assert_eq!(differ, 0);
     mend();

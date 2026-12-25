@@ -102,10 +102,10 @@ fn heap_sync_over_spans() {
                 let mut times = [Vec::new(), Vec::new()];
                 // The first round makes the spans and is not counted.
                 for round in 0..=rounds {
-                    for turn in 0..2 {
+                    for (turn, set) in sets.iter().enumerate() {
                         let without = (round + turn) % 2;
                         KEEP_OWN_SPANS.store(without == 0, Ordering::Relaxed);
-                        for (n, &[i, generation]) in sets[turn].iter().enumerate() {
+                        for (n, &[i, generation]) in set.iter().enumerate() {
                             // SAFETY: inside the slots.
                             unsafe { ((slots as usize + n * STEP) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
                         }

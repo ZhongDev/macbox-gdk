@@ -219,7 +219,7 @@ fn a_pass_made_on_several_threads_shows_what_the_pass_alone_makes() {
         // Every slot gets another record than it has (now and then none).
         for i in 0..SLOTS {
             let view = (pass + i) as usize * 7 + (next() % 3) as usize;
-            title.write(i, (next() % 23 != 0).then(|| &title.views[view % title.views.len()]));
+            title.write(i, (!next().is_multiple_of(23)).then(|| &title.views[view % title.views.len()]));
         }
         timed(0, &mut || alone.sync_slots(0, SLOTS, title.start(), 32));
         timed(1, &mut || one.sync_slots(0, SLOTS, title.start(), 32));
@@ -313,7 +313,7 @@ fn how_long_the_host_takes_to_make_and_to_copy_views() {
     }
     let (visible, made) = (visible.1, made.1);
     let own: Vec<usize> = own.iter().map(|h| h.1).collect();
-    // SAFETY (all calls below): live heaps of MOST * N slots, a live buffer
+    // SAFETY: live heaps of MOST * N slots, a live buffer
     // of 64 KiB; each thread writes slots of its own.
     let make = |start: usize, slot: u32, i: u32| unsafe {
         host.device.CreateShaderResourceView(&buffer, Some(&view(i)), at(start, slot))
@@ -326,14 +326,17 @@ fn how_long_the_host_takes_to_make_and_to_copy_views() {
     let threads = [1u32, 2, 4];
     let one_heap = threads.map(|t| timed(t, N, &|thread, i| make(visible, thread * N + i, i)));
     let own_heaps = threads.map(|t| timed(t, N, &|thread, i| make(own[thread as usize], i, i)));
+    // SAFETY: as for `make`.
     let nulls = timed(1, N, &|_, i| unsafe {
         host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&view(0)), at(visible, i))
     });
     let copies = threads.map(|t| {
+        // SAFETY: as for `make`.
         timed(t, N, &|thread, i| unsafe {
             host.device.CopyDescriptorsSimple(1, at(visible, thread * N + i), at(made, i), kind)
         })
     });
+    // SAFETY: as for `make`.
     let runs = timed(1, N / 64, &|_, i| unsafe {
         host.device.CopyDescriptorsSimple(64, at(visible, i * 64), at(made, i * 64), kind)
     }) / 64.0;

@@ -273,7 +273,7 @@ fn host_locale() -> Option<String> {
         };
         // The length counts the NUL.
         let len = usize::try_from(len).ok()?.checked_sub(1)?;
-        return (len > 0).then(|| String::from_utf16_lossy(&name[..len]));
+        (len > 0).then(|| String::from_utf16_lossy(&name[..len]))
     }
     #[cfg(not(windows))]
     None

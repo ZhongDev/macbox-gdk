@@ -767,6 +767,7 @@ impl Host {
 
     /// Gives a prepared submission (`lists`, then the mark) to the host
     /// GPU and leaves it there. Under the submission lock, with none left.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn leave(
         &self,
         submitted: &mut u64,
@@ -1406,10 +1407,8 @@ impl Host {
                             _ => programs = None,
                         }
                     }
-                    Step::Heap(viewed) => {
-                        if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
-                            heaps.push(viewed.clone());
-                        }
+                    Step::Heap(viewed) if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) => {
+                        heaps.push(viewed.clone());
                     }
                     _ => {}
                 }

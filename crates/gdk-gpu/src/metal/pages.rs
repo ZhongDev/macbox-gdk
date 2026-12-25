@@ -469,7 +469,7 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     /// The most of a range outside buffers that is named (its length is the
     /// title's, and may be garbage), as of a root view.
     const MOST: u64 = 256 << 20;
-    if address < 0x10000 || address >= TOP {
+    if !(0x10000..TOP).contains(&address) {
         return;
     }
     let page = address >> PAGE_SHIFT;
@@ -505,7 +505,7 @@ static TREES: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
 /// address, and a structure can begin near the end of either, or lie in a
 /// buffer the title releases while the structure stands.
 pub(crate) fn name_tree(address: u64, len: u64) {
-    if address < 0x10000 || address >= TOP {
+    if !(0x10000..TOP).contains(&address) {
         return;
     }
     name_holding(address, 1);
@@ -757,8 +757,8 @@ pub(crate) fn drain_bitmap() -> u64 {
     // 64 KiB aligned; `AtomicU64` shares the layout of `u64`.
     let words = unsafe { std::slice::from_raw_parts(b.at.cast::<AtomicU64>(), total_words) };
     let mut marked = 0u64;
-    for blk in 1..=n_blocks {
-        let region = u64::from(BLOCK_REGION[blk].load(Ordering::Acquire)) << 28;
+    for (blk, region) in BLOCK_REGION.iter().enumerate().take(n_blocks + 1).skip(1) {
+        let region = u64::from(region.load(Ordering::Acquire)) << 28;
         let base_word = blk * WORDS_PER_BLOCK;
         let mut run: Option<(usize, usize)> = None;
         for w in 0..WORDS_PER_BLOCK {

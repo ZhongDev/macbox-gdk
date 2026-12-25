@@ -1489,6 +1489,7 @@ mod tests {
         assert_eq!(again, ptr, "the same addresses again");
         // SAFETY: inside the new allocation.
         unsafe { ptr.add(64).write_volatile(0x7e) };
+        // SAFETY: inside the buffer `old` keeps.
         let stale = unsafe { old.host_ptr(ptr as u64 + 64).read_volatile() } != 0x7e;
         eprintln!("after the host's release, the old alias's buffer misses the title's writes: {stale}");
         super::committed(ptr as usize, len, true, true, None);
@@ -1526,6 +1527,7 @@ mod tests {
         assert!(!unsafe { VirtualAlloc(second as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
         // SAFETY: inside the allocation.
         unsafe { (second as *mut u8).add(16).write_volatile(0x22) };
+        // SAFETY: inside the buffer `shadow` keeps.
         let broken = unsafe { shadow.host_ptr(second as u64 + 16).read_volatile() } != 0x22;
         eprintln!("after the host's decommit and commit, the alias's buffer misses the title's writes: {broken}");
         super::committed(second, PAGE, false, true, Some(&before));

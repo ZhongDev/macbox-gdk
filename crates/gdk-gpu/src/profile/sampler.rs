@@ -1702,8 +1702,8 @@ mod tests {
         let name = format!("Software\\macbox-profile-test-{}", std::process::id());
         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let mut key: HKEY = null_mut();
-        // SAFETY: a volatile key of our own under the test prefix's user hive.
         assert_eq!(
+            // SAFETY: a volatile key of our own under the test prefix's user hive.
             unsafe {
                 RegCreateKeyExW(
                     HKEY_CURRENT_USER,

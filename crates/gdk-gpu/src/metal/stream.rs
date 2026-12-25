@@ -1312,6 +1312,7 @@ mod tests {
         let (_, bytes) = s.resolved(|_, _, root| { assert!(root); (2, 0x20080, 0x80, 0, Some(9)) }).expect("patched");
         // SAFETY: the first unit's two dwords at bytes 0 and 4.
         let pair = unsafe { bytes.as_ptr().cast::<u32>().read_unaligned() };
+        // SAFETY: as above.
         let offset = unsafe { bytes.as_ptr().cast::<u32>().add(1).read_unaligned() };
         assert_eq!((pair, offset), (119, 0x80));
     }

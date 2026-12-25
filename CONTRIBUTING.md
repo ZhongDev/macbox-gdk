@@ -12,4 +12,5 @@
 - `cargo xtask policy` passes with 0 violations
 - `cargo test --workspace` passes
 - `cargo clippy --workspace --all-targets -- -D warnings` passes
+- `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnullvm -- -D warnings` passes (the host form skips the Windows-only code)
 - For Metal backend changes: `sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh` builds with zero warnings and `tools/macos/test-wine.sh -p gdk-gpu --lib metal::` passes

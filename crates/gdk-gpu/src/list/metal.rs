@@ -59,6 +59,8 @@ pub(crate) struct RectExpand {
 
 // SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for RectExpand {}
+// SAFETY: only `Segment::expand_rects` writes through it, and the queue runs
+// that under `two_addresses::ORDER`.
 unsafe impl Sync for RectExpand {}
 
 impl Drop for RectExpand {
@@ -95,6 +97,8 @@ pub(crate) struct BufferUpload {
 
 // SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for BufferUpload {}
+// SAFETY: only `Segment::expand_rects` writes through it, and the queue runs
+// that under `two_addresses::ORDER`.
 unsafe impl Sync for BufferUpload {}
 
 impl Drop for BufferUpload {
@@ -118,6 +122,7 @@ pub(crate) struct BufferDownload {
 
 // SAFETY: `src_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for BufferDownload {}
+// SAFETY: `src_ptr` is only read.
 unsafe impl Sync for BufferDownload {}
 
 impl Drop for BufferDownload {
@@ -219,7 +224,7 @@ impl Segment {
                 let idx_stride = if wide { 4 } else { 2 };
                 let mut raw_idx = vec![0u8; count.saturating_mul(idx_stride)];
                 if crate::host::read_into(idx_va as *const u8, &mut raw_idx) {
-                    let max_vtx = if r.stride > 0 { r.src_size / r.stride } else { 0 };
+                    let max_vtx = r.src_size.checked_div(r.stride).unwrap_or(0);
                     for i in 0..count {
                         let raw = if wide {
                             u32::from_le_bytes(raw_idx[i * 4..i * 4 + 4].try_into().unwrap()) as i64
@@ -757,8 +762,7 @@ impl Recording {
             }
             if let Some(p) = caches.wrap_sets[set_idx][1].lookup(stamp, va, end_need) {
                 let e = caches.wrap_sets[set_idx][1];
-                caches.wrap_sets[set_idx][1] = caches.wrap_sets[set_idx][0];
-                caches.wrap_sets[set_idx][0] = e;
+                caches.wrap_sets[set_idx].swap(0, 1);
                 caches.wrap_mru = e;
                 return Some(p);
             }
@@ -1361,17 +1365,16 @@ impl Recording {
                                     let byte = base + u.index as usize * 4;
                                     if u.dword == gdk_shader::emit::ROOT_VIEW_OFFSET {
                                         arg_fixes.push(ArgFix::WrapOffset { byte, va: address });
-                                    } else if u.dword == gdk_shader::emit::ROOT_SRV_VIEW
-                                        || u.dword == gdk_shader::emit::ROOT_UAV_VIEW
+                                    } else if (u.dword == gdk_shader::emit::ROOT_SRV_VIEW
+                                        || u.dword == gdk_shader::emit::ROOT_UAV_VIEW)
+                                        && let Some(first) = self.view_twin().and_then(|tw| tw.pair_first())
                                     {
-                                        if let Some(first) = self.view_twin().and_then(|tw| tw.pair_first()) {
-                                            arg_fixes.push(ArgFix::PairIndex {
-                                                byte,
-                                                va: address,
-                                                first,
-                                                uav: u.dword == gdk_shader::emit::ROOT_UAV_VIEW,
-                                            });
-                                        }
+                                        arg_fixes.push(ArgFix::PairIndex {
+                                            byte,
+                                            va: address,
+                                            first,
+                                            uav: u.dword == gdk_shader::emit::ROOT_UAV_VIEW,
+                                        });
                                     }
                                 }
                             }
@@ -1998,7 +2001,7 @@ impl Recording {
             CONSERVATIVE_DRAWS[usize::from(stand_in.is_none())].fetch_add(1, Ordering::Relaxed);
         }
         let mut ok_stages = true;
-        for i in 0..n_stages {
+        for (i, entry) in stages.iter_mut().enumerate().take(n_stages) {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
@@ -2007,7 +2010,6 @@ impl Recording {
                 _ if p.geometry.is_some() || stand_in.is_some() => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
-            let entry = &mut stages[i];
             entry.0 = stage;
             if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2) {
                 ok_stages = false;
@@ -8104,8 +8106,8 @@ mod tests {
         assert_eq!(m.errors(), 0);
         // SAFETY: GPU finished; 16 dwords written.
         let words = unsafe { std::slice::from_raw_parts(buf.cpu as *const u32, 16) };
-        for i in 0..16 {
-            assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
+        for (i, &word) in words.iter().enumerate() {
+            assert_eq!(word, if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
     }

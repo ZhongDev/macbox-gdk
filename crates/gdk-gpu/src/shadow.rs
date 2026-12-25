@@ -2863,8 +2863,7 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
         }
         if let Some(hit) = g.ranges[set_idx][1].matches(epoch, address, end) {
             let e = g.ranges[set_idx][1];
-            g.ranges[set_idx][1] = g.ranges[set_idx][0];
-            g.ranges[set_idx][0] = e;
+            g.ranges[set_idx].swap(0, 1);
             g.mru = e;
             return Some(Some(hit));
         }

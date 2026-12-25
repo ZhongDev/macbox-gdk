@@ -254,7 +254,7 @@ fn walk(live: bool) -> Vec<u32> {
     if live {
         code.extend([0xF4040400, 0xFA000020, 0xBF8CC07F, 0x8710FF10, 0xFFFF0000, 0x35440089]);
         for k in 0..LIVE / 4 {
-            code.extend([0xDC388000 | 16 * k, 0x001000A2 | (66 + 4 * k) << 24]);
+            code.extend([0xDC388000 | (16 * k), 0x001000A2 | (66 + 4 * k) << 24]);
         }
         code.push(0xBF8C0070);
     }
@@ -749,7 +749,7 @@ pub(super) fn timed(m: &Metal, s: &mut Stream) -> f64 {
 /// A pinhole camera in a street, in tiles of 8 by 4 rays a group.
 fn camera(rays: &mut [u32]) {
     let (w, h) = (2048, RAYS / 2048);
-    for (n, r) in rays.chunks_exact_mut(8).enumerate() {
+    for (n, r) in rays.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let (group, lane) = (n / 32, n % 32);
         let x = group % (w / 8) * 8 + lane % 8;
         let y = group / (w / 8) * 4 + lane / 8;
@@ -778,7 +778,7 @@ fn ray(to: &mut [u32], origin: V3, far: f32, dir: V3) {
 /// `each`: the dwords of a result.
 fn bounced(rays: &mut [u32], out: &[u32], each: usize) {
     let mut rng = Rng(0xB0);
-    for (r, o) in rays.chunks_exact_mut(8).zip(out.chunks_exact(each)) {
+    for (r, o) in rays.as_chunks_mut::<8>().0.iter_mut().zip(out.chunks_exact(each)) {
         let f = |k: usize| f32::from_bits(r[k]);
         let (from, d) = ([f(0), f(1), f(2)], [f(4), f(5), f(6)]);
         let t = if o[1] == NONE { 50.0 } else { f32::from_bits(o[0]) };
@@ -875,16 +875,16 @@ fn walks_of_a_synthetic_city() {
             out.fill(0);
             run(m, heap.handle(), checked);
             let want = out.to_vec();
-            let steps: u64 = want.chunks_exact(4).map(|o| u64::from(o[3])).sum();
-            let most = want.chunks_exact(4).map(|o| o[3]).max().unwrap_or(0);
-            let hits = want.chunks_exact(4).filter(|o| o[1] != NONE).count();
+            let steps: u64 = want.as_chunks::<4>().0.iter().map(|o| u64::from(o[3])).sum();
+            let most = want.as_chunks::<4>().0.iter().map(|o| o[3]).max().unwrap_or(0);
+            let hits = want.as_chunks::<4>().0.iter().filter(|o| o[1] != NONE).count();
             assert!(hits > RAYS / 4, "{hits} of {RAYS} rays hit");
             // Every setting of either walk gives the plain default's results.
             for (live, _, _, programs) in &walks {
                 for (what, p, _) in programs {
                     out.fill(0);
                     run(m, heap.handle(), p);
-                    let same = out.chunks_exact(4).zip(want.chunks_exact(4)).filter(|(a, b)| a == b).count();
+                    let same = out.as_chunks::<4>().0.iter().zip(want.as_chunks::<4>().0).filter(|(a, b)| a == b).count();
                     let many = if *live { ", many live values" } else { "" };
                     assert_eq!(same, out.len() / 4, "{set}, {what}{many}: rays with the same hit and steps");
                 }
@@ -1041,11 +1041,13 @@ fn hardware_walks_of_a_synthetic_city() {
         }
         // No ray may take steps enough to hang the machine: a few first.
         let some = run_some(m, heap.handle(), &programs[0][0], 1 << 14);
-        let most = out[..8 << 14].chunks_exact(8).map(|o| o[3]).max().unwrap_or(0);
+        let most = out[..8 << 14].as_chunks::<8>().0.iter().map(|o| o[3]).max().unwrap_or(0);
         assert!(some < 100.0 && most < 200_000, "{set}: {some} ms, {most} steps");
         // One ray in four is looked at.
         let looked: Vec<Ray> = of
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .step_by(4)
             .map(|r| {
                 let f = |k: usize| f32::from_bits(r[k]);
@@ -1066,7 +1068,7 @@ fn hardware_walks_of_a_synthetic_city() {
             for p in programs {
                 out.fill(0);
                 run(m, heap, p);
-                steps.push(out.chunks_exact(8).map(|o| u64::from(o[3])).sum::<u64>() as f64 / RAYS as f64);
+                steps.push(out.as_chunks::<8>().0.iter().map(|o| u64::from(o[3])).sum::<u64>() as f64 / RAYS as f64);
                 found.push(out.as_chunks::<8>().0.iter().copied().step_by(4).collect());
             }
             for (g, p) in found[1..].iter().zip(["first", "all", "first + masks", "auto"]) {
