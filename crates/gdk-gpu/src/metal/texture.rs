@@ -133,7 +133,8 @@ pub(crate) struct MetalTexture {
     /// `u8::MAX` before any view). Mips finer than this are skipped until viewed.
     min_viewed_mip: AtomicU8,
     /// Set when a new SRV lowers `min_viewed_mip` after initial upload so the
-    /// newly exposed finer mips upload without waiting for a memory write.
+    /// newly exposed finer mips upload without waiting for a memory write, and
+    /// when an upload found no staging memory.
     needs_mip_upload: AtomicBool,
     views: RwLock<HashMap<ViewKey, Object>>,
     /// Compute-writable twin for depth/stencil textures written through UAVs.
@@ -152,7 +153,8 @@ pub(crate) struct MetalTexture {
 /// runtime marks what it maps or commits changed (`crate::watch`).
 const UNMAPPED_PAGE: u64 = 2;
 /// Subresource hash of a level finer than any viewed whose memory was written
-/// since it was uploaded: uploaded whole once viewed.
+/// since it was uploaded: uploaded whole once viewed. Also of one whose upload
+/// found no staging memory.
 const STALE_LEVEL: u64 = 3;
 
 #[derive(Default)]
@@ -2017,6 +2019,12 @@ impl Drop for StagingChunk {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// This thread's next [`StagingBatch::alloc`] finds no memory.
+    static TEST_NO_STAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Default)]
 struct StagingBatch {
     done: Vec<StagingChunk>,
@@ -2025,6 +2033,10 @@ struct StagingBatch {
 
 impl StagingBatch {
     fn alloc(&mut self, bytes: usize) -> Option<(Handle, u64, *mut u8, usize)> {
+        #[cfg(test)]
+        if TEST_NO_STAGING.replace(false) {
+            return None;
+        }
         let aligned = bytes.next_multiple_of(256).max(256);
         let need_new = match &self.current {
             Some((chunk, used)) => used.checked_add(aligned).is_none_or(|end| end > chunk.raw().len),
@@ -3065,6 +3077,8 @@ impl MetalTexture {
             let level = |n: u32, mip: u32| (n >> mip).max(1);
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
+            // Those of them that found no staging memory.
+            let mut unstaged: Vec<usize> = Vec::new();
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let info = &layout.mips[mip as usize];
@@ -3084,7 +3098,7 @@ impl MetalTexture {
                         let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
                             #[cfg(test)]
                             TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
-                            failed_subs.push(sub);
+                            unstaged.push(sub);
                             continue;
                         };
                         // SAFETY: `batch.alloc(band_bytes)` returned a unique slice of at least `band_bytes`.
@@ -3143,8 +3157,8 @@ impl MetalTexture {
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
-                    failed_subs.push(sub);
-                    break;
+                    unstaged.push(sub);
+                    continue;
                 };
                 // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
                 let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
@@ -3187,6 +3201,19 @@ impl MetalTexture {
                 if self.any_copied() {
                     COPIED_LEVEL_UPLOADS.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            if !unstaged.is_empty() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(levels = unstaged.len(), "metal: no staging memory for a texture's upload, tried again later (logged once)")
+                });
+                // Their writes were taken and are not seen again: uploaded
+                // whole by a later pass (`refresh_viewed`).
+                for &sub in &unstaged {
+                    st.hashes[sub] = STALE_LEVEL;
+                }
+                self.needs_mip_upload.store(true, Ordering::Release);
+                failed_subs.append(&mut unstaged);
             }
             if is_tracked {
                 // Record page hashes for newly uploaded full subresources (only pages
@@ -4154,6 +4181,40 @@ mod tests {
         (1..5).for_each(|i| p.map(i, 0));
         assert_eq!(p.refresh(), keep);
         assert_eq!(p.texels(0), [0; 4]);
+        assert_eq!(m.errors(), 0);
+    }
+
+    /// One allocation of staging memory fails for the first of two changed
+    /// levels, or for some rows of one: the other is uploaded all the same,
+    /// and a later pass uploads what failed, though nothing is written again.
+    #[test]
+    fn a_level_without_staging_memory_is_uploaded_by_a_later_pass() {
+        let name = "a_level_without_staging_memory_is_uploaded_by_a_later_pass";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let p = Paged::new(m, true, false);
+        TEST_NO_STAGING.set(true);
+        assert!(p.refresh(), "level 1 is uploaded");
+        assert_eq!((p.texels(0), p.texels(1)), ([0; 4], [0x10; 4]));
+        assert!(p.refresh(), "level 0 is tried again");
+        assert_eq!(p.texels(0), [0x11, 0x12, 0x13, 0x14]);
+        assert!(!p.refresh(), "nothing is left to upload");
+
+        (0..5).for_each(|i| p.write(i, 0x20 + i as u8));
+        TEST_NO_STAGING.set(true);
+        assert!(p.refresh());
+        assert_eq!((p.texels(0), p.texels(1)), ([0x11, 0x12, 0x13, 0x14], [0x20; 4]));
+        assert!(p.refresh());
+        assert_eq!(p.texels(0), [0x21, 0x22, 0x23, 0x24]);
+
+        p.write(1, 0x31);
+        TEST_NO_STAGING.set(true);
+        assert!(!p.refresh(), "its rows are all there is to upload");
+        assert!(p.refresh());
+        assert_eq!((p.texels(0), p.texels(1)), ([0x31, 0x22, 0x23, 0x24], [0x20; 4]));
+        assert!(!p.refresh());
         assert_eq!(m.errors(), 0);
     }
 }
