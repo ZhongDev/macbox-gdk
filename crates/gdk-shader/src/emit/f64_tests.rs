@@ -769,6 +769,30 @@ mod gpu {
     }
 }
 
+/// The summand set under EXEC, over an older value: 1.0 in every lane of a
+/// mask made under the same EXEC, so counted; with EXEC given back before
+/// the mask is made, the mask may have lanes with the older value: refused.
+#[test]
+fn a_summand_set_in_the_masks_lanes_only_is_counted() {
+    let count = count_of_lanes(0x3FF0_0000);
+    let at = count.iter().position(|&x| x == 0x7D82_009D).unwrap();
+    let program = |given_back: bool| {
+        let mut w = count[..at].to_vec();
+        w.extend([vop1(1, 19, 128), vop1(1, 20, 128)]); // both 0
+        w.extend([0xBE82_047E, 0x7DA2_009D]); // s_mov_b64 s[2:3], exec; v_cmpx_lt_u32 exec, 29, v0
+        w.extend(&count[at + 1..at + 4]);
+        if given_back {
+            w.push(0xBEFE_0402); // s_mov_b64 exec, s[2:3]
+        }
+        w.push(count[at]);
+        w.extend(&count[at + 4..]);
+        w
+    };
+    assert!(lowered_wave64(&program(false), false, false).expect("counted").wave_ops);
+    let why = lowered_wave64(&program(true), false, false).map(drop).unwrap_err().to_string();
+    assert!(why.contains("other than of the constant 1.0"), "{why}");
+}
+
 /// Any other summand would need 64-bit float additions, which the host
 /// does not have: refused, by name.
 #[test]

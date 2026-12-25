@@ -221,6 +221,69 @@ fn lds_across(threads: [u32; 3], delay: bool, skip_upper_waves: bool) -> Vec<u32
     w
 }
 
+/// In a branch of the lanes above 29: their count as the console compiler
+/// sums it, 1.0 as a 64-bit float over the wave, the 1.0 set in those lanes
+/// only. Each of them stores it as a 32-bit float, the others 0.
+fn float_count(threads: [u32; 3]) -> Vec<u32> {
+    const fn vop3(op: u32, dst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [0xD400_0000 | op << 16 | dst, src0 | src1 << 9 | src2 << 18]
+    }
+    const V: u32 = 256;
+    const DPP8: u32 = 0x7E00_02E9;
+    const DPP16: u32 = 0x7E00_02FA;
+    let add = vop3(0x164, 2, V + 4, V + 2, 0); // v_add_f64 v[2:3], v[4:5], v[2:3]
+    let mut body = vec![
+        v_mov(19, 0),
+        0x7E28_02FF,
+        0x3FF0_0000, // v_mov_b32 v20, 0x3ff00000
+        0x7D82_0E9D, // v_cmp_lt_u32 vcc, 29, v7
+        sop1(6, 0x25, 193), // s_or_saveexec_b64 s[6:7], -1
+        v_mov(2, 0),
+        v_mov(3, 0),
+        0x8788_066A, // s_and_b64 s[8:9], vcc, s[6:7]
+    ];
+    body.extend(vop3(0x101, 2, V + 2, V + 19, 8)); // v_cndmask_b32 v2, v2, v19, s[8:9]
+    body.extend(vop3(0x101, 3, V + 3, V + 20, 8));
+    for lanes in [
+        [1, 0, 3, 2, 5, 4, 7, 6],
+        [2, 2, 0, 0, 6, 6, 4, 4],
+        [4, 4, 4, 4, 0, 0, 0, 0],
+    ] {
+        let sel = (0..8).fold(0, |s, i| s | lanes[i] << (3 * i));
+        body.extend([DPP8 | 4 << 17, sel << 8 | 2, DPP8 | 5 << 17, sel << 8 | 3]);
+        body.extend(add);
+    }
+    let mirror = 0xFF00_0000 | 1 << 19 | 0x140 << 8;
+    body.extend([DPP16 | 4 << 17, mirror | 2, DPP16 | 5 << 17, mirror | 3]);
+    body.extend(add);
+    body.extend(vop3(0x378, 4, V + 2, 128, 128)); // v_permlanex16_b32 v4, v2, 0, 0
+    body.extend(vop3(0x378, 5, V + 3, 128, 128));
+    body.extend(add);
+    body.extend(vop3(0x360, 8, V + 2, 160, 0)); // v_readlane_b32 s8, v2, 32
+    body.extend(vop3(0x360, 9, V + 3, 160, 0));
+    body.extend(vop3(0x164, 2, 8, V + 2, 0)); // v_add_f64 v[2:3], s[8:9], v[2:3]
+    body.extend(vop3(0x360, 8, V + 2, 128, 0)); // v_readlane_b32 s8, v2, 0
+    body.extend(vop3(0x360, 9, V + 3, 128, 0));
+    body.extend([
+        sop1(12, 0x03, 8),
+        sop1(13, 0x03, 9),
+        mov64(EXEC, 6),
+        0x7E02_1E0C, // v_cvt_f32_f64 v1, s[12:13]
+    ]);
+    let mut w = start(threads);
+    w.extend([
+        v_mov(19, 0),
+        v_mov(20, 0),
+        mov64(2, EXEC),
+        0x7DA2_0E9D, // v_cmpx_lt_u32 exec, 29, v7
+        execz(body.len() as i16),
+    ]);
+    w.extend(body);
+    w.push(mov64(EXEC, 2));
+    end(&mut w);
+    w
+}
+
 /// What [`lds_across`] leaves in the lane of flat thread `flat` on the
 /// console.
 fn lds_across_wants(flat: u32, skip_upper_waves: bool) -> u32 {
@@ -478,6 +541,21 @@ fn paired_waves_read_the_first_lane_of_a_narrowed_exec() {
         let n: u32 = threads.iter().product();
         let want = |flat: u32| if flat & 63 > 29 { launched(flat, n) } else { 0 };
         let Some(local_wrong) = paired_matches(name, &first_lane(threads), threads, &want) else {
+            return;
+        };
+        assert!(local_wrong > 0, "{threads:?}: half-local matched: the test shows nothing");
+    }
+}
+
+/// A 64-bit float count of the lanes above 29, its 1.0 set in those lanes
+/// only: paired, the console's count; half-local, each half's own.
+#[test]
+fn paired_waves_count_lanes_as_a_64_bit_float() {
+    let name = "paired_waves_count_lanes_as_a_64_bit_float";
+    for threads in [[64, 1, 1], [100, 1, 1], [128, 1, 1], [8, 8, 1]] {
+        let n: u32 = threads.iter().product();
+        let want = |flat: u32| if flat & 63 > 29 { ((launched(flat, n) - 30) as f32).to_bits() } else { 0 };
+        let Some(local_wrong) = paired_matches(name, &float_count(threads), threads, &want) else {
             return;
         };
         assert!(local_wrong > 0, "{threads:?}: half-local matched: the test shows nothing");

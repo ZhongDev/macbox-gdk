@@ -501,14 +501,10 @@ impl Lower<'_> {
             }
             // As `f64_sum` has it: a count of the mask's lanes, nothing else.
             Shape::ActiveF64(lo, hi, mask, high) => {
-                let (lo, hi) = (self.i32_of(lo)?, self.i32_of(hi)?);
-                if self.s.m.int_value(lo) != Some(0) || self.s.m.int_value(hi) != Some(0x3FF0_0000) {
-                    return Err("a whole-wave sum of 64-bit floats other than of the constant 1.0");
-                }
+                let m = self.counted_lanes(lo, hi, mask)?;
                 if !high {
                     return Ok(self.s.m.i32(0));
                 }
-                let m = mask_of(self, mask)?;
                 let (x, y) = self.paired_ballot(c, |l| l.boolean(m, c))?;
                 let nx = self.unary_bits(c, 31, x);
                 let ny = self.unary_bits(c, 31, y);
