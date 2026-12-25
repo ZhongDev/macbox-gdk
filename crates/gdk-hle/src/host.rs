@@ -74,7 +74,12 @@ impl HostPolicy {
         if !self.allows(dll) {
             return None;
         }
-        imp::resolve(dll, symbol)
+        let address = imp::resolve(dll, symbol)?;
+        #[cfg(windows)]
+        if let ImportSymbol::Name { name, .. } = symbol {
+            crate::modules::files::note_unwrapped(name);
+        }
+        Some(address)
     }
 }
 

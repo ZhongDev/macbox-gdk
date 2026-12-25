@@ -1,7 +1,8 @@
 //! Virtual drives over host folders: on the console, title storage is a
 //! drive of its own, and titles build paths on that assumption.
 //!
-//! Every title import that takes a path is bound here. A path on a virtual
+//! The title imports that take a path are bound here (of those that are
+//! not, [`note_unwrapped`] tells). A path on a virtual
 //! drive (`X:\..`, `X:/..`, `X:`, `\\?\X:\..`) is rewritten to the host
 //! folder behind it and handed to the host's own function; any other path
 //! goes to the host unchanged. A rewritten narrow path goes to the host's
@@ -17,8 +18,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
-use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar, WideCharToMultiByte};
+use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, WIN32_FIND_DATAA, WIN32_FIND_DATAW};
 
 use crate::{HleExport, HleModule, hle_export};
 
@@ -276,17 +277,36 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
             return None;
         }
     }
-    let len = i32::try_from(bytes.len()).ok()?;
-    // SAFETY: sizing call, then a call with room for `n` units.
-    let wide = unsafe {
-        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-        let mut wide = vec![0u16; usize::try_from(n).ok()?];
-        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-        wide
-    };
+    let wide = decode(bytes)?;
     let host = translate(&wide);
     trace(&wide, host.as_deref());
     host
+}
+
+/// Narrow text (ANSI code page) as UTF-16.
+fn decode(bytes: &[u8]) -> Option<Vec<u16>> {
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: sizing call, then a call with room for `n` units.
+    unsafe {
+        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        let mut wide = vec![0u16; usize::try_from(n).ok()?];
+        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
+        Some(wide)
+    }
+}
+
+/// Both narrow paths as wide host paths, if either is on a virtual drive.
+fn narrow_pair(from: *const c_char, to: *const c_char) -> Option<[Vec<u16>; 2]> {
+    let hosts = [narrow(from), narrow(to)];
+    if hosts.iter().all(Option::is_none) || from.is_null() || to.is_null() {
+        return None;
+    }
+    let [from_host, to_host] = hosts;
+    let plain = |path| {
+        // SAFETY: the title passes a NUL-terminated path; checked non-null.
+        decode(unsafe { CStr::from_ptr(path) }.to_bytes_with_nul())
+    };
+    Some([from_host.or_else(|| plain(from))?, to_host.or_else(|| plain(to))?])
 }
 
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
@@ -301,6 +321,77 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 
 type Handle = *mut c_void;
 type File = *mut c_void;
+
+/// Wrappers of host functions that take one path, first.
+macro_rules! path_first {
+    ($($abi:literal $dll:literal {
+        $(wide $wide:ident $wide_name:literal ($($w:ident: $wt:ty),*) -> $wr:ty;)*
+        $(narrow $narrow:ident $narrow_name:literal, $twin:literal ($($n:ident: $nt:ty),*) -> $nr:ty;)*
+    })*) => {$(
+        $(pub extern $abi fn $wide(path: *const u16, $($w: $wt),*) -> $wr {
+            let p = wide(path);
+            host!($dll, $wide_name: extern $abi fn(*const u16, $($wt),*) -> $wr)(p.ptr(), $($w),*)
+        })*
+        $(pub extern $abi fn $narrow(path: *const c_char, $($n: $nt),*) -> $nr {
+            match narrow(path) {
+                Some(p) => host!($dll, $twin: extern $abi fn(*const u16, $($nt),*) -> $nr)(p.as_ptr(), $($n),*),
+                None => host!($dll, $narrow_name: extern $abi fn(*const c_char, $($nt),*) -> $nr)(path, $($n),*),
+            }
+        })*
+    )*};
+}
+
+path_first! {
+    "system" "kernel32.dll" {
+        wide SetCurrentDirectoryW "SetCurrentDirectoryW" () -> i32;
+        narrow CreateDirectoryA "CreateDirectoryA", "CreateDirectoryW" (security: *const c_void) -> i32;
+        narrow RemoveDirectoryA "RemoveDirectoryA", "RemoveDirectoryW" () -> i32;
+        narrow SetFileAttributesA "SetFileAttributesA", "SetFileAttributesW" (attributes: u32) -> i32;
+        narrow GetFileAttributesExA "GetFileAttributesExA", "GetFileAttributesExW" (level: i32, info: *mut c_void) -> i32;
+    }
+    "C" "ucrtbase.dll" {
+        wide _wremove "_wremove" () -> i32;
+        wide _wunlink "_wunlink" () -> i32;
+        wide _wmkdir "_wmkdir" () -> i32;
+        wide _wrmdir "_wrmdir" () -> i32;
+        wide _wchdir "_wchdir" () -> i32;
+        wide _waccess "_waccess" (mode: i32) -> i32;
+        wide _waccess_s "_waccess_s" (mode: i32) -> i32;
+        wide _wstat64i32 "_wstat64i32" (stat: *mut c_void) -> i32;
+        wide _wfindfirst64 "_wfindfirst64" (data: *mut c_void) -> isize;
+        wide _wfindfirst64i32 "_wfindfirst64i32" (data: *mut c_void) -> isize;
+        narrow _unlink "_unlink", "_wunlink" () -> i32;
+        narrow _mkdir "_mkdir", "_wmkdir" () -> i32;
+        narrow _rmdir "_rmdir", "_wrmdir" () -> i32;
+        narrow _chdir "_chdir", "_wchdir" () -> i32;
+        narrow _access "_access", "_waccess" (mode: i32) -> i32;
+        narrow _access_s "_access_s", "_waccess_s" (mode: i32) -> i32;
+        narrow _stat64 "_stat64", "_wstat64" (stat: *mut c_void) -> i32;
+        narrow _chmod "_chmod", "_wchmod" (mode: i32) -> i32;
+        narrow _utime64 "_utime64", "_wutime64" (times: *mut c_void) -> i32;
+    }
+}
+
+/// Path functions of the host that are left as they are, rare in titles.
+const UNWRAPPED: &[&str] = &[
+    "CopyFileExA", "CreateHardLinkA", "CreateHardLinkW", "CreateSymbolicLinkA", "CreateSymbolicLinkW",
+    "FindFirstFileExA", "GetCompressedFileSizeA", "GetCompressedFileSizeW", "GetDiskFreeSpaceA",
+    "GetDiskFreeSpaceExA", "GetDriveTypeA", "GetDriveTypeW", "GetLongPathNameA", "GetLongPathNameW",
+    "GetShortPathNameA", "GetShortPathNameW", "GetTempFileNameA", "GetTempFileNameW",
+    "GetVolumeInformationA", "GetVolumeInformationW", "MoveFileWithProgressA", "MoveFileWithProgressW",
+    "ReplaceFileA", "SearchPathA", "SearchPathW", "_creat", "_wcreat", "freopen", "freopen_s",
+    "_wfreopen", "_wfreopen_s", "_findfirst32", "_findfirst64", "_findfirst64i32", "_wfindfirst32",
+    "_sopen", "_wsopen", "_sopen_dispatch", "_wsopen_dispatch", "_stat32", "_wstat32", "_stat32i64",
+    "_wstat32i64", "_utime32", "_wutime32",
+];
+
+/// Says so when a title is bound to a host function that knows no virtual
+/// drive.
+pub(crate) fn note_unwrapped(name: &str) {
+    if UNWRAPPED.contains(&name) {
+        tracing::warn!(name, "the title imports a path function that does not see the virtual drives");
+    }
+}
 
 // kernel32 and its file API sets.
 
@@ -525,6 +616,159 @@ pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32)
     )
 }
 
+pub extern "system" fn MoveFileExA(from: *const c_char, to: *const c_char, flags: u32) -> i32 {
+    match narrow_pair(from, to) {
+        Some([from, to]) => {
+            host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
+                from.as_ptr(),
+                to.as_ptr(),
+                flags,
+            )
+        }
+        None => {
+            host!("kernel32.dll", "MoveFileExA": extern "system" fn(*const c_char, *const c_char, u32) -> i32)(
+                from, to, flags,
+            )
+        }
+    }
+}
+
+/// `MOVEFILE_COPY_ALLOWED`: what `MoveFile` passes to `MoveFileEx`.
+const COPY_ALLOWED: u32 = 2;
+
+pub extern "system" fn MoveFileW(from: *const u16, to: *const u16) -> i32 {
+    MoveFileExW(from, to, COPY_ALLOWED)
+}
+
+pub extern "system" fn MoveFileA(from: *const c_char, to: *const c_char) -> i32 {
+    MoveFileExA(from, to, COPY_ALLOWED)
+}
+
+pub extern "system" fn CopyFileW(from: *const u16, to: *const u16, keep: i32) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("kernel32.dll", "CopyFileW": extern "system" fn(*const u16, *const u16, i32) -> i32)(
+        from.ptr(),
+        to.ptr(),
+        keep,
+    )
+}
+
+pub extern "system" fn CopyFileA(from: *const c_char, to: *const c_char, keep: i32) -> i32 {
+    match narrow_pair(from, to) {
+        Some([from, to]) => {
+            host!("kernel32.dll", "CopyFileW": extern "system" fn(*const u16, *const u16, i32) -> i32)(
+                from.as_ptr(),
+                to.as_ptr(),
+                keep,
+            )
+        }
+        None => {
+            host!("kernel32.dll", "CopyFileA": extern "system" fn(*const c_char, *const c_char, i32) -> i32)(
+                from, to, keep,
+            )
+        }
+    }
+}
+
+pub extern "system" fn CopyFileExW(
+    from: *const u16,
+    to: *const u16,
+    progress: *const c_void,
+    context: *const c_void,
+    cancel: *mut i32,
+    flags: u32,
+) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("kernel32.dll", "CopyFileExW": extern "system" fn(*const u16, *const u16, *const c_void, *const c_void, *mut i32, u32) -> i32)(
+        from.ptr(),
+        to.ptr(),
+        progress,
+        context,
+        cancel,
+        flags,
+    )
+}
+
+pub extern "system" fn CopyFile2(from: *const u16, to: *const u16, params: *const c_void) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("kernel32.dll", "CopyFile2": extern "system" fn(*const u16, *const u16, *const c_void) -> i32)(
+        from.ptr(),
+        to.ptr(),
+        params,
+    )
+}
+
+pub extern "system" fn ReplaceFileW(
+    replaced: *const u16,
+    replacement: *const u16,
+    backup: *const u16,
+    flags: u32,
+    exclude: *mut c_void,
+    reserved: *mut c_void,
+) -> i32 {
+    let (replaced, replacement, backup) = (wide(replaced), wide(replacement), wide(backup));
+    host!("kernel32.dll", "ReplaceFileW": extern "system" fn(*const u16, *const u16, *const u16, u32, *mut c_void, *mut c_void) -> i32)(
+        replaced.ptr(),
+        replacement.ptr(),
+        backup.ptr(),
+        flags,
+        exclude,
+        reserved,
+    )
+}
+
+/// The wide search's first result as the narrow one's; `FindNextFileA`
+/// takes the handle of either.
+pub extern "system" fn FindFirstFileA(path: *const c_char, data: *mut WIN32_FIND_DATAA) -> Handle {
+    let Some(p) = narrow(path) else {
+        return host!("kernel32.dll", "FindFirstFileA": extern "system" fn(*const c_char, *mut WIN32_FIND_DATAA) -> Handle)(
+            path, data,
+        );
+    };
+    // SAFETY: plain data, filled in by the search.
+    let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let search = host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut WIN32_FIND_DATAW) -> Handle)(
+        p.as_ptr(),
+        &mut found,
+    );
+    if search as isize != -1 {
+        // SAFETY: the title passes room for the result.
+        let out = unsafe { &mut *data };
+        out.dwFileAttributes = found.dwFileAttributes;
+        out.ftCreationTime = found.ftCreationTime;
+        out.ftLastAccessTime = found.ftLastAccessTime;
+        out.ftLastWriteTime = found.ftLastWriteTime;
+        out.nFileSizeHigh = found.nFileSizeHigh;
+        out.nFileSizeLow = found.nFileSizeLow;
+        out.dwReserved0 = found.dwReserved0;
+        out.dwReserved1 = found.dwReserved1;
+        encode(&found.cFileName, &mut out.cFileName);
+        encode(&found.cAlternateFileName, &mut out.cAlternateFileName);
+    }
+    search
+}
+
+/// NUL-terminated UTF-16 as narrow text (ANSI code page); empty if `out` is
+/// too small.
+fn encode(text: &[u16], out: &mut [i8]) {
+    // SAFETY: both buffers with their lengths; the text ends in its NUL.
+    let n = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            text.as_ptr(),
+            -1,
+            out.as_mut_ptr().cast(),
+            out.len() as i32,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if n == 0 {
+        out[0] = 0;
+    }
+}
+
 pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
     match narrow(path) {
         Some(p) => {
@@ -732,6 +976,77 @@ pub extern "C" fn remove(path: *const c_char) -> i32 {
     }
 }
 
+pub extern "C" fn _wrename(from: *const u16, to: *const u16) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("ucrtbase.dll", "_wrename": extern "C" fn(*const u16, *const u16) -> i32)(
+        from.ptr(),
+        to.ptr(),
+    )
+}
+
+pub extern "C" fn rename(from: *const c_char, to: *const c_char) -> i32 {
+    match narrow_pair(from, to) {
+        Some([from, to]) => {
+            host!("ucrtbase.dll", "_wrename": extern "C" fn(*const u16, *const u16) -> i32)(
+                from.as_ptr(),
+                to.as_ptr(),
+            )
+        }
+        None => {
+            host!("ucrtbase.dll", "rename": extern "C" fn(*const c_char, *const c_char) -> i32)(
+                from, to,
+            )
+        }
+    }
+}
+
+pub extern "C" fn _fsopen(path: *const c_char, mode: *const c_char, share: i32) -> File {
+    match narrow(path) {
+        Some(p) => {
+            host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
+                p.as_ptr(),
+                widen(mode).as_ptr(),
+                share,
+            )
+        }
+        None => {
+            host!("ucrtbase.dll", "_fsopen": extern "C" fn(*const c_char, *const c_char, i32) -> File)(
+                path, mode, share,
+            )
+        }
+    }
+}
+
+pub extern "C" fn _wsopen_s(out: *mut i32, path: *const u16, flags: i32, share: i32, mode: i32) -> i32 {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wsopen_s": extern "C" fn(*mut i32, *const u16, i32, i32, i32) -> i32)(
+        out,
+        p.ptr(),
+        flags,
+        share,
+        mode,
+    )
+}
+
+pub extern "C" fn _sopen_s(out: *mut i32, path: *const c_char, flags: i32, share: i32, mode: i32) -> i32 {
+    match narrow(path) {
+        Some(p) => {
+            host!("ucrtbase.dll", "_wsopen_s": extern "C" fn(*mut i32, *const u16, i32, i32, i32) -> i32)(
+                out,
+                p.as_ptr(),
+                flags,
+                share,
+                mode,
+            )
+        }
+        None => {
+            host!("ucrtbase.dll", "_sopen_s": extern "C" fn(*mut i32, *const c_char, i32, i32, i32) -> i32)(
+                out, path, flags, share, mode,
+            )
+        }
+    }
+}
+
 pub extern "C" fn _wchmod(path: *const u16, mode: i32) -> i32 {
     let p = wide(path);
     host!("ucrtbase.dll", "_wchmod": extern "C" fn(*const u16, i32) -> i32)(p.ptr(), mode)
@@ -824,6 +1139,44 @@ pub(crate) fn module() -> HleModule {
             hle_export!(remove),
             hle_export!(_wchmod),
             hle_export!(_wutime64),
+            hle_export!(SetCurrentDirectoryW),
+            hle_export!(CreateDirectoryA),
+            hle_export!(RemoveDirectoryA),
+            hle_export!(SetFileAttributesA),
+            hle_export!(GetFileAttributesExA),
+            hle_export!(MoveFileExA),
+            hle_export!(MoveFileW),
+            hle_export!(MoveFileA),
+            hle_export!(CopyFileW),
+            hle_export!(CopyFileA),
+            hle_export!(CopyFileExW),
+            hle_export!(CopyFile2),
+            hle_export!(ReplaceFileW),
+            hle_export!(FindFirstFileA),
+            hle_export!(rename),
+            hle_export!(_wrename),
+            hle_export!(_fsopen),
+            hle_export!(_wsopen_s),
+            hle_export!(_sopen_s),
+            hle_export!(_wremove),
+            hle_export!(_wunlink),
+            hle_export!(_wmkdir),
+            hle_export!(_wrmdir),
+            hle_export!(_wchdir),
+            hle_export!(_waccess),
+            hle_export!(_waccess_s),
+            hle_export!(_wstat64i32),
+            hle_export!(_wfindfirst64),
+            hle_export!(_wfindfirst64i32),
+            hle_export!(_unlink),
+            hle_export!(_mkdir),
+            hle_export!(_rmdir),
+            hle_export!(_chdir),
+            hle_export!(_access),
+            hle_export!(_access_s),
+            hle_export!(_stat64),
+            hle_export!(_chmod),
+            hle_export!(_utime64),
             HleExport {
                 name: FIOPEN,
                 address: fiopen as *const () as usize,
@@ -1148,6 +1501,161 @@ mod tests {
         assert!(!f.is_null());
         fclose(f);
         assert!(dir.path().join("plain.txt").is_file());
+    }
+
+    /// What a title import of `$dll!$name` is bound to.
+    macro_rules! import {
+        ($dll:literal, $name:literal: $ty:ty) => {{
+            use crate::ImportResolver as _;
+            let name = gdk_pe::ImportSymbol::Name { hint: 0, name: $name.into() };
+            let gdk_loader::Resolution::Found { address, .. } = crate::HleResolver::default().resolve($dll, &name) else {
+                panic!("{} is not bound", $name);
+            };
+            // SAFETY: the function has this signature.
+            unsafe { std::mem::transmute::<usize, $ty>(address) }
+        }};
+    }
+
+    /// The calls a save is written with: a file made on a virtual drive is
+    /// moved, copied, replaced, looked up and removed there, by wide and
+    /// narrow names.
+    #[test]
+    fn saves_are_replaced_on_the_drive() {
+        type Wide2 = extern "system" fn(*const u16, *const u16) -> i32;
+        type Narrow2 = extern "system" fn(*const u8, *const u8) -> i32;
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        let on_host = |name: &str| dir.path().join(name);
+        let put = |name: &str, text: &str| std::fs::write(on_host(name), text).unwrap();
+        let text = |name: &str| std::fs::read_to_string(on_host(name)).ok();
+        let wide = |name: &str| w(&format!(r"{letter}:\{name}"));
+        let narrow = |name: &str| format!("{letter}:/{name}\0");
+        let null = std::ptr::null_mut();
+
+        put("a", "one");
+        assert_eq!(import!("api-ms-win-crt-filesystem-l1-1-0.dll", "rename": Narrow2)(narrow("a").as_ptr(), narrow("b").as_ptr()), 0);
+        assert_eq!((text("a"), text("b").as_deref()), (None, Some("one")));
+        assert_eq!(import!("ucrtbase.dll", "_wrename": Wide2)(wide("b").as_ptr(), wide("c").as_ptr()), 0);
+        assert_ne!(import!("kernel32.dll", "MoveFileW": Wide2)(wide("c").as_ptr(), wide("d").as_ptr()), 0);
+        assert_ne!(import!("kernel32.dll", "MoveFileA": Narrow2)(narrow("d").as_ptr(), narrow("e").as_ptr()), 0);
+        assert_eq!(text("e").as_deref(), Some("one"));
+        // Not over a file that is there, unless asked to.
+        put("f", "old");
+        assert_eq!(import!("kernel32.dll", "MoveFileA": Narrow2)(narrow("e").as_ptr(), narrow("f").as_ptr()), 0);
+        type MoveEx = extern "system" fn(*const u8, *const u8, u32) -> i32;
+        const REPLACE_EXISTING: u32 = 1;
+        assert_ne!(import!("kernel32.dll", "MoveFileExA": MoveEx)(narrow("e").as_ptr(), narrow("f").as_ptr(), REPLACE_EXISTING), 0);
+        assert_eq!((text("e"), text("f").as_deref()), (None, Some("one")));
+
+        // From a host path to the drive.
+        let plain = format!("{}\0", on_host("f").display());
+        type CopyA = extern "system" fn(*const u8, *const u8, i32) -> i32;
+        type CopyW = extern "system" fn(*const u16, *const u16, i32) -> i32;
+        assert_ne!(import!("kernel32.dll", "CopyFileA": CopyA)(plain.as_ptr(), narrow("g").as_ptr(), 1), 0);
+        assert_ne!(import!("kernel32.dll", "CopyFileW": CopyW)(wide("g").as_ptr(), wide("h").as_ptr(), 1), 0);
+        type Copy2 = extern "system" fn(*const u16, *const u16, *const c_void) -> i32;
+        assert_eq!(import!("kernel32.dll", "CopyFile2": Copy2)(wide("h").as_ptr(), wide("i").as_ptr(), null), 0);
+        type CopyEx = extern "system" fn(*const u16, *const u16, *const c_void, *const c_void, *mut i32, u32) -> i32;
+        assert_ne!(import!("kernel32.dll", "CopyFileExW": CopyEx)(wide("i").as_ptr(), wide("j").as_ptr(), null, null, null.cast(), 0), 0);
+        assert_eq!(text("j").as_deref(), Some("one"));
+        put("new", "two");
+        type Replace = extern "system" fn(*const u16, *const u16, *const u16, u32, *mut c_void, *mut c_void) -> i32;
+        assert_ne!(
+            import!("kernel32.dll", "ReplaceFileW": Replace)(wide("j").as_ptr(), wide("new").as_ptr(), wide("backup").as_ptr(), 0, null, null),
+            0
+        );
+        assert_eq!((text("new"), text("j").as_deref(), text("backup").as_deref()), (None, Some("two"), Some("one")));
+
+        // Folders, by both names; each call has an effect the next needs.
+        type MakeA = extern "system" fn(*const u8, *const c_void) -> i32;
+        assert_ne!(import!("kernel32.dll", "CreateDirectoryA": MakeA)(narrow("k").as_ptr(), null), 0);
+        assert!(on_host("k").is_dir());
+        type Narrow1 = extern "system" fn(*const u8) -> i32;
+        type Wide1 = extern "system" fn(*const u16) -> i32;
+        assert_ne!(import!("kernel32.dll", "RemoveDirectoryA": Narrow1)(narrow("k").as_ptr()), 0);
+        assert_eq!(import!("ucrtbase.dll", "_mkdir": Narrow1)(narrow("k").as_ptr()), 0);
+        assert_eq!(import!("ucrtbase.dll", "_wrmdir": Wide1)(wide("k").as_ptr()), 0);
+        assert_eq!(import!("ucrtbase.dll", "_wmkdir": Wide1)(wide("k").as_ptr()), 0);
+        assert_eq!(import!("ucrtbase.dll", "_rmdir": Narrow1)(narrow("k").as_ptr()), 0);
+
+        // Looked up.
+        type AccessA = extern "system" fn(*const u8, i32) -> i32;
+        type AccessW = extern "system" fn(*const u16, i32) -> i32;
+        for (name, there) in [("j", true), ("k", false)] {
+            let (n, w) = (narrow(name), wide(name));
+            let mut stat = [0u64; 16];
+            let stat = (&raw mut stat).cast::<c_void>();
+            type StatA = extern "system" fn(*const u8, *mut c_void) -> i32;
+            type StatW = extern "system" fn(*const u16, *mut c_void) -> i32;
+            assert_eq!(import!("ucrtbase.dll", "_access": AccessA)(n.as_ptr(), 0) == 0, there);
+            assert_eq!(import!("ucrtbase.dll", "_access_s": AccessA)(n.as_ptr(), 0) == 0, there);
+            assert_eq!(import!("ucrtbase.dll", "_waccess": AccessW)(w.as_ptr(), 0) == 0, there);
+            assert_eq!(import!("ucrtbase.dll", "_waccess_s": AccessW)(w.as_ptr(), 0) == 0, there);
+            assert_eq!(import!("ucrtbase.dll", "_stat64": StatA)(n.as_ptr(), stat) == 0, there);
+            assert_eq!(import!("ucrtbase.dll", "_wstat64i32": StatW)(w.as_ptr(), stat) == 0, there);
+            type Info = extern "system" fn(*const u8, i32, *mut c_void) -> i32;
+            assert_eq!(import!("kernel32.dll", "GetFileAttributesExA": Info)(n.as_ptr(), 0, stat) != 0, there);
+            type Find = extern "system" fn(*const u16, *mut c_void) -> isize;
+            let mut data = [0u64; 80];
+            for find in [import!("ucrtbase.dll", "_wfindfirst64": Find), import!("ucrtbase.dll", "_wfindfirst64i32": Find)] {
+                let found = find(w.as_ptr(), data.as_mut_ptr().cast());
+                assert_eq!(found != -1, there);
+                if there {
+                    host!("ucrtbase.dll", "_findclose": extern "C" fn(isize) -> i32)(found);
+                }
+            }
+        }
+        // SAFETY: plain data, filled in by the search.
+        let mut data: WIN32_FIND_DATAA = unsafe { std::mem::zeroed() };
+        type FindA = extern "system" fn(*const u8, *mut WIN32_FIND_DATAA) -> Handle;
+        let found = import!("kernel32.dll", "FindFirstFileA": FindA)(narrow("bac*").as_ptr(), &mut data);
+        assert_ne!(found as isize, -1);
+        // SAFETY: the search ends the name with a NUL.
+        assert_eq!(unsafe { CStr::from_ptr(data.cFileName.as_ptr().cast()) }, c"backup");
+        assert_eq!((data.nFileSizeLow, data.nFileSizeHigh), (3, 0));
+        host!("kernel32.dll", "FindClose": extern "system" fn(Handle) -> i32)(found);
+
+        // Opened, and read-only for a while.
+        type SopenA = extern "system" fn(*mut i32, *const u8, i32, i32, i32) -> i32;
+        type SopenW = extern "system" fn(*mut i32, *const u16, i32, i32, i32) -> i32;
+        const DENY_NONE: i32 = 0x40;
+        let close = host!("ucrtbase.dll", "_close": extern "C" fn(i32) -> i32);
+        let mut fd = -1;
+        assert_eq!(import!("ucrtbase.dll", "_sopen_s": SopenA)(&mut fd, narrow("j").as_ptr(), 0, DENY_NONE, 0), 0);
+        close(fd);
+        assert_eq!(import!("ucrtbase.dll", "_wsopen_s": SopenW)(&mut fd, wide("j").as_ptr(), 0, DENY_NONE, 0), 0);
+        close(fd);
+        type Fsopen = extern "system" fn(*const u8, *const c_char, i32) -> File;
+        let f = import!("ucrtbase.dll", "_fsopen": Fsopen)(narrow("j").as_ptr(), c"rb".as_ptr(), DENY_NONE);
+        assert!(!f.is_null());
+        host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32)(f);
+        let read_only = |name: &str| std::fs::metadata(on_host(name)).unwrap().permissions().readonly();
+        type Attributes = extern "system" fn(*const u8, u32) -> i32;
+        const READONLY: u32 = 1;
+        assert_ne!(import!("kernel32.dll", "SetFileAttributesA": Attributes)(narrow("j").as_ptr(), READONLY), 0);
+        assert!(read_only("j"));
+        const READ_WRITE: i32 = 0x180;
+        assert_eq!(import!("ucrtbase.dll", "_chmod": AccessA)(narrow("j").as_ptr(), READ_WRITE), 0);
+        assert!(!read_only("j"));
+        type Utime = extern "system" fn(*const u8, *const [i64; 2]) -> i32;
+        assert_eq!(import!("ucrtbase.dll", "_utime64": Utime)(narrow("j").as_ptr(), &[1_000_000_000; 2]), 0);
+        let modified = std::fs::metadata(on_host("j")).unwrap().modified().unwrap();
+        assert_eq!(modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_000_000_000);
+
+        assert_eq!(import!("ucrtbase.dll", "_unlink": Narrow1)(narrow("j").as_ptr()), 0);
+        assert_eq!(import!("ucrtbase.dll", "_wunlink": Wide1)(wide("i").as_ptr()), 0);
+        assert_eq!(import!("ucrtbase.dll", "_wremove": Wide1)(wide("h").as_ptr()), 0);
+        assert_eq!((text("j"), text("i"), text("h")), (None, None, None));
+    }
+
+    /// The path functions said to be left to the host are the host's own
+    /// and none of ours.
+    #[test]
+    fn unwrapped_path_functions_are_the_hosts() {
+        for name in UNWRAPPED {
+            let dll = if name.starts_with(char::is_uppercase) { "kernel32.dll" } else { "ucrtbase.dll" };
+            assert!(crate::registry::lookup(dll, name).is_none(), "{name} is wrapped");
+        }
     }
 
     /// A narrow path is rewritten once, as its wide twin is. The inner
