@@ -375,6 +375,27 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         && found == unsafe { GetModuleHandleA(name) }
 }
 
+/// Makes `start`, a routine of the title's, the start routine the system
+/// names for the thread of handle `thread`. A title thread whose real one is ours or the C
+/// runtime's is then known as the title's ([`in_title_image`]).
+pub fn set_start_address(thread: usize, start: usize) {
+    use windows_sys::Wdk::System::Threading::{
+        NtSetInformationThread, ThreadQuerySetWin32StartAddress,
+    };
+    // SAFETY: reads one pointer-sized start address.
+    let status = unsafe {
+        NtSetInformationThread(
+            thread as _,
+            ThreadQuerySetWin32StartAddress,
+            (&raw const start).cast(),
+            size_of::<usize>() as u32,
+        )
+    };
+    if status != 0 {
+        tracing::warn!(status = format_args!("{status:#x}"), "a title thread's start address was not set");
+    }
+}
+
 /// The base of the title image `address` lies in, if any.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn title_image_base(address: usize) -> Option<usize> {

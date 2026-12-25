@@ -416,8 +416,25 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 /// `NtQueryVolumeInformationFile`). Threads that start outside the title's
 /// images (MacBox's, Wine's, D3DMetal's) are reported as suspended
 /// without being stopped; the title cannot tell, as it never made them.
+/// Its main thread and those it starts through the C runtime begin outside
+/// too, so the loader and [`_beginthreadex`] name the title's routine for
+/// them.
 pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
+}
+
+/// The host's; see [`SuspendThread`]. (`std::thread` comes here too.
+/// `_beginthread` stays the host's: the handle it returns is closed when the
+/// thread ends, so it may be another thread's by then.)
+pub extern "C" fn _beginthreadex(
+    security: *const c_void,
+    stack: u32,
+    start: *const c_void,
+    argument: *mut c_void,
+    flags: u32,
+    id: *mut u32,
+) -> usize {
+    host::begin_thread(security, stack, start, argument, flags, id)
 }
 
 pub(crate) fn module() -> HleModule {
@@ -431,6 +448,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
+            "ucrtbase.dll",
         ],
         exports: vec![
             hle_export!(GetModuleHandleW),
@@ -453,6 +471,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SuspendThread),
+            hle_export!(_beginthreadex),
         ],
     }
 }
@@ -605,18 +624,44 @@ mod host {
         names.join(" < ")
     }
 
-    /// The thread's start routine (`ThreadQuerySetWin32StartAddress`), 0
-    /// if unknown.
-    fn start_address(thread: *mut c_void) -> usize {
+    /// The thread's start routine (`ThreadQuerySetWin32StartAddress`), or
+    /// the status of the failed query.
+    fn start_address(thread: *mut c_void) -> Result<usize, i32> {
         let mut start = 0usize;
-        host!("ntdll.dll", "NtQueryInformationThread": extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32)(
+        let status = host!("ntdll.dll", "NtQueryInformationThread": extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32)(
             thread, 9, (&raw mut start).cast(), size_of::<usize>() as u32, std::ptr::null_mut(),
         );
-        start
+        if status < 0 { Err(status) } else { Ok(start) }
+    }
+
+    pub(super) fn begin_thread(
+        security: *const c_void,
+        stack: u32,
+        start: *const c_void,
+        argument: *mut c_void,
+        flags: u32,
+        id: *mut u32,
+    ) -> usize {
+        let thread = host!("ucrtbase.dll", "_beginthreadex": extern "C" fn(*const c_void, u32, *const c_void, *mut c_void, u32, *mut u32) -> usize)(
+            security, stack, start, argument, flags, id,
+        );
+        if thread != 0 {
+            gdk_loader::set_start_address(thread, start as usize);
+        }
+        thread
     }
 
     pub(super) fn suspend_thread(thread: *mut c_void) -> u32 {
-        let start = start_address(thread);
+        let start = match start_address(thread) {
+            Ok(start) => start,
+            // Not a thread, or a handle that may not ask whose it is: the
+            // title is told that it was not stopped.
+            Err(status) => {
+                let error = host!("ntdll.dll", "RtlNtStatusToDosError": extern "system" fn(i32) -> u32)(status);
+                set_last_error(error);
+                return u32::MAX;
+            }
+        };
         if !gdk_loader::in_title_image(start) {
             static SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -696,6 +741,17 @@ mod host {
     pub(super) fn suspend_thread(_: *mut c_void) -> u32 {
         0
     }
+
+    pub(super) fn begin_thread(
+        _: *const c_void,
+        _: u32,
+        _: *const c_void,
+        _: *mut c_void,
+        _: u32,
+        _: *mut u32,
+    ) -> usize {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -724,6 +780,70 @@ mod tests {
         assert!(COUNT.load(Ordering::Relaxed) > before, "it kept running");
         STOP.store(true, Ordering::Relaxed);
         worker.join().unwrap();
+    }
+
+    /// A thread the title starts through the C runtime begins in the runtime,
+    /// but is the title's: it stops. The title is a host DLL, loaded as one
+    /// of its images, with a counting loop written over its entry point.
+    #[test]
+    #[cfg(windows)]
+    fn threads_the_title_starts_through_the_c_runtime_are_suspended() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{INFINITE, ResumeThread, WaitForSingleObject};
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let dll = std::fs::read(system.join(r"System32\version.dll")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let image = gdk_loader::load(&gdk_loader::prepare(&dll).unwrap(), dir.path()).unwrap();
+        let rva = image.info().entry_rva;
+        let entry = image.base() + rva as usize;
+        // rcx: the count, then the word that stops it.
+        let code = [
+            0xF0, 0x48, 0xFF, 0x01, // lock inc qword [rcx]
+            0x48, 0x83, 0x79, 0x08, 0x00, // cmp qword [rcx + 8], 0
+            0x74, 0xF5, // je to the start
+            0x31, 0xC0, 0xC3, // return 0
+        ];
+        // SAFETY: the mapped image's own code.
+        let original = unsafe { std::slice::from_raw_parts(entry as *const u8, code.len()) }.to_vec();
+        assert!(gdk_loader::patch_code(image.base() as u64, rva, &original, &code));
+
+        static WORDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let count = || WORDS[0].load(Ordering::SeqCst);
+        let (words, start) = (WORDS.as_ptr().cast_mut().cast(), entry as *const c_void);
+        let begin = crate::registry::lookup("ucrtbase.dll", "_beginthreadex").unwrap();
+        assert_eq!(begin, _beginthreadex as *const () as usize);
+        let thread = _beginthreadex(std::ptr::null(), 0, start, words, 0, std::ptr::null_mut());
+        assert_ne!(thread, 0);
+        let thread = thread as *mut c_void;
+        while count() == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(SuspendThread(thread), 0);
+        // The stop may take a moment to reach the thread.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let before = count();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let after = count();
+        WORDS[1].store(1, Ordering::SeqCst);
+        // SAFETY: the thread's handle, ours to close.
+        let was = unsafe {
+            let was = ResumeThread(thread);
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+            was
+        };
+        assert_eq!((after, was), (before, 1), "it kept running");
+    }
+
+    /// A handle that does not say whose thread it is: the title is told.
+    #[test]
+    #[cfg(windows)]
+    fn a_suspend_of_no_thread_fails() {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, GetLastError};
+        assert_eq!(SuspendThread(std::ptr::null_mut()), u32::MAX);
+        // SAFETY: reads this thread's last error.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
     }
 
     #[test]

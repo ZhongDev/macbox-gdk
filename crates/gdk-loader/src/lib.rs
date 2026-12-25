@@ -74,7 +74,7 @@ pub use stacks::dump_stacks_on_schedule;
 #[cfg(windows)]
 pub use stall::watch_stalls;
 #[cfg(windows)]
-pub use threads::{disable_thread_calls, in_title_image};
+pub use threads::{disable_thread_calls, in_title_image, set_start_address};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]

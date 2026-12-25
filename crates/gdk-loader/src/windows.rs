@@ -430,6 +430,11 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                let entry = self.base() + self.info.entry_rva as usize;
+                // Rust's std started it, but it is the title's.
+                // SAFETY: the calling thread's pseudo handle.
+                let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+                crate::threads::set_start_address(me as usize, entry);
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
@@ -439,8 +444,7 @@ impl LoadedImage {
                 crate::threads::attached(self.base());
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.
-                let entry: Entry =
-                    unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
+                let entry: Entry = unsafe { std::mem::transmute(entry) };
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 Ok(unsafe { entry(std::ptr::null_mut()) })
             })
