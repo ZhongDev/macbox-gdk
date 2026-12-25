@@ -1,4 +1,4 @@
-//! Float minimum and maximum atomics that return the old value (`glc`), in
+//! Float minimum and maximum atomics, most returning the old value (`glc`), in
 //! title memory (`global_atomic_fmin`, `global_atomic_fmax`) and in a raw
 //! buffer (`buffer_atomic_fmin`, `buffer_atomic_fmax`), through the bridge
 //! and the converter. Each is two integer atomics here (`gdk_shader`'s
@@ -24,13 +24,14 @@ const STRIDE: usize = 8;
 const SHARED: usize = 4;
 
 /// The program for `global_*` at `s[0:1]` or, `buffer`, for MUBUF through
-/// the table in `s0`: `max` the maximum, else the minimum.
-fn program(buffer: bool, max: bool) -> Vec<u32> {
+/// the table in `s0`: `max` the maximum, else the minimum; `returns` the old
+/// value (`glc`), else v<data> stays the operand.
+fn program(buffer: bool, max: bool, returns: bool) -> Vec<u32> {
     let (load2, store, atomic) = (13, 28, if max { 64 } else { 63 });
-    // `op` at v<vaddr> + offset, data (for a load, the result) v<data>; an
-    // atomic returns the old value in v<data> too.
+    // `op` at v<vaddr> + offset, data (for a load or an atomic that returns,
+    // the result too) v<data>.
     let access = |op: u32, data: u32, vaddr: u32, offset: u32| {
-        let glc = u32::from(op == atomic);
+        let glc = u32::from(op == atomic && returns);
         if buffer {
             [
                 0xE000_0000 | op << 18 | glc << 14 | 1 << 12 | offset,
@@ -73,7 +74,7 @@ fn program(buffer: bool, max: bool) -> Vec<u32> {
     w
 }
 
-fn native(buffer: bool, max: bool) -> NativeProgram {
+fn native(buffer: bool, max: bool, returns: bool) -> NativeProgram {
     let root = |root, sgprs| RootParam {
         root,
         table_offset_dwords: 0,
@@ -108,7 +109,7 @@ fn native(buffer: bool, max: bool) -> NativeProgram {
             rsrc2: 2 << 1 | 1 << 7,
             threads: [32, 1, 1],
         }),
-        code: program(buffer, max)
+        code: program(buffer, max, returns)
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect(),
@@ -117,8 +118,8 @@ fn native(buffer: bool, max: bool) -> NativeProgram {
 
 /// Runs the program once over `records` ([`STRIDE`] dwords a lane), in
 /// place; false where the converter is missing (the test is then skipped).
-fn run(m: &Metal, name: &str, buffer: bool, max: bool, records: &mut [u32]) -> bool {
-    let native = native(buffer, max);
+fn run(m: &Metal, name: &str, [buffer, max, returns]: [bool; 3], records: &mut [u32]) -> bool {
+    let native = native(buffer, max, returns);
     let mut empty = Vec::with_capacity(32);
     empty.extend_from_slice(b"DXBC");
     empty.extend_from_slice(&[0u8; 16]);
@@ -224,9 +225,9 @@ fn run(m: &Metal, name: &str, buffer: bool, max: bool, records: &mut [u32]) -> b
 
 /// Each lane's atomic on a dword of its own gives the dword's old bits back
 /// and leaves the smaller (larger) value, or where the operand is a NaN the
-/// dword as it was; zeros of both signs, denormals, infinities and NaNs are
-/// among values and operands. (What a number leaves of a NaN in memory is
-/// not checked.) Then all 2,048 lanes'
+/// dword as it was, whether it returns the old value or not; zeros of both
+/// signs, denormals, infinities and NaNs are among values and operands.
+/// (What a number leaves of a NaN in memory is not checked.) Then all 2,048 lanes'
 /// atomics on one dword, of operands of both signs: there is an order of
 /// them in which each found what the one before left, so the old values and
 /// the last value are, as a set, the first value and what each lane left.
@@ -271,19 +272,21 @@ fn float_minimum_and_maximum_atomics_return_the_old_value() {
             r[1] = edges[i % edges.len()];
         }
         let before = records.clone();
-        if !run(m, name, buffer, max, &mut records) {
-            return;
-        }
-        let lanes = || before.chunks(STRIDE).zip(records.chunks(STRIDE));
-        for (b, r) in lanes() {
-            let (old, x) = (b[0], b[1]);
-            assert_eq!(r[2], old, "{what} of {x:#010x} on {old:#010x}: the old value");
-            // A NaN changes nothing: a number wins over it.
-            if nan(x) {
-                assert_eq!(r[0], old, "{what} of {x:#010x} on {old:#010x}: left");
-            } else if !nan(old) {
-                let got = f32::from_bits(r[0]);
-                assert_eq!(got, left(old, x), "{what} of {x:#010x} on {old:#010x}: left");
+        for returns in [false, true] {
+            records.clone_from(&before);
+            if !run(m, name, [buffer, max, returns], &mut records) {
+                return;
+            }
+            for (b, r) in before.chunks(STRIDE).zip(records.chunks(STRIDE)) {
+                let (old, x) = (b[0], b[1]);
+                let what = format!("{what} of {x:#010x} on {old:#010x}, returns {returns}");
+                assert_eq!(r[2], if returns { old } else { x }, "{what}: v<data>");
+                // A NaN changes nothing: a number wins over it.
+                if nan(x) {
+                    assert_eq!(r[0], old, "{what}: left");
+                } else if !nan(old) {
+                    assert_eq!(f32::from_bits(r[0]), left(old, x), "{what}: left");
+                }
             }
         }
 
@@ -299,7 +302,7 @@ fn float_minimum_and_maximum_atomics_return_the_old_value() {
         let mut turns = 0;
         for round in 0..8 {
             let mut records = records.clone();
-            if !run(m, name, buffer, max, &mut records) {
+            if !run(m, name, [buffer, max, true], &mut records) {
                 return;
             }
             let mut found = vec![f32::from_bits(records[SHARED])];

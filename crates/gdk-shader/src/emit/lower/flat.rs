@@ -330,8 +330,8 @@ impl<'a> Lower<'a> {
         if self.device_sync && returned.is_some() {
             self.barrier_with(self.cur, 2);
         }
-        // Without the old value a NaN is written as before.
-        let nan = (ops.len() == 2 && cache.glc).then(|| self.nan_bits(x));
+        // A NaN changes nothing, as in a buffer and in LDS.
+        let nan = (ops.len() == 2).then(|| self.nan_bits(x));
         let mut olds = Vec::new();
         for (k, &(op, neutral)) in ops.iter().enumerate() {
             let value = if ops.len() == 1 {
