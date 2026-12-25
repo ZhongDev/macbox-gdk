@@ -29,6 +29,8 @@ winpath() {
 if [ -z "${WINE:-}" ]; then
     WINE="$ROOT/target/wine-cx/bin/wine"
     [ -x "$WINE" ] || WINE="$HOME/Library/Caches/macbox-gdk/target/wine-cx/bin/wine"
+    [ ! -x "$WINE" ] || [ "$(cat "$(dirname "$WINE")/../.macbox-patches" 2> /dev/null)" = "$(tools/macos/build-crossover-wine.sh --stamp)" ] ||
+        echo "run.sh: the installed Wine does not match the patches in tools/macos/patches: run ./setup.sh to rebuild it" >&2
 fi
 [ -x "$WINE" ] || { echo "no Wine at $WINE: run ./setup.sh first" >&2; exit 1; }
 WINE_LIB="$(dirname "$WINE")/../lib"
