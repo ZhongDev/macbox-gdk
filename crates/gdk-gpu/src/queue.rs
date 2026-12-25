@@ -618,7 +618,8 @@ pub(crate) enum Written {
 }
 
 impl Written {
-    /// Stores the low `bytes` (4 or 8) of the value at `at`.
+    /// Stores the low `bytes` (4 or 8) of the value at `at`, unless the title
+    /// has freed the memory since: the write is late, on the CPU's timeline.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
             Written::Value(v) => v,
@@ -629,7 +630,13 @@ impl Written {
             }
             Written::SystemTimestamp => system_timestamp(),
         };
+        #[cfg(windows)]
+        if !crate::watch::store_if_mapped(at, value, bytes) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?at, "a list's write found its memory freed: dropped (logged once)"));
+        }
         // SAFETY: the title names writable GPU memory (unified with ours).
+        #[cfg(not(windows))]
         unsafe {
             if bytes == 4 {
                 at.cast::<u32>().write_unaligned(value as u32);

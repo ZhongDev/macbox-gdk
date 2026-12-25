@@ -4189,6 +4189,55 @@ pub(crate) fn shown_elsewhere(ranges: impl Iterator<Item = (usize, usize)>, out:
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    /// The address after this thread's store in [`store_if_mapped`], where the
+    /// handler has it go on if there is no memory to write (0: no such store).
+    static PAST_STORE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Stores the low `bytes` (4 or 8) of `value` at `at` in one piece, opening a
+/// guard as any write does; false if no writable memory is there. Asking
+/// first would not do: the title may free it in between.
+pub(crate) fn store_if_mapped(at: *mut u8, value: u64, bytes: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        install();
+        let past = PAST_STORE.with(std::cell::Cell::as_ptr);
+        // SAFETY: the caller names memory it may write; where there is none,
+        // the handler goes on at label 2, which no register depends on.
+        unsafe {
+            if bytes == 4 {
+                std::arch::asm!(
+                    "lea {to}, [rip + 2f]", "mov [{past}], {to}", "mov dword ptr [{at}], {value:e}", "2:",
+                    to = out(reg) _, past = in(reg) past, at = in(reg) at, value = in(reg) value,
+                    options(nostack, preserves_flags)
+                );
+            } else {
+                std::arch::asm!(
+                    "lea {to}, [rip + 2f]", "mov [{past}], {to}", "mov qword ptr [{at}], {value}", "2:",
+                    to = out(reg) _, past = in(reg) past, at = in(reg) at, value = in(reg) value,
+                    options(nostack, preserves_flags)
+                );
+            }
+        }
+        // The handler took it if it had to use it.
+        PAST_STORE.replace(0) != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // SAFETY: the caller names memory it may write.
+        unsafe {
+            if bytes == 4 {
+                at.cast::<u32>().write_unaligned(value as u32);
+            } else {
+                at.cast::<u64>().write_unaligned(value);
+            }
+        }
+        true
+    }
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 fn install() {
@@ -4413,11 +4462,19 @@ fn install() {
         drop(_stripe);
         if is_writable {
             fault(1);
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            fault(2);
-            EXCEPTION_CONTINUE_SEARCH
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
+        #[cfg(target_arch = "x86_64")]
+        let past = PAST_STORE.replace(0);
+        #[cfg(target_arch = "x86_64")]
+        if past != 0 {
+            // SAFETY: the context the thread goes on with; it faulted at the
+            // store of `store_if_mapped`, and goes on after it.
+            unsafe { (*(*info).ContextRecord).Rip = past };
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        fault(2);
+        EXCEPTION_CONTINUE_SEARCH
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.

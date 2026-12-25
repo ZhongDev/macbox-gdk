@@ -3955,6 +3955,54 @@ fn a_cpu_signal_runs_work_held_behind_its_fence_at_once() {
     assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
 }
 
+/// The title frees memory a list's write is still owed to: the write is
+/// dropped, and those after it land, also in a page the write watch guards.
+#[test]
+fn a_write_owed_to_freed_memory_is_dropped_and_later_ones_land() {
+    use crate::object::{HRESULT, S_OK, This, slot};
+    use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+    let Some(_m) = bridge("a_write_owed_to_freed_memory_is_dropped_and_later_ones_land") else { return };
+    const PAGE: usize = crate::watch::PAGE;
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    // SAFETY: a fresh write-watched allocation of ours, as the runtime's pools are.
+    let pages = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+    assert_ne!(pages, 0);
+    let (freed, guarded) = (pages, pages + PAGE);
+    let watched = crate::watch::track(guarded, PAGE, true).expect("tracked");
+    watched.take(guarded, guarded + PAGE);
+    let memory = Memory::new(1 << 16);
+    let done = memory.at as u64;
+    let mut fence = std::ptr::null();
+    assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+    let queue = memory.at as usize + 0x700;
+    queue::wait(queue as This, fence, 1);
+    let mut segment = crate::list::metal::Segment::default();
+    let value = crate::queue::Written::Value;
+    segment.after = vec![
+        (freed as u64, value(1), 4),
+        (freed as u64 + 8, value(1), 8),
+        (guarded as u64, value(2), 4),
+        (guarded as u64 + 8, value(3), 8),
+        (done, value(4), 8),
+    ];
+    queue::hold(queue, std::sync::Arc::new(segment));
+    let extent = crate::title_memory_freed(freed, PAGE);
+    assert_eq!(extent, Some((freed, PAGE)));
+    // SAFETY: ours; nothing reads it any more.
+    assert_ne!(unsafe { VirtualFree(freed as *mut _, PAGE, MEM_DECOMMIT) }, 0);
+    assert!(!watched.changed(guarded / PAGE));
+    assert_eq!(slot::<extern "system" fn(This, u64) -> HRESULT>(fence, 0x50)(fence, 1), S_OK);
+    wait_for_word(done, 4);
+    // SAFETY: committed memory of ours, written by the completion thread before `done`.
+    let landed = unsafe { ((guarded as *const u64).read_volatile(), (guarded as *const u64).add(1).read_volatile()) };
+    assert_eq!(landed, (2, 3));
+    assert!(watched.changed(guarded / PAGE), "the write watch sees it");
+    drop(watched);
+    assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+    // SAFETY: ours, no longer used.
+    unsafe { VirtualFree(pages as *mut _, 0, MEM_RELEASE) };
+}
+
 /// A queue Signal holds a reference to its fence until the value is set,
 /// then lets it go, whether it is paid at once (an idle GPU) or held behind
 /// a fence wait: the title may release the fence right after Signal, and
