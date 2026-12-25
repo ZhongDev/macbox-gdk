@@ -1491,7 +1491,7 @@ type Graphics = ();
 
 /// A stream's shaders (each made by `shader` from its stage and bytecode)
 /// and graphics state. Its pointers (shader code, input elements) must be
-/// valid: the title's own, or the pre-build's.
+/// valid.
 fn read_stream(
     stream: &[u8],
     shader: impl Fn(&'static str, &Bytecode) -> Option<Arc<Shader>>,
@@ -1620,108 +1620,6 @@ pub fn save_pipeline_cache() {
     library::save(true);
 }
 
-/// The pre-build: a title pipeline made ahead of a run into the pipeline
-/// library (`use_pipeline_cache`), by the code a run makes it with, so the
-/// run finds it there under the same name.
-#[cfg(windows)]
-pub struct Prebuild {
-    shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
-}
-
-// SAFETY: as `make::Pending`: the graphics state's input elements point
-// into its own names, and it is only read.
-#[cfg(windows)]
-unsafe impl Send for Prebuild {}
-
-#[cfg(windows)]
-impl Prebuild {
-    /// The pipeline a creation stream describes, as the title passes it to
-    /// the device.
-    ///
-    /// # Safety
-    /// The stream's pointers point at live shader code and input elements.
-    pub unsafe fn graphics(stream: &[u8]) -> Prebuild {
-        // Shaders of their own: a pre-build must not keep every container.
-        let own = |stage, code: &Bytecode| {
-            // SAFETY: the caller's pointers.
-            code_of(code).map(|b| Arc::new(Shader::new(stage, unsafe { &*b })))
-        };
-        let (shaders, graphics) = read_stream(stream, own);
-        Prebuild {
-            shaders,
-            graphics: Some(Box::new(graphics)),
-        }
-    }
-
-    /// The compute pipeline of a container.
-    pub fn compute(container: &[u8]) -> Prebuild {
-        Prebuild {
-            shaders: vec![Arc::new(Shader::new("compute", container))],
-            graphics: None,
-        }
-    }
-
-    /// What a run lists the pipeline by (its early list).
-    pub fn key(&self) -> String {
-        make::key(&self.shaders, self.graphics.as_deref())
-    }
-
-    /// Its shaders and state as a diagnostics build logs them.
-    pub fn describe(&self) -> String {
-        let state = self.graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
-        format!("{:?}\t{state}", self.shaders)
-    }
-
-    /// Makes the host pipeline, or finds it in the library; why not if it
-    /// gets none.
-    pub fn make(&self) -> Result<(), String> {
-        let key = self.key();
-        library::keep_early_list();
-        // Without the run's log lines per shader and pipeline: tens of
-        // thousands of them would bury the pre-build's own report.
-        let quiet = tracing::Dispatch::none();
-        let made = tracing::dispatcher::with_default(&quiet, || {
-            host::HostPipeline::new(&self.shaders, self.graphics.as_deref())
-        });
-        #[cfg(feature = "diagnostics")]
-        make::log_built(&key);
-        if made.is_some() {
-            // shortcut: a pipeline the library refused to store is listed
-            // too; a run then makes it at first use.
-            library::note_prebuilt(key);
-        }
-        library::save(false);
-        match made {
-            Some(_) => Ok(()),
-            None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
-                Some(s) => format!("{} shader does not translate", s.stage),
-                None => "the host refuses it".into(),
-            }),
-        }
-    }
-}
-
-/// Host pipelines made, and loaded from the library, since the start.
-#[cfg(windows)]
-pub fn pipeline_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
-}
-
-/// Whether a pre-build has put the title pipeline `key` in the library
-/// (a second pre-build skips it without translating or loading anything).
-#[cfg(windows)]
-pub fn prebuilt(key: &str) -> bool {
-    library::prebuilt(key)
-}
-
-/// Whether an earlier run drew or dispatched with the title pipeline `key`.
-#[cfg(windows)]
-pub fn wanted_early(key: &str) -> bool {
-    library::wanted_early(key)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1763,8 +1661,8 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
-    /// The slice a title's stream (or a pre-build's) is in need not be
-    /// 8-aligned: its bytecode is read as it lies.
+    /// The slice a title's stream is in need not be 8-aligned: its bytecode
+    /// is read as it lies.
     #[test]
     fn a_stream_of_any_alignment_is_read() {
         let mut backing = [0u64; 5];
@@ -2114,11 +2012,11 @@ mod tests {
         assert!(!g.blend.RenderTarget[0].BlendEnable.as_bool());
     }
 
-    /// The pre-build reads a stream as the title's creation does: the same
-    /// shaders and state, so the same key and the same host pipeline name.
+    /// A pipeline created from a stream is keyed by the shaders and the state
+    /// the stream describes: another state is another key.
     #[cfg(windows)]
     #[test]
-    fn a_prebuild_is_the_pipeline_the_title_creates() {
+    fn a_created_pipeline_is_keyed_by_its_shaders_and_state() {
         let (vs, ps) = ([7u8; 9], [5u8; 6]);
         let name = c"TEXCOORD";
         // One input element: name, index 2, format 16, slot 1, offset 8.
@@ -2156,17 +2054,19 @@ mod tests {
         };
         let mut p = std::ptr::null();
         assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
-        // SAFETY: the stream points at live code and elements.
-        let pre = unsafe { Prebuild::graphics(&stream) };
         let title = pipeline(p);
-        assert_eq!(pre.key(), title.host.key);
+        let key = |stream: &[u8]| {
+            // SAFETY: the stream points at live code and elements.
+            let own = |stage, code: &Bytecode| code_of(code).map(|b| Arc::new(Shader::new(stage, unsafe { &*b })));
+            let (shaders, state) = read_stream(stream, own);
+            make::key(&shaders, Some(&state))
+        };
+        assert_eq!(key(&stream), title.host.key);
         let state = title.host.graphics.as_deref().unwrap().describe();
         assert!(state.contains(r#"\"TEXCOORD\" 2 16 1 8 0 0"#), "{state}");
-        assert_eq!(pre.describe(), format!("{:?}\t{state}", title.shaders));
         // Another state is another pipeline.
         put(&mut stream, 0x1e0, 10 | 2 << 32);
-        // SAFETY: as above.
-        assert_ne!(unsafe { Prebuild::graphics(&stream) }.key(), title.host.key);
+        assert_ne!(key(&stream), title.host.key);
     }
 }
 

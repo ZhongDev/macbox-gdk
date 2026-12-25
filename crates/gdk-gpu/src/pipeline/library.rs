@@ -22,12 +22,6 @@
 //!    the workers at creation, during loading. A full list keeps the
 //!    latest run's first.
 //!
-//! 3. The pre-build (`macbox translate --cache --pipelines`) lists the
-//!    title pipelines it has put in the library, by the same key, so a
-//!    second pre-build skips them without translating or loading anything.
-//!    The list holds only for the library bytes it was saved with and for
-//!    what names the pipelines (the translator, this module and `host`).
-//!
 //! The library is free-threaded but for loads of one pipeline on several
 //! threads (`ID3D12Device1::CreatePipelineLibrary`, "Thread Safety"), so
 //! pipelines of different names load at the same time. A load is not always
@@ -69,10 +63,6 @@ struct Library {
     _blob: Blob,
     /// Pipelines stored since the last save.
     added: u64,
-    /// Title pipelines the pre-build put in the library or found there, by
-    /// key, and whether that list changed since the last save.
-    prebuilt: HashSet<String>,
-    prebuilt_changed: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded (a pipeline library with the
@@ -170,7 +160,6 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// place at the next start, before the file is mapped.
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
-const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
 
@@ -179,16 +168,8 @@ fn library() -> Option<&'static Shared> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let read = |file| DIR.get().and_then(|d| crate::read_file(&d.join(file)).ok());
             let blob = DIR.get().map_or_else(Blob::default, |d| Blob::load(d));
-            let tag = tag(blob.bytes());
-            let mut library = open(&device, blob);
-            // The pre-build's list, if it was saved with these bytes.
-            if let (Some(l), Some(list)) = (library.as_mut(), read(PREBUILT_FILE))
-                && !l._blob.bytes().is_empty()
-            {
-                l.prebuilt = listed(&list, &tag);
-            }
+            let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -461,8 +442,6 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     library,
                     _blob: blob,
                     added: 0,
-                    prebuilt: HashSet::new(),
-                    prebuilt_changed: false,
                 });
             }
             Err(e) => {
@@ -480,71 +459,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         library,
         _blob: Blob::default(),
         added: 0,
-        prebuilt: HashSet::new(),
-        prebuilt_changed: false,
     })
-}
-
-/// What the pre-build's list holds for: the library's bytes, and what
-/// names its pipelines (the translation, as the shader cache keys it; the
-/// host descriptions).
-fn tag(blob: &[u8]) -> String {
-    use crate::shader_cache;
-    let translation = shader_cache::translation_build(shader_cache::runtime_options());
-    tag_with_settings(blob, translation, super::link_mesh_outputs())
-}
-
-fn tag_with_settings(blob: &[u8], translation: &[u8; 32], link_mesh_outputs: bool) -> String {
-    let mut h = blake3::Hasher::new();
-    for part in [
-        blob,
-        translation,
-        &[u8::from(link_mesh_outputs)],
-        include_bytes!("host.rs"),
-        include_bytes!("library.rs"),
-    ] {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
-    }
-    h.finalize().to_hex().to_string()
-}
-
-/// The pre-build's list as saved: the tag it holds for, then its keys.
-fn list(tag: &str, keys: &HashSet<String>) -> String {
-    let keys = keys.iter().map(String::as_str);
-    std::iter::once(tag)
-        .chain(keys)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The keys of a saved list, if it holds for `tag` (else none).
-fn listed(list: &[u8], tag: &str) -> HashSet<String> {
-    let list = String::from_utf8_lossy(list);
-    let mut lines = list.lines();
-    match lines.next() == Some(tag) {
-        true => lines.map(str::to_owned).collect(),
-        false => HashSet::new(),
-    }
-}
-
-/// Whether the pre-build has the title pipeline `key` in the library.
-pub(crate) fn prebuilt(key: &str) -> bool {
-    library().is_some_and(|l| {
-        l.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prebuilt
-            .contains(key)
-    })
-}
-
-/// The pre-build has the title pipeline `key` in the library now.
-pub(crate) fn note_prebuilt(key: String) {
-    if let Some(l) = library() {
-        let mut l = l.state.lock().unwrap_or_else(|e| e.into_inner());
-        l.prebuilt_changed |= l.prebuilt.insert(key);
-    }
 }
 
 /// A pipeline's name in the library: the hash of what its host
@@ -660,9 +575,6 @@ impl Shared {
             "host pipelines stored in the library do not load; a new library replaces it"
         );
         l.library = fresh.clone();
-        // The pre-build's list holds for the bytes of the library as opened.
-        l.prebuilt.clear();
-        l.prebuilt_changed = false;
         // SAFETY: a live pipeline, in a library that holds none yet.
         if unsafe { l.library.StorePipeline(name, pso) }.is_ok() {
             l.added += 1;
@@ -739,20 +651,19 @@ pub(crate) fn save(now: bool) {
         }
         return;
     };
-    let (blob, prebuilt) = {
+    let blob = {
         let mut l = library.state.lock().unwrap_or_else(|e| e.into_inner());
         library.store_kept(&mut l);
-        if l.added == 0 && !l.prebuilt_changed {
-            // Nothing new is in the library, so its file stays as it is, and
-            // with it the pre-build's list that holds for its bytes. A load
-            // reads the early list on its own, not from the library, so a
-            // change of it is written alone: serialising the library holds
+        if l.added == 0 {
+            // Nothing new is in the library, so its file stays as it is. A
+            // load reads the early list on its own, not from the library, so
+            // a change of it is written alone: serialising the library holds
             // this lock against every worker's stores, for a list of 270 KB
             // at most.
             if !USED_CHANGED.swap(false, Ordering::Relaxed) {
                 return;
             }
-            (None, None)
+            None
         } else {
             // SAFETY: a plain size query on a live library.
             let size = unsafe { l.library.GetSerializedSize() };
@@ -765,16 +676,12 @@ pub(crate) fn save(now: bool) {
                 return;
             };
             match room.serialise(&l.library) {
-                Ok((staged, tag)) => {
+                Ok(staged) => {
                     l.added = 0;
-                    l.prebuilt_changed = false;
                     // The early list is written below too, so a change of it
                     // that was waiting is saved here.
                     USED_CHANGED.store(false, Ordering::Relaxed);
-                    // Kept beside the bytes it holds for (also when a run adds
-                    // pipelines).
-                    let prebuilt = (!l.prebuilt.is_empty()).then(|| list(&tag, &l.prebuilt));
-                    (Some(staged), prebuilt)
+                    Some(staged)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "host pipeline library not serialised");
@@ -790,11 +697,7 @@ pub(crate) fn save(now: bool) {
             Some(staged) => staged.place(dir),
             None => Ok(()),
         })
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]))
-        .and_then(|()| match &prebuilt {
-            Some(list) => write_atomically(&dir.join(PREBUILT_FILE), &[list.as_bytes()]),
-            None => Ok(()),
-        });
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]));
     let (created, distinct) = created();
     let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
     match written {
@@ -853,11 +756,8 @@ impl Room {
     }
 
     /// `library` serialised into the room (a mapped file sealed, unmapped
-    /// and closed), with the tag of its bytes ([`tag`]).
-    fn serialise(
-        self,
-        library: &ID3D12PipelineLibrary1,
-    ) -> windows::core::Result<(Staged, String)> {
+    /// and closed).
+    fn serialise(self, library: &ID3D12PipelineLibrary1) -> windows::core::Result<Staged> {
         match self {
             Room::Mapped(tmp, mut file) => {
                 let all = file.bytes_mut();
@@ -870,15 +770,14 @@ impl Room {
                 }
                 let head = mark(&all[HEAD..]);
                 all[..HEAD].copy_from_slice(&head);
-                let (len, tag) = (all.len() - HEAD, tag(&all[HEAD..]));
+                let len = all.len() - HEAD;
                 drop(file);
-                Ok((Staged::File(tmp, len), tag))
+                Ok(Staged::File(tmp, len))
             }
             Room::Bytes(mut bytes) => {
                 // SAFETY: a buffer of the size the library asks for.
                 unsafe { library.Serialize(&mut bytes) }?;
-                let tag = tag(&bytes);
-                Ok((Staged::Bytes(bytes), tag))
+                Ok(Staged::Bytes(bytes))
             }
         }
     }
@@ -1060,12 +959,6 @@ fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
     used
 }
 
-/// Reads the early list now if not yet (a pre-build asks for no title
-/// pipeline).
-pub(crate) fn keep_early_list() {
-    drop(used());
-}
-
 /// Whether the title pipeline with `key` was drawn with in an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|u| u.before.contains_key(key))
@@ -1167,71 +1060,21 @@ mod tests {
         assert!(save("").unwrap().is_none(), "then nothing is left to write");
     }
 
-    /// The pre-build's list holds only for the library bytes it was
-    /// saved with.
+    /// The atomic locks' rounds, and their reduced umax, change translations,
+    /// so the shader cache keys on them. (Here since the cache's key takes in
+    /// its own source file: a test added there would empty every cache.)
     #[test]
-    fn the_prebuilt_list_holds_for_its_library_only() {
-        let keys: HashSet<String> = ["a".repeat(32), "b".repeat(32)].into();
-        let saved = list(&tag(b"library"), &keys);
-        assert_eq!(listed(saved.as_bytes(), &tag(b"library")), keys);
-        assert!(listed(saved.as_bytes(), &tag(b"library2")).is_empty());
-        assert!(listed(b"", &tag(b"library")).is_empty());
-    }
-
-    #[test]
-    fn changing_translation_settings_invalidates_the_prebuilt_list() {
-        use crate::shader_cache::{runtime_options, translation_build};
-
-        let options = runtime_options();
-        let current = |locks, bias, narrow, link| {
-            let options = gdk_shader::emit::Options {
-                atomic_locks: locks,
-                bias_as_gradients: bias,
-                narrow_waves: narrow,
-                ..options
-            };
-            tag_with_settings(b"library", translation_build(options), link)
-        };
-        let keys = HashSet::from(["pipeline".to_owned()]);
-        let original = current(false, false, false, false);
-        let saved = list(&original, &keys);
-        assert_eq!(listed(saved.as_bytes(), &original), keys);
-        for changed in [
-            current(true, false, false, false),
-            current(false, true, false, false),
-            current(false, false, true, false),
-            current(false, false, false, true),
-        ] {
-            assert!(listed(saved.as_bytes(), &changed).is_empty());
-        }
-        // The locks' rounds change their translation, so they key it too.
-        let rounds = |on| {
-            translation_build(gdk_shader::emit::Options {
+    fn the_shader_cache_keys_on_the_locks_rounds_and_umax() {
+        let with = |atomic_lock_rounds, atomic_umax| {
+            crate::shader_cache::translation_build(gdk_shader::emit::Options {
                 atomic_locks: true,
-                atomic_lock_rounds: on,
-                ..options
+                atomic_lock_rounds,
+                atomic_umax,
+                ..Default::default()
             })
         };
-        assert_ne!(rounds(true), rounds(false));
-        // And a reduced umax changes it again.
-        let umax = |on| {
-            translation_build(gdk_shader::emit::Options {
-                atomic_locks: true,
-                atomic_lock_rounds: true,
-                atomic_umax: on,
-                ..options
-            })
-        };
-        assert_ne!(umax(true), umax(false));
-        assert_eq!(
-            tag(b"library"),
-            current(
-                options.atomic_locks,
-                options.bias_as_gradients,
-                options.narrow_waves,
-                super::super::link_mesh_outputs(),
-            )
-        );
+        assert_ne!(with(false, false), with(true, false));
+        assert_ne!(with(true, false), with(true, true));
     }
 
     #[test]
@@ -1351,12 +1194,11 @@ mod tests {
         let size = unsafe { library.library.GetSerializedSize() };
         let room = Room::new(dir.path(), size).expect("room");
         assert!(matches!(room, Room::Mapped(..)));
-        let (staged, tag_of) = room.serialise(&library.library).unwrap();
+        let staged = room.serialise(&library.library).unwrap();
         assert!(matches!(staged, Staged::File(_, n) if n == size));
         staged.place(dir.path()).unwrap();
         let blob = Blob::load(dir.path());
         assert!(matches!(blob, Blob::Mapped(_)));
-        assert_eq!(tag(blob.bytes()), tag_of);
         let again = open(&device, blob).expect("the library again");
         assert!(matches!(again._blob, Blob::Mapped(_)), "accepted as mapped");
     }
@@ -1499,7 +1341,7 @@ mod tests {
         // The library again from its bytes in memory, and from a file it was
         // serialised into through a mapping, mapped ([`mapped`]).
         let dir = tempfile::tempdir().unwrap();
-        let (staged, _) = Room::new(dir.path(), made.serialized().len())
+        let staged = Room::new(dir.path(), made.serialized().len())
             .expect("room")
             .serialise(&made.2)
             .unwrap();

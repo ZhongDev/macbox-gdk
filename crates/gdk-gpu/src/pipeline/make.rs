@@ -344,8 +344,7 @@ pub(crate) fn log_built(key: &str) {
 /// `MACBOX_PIPELINE_LOG=<file>` (diagnostics): a line per title pipeline
 /// key created (`created`, its shaders, its state as described) and first
 /// drawn or dispatched with (`used`), and its host pipeline's library name
-/// once made or loaded (`built`, also from the pre-build), to compare what
-/// a run creates with what the pre-build makes.
+/// once made or loaded (`built`).
 #[cfg(feature = "diagnostics")]
 fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
     use std::collections::HashSet;
