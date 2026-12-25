@@ -779,11 +779,6 @@ pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// count of 0 puts every lane on. The code is the one upstream/upstream port
 /// and macOS port use.
 pub const USER_DISPATCH_THREADS: u32 = 0x106;
-/// `RootType::Other` code of a user-data dword the host fills with the
-/// time between its last two presents, in seconds as an `f32` (mac): read
-/// only by translations made with [`Options::frame_seconds_at`], in place
-/// of the title's dword there.
-pub const USER_FRAME_SECONDS: u32 = 0x107;
 /// A console container holding only the output signature of a pixel
 /// program that writes `float4` render target 0 (`SV_Target0`): for
 /// synthetic pixel programs translated with [`emit_with`] by other crates'
@@ -1186,11 +1181,6 @@ pub struct Options {
     /// direction's gradients two to a VGPR, which `image_sample_d(_cl)_g16`
     /// then reads (`MACBOX_G16=0`). The shader cache keys on it.
     pub no_g16: bool,
-    /// The dword at this byte of a constant buffer in a descriptor table,
-    /// read by a scalar buffer load at a constant offset, is the host's
-    /// frame time instead: user data [`USER_FRAME_SECONDS`]
-    /// (`lower::Mac::frame_seconds_at`). The shader cache includes the offset.
-    pub frame_seconds_at: Option<u32>,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
     /// read is kept for) no longer takes lane-dependent inputs as such:
@@ -2035,7 +2025,6 @@ fn emit_form_with(
             drop_read_miss_marks: options.drop_read_miss_marks,
             no_cube_arrays: options.no_cube_arrays,
             no_g16: options.no_g16,
-            frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,

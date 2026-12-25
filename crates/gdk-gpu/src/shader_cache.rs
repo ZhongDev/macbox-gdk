@@ -677,16 +677,6 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
-    // A frame-time substitution depends on the selected constant-buffer offset.
-    let key = if let Some(byte) = options.frame_seconds_at {
-        let mut h = blake3::Hasher::new();
-        h.update(&key);
-        h.update(b"frame seconds at");
-        h.update(&byte.to_le_bytes());
-        *h.finalize().as_bytes()
-    } else {
-        key
-    };
     // And the form for dispatches counted in threads (the BVH builder's,
     // `MACBOX_BVH_BUILDER=1`); off, it adds nothing.
     let key = if options.thread_counts {
@@ -997,7 +987,6 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         per_lane_branches: crate::mac_switches::per_lane_branches(),
         no_cube_arrays: crate::mac_switches::no_cube_arrays(),
         no_g16: crate::mac_switches::no_g16(),
-        frame_seconds_at: None,
         // The pipeline selects its counted variant when a command counts threads.
         thread_counts: false,
         // A pipeline makes its quad mask form when a draw needs it
@@ -1781,18 +1770,6 @@ mod tests {
         let before = gdk_shader::emit::Options { no_g16: true, ..g16 };
         assert_ne!(translation_build(g16), translation_build(before));
         assert_eq!(translation_build(g16), translation_build(gdk_shader::emit::Options { no_g16: false, ..g16 }));
-    }
-
-    /// The frame time in place of a constant dword
-    /// (`Options::frame_seconds_at`) changes the translation, so the cache
-    /// keys on it and on the byte; off, nothing changes.
-    #[test]
-    fn the_cache_keys_on_frame_seconds() {
-        let off = gdk_shader::emit::Options::default();
-        let on = |at| gdk_shader::emit::Options { frame_seconds_at: Some(at), ..off };
-        assert_ne!(translation_build(off), translation_build(on(20)));
-        assert_ne!(translation_build(on(20)), translation_build(on(24)));
-        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { frame_seconds_at: None, ..off }));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

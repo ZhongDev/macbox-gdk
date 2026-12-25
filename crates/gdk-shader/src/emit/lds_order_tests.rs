@@ -53,7 +53,6 @@ const ORDER: Mac = Mac {
     drop_read_miss_marks: false,
     no_cube_arrays: false,
     no_g16: false,
-    frame_seconds_at: None,
     uniform_strict: false,
     halves_order: false,
     fast_math: false,

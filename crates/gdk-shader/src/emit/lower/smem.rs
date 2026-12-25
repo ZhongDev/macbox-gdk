@@ -64,12 +64,6 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        self.smem_loads(inst, site)?;
-        // Mac (`Mac::frame_seconds_at`): one dword the host's instead.
-        self.frame_seconds(inst, site)
-    }
-
-    fn smem_loads(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
             offset,

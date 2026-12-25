@@ -1684,7 +1684,6 @@ impl Recording {
             (_, RootType::Other(gdk_shader::emit::USER_DISPATCH_THREADS)) => {
                 self.thread_counts.get(dword as usize).copied().unwrap_or(0)
             }
-            (_, RootType::Other(gdk_shader::emit::USER_FRAME_SECONDS)) => 0,
             (_, RootType::Other(gdk_shader::emit::USER_QUAD_MASK)) => self.quad_bits,
             // A root view the shader reads through the heap
             // (`gdk_shader::emit`, "Root SRVs and root UAVs"): the raw
