@@ -2721,6 +2721,8 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             .insert((start, resource), end);
     }
     lookup_changed();
+    #[cfg(windows)]
+    crate::metal::pages::unsettle(start, len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -2738,7 +2740,11 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         }
         #[cfg(windows)]
         if crate::metal::on() {
-            crate::metal::pages::buffer_released(start, entry.end - start);
+            // Another resource at the same place and length still uses the name.
+            if !map.range((start, 0)..=(start, usize::MAX)).any(|(_, e)| e.end == entry.end) {
+                crate::metal::pages::buffer_released(start, entry.end - start);
+            }
+            crate::metal::pages::unsettle(start, entry.end - start);
         }
         if entry.shadow.is_some() {
             changed();
@@ -2759,6 +2765,37 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 fn exact_slot(address: u64, end: u64) -> usize {
     let len = end.wrapping_sub(address);
     ((address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) ^ (len & 255)) as usize
+}
+
+/// Runs `then` if what [`buffer_holding`] can give for a range inside
+/// `[from, to)` (at most [`BIG_THRESHOLD`]) is always a buffer that is `named`
+/// or lies inside `[from, to)`, or, only if `loose`, none. Under the buffers'
+/// lock: none comes or goes before `then` ran.
+#[cfg(windows)]
+pub(crate) fn if_all_named(from: u64, to: u64, loose: bool, named: impl Fn(u64, u64) -> bool, then: impl FnOnce()) {
+    let map = buffers_read();
+    let big = BIG_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    let near = from.saturating_sub(BIG_THRESHOLD);
+    let far = from.saturating_sub(MAX_SPAN.load(Ordering::Relaxed)).min(near);
+    let close = map.range((near, 0)..(to, 0)).rev().map(|(k, e)| (k.0, e.end));
+    let mut whole = false;
+    for (start, end) in close.chain(big.range((far, 0)..(near, 0)).rev().map(|(k, &end)| (k.0, end))) {
+        let holds_all = start <= from && end >= to;
+        if end <= from || (start >= from && end <= to && !holds_all) {
+            continue;
+        }
+        if !named(start, end - start) {
+            return;
+        }
+        // Those that start before it are never the innermost.
+        if holds_all {
+            whole = true;
+            break;
+        }
+    }
+    if whole || loose {
+        then();
+    }
 }
 
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.

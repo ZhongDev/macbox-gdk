@@ -226,8 +226,7 @@ static BLOCK_REGION: [AtomicU16; CAPACITY + 1] = [const { AtomicU16::new(0) }; C
 static BLOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Lock-free 2 MiB bitset of covered 64 KiB pages below `TOP` (`1 << 24` pages),
-/// updated under [`OWNERS`] in `Owners::cover` so `name_holding` skips locking
-/// `OWNERS` for already-covered pages (called on every mirrored buffer view).
+/// updated under [`OWNERS`] in `Owners::cover`.
 const COVERED_WORDS: usize = (1 << 24) / 64;
 static COVERED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
 
@@ -386,51 +385,114 @@ pub(crate) fn name_buffer(start: u64, len: u64) {
     }
 }
 
+/// Named buffers released so far: what [`name_buffer_once`] remembers is of one count.
+static UNNAMED: AtomicU64 = AtomicU64::new(0);
+
+/// [`name_buffer`], without its lock for a buffer this thread named lately.
+fn name_buffer_once(start: u64, len: u64) {
+    const SLOTS: usize = 256;
+    thread_local! {
+        static LATELY: [std::cell::Cell<(u64, u64, u64)>; SLOTS] = const { [const { std::cell::Cell::new((0, 0, 0)) }; SLOTS] };
+    }
+    let now = (UNNAMED.load(Ordering::Acquire), start, len);
+    LATELY.with(|lately| {
+        let slot = &lately[(start >> PAGE_SHIFT) as usize % SLOTS];
+        if slot.get() != now {
+            name_buffer(start, len);
+            slot.set(now);
+        }
+    });
+}
+
 /// A title buffer was released (`crate::shadow::unregister`): its pages,
 /// if it was named, no longer.
 pub(crate) fn buffer_released(start: u64, len: u64) {
     let mut o = owners();
     if o.named.remove(&(start, len)) {
         o.cover(start, len, -1);
+        UNNAMED.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Pages of which every part a use could name is named ([`settle`]), as
+/// [`COVERED`]: [`name_holding`] runs for every buffer view a draw's tables
+/// hold, and looks no further for these.
+static SETTLED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+fn is_settled(page: u64) -> bool {
+    SETTLED.get().is_some_and(|bits| bits[page as usize >> 6].load(Ordering::Acquire) & (1u64 << (page & 63)) != 0)
+}
+
+/// Settles `page` if each title buffer over it is named or ends inside it,
+/// and what no buffer holds of it is in a window. Tried once by each thread
+/// until the title's buffers change.
+fn settle(page: u64) {
+    const SLOTS: usize = 256;
+    thread_local! {
+        static TRIED: [std::cell::Cell<(u64, u64)>; SLOTS] = const { [const { std::cell::Cell::new((0, 0)) }; SLOTS] };
+    }
+    let now = (crate::shadow::lookup_epoch(), page);
+    if TRIED.with(|tried| tried[page as usize % SLOTS].replace(now) == now) {
+        return;
+    }
+    let from = page << PAGE_SHIFT;
+    let window = crate::metal::memory::root_loose_window(from).map_or(from & !(WINDOW - 1), |(start, _)| start);
+    let named = |start, len| owners().named.contains(&(start, len));
+    crate::shadow::if_all_named(from, from + (1 << PAGE_SHIFT), window_named(window), named, || {
+        let bits = SETTLED.get_or_init(|| (0..COVERED_WORDS).map(|_| AtomicU64::new(0)).collect());
+        bits[page as usize >> 6].fetch_or(1 << (page & 63), Ordering::Release);
+    });
+}
+
+/// A title buffer `[start, start + len)` came or went (`crate::shadow`, under
+/// its lock): its pages are looked at again when next used.
+pub(crate) fn unsettle(start: u64, len: u64) {
+    let Some(bits) = SETTLED.get() else { return };
+    let (mut page, end) = (start >> PAGE_SHIFT, start.saturating_add(len).min(TOP).div_ceil(1 << PAGE_SHIFT));
+    while page < end {
+        let count = (64 - (page & 63)).min(end - page);
+        bits[page as usize >> 6].fetch_and(!((u64::MAX >> (64 - count)) << (page & 63)), Ordering::Release);
+        page += count;
     }
 }
 
 /// Names the memory draws use at `address` (`len` bytes), as the D3D12 path
-/// copies it on first use: the title buffer holding it, else a window of
-/// [`WINDOW`] bytes around it, kept for the run. With `MACBOX_ROOT_VIEW_MB`
+/// copies it on first use: the title buffer holding it, else the windows of
+/// [`WINDOW`] bytes it touches, kept for the run. With `MACBOX_ROOT_VIEW_MB`
 /// above 16, also the wider span a root view would cover: a walk through
 /// title memory reads these pages, and a page left unnamed reads as zero.
+///
+/// shortcut: of buffers that overlap only the innermost is named; a larger
+/// one is once a use reaches past the smaller. All of them, if a title walks
+/// one it only gives an address in the overlap of.
 pub(crate) fn name_holding(address: u64, len: u64) {
+    /// The most of a range outside buffers that is named (its length is the
+    /// title's, and may be garbage), as of a root view.
+    const MOST: u64 = 256 << 20;
     if address < 0x10000 || address >= TOP {
         return;
     }
-    if let Some((start, window)) = crate::metal::memory::root_loose_window(address) {
-        if is_page_covered(address) && wide_named(start) {
-            return;
-        }
-        if !wide_named(start)
-            && let Some((bstart, blen)) = crate::shadow::buffer_holding(address, len.max(1))
-        {
-            name_buffer(bstart, blen);
-        }
-        let mut o = owners();
-        if o.windows.insert(start) {
-            o.cover(start, window.min(TOP.saturating_sub(start)), 1);
-        }
-        wide_mark(start);
+    let page = address >> PAGE_SHIFT;
+    let last = address.saturating_add(len.clamp(1, MOST) - 1).min(TOP - 1);
+    let in_page = last >> PAGE_SHIFT == page;
+    if in_page && is_settled(page) {
         return;
     }
-    if is_page_covered(address) {
-        return;
+    // Whether or not the page is named: a window or another buffer can cover
+    // the page of `address` and not the rest of the buffer.
+    let held = crate::shadow::buffer_holding(address, len);
+    if let Some((start, len)) = held {
+        name_buffer_once(start, len);
     }
-    if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
-        name_buffer(start, len);
-        return;
+    if let Some((start, len)) = crate::metal::memory::root_loose_window(address) {
+        name_window(start, len.min(TOP.saturating_sub(start)));
+    } else if held.is_none() {
+        for start in (address & !(WINDOW - 1)..=last).step_by(WINDOW as usize) {
+            name_window(start, WINDOW);
+        }
     }
-    let mut o = owners();
-    let start = address & !(WINDOW - 1);
-    if o.windows.insert(start) {
-        o.cover(start, WINDOW, 1);
+    if in_page {
+        settle(page);
     }
 }
 
@@ -492,28 +554,37 @@ pub(crate) fn describe(address: u64) -> String {
     format!("its page is not named, {held}; nearest named page below: {below}, above: {above}")
 }
 
-/// One bit per 1 MiB below 2^40: the wide loose window starting there is named.
-const WIDE_BITS: usize = 1 << 20;
-const WIDE_WORDS: usize = WIDE_BITS / 64;
-static WIDE_NAMED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+/// One bit per 1 MiB below 2^40: the loose window starting there is named.
+const WINDOW_BITS: usize = 1 << 20;
+const WINDOW_WORDS: usize = WINDOW_BITS / 64;
+static WINDOW_NAMED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
 
-fn wide_bits() -> &'static [AtomicU64] {
-    WIDE_NAMED.get_or_init(|| (0..WIDE_WORDS).map(|_| AtomicU64::new(0)).collect())
+fn window_bits() -> &'static [AtomicU64] {
+    WINDOW_NAMED.get_or_init(|| (0..WINDOW_WORDS).map(|_| AtomicU64::new(0)).collect())
 }
 
-fn wide_index(start: u64) -> Option<(usize, u64)> {
+fn window_index(start: u64) -> Option<(usize, u64)> {
     let i = (start >> 20) as usize;
-    (i < WIDE_BITS).then_some((i >> 6, 1u64 << (i & 63)))
+    (i < WINDOW_BITS).then_some((i >> 6, 1u64 << (i & 63)))
 }
 
-fn wide_named(start: u64) -> bool {
-    let Some((word, mask)) = wide_index(start) else { return false };
-    (wide_bits()[word].load(Ordering::Acquire) & mask) != 0
+fn window_named(start: u64) -> bool {
+    let Some((word, mask)) = window_index(start) else { return false };
+    (window_bits()[word].load(Ordering::Acquire) & mask) != 0
 }
 
-fn wide_mark(start: u64) {
-    let Some((word, mask)) = wide_index(start) else { return };
-    wide_bits()[word].fetch_or(mask, Ordering::Release);
+/// Names the loose window of `len` bytes at `start`, once.
+fn name_window(start: u64, len: u64) {
+    if window_named(start) {
+        return;
+    }
+    let mut o = owners();
+    if o.windows.insert(start) {
+        o.cover(start, len, 1);
+    }
+    if let Some((word, mask)) = window_index(start) {
+        window_bits()[word].fetch_or(mask, Ordering::Release);
+    }
 }
 
 /// A wrap of `len` bytes of title memory at `va`, GPU address `gpu`: its
@@ -829,6 +900,117 @@ mod tests {
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
     }
 
+    /// A buffer that starts in a window named for a loose root address, or
+    /// over a smaller buffer named before it, has all its pages named once it
+    /// is used: a page left unnamed reads as zero.
+    fn a_used_buffer_names_all_its_pages(base: u64, first: impl FnOnce()) {
+        const LEN: u64 = 20 << 20;
+        let start = base + (2 << 20);
+        first();
+        crate::shadow::register(0x7201, start, LEN);
+        // As a heap view of all of it does (`descriptor::metal`), and a root
+        // address at its start.
+        name_holding(start, LEN);
+        name_holding(start, 1);
+        let unnamed: Vec<u64> = (start..start + LEN).step_by(1 << 16).filter(|&a| !owners().covered_at(a)).collect();
+        crate::shadow::unregister(0x7201, start);
+        assert!(
+            unnamed.is_empty(),
+            "{} of {} pages unnamed, the first {:#x} into the buffer",
+            unnamed.len(),
+            LEN >> 16,
+            unnamed[0] - start
+        );
+    }
+
+    #[test]
+    fn a_used_buffer_names_all_its_pages_alone() {
+        a_used_buffer_names_all_its_pages(0x78_1000_0000, || {});
+    }
+
+    #[test]
+    fn a_used_buffer_names_all_its_pages_after_a_window_over_its_start() {
+        a_used_buffer_names_all_its_pages(0x78_3000_0000, || name_holding(0x78_3000_0010, 1));
+    }
+
+    #[test]
+    fn a_used_buffer_names_all_its_pages_after_a_small_buffer_over_its_first_page() {
+        let inner = 0x78_5000_0000 + (2 << 20) - 0x8000;
+        a_used_buffer_names_all_its_pages(0x78_5000_0000, || {
+            crate::shadow::register(0x7202, inner, 0x1_0000);
+            name_holding(inner, 0x1_0000);
+        });
+        crate::shadow::unregister(0x7202, inner);
+    }
+
+    /// The pages of `[start, start + len)` that are not named, from its start.
+    fn unnamed(start: u64, len: u64) -> Vec<u64> {
+        (0..len >> PAGE_SHIFT).filter(|k| !is_page_covered(start + (k << PAGE_SHIFT))).collect()
+    }
+
+    /// A page is looked at no further once settled, and again when a buffer
+    /// over it comes or goes: uses inside that one page name the buffer
+    /// that holds them then.
+    #[test]
+    fn a_settled_page_is_looked_at_again_when_a_buffer_comes_or_goes() {
+        const AT: u64 = 0x78_7000_0000;
+        const LEN: u64 = 20 << 20;
+        let register = crate::shadow::register;
+        let page = AT >> PAGE_SHIFT;
+        name_holding(AT + 16, 16);
+        assert!(is_settled(page), "all of it is in a window");
+        register(0x7203, AT, LEN);
+        assert!(!is_settled(page) && !is_settled(page + 1), "a buffer came");
+        // One inside the page's buffer, over the whole page.
+        register(0x7204, AT, 1 << 16);
+        name_holding(AT + 16, 16);
+        assert!(is_settled(page), "the inner one holds every use inside the page");
+        assert!(!unnamed(AT, LEN).is_empty(), "the outer one is not used");
+        crate::shadow::unregister(0x7204, AT);
+        name_holding(AT + 16, 16);
+        assert_eq!(unnamed(AT, LEN), [], "the outer one is used");
+        assert!(is_settled(page));
+        // One that ends past the page, unused: the page is not settled.
+        register(0x7205, AT + 0x8000, LEN);
+        name_holding(AT + 16, 16);
+        assert!(!is_settled(page));
+        name_holding(AT + 0x8000, 16);
+        assert_eq!(unnamed(AT, LEN + (1 << 16)), [], "the later one is used");
+        crate::shadow::unregister(0x7205, AT + 0x8000);
+        crate::shadow::unregister(0x7203, AT);
+        assert!(!is_settled(page), "both went");
+    }
+
+    /// Memory outside buffers: a use right after a named buffer, in its last
+    /// page, still gets its window, and a long range all of its windows.
+    #[test]
+    fn a_range_outside_buffers_gets_all_its_windows() {
+        const AT: u64 = 0x78_9000_0000;
+        crate::shadow::register(0x7206, AT, 0x8000);
+        name_holding(AT, 0x8000);
+        name_holding(AT + 0x9000, 1);
+        assert_eq!(unnamed(AT, WINDOW), [], "the window after the buffer");
+        crate::shadow::unregister(0x7206, AT);
+        const LONG: u64 = 20 << 20;
+        name_holding(AT + (6 << 20), LONG);
+        assert_eq!(unnamed(AT + (6 << 20), LONG), []);
+        assert!(!is_page_covered(AT + (28 << 20)), "no window past its end");
+    }
+
+    /// Two resources at one place, one released: the other is still named.
+    #[test]
+    fn a_buffer_stays_named_while_another_of_its_place_and_length_lives() {
+        const AT: u64 = 0x78_b000_0000;
+        const LEN: u64 = 1 << 20;
+        crate::shadow::register(0x7207, AT, LEN);
+        crate::shadow::register(0x7208, AT, LEN);
+        name_holding(AT, LEN);
+        crate::shadow::unregister(0x7207, AT);
+        assert_eq!(unnamed(AT, LEN), [], "one is left");
+        crate::shadow::unregister(0x7208, AT);
+        assert_eq!(unnamed(AT, LEN).len(), 16, "none is left");
+    }
+
     /// Every page a structure lies over is named, not only the window or
     /// buffer it starts in, and stays so when a buffer over it goes.
     #[test]
@@ -843,12 +1025,16 @@ mod tests {
         assert!(!named(0x77_6281_0000), "and no further");
         // Two buffers over its ends, and nothing between them.
         let at = 0x77_7000_0000u64;
-        name_buffer(at, 0x1_0000);
-        name_buffer(at + 0x5_0000, 0x1_0000);
+        let ends = [(0x7209, at), (0x720a, at + 0x5_0000)];
+        for (resource, start) in ends {
+            crate::shadow::register(resource, start, 0x1_0000);
+            name_holding(start, 0x1_0000);
+        }
         name_tree(at, 0x6_0000);
         assert!((0..6).all(|k| named(at + (k << 16))));
-        buffer_released(at, 0x1_0000);
-        buffer_released(at + 0x5_0000, 0x1_0000);
+        for (resource, start) in ends {
+            crate::shadow::unregister(resource, start);
+        }
         assert!((0..6).all(|k| named(at + (k << 16))), "the structure still stands there");
         assert!(!named(at + 0x6_0000));
         assert_eq!(
