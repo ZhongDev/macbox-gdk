@@ -38,7 +38,7 @@ mod first_lane;
 mod flat;
 mod flow;
 mod formats;
-mod halves;
+pub(super) mod halves;
 mod handles;
 mod host16;
 mod ieee_div;

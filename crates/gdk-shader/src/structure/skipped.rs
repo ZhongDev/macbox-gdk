@@ -785,7 +785,7 @@ fn made_by(p: &Program, st: &Structured, order: &[usize], loops: &[Option<Loop>]
 }
 
 /// Whether `inst` leaves a part of the VGPRs it writes as it was.
-fn part(inst: &Inst) -> bool {
+pub(crate) fn part(inst: &Inst) -> bool {
     matches!(&inst.fields, Fields::Valu(v) if v.sdwa.is_some_and(|s| s.dst_sel < 6) || v.opsel != 0) || inst.name().contains("d16")
 }
 

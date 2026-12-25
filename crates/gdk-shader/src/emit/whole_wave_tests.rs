@@ -118,6 +118,11 @@ const V2_LANE_0_IS_S6: [u32; 2] = [0xD761_0002, 128 << 9 | 6];
 /// other lanes still store what the whole-wave code left in v2, so the
 /// walk must not open the `if` either.
 fn one_lane_written_before_the_read(guarded: bool) -> Vec<u32> {
+    written_before_the_read(&V2_LANE_0_IS_S6, guarded)
+}
+
+/// So with any `write` of v2.
+fn written_before_the_read(write: &[u32], guarded: bool) -> Vec<u32> {
     let mut w = start();
     w.extend([SAVE, INSIDE, execz(BODY.len() as u32 - 1)]);
     w.extend(BODY);
@@ -125,7 +130,7 @@ fn one_lane_written_before_the_read(guarded: bool) -> Vec<u32> {
     if guarded {
         w.extend([BELOW_38, ONLY_BELOW_38]);
     }
-    w.extend(V2_LANE_0_IS_S6);
+    w.extend(write);
     w.extend(store(2, 4));
     if guarded {
         w.push(BACK);
@@ -420,6 +425,22 @@ fn a_lane_write_before_the_read_leaves_the_rest_read() {
         let on = halves(true, walking(true)).expect("half-local").dxil;
         let off = halves(true, walking(false)).expect("half-local").dxil;
         assert_eq!(on, off, "guarded {guarded}");
+    }
+}
+
+/// So also where every lane writes v2 with something of its old value: a
+/// MAC's sum, a half. A write of all of it ends what the code left.
+#[test]
+fn a_write_that_keeps_some_of_the_old_value_leaves_it_read() {
+    for (what, write, walked) in [
+        ("v_mov_b32 v2, 0", &[0x7E04_0280][..], true),
+        ("v_fmac_f32 v2, v0, v0", &[0x5604_0100], false),
+        ("v_mac_f32 v2, v0, v0", &[0x3E04_0100], false),
+        ("v_mov_b32_sdwa v2, v0 (word 0, the rest kept)", &[0x7E04_02F9, 0x0004_1400], false),
+    ] {
+        let words = written_before_the_read(write, false);
+        let on = translated(&words, 64, true, false, walking(true));
+        assert_eq!(on.is_ok(), walked, "{what}");
     }
 }
 

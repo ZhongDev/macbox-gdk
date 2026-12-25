@@ -599,7 +599,7 @@ fn wave_tid(x: &Parts) -> Option<Value> {
 /// whose destination is a range of registers each kept or replaced lane by
 /// lane. Each lane's result depends on its own old value
 /// ([`lane_uniform`], and `lds_rounds` under the same switch).
-pub(super) fn reads_destination(name: &str) -> bool {
+pub(in crate::emit) fn reads_destination(name: &str) -> bool {
     name.contains("mac_")
         || matches!(
             name,
