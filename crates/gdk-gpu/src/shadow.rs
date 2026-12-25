@@ -476,17 +476,6 @@ impl Shadow {
             resume.wait();
         }
         let mut views = self.widened.lock().unwrap_or_else(|e| e.into_inner());
-        // Another thread may have made the same view while this one was
-        // being allocated.
-        if let Some(view) = views
-            .iter()
-            .find(|&&(start, size, fourth, _)| {
-                start == address && size == len && fourth == w
-            })
-            .and_then(|(_, _, _, view)| view.upgrade())
-        {
-            return Some(view);
-        }
         if views.len().is_power_of_two() {
             views.retain(|(_, _, _, view)| view.strong_count() > 0);
         }
