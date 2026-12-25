@@ -387,6 +387,8 @@ mod tests {
             internal: [0; 4],
         };
         assert_eq!(slot::<Add>(&OBJECT, 0x38)(this, 1, &mut block), S_OK);
+        // Done at once, so a cancel comes too late.
+        xasync::XAsyncCancel(&mut block);
         assert_eq!(xasync::XAsyncGetStatus(&mut block, true), S_OK);
         let mut handle = std::ptr::null();
         assert_eq!(
