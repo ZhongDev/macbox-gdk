@@ -248,7 +248,8 @@ impl Lower<'_> {
         // minimum or maximum ([`flat::FLOAT_MIN`]), here by its first.
         let atomic = match name.strip_prefix("buffer_atomic_") {
             None => None,
-            Some("add") => Some(0),
+            // A subtraction adds the negation.
+            Some("add" | "sub") => Some(0),
             Some("and") => Some(1),
             Some("or") => Some(2),
             Some("xor") => Some(3),
@@ -417,7 +418,11 @@ impl Lower<'_> {
         let iu = self.s.m.undef(self.s.t.i32);
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
-            let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
+            let mut vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
+            if name == "buffer_atomic_sub" {
+                let zero = self.s.m.i32(0);
+                vals[0] = self.s.m.bin(c, Bin::Sub, zero, vals[0]);
+            }
             let (h, coords, byte) = match index {
                 Some(index) => {
                     let stride = Self::structured_stride(used)?;

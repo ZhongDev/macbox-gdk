@@ -233,6 +233,9 @@ pub(crate) struct Lowered {
     /// ([`Module::constant_call_args`](super::bitcode::Module)).
     #[cfg(test)]
     pub stored_constants: Vec<Option<u32>>,
+    /// The operation and the value of each written 32-bit atomic, likewise.
+    #[cfg(test)]
+    pub atomic_constants: Vec<(Option<u32>, Option<u32>)>,
     /// Whether the module sets DXIL `ForceEarlyDepthStencil`.
     #[cfg(test)]
     pub early_depth_stencil: bool,
@@ -2007,6 +2010,11 @@ impl<'a> Lower<'a> {
             i32_constants: self.s.m.i32_consts(),
             #[cfg(test)]
             has_half_wave_mask: self.s.m.has_i32_const(!31),
+            #[cfg(test)]
+            atomic_constants: {
+                let of = |arg| self.s.m.constant_call_args("dx.op.atomicBinOp.i32", arg);
+                of(2).into_iter().zip(of(6)).collect()
+            },
             #[cfg(test)]
             stored_constants: self
                 .s

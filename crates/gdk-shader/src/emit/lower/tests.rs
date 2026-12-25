@@ -2766,6 +2766,29 @@ fn float_minimum_and_maximum_atomics_lower_with_their_old_value() {
     }
 }
 
+/// `buffer_atomic_sub` adds the negation of its operand, as the global form
+/// does, with and without the old value.
+#[test]
+fn a_buffer_atomic_subtraction_adds_the_negation() {
+    for (op, value) in [(0x32, 5), (0x33, 5u32.wrapping_neg())] {
+        for glc in [0, 1] {
+            let (layout, used) = pointers_and_a_uav();
+            let mut words = vec![0xBE85_0380]; // s_mov_b32 s5, 0
+            words.extend(s_load(2, 8, 4, 0)); // s_load_dwordx4 s[8:11], s[4:5], 0
+            words.extend([
+                0x7E02_0285, // v_mov_b32 v1, 5
+                0xE000_0000 | op << 18 | glc << 14,
+                0x8002_0100, // buffer_atomic_<add|sub> v1, off, s[8:11], 0
+                0xE070_0004,
+                0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+                S_ENDPGM,
+            ]);
+            let l = lower_with(&words, layout, used).unwrap_or_else(|e| panic!("{op:#x}: {e}"));
+            assert_eq!(l.atomic_constants, [(Some(0), Some(value))], "{op:#x}, glc {glc}");
+        }
+    }
+}
+
 /// Mac: with `wide_loads`, the dwords of one scalar load are read four a
 /// call; without it, a call each.
 #[test]
