@@ -486,13 +486,15 @@ pub(crate) fn callers() -> String {
 mod host {
     use std::ffi::c_void;
 
-    use windows_sys::Win32::Foundation::{FreeLibrary, SetLastError};
+    use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, FreeLibrary, SetLastError};
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, THREAD_QUERY_INFORMATION, TerminateProcess,
+    };
 
     use crate::modules::files::host;
 
@@ -646,16 +648,36 @@ mod host {
             security, stack, start, argument, flags, id,
         );
         if thread != 0 {
+            // The new thread's first act, also of one made suspended, is to
+            // name the C runtime's routine; until then the system names 0.
+            // Set earlier, ours would be overwritten.
+            let since = std::time::Instant::now();
+            while start_address(thread as _) == Ok(0) && since.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
             gdk_loader::set_start_address(thread, start as usize);
         }
         thread
     }
 
     pub(super) fn suspend_thread(thread: *mut c_void) -> u32 {
-        let start = match start_address(thread) {
+        let start = start_address(thread).or_else(|status| {
+            // The handle may be one that allows a suspend but not the query.
+            let mut asking = std::ptr::null_mut();
+            // SAFETY: a handle of this process, and its copy, closed here.
+            unsafe {
+                let me = GetCurrentProcess();
+                if DuplicateHandle(me, thread, me, &mut asking, THREAD_QUERY_INFORMATION, 0, 0) == 0 {
+                    return Err(status);
+                }
+                let start = start_address(asking);
+                CloseHandle(asking);
+                start
+            }
+        });
+        let start = match start {
             Ok(start) => start,
-            // Not a thread, or a handle that may not ask whose it is: the
-            // title is told that it was not stopped.
+            // Not a thread: the title is told that it was not stopped.
             Err(status) => {
                 let error = host!("ntdll.dll", "RtlNtStatusToDosError": extern "system" fn(i32) -> u32)(status);
                 set_last_error(error);
@@ -782,15 +804,11 @@ mod tests {
         worker.join().unwrap();
     }
 
-    /// A thread the title starts through the C runtime begins in the runtime,
-    /// but is the title's: it stops. The title is a host DLL, loaded as one
-    /// of its images, with a counting loop written over its entry point.
-    #[test]
+    /// The start routine of a title's thread that counts: the title is a host
+    /// DLL, loaded as one of its images, with the loop written over its entry
+    /// point.
     #[cfg(windows)]
-    fn threads_the_title_starts_through_the_c_runtime_are_suspended() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{INFINITE, ResumeThread, WaitForSingleObject};
+    fn counting_routine() -> *const c_void {
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let dll = std::fs::read(system.join(r"System32\version.dll")).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -807,10 +825,20 @@ mod tests {
         // SAFETY: the mapped image's own code.
         let original = unsafe { std::slice::from_raw_parts(entry as *const u8, code.len()) }.to_vec();
         assert!(gdk_loader::patch_code(image.base() as u64, rva, &original, &code));
+        entry as *const c_void
+    }
 
+    /// A thread the title starts through the C runtime begins in the runtime,
+    /// but is the title's: it stops.
+    #[test]
+    #[cfg(windows)]
+    fn threads_the_title_starts_through_the_c_runtime_are_suspended() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{INFINITE, ResumeThread, WaitForSingleObject};
         static WORDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
         let count = || WORDS[0].load(Ordering::SeqCst);
-        let (words, start) = (WORDS.as_ptr().cast_mut().cast(), entry as *const c_void);
+        let (words, start) = (WORDS.as_ptr().cast_mut().cast(), counting_routine());
         let begin = crate::registry::lookup("ucrtbase.dll", "_beginthreadex").unwrap();
         assert_eq!(begin, _beginthreadex as *const () as usize);
         let thread = _beginthreadex(std::ptr::null(), 0, start, words, 0, std::ptr::null_mut());
@@ -836,6 +864,56 @@ mod tests {
         assert_eq!((after, was), (before, 1), "it kept running");
     }
 
+    /// Each of many, though a new thread names the C runtime's routine as its
+    /// start while its maker goes on, late on a loaded CPU; and through a
+    /// handle that allows nothing but the suspend.
+    #[test]
+    #[cfg(windows)]
+    fn every_thread_of_the_c_runtime_is_the_titles() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, GetCurrentProcess, INFINITE, ResumeThread, THREAD_SUSPEND_RESUME,
+            WaitForSingleObject,
+        };
+        static WORDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let (words, start) = (WORDS.as_ptr().cast_mut().cast(), counting_routine());
+        // Every other one is made suspended; the rest load the CPU.
+        let threads: Vec<_> = (0..64)
+            .map(|i| {
+                let flags = if i % 2 == 0 { CREATE_SUSPENDED } else { 0 };
+                let thread = _beginthreadex(std::ptr::null(), 0, start, words, flags, std::ptr::null_mut());
+                assert_ne!(thread, 0);
+                (thread as *mut c_void, flags)
+            })
+            .collect();
+        // Time for all to have started.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let suspends = |thread, made: u32| {
+            let was = SuspendThread(thread);
+            // SAFETY: a thread's handle that allows it.
+            (was, unsafe { ResumeThread(thread) }) == ((made != 0) as u32, (made != 0) as u32 + 1)
+        };
+        let spared = threads.iter().filter(|&&(thread, flags)| !suspends(thread, flags)).count();
+        let (thread, flags) = threads[1];
+        let mut limited = std::ptr::null_mut();
+        // SAFETY: the threads' handles, ours to copy and close.
+        let limited_works = unsafe {
+            let me = GetCurrentProcess();
+            assert_ne!(DuplicateHandle(me, thread, me, &mut limited, THREAD_SUSPEND_RESUME, 0, 0), 0);
+            let works = suspends(limited, flags);
+            CloseHandle(limited);
+            WORDS[1].store(1, Ordering::SeqCst);
+            for (thread, _) in threads {
+                ResumeThread(thread);
+                WaitForSingleObject(thread, INFINITE);
+                CloseHandle(thread);
+            }
+            works
+        };
+        assert_eq!((spared, limited_works), (0, true));
+    }
+
     /// A handle that does not say whose thread it is: the title is told.
     #[test]
     #[cfg(windows)]
@@ -844,6 +922,9 @@ mod tests {
         assert_eq!(SuspendThread(std::ptr::null_mut()), u32::MAX);
         // SAFETY: reads this thread's last error.
         assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
+        // A handle, but of no thread.
+        let file = tempfile::tempfile().unwrap();
+        assert_eq!(SuspendThread(std::os::windows::io::AsRawHandle::as_raw_handle(&file).cast()), u32::MAX);
     }
 
     #[test]

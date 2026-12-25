@@ -217,6 +217,7 @@ fn end_other_threads(keep: &[u32]) {
 }
 
 pub(crate) fn unmapped(base: usize) {
+    crate::crash::forget_image(base);
     images().retain(|m| m.image.base() != base);
 }
 
@@ -376,8 +377,9 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
 }
 
 /// Makes `start`, a routine of the title's, the start routine the system
-/// names for the thread of handle `thread`. A title thread whose real one is ours or the C
-/// runtime's is then known as the title's ([`in_title_image`]).
+/// names for the thread of handle `thread`. A title thread whose real one is
+/// ours or the C runtime's is then known as the title's ([`in_title_image`]).
+/// A new thread names its real one as it starts, so this must come later.
 pub fn set_start_address(thread: usize, start: usize) {
     use windows_sys::Wdk::System::Threading::{
         NtSetInformationThread, ThreadQuerySetWin32StartAddress,
@@ -396,22 +398,10 @@ pub fn set_start_address(thread: usize, start: usize) {
     }
 }
 
-/// The base of the title image `address` lies in, if any.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn title_image_base(address: usize) -> Option<usize> {
-    images().iter().find_map(|m| {
-        let base = m.image.base();
-        (base..base + m.image.info().size_of_image as usize).contains(&address).then_some(base)
-    })
-}
-
 /// Whether `address` lies in an image the title loaded (its executable or
-/// one of its DLLs), as opposed to the host's own code.
+/// one of its DLLs), as opposed to the host's own code. Takes no lock.
 pub fn in_title_image(address: usize) -> bool {
-    images().iter().any(|m| {
-        let base = m.image.base();
-        (base..base + m.image.info().size_of_image as usize).contains(&address)
-    })
+    crate::crash::title_image_base(address).is_some()
 }
 
 #[cfg(test)]
@@ -444,6 +434,23 @@ mod tests {
         let at = ticks.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(50));
         ticks.load(Ordering::SeqCst) == at
+    }
+
+    /// A stopped thread may hold the list of images, so whose thread the next
+    /// one is must be known without it.
+    #[test]
+    fn whose_code_it_is_needs_no_lock() {
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let dll = std::fs::read(system.join(r"System32\version.dll")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let image = crate::load(&crate::prepare(&dll).unwrap(), dir.path()).unwrap();
+        let (base, end) = (image.base(), image.base() + image.info().size_of_image as usize);
+        let held = super::images();
+        assert_eq!([base - 1, base, end - 1, end].map(super::in_title_image), [false, true, true, false]);
+        drop(held);
+        // SAFETY: none of its code ran.
+        unsafe { image.unload() };
+        assert!(!super::in_title_image(base));
     }
 
     /// In a child process of the next test: ends the other threads but one

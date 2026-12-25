@@ -330,14 +330,18 @@ fn zeroes_a_register(behind: &[u8]) -> bool {
     matches!(rest, [0x31 | 0x33, modrm, ..] if modrm >> 6 == 3 && (modrm >> 3 & 7) == (modrm & 7))
 }
 
-/// Where title images are mapped, for [`STEP_OVER`]'s offsets: read by the
-/// exception handler, which takes no lock. 0 is an empty place.
-static IMAGE_BASES: [std::sync::atomic::AtomicUsize; 32] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 32];
+/// How many title images [`IMAGE_BASES`] has places for.
+const IMAGES: usize = 256;
+
+/// Where title images are mapped, for [`STEP_OVER`]'s offsets and
+/// [`title_image_base`]: read by the exception handler, which takes no lock.
+/// 0 is an empty place.
+static IMAGE_BASES: [std::sync::atomic::AtomicUsize; IMAGES] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; IMAGES];
 
 /// The ends of the images of [`IMAGE_BASES`], place by place.
-static IMAGE_ENDS: [std::sync::atomic::AtomicUsize; 32] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 32];
+static IMAGE_ENDS: [std::sync::atomic::AtomicUsize; IMAGES] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; IMAGES];
 
 /// A title image of `size` bytes was mapped at `base`.
 pub(crate) fn note_image(base: usize, size: usize) {
@@ -351,6 +355,29 @@ pub(crate) fn note_image(base: usize, size: usize) {
             return;
         }
     }
+    tracing::warn!(IMAGES, "too many title images: threads that start in this one cannot be suspended");
+}
+
+/// The title image at `base` is about to be unmapped.
+pub(crate) fn forget_image(base: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (place, end) in IMAGE_BASES.iter().zip(&IMAGE_ENDS) {
+        if place.load(Relaxed) == base {
+            // The place is free for another image once its base is 0.
+            end.store(0, Relaxed);
+            place.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// The base of the title image `address` lies in, if any. Takes no lock: a
+/// thread the title has stopped may hold it.
+pub(crate) fn title_image_base(address: usize) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    IMAGE_BASES.iter().zip(&IMAGE_ENDS).find_map(|(base, end)| {
+        let base = base.load(Relaxed);
+        (base != 0 && (base..end.load(Relaxed)).contains(&address)).then_some(base)
+    })
 }
 
 /// Whether the exception is a breakpoint of [`STEP_OVER`]: then the thread
@@ -1074,7 +1101,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     {
         // SAFETY: the context record is valid.
         let rip = unsafe { (*(*info).ContextRecord).Rip } as usize;
-        if let Some(base) = crate::threads::title_image_base(rip)
+        if let Some(base) = title_image_base(rip)
             && let Ok(rva) = u32::try_from(rip - base)
             && list.contains(&rva)
         {
