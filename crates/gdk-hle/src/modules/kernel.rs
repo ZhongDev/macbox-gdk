@@ -493,7 +493,7 @@ mod host {
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, THREAD_QUERY_INFORMATION, TerminateProcess,
+        CREATE_SUSPENDED, GetCurrentProcess, ResumeThread, THREAD_QUERY_INFORMATION, TerminateProcess,
     };
 
     use crate::modules::files::host;
@@ -627,13 +627,24 @@ mod host {
     }
 
     /// The thread's start routine (`ThreadQuerySetWin32StartAddress`), or
-    /// the status of the failed query.
+    /// the status of the failed query. A new thread's first act, also of one
+    /// made suspended, is to name it; the system says 0 until then, so this
+    /// waits for it.
     fn start_address(thread: *mut c_void) -> Result<usize, i32> {
-        let mut start = 0usize;
-        let status = host!("ntdll.dll", "NtQueryInformationThread": extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32)(
-            thread, 9, (&raw mut start).cast(), size_of::<usize>() as u32, std::ptr::null_mut(),
-        );
-        if status < 0 { Err(status) } else { Ok(start) }
+        let since = std::time::Instant::now();
+        loop {
+            let mut start = 0usize;
+            let status = host!("ntdll.dll", "NtQueryInformationThread": extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32)(
+                thread, 9, (&raw mut start).cast(), size_of::<usize>() as u32, std::ptr::null_mut(),
+            );
+            if status < 0 {
+                return Err(status);
+            }
+            if start != 0 || since.elapsed().as_secs() >= 5 {
+                return Ok(start);
+            }
+            std::thread::yield_now();
+        }
     }
 
     pub(super) fn begin_thread(
@@ -644,18 +655,20 @@ mod host {
         flags: u32,
         id: *mut u32,
     ) -> usize {
+        // Suspended, so that none of the title's code runs in it before it is
+        // known as the title's.
         let thread = host!("ucrtbase.dll", "_beginthreadex": extern "C" fn(*const c_void, u32, *const c_void, *mut c_void, u32, *mut u32) -> usize)(
-            security, stack, start, argument, flags, id,
+            security, stack, start, argument, flags | CREATE_SUSPENDED, id,
         );
         if thread != 0 {
-            // The new thread's first act, also of one made suspended, is to
-            // name the C runtime's routine; until then the system names 0.
-            // Set earlier, ours would be overwritten.
-            let since = std::time::Instant::now();
-            while start_address(thread as _) == Ok(0) && since.elapsed().as_secs() < 5 {
-                std::thread::yield_now();
-            }
+            // Set before the thread names the C runtime's routine, ours would
+            // be overwritten.
+            let _ = start_address(thread as _);
             gdk_loader::set_start_address(thread, start as usize);
+            if flags & CREATE_SUSPENDED == 0 {
+                // SAFETY: the new thread's handle.
+                unsafe { ResumeThread(thread as _) };
+            }
         }
         thread
     }
@@ -685,11 +698,8 @@ mod host {
             }
         };
         if !gdk_loader::in_title_image(start) {
-            static SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = SPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::warn!(n, start = format_args!("{start:#x}"), "the title asked to suspend a thread it did not make; left running");
-            }
+            // Not a thread the title made: left running. No word of it in the
+            // log: a thread the title has stopped may hold the log's lock.
             return 0;
         }
         host!("kernel32.dll", "SuspendThread": extern "system" fn(*mut c_void) -> u32)(thread)
@@ -804,27 +814,31 @@ mod tests {
         worker.join().unwrap();
     }
 
-    /// The start routine of a title's thread that counts: the title is a host
-    /// DLL, loaded as one of its images, with the loop written over its entry
-    /// point.
+    /// The start routine of a title's thread that counts.
     #[cfg(windows)]
     fn counting_routine() -> *const c_void {
+        // rcx: the count, then the word that stops it.
+        title_routine(&[
+            0xF0, 0x48, 0xFF, 0x01, // lock inc qword [rcx]
+            0x48, 0x83, 0x79, 0x08, 0x00, // cmp qword [rcx + 8], 0
+            0x74, 0xF5, // je to the start
+            0x31, 0xC0, 0xC3, // return 0
+        ])
+    }
+
+    /// `code` in the title: a host DLL, loaded as one of its images, with it
+    /// written over the entry point.
+    #[cfg(windows)]
+    fn title_routine(code: &[u8]) -> *const c_void {
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let dll = std::fs::read(system.join(r"System32\version.dll")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let image = gdk_loader::load(&gdk_loader::prepare(&dll).unwrap(), dir.path()).unwrap();
         let rva = image.info().entry_rva;
         let entry = image.base() + rva as usize;
-        // rcx: the count, then the word that stops it.
-        let code = [
-            0xF0, 0x48, 0xFF, 0x01, // lock inc qword [rcx]
-            0x48, 0x83, 0x79, 0x08, 0x00, // cmp qword [rcx + 8], 0
-            0x74, 0xF5, // je to the start
-            0x31, 0xC0, 0xC3, // return 0
-        ];
         // SAFETY: the mapped image's own code.
         let original = unsafe { std::slice::from_raw_parts(entry as *const u8, code.len()) }.to_vec();
-        assert!(gdk_loader::patch_code(image.base() as u64, rva, &original, &code));
+        assert!(gdk_loader::patch_code(image.base() as u64, rva, &original, code));
         entry as *const c_void
     }
 
@@ -912,6 +926,71 @@ mod tests {
             works
         };
         assert_eq!((spared, limited_works), (0, true));
+    }
+
+    /// A thread is the title's from its first instruction, whichever way it is
+    /// made: one that stops itself stops, and one is stopped as soon as its
+    /// maker has it, on a loaded CPU too.
+    #[test]
+    #[cfg(windows)]
+    fn a_new_thread_is_the_titles_at_once() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, CreateThread, GetCurrentThread, ResumeThread, WaitForSingleObject,
+        };
+        static RELEASED: AtomicBool = AtomicBool::new(false);
+        static RAN_ON: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn stops_itself(_: *mut c_void) -> u32 {
+            // SAFETY: names this thread.
+            SuspendThread(unsafe { GetCurrentThread() });
+            if !RELEASED.load(Ordering::SeqCst) {
+                RAN_ON.fetch_add(1, Ordering::SeqCst);
+            }
+            0
+        }
+        let routine = title_routine(&[0xFF, 0x21]); // jmp [rcx]
+        let target: &'static usize = Box::leak(Box::new(stops_itself as *const () as usize));
+        let argument = std::ptr::from_ref(target).cast_mut().cast::<c_void>();
+        let done = AtomicBool::new(false);
+        let missed = std::thread::scope(|s| {
+            for _ in 0..2 * std::thread::available_parallelism().map_or(8, usize::from) {
+                s.spawn(|| while !done.load(Ordering::Relaxed) { std::hint::spin_loop() });
+            }
+            let mut threads: Vec<_> = (0..64)
+                .map(|_| _beginthreadex(std::ptr::null(), 0, routine, argument, 0, std::ptr::null_mut()) as *mut c_void)
+                .collect();
+            let mut missed = 0;
+            for i in 0..64 {
+                let flags = if i % 2 == 0 { CREATE_SUSPENDED } else { 0 };
+                // SAFETY: the routine takes one argument, which is never freed.
+                let thread = unsafe {
+                    CreateThread(std::ptr::null(), 0, Some(std::mem::transmute(routine)), argument, flags, std::ptr::null_mut())
+                };
+                let was = SuspendThread(thread);
+                // SAFETY: the thread's handle.
+                let stops = unsafe { ResumeThread(thread) };
+                // Made suspended: that stop and ours. Else ours, and its own
+                // where it came before ours took hold.
+                let stopped = if flags == 0 { stops > was } else { (was, stops) == (1, 2) };
+                missed += !stopped as u32;
+                threads.push(thread);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            RELEASED.store(true, Ordering::SeqCst);
+            for thread in threads {
+                // SAFETY: the thread's handle, ours to close.
+                unsafe {
+                    while WaitForSingleObject(thread, 5) != WAIT_OBJECT_0 {
+                        ResumeThread(thread);
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            missed
+        });
+        assert_eq!((RAN_ON.load(Ordering::SeqCst), missed), (0, 0));
     }
 
     /// A handle that does not say whose thread it is: the title is told.
