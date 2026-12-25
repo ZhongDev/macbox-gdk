@@ -693,10 +693,15 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// Layout index and dword of the root parameter `reg` holds on entry.
+    /// Layout index and dword of the root parameter `reg` holds on entry. A
+    /// compute program's past its 16 user SGPRs are in memory: the registers
+    /// there hold the group id.
     fn param_of(&self, reg: Reg) -> Option<(usize, u32)> {
         let Reg::S(code) = reg else { return None };
         self.layout.iter().enumerate().find_map(|(i, p)| {
+            if p.user_data >= 16 && self.stage == HwStage::Cs {
+                return None;
+            }
             let first = self.stage.user_sgpr(p.user_data);
             let dword = u32::from(code).checked_sub(first.into())?;
             (dword < p.sgprs).then_some((i, dword))
@@ -2429,9 +2434,13 @@ pub(crate) mod tests {
         }
     }
 
-    fn track_words(words: &[u32], layout: &[RootParam], stage: HwStage) -> Resources {
+    fn build(words: &[u32]) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let p = crate::ir::build(&code, false, 256).unwrap();
+        crate::ir::build(&code, false, 256).unwrap()
+    }
+
+    fn track_words(words: &[u32], layout: &[RootParam], stage: HwStage) -> Resources {
+        let p = build(words);
         track(&p, layout, stage, lanes(&p).as_ref()).unwrap()
     }
 
@@ -2916,6 +2925,25 @@ pub(crate) mod tests {
         let mut params: Vec<_> = r.params.iter().map(|p| (p.1, p.2)).collect();
         params.sort_unstable();
         assert_eq!(params, [(1, 0), (1, 1)]);
+    }
+
+    /// The register after the 16 user SGPRs holds the group's id, not the
+    /// root parameter whose user data has its number.
+    #[test]
+    fn a_group_id_is_no_root_parameter_past_the_user_sgprs() {
+        let p = build(&[
+            0x7E02_0210, // v_mov_b32 v1, s16
+            0xF404_0100,
+            0xFA00_0008, // s_load_dwordx2 s[4:5], s[0:1], 0x8 (user data 18)
+            0xDC70_8000,
+            0x0004_0100, // global_store_dword v0, v1, s[4:5]
+            S_ENDPGM,
+        ]);
+        let layout = [param(Constants, 16, 2), param(Descriptor, 18, 2)];
+        let r = track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).unwrap();
+        let id = p.inputs.iter().find(|i| i.0 == Reg::S(16)).expect("read").1;
+        assert!(r.params.iter().all(|p| p.0 != id), "{:?}", r.params);
+        assert_eq!((r.scalar[1].1.param, r.scalar[1].1.offset), (1, 0));
     }
 
     /// Pointers the program loads or takes from root constants address
