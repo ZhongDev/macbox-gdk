@@ -1785,11 +1785,14 @@ impl Recording {
             depth: self.depth.map(|r| r.key()),
             no_target_size,
         };
-        if self.pass == Some(key) {
+        // A target cleared while it was not bound, back in the pass still open
+        // from before: a new pass, which starts with the clear.
+        let cleared = self.pending_clears.iter().any(|c| self.open_pass_uses_handle(c.tex.handle));
+        if !cleared && self.pass == Some(key) {
             return true;
         }
         // Opened without this depth target, and still not used.
-        if key.depth.is_some() && self.pass_left_out == key.depth && self.pass == Some(PassKey { depth: None, ..key }) && !uses_depth(self) {
+        if !cleared && key.depth.is_some() && self.pass_left_out == key.depth && self.pass == Some(PassKey { depth: None, ..key }) && !uses_depth(self) {
             return true;
         }
         self.end_pass();
@@ -6316,6 +6319,82 @@ mod tests {
         assert_eq!(first_wrong(m, &ct, (0, 0, false), |_, _| [255, 0, 0, 255]), None, "colour cleared whole");
         assert_eq!(first_wrong(m, &dt, (0, 0, false), |_, _| 0.5f32.to_le_bytes()), None, "depth cleared whole");
         assert_eq!(first_wrong(m, &dt, (0, 0, true), |_, _| [9]), None, "stencil cleared whole");
+    }
+
+    /// A target drawn to, unbound (with `unbind`), cleared, bound again and
+    /// drawn to holds the clear and then the second draw: a full clear runs
+    /// between the draws around it.
+    #[cfg(macbox_dxc_metal)]
+    fn a_clear_between_two_draws(name: &str, unbind: bool) {
+        use crate::metal::RenderTargets;
+        use crate::metal::stream::RenderStage;
+        use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        const DRAW_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-vs.dxil"));
+        const DRAW_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ps.dxil"));
+        let Some((m, list)) = TestList::new(name) else { return };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(false),
+        };
+        let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+        let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+        let mut formats = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+        formats.colors[0] = format::mtl::RGBA8_UNORM;
+        formats.blend[0] = crate::metal::blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+        let pipeline = m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &formats, &[]).expect("pipeline");
+
+        let colour = crate::resource::test_target(64, 64, 28, 1);
+        let slot = [0u64; 16];
+        let rtv = slot.as_ptr() as u64;
+        crate::descriptor::create_rtv(std::ptr::null(), colour, std::ptr::null(), rtv);
+        // What a draw records once its state is bound: the pass its targets
+        // need, then the draw, here in columns `x..x + w`.
+        let draw = |colour: [f32; 4], x: u32, w: u32| {
+            let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+            with_state(list.list, |r| {
+                assert!(r.pass(), "a pass on the target");
+                let s = &mut r.current.stream;
+                s.render_pipeline(pipeline.handle, 0);
+                s.raster(0, 0, 0, [0.0; 3], 0);
+                s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+                s.scissors(&[[x, 0, w, 64]]);
+                s.args(RenderStage::Fragment, (0, 0), &arguments);
+                s.draw(3, 0, 3, 1, 0);
+            });
+        };
+        targets(list.list, 1, &rtv, 0, std::ptr::null());
+        draw([0.0, 1.0, 0.0, 1.0], 0, 64);
+        if unbind {
+            targets(list.list, 0, std::ptr::null(), 0, std::ptr::null());
+        }
+        clear_rtv(list.list, rtv, &[0.0, 0.0, 1.0, 1.0], 0, std::ptr::null());
+        targets(list.list, 1, &rtv, 0, std::ptr::null());
+        draw([1.0, 0.0, 0.0, 1.0], 0, 32);
+        assert_eq!(close(list.list), crate::object::S_OK);
+        list.run(m);
+        let tex = crate::metal::texture::texture(colour).expect("target");
+        let texels = read_slice(m, &tex, 0);
+        m.release(pipeline.handle);
+        let (red, blue) = (0xff00_00ffu32, 0xffff_0000u32);
+        let at = |x: usize| texels[32 * 64 + x];
+        assert_eq!(
+            [at(8), at(56)].map(|t| format!("{t:#010x}")),
+            [red, blue].map(|t| format!("{t:#010x}")),
+            "the second draw's half (red), then the cleared half (blue)"
+        );
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn a_clear_between_two_draws_of_a_bound_target_runs_between_them() {
+        a_clear_between_two_draws("a_clear_between_two_draws_of_a_bound_target_runs_between_them", false);
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn a_clear_between_two_draws_of_an_unbound_target_runs_between_them() {
+        a_clear_between_two_draws("a_clear_between_two_draws_of_an_unbound_target_runs_between_them", true);
     }
 
     /// D3D12 makes the pipeline `CreateCommandList` names current, as
