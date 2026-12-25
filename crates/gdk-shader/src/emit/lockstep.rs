@@ -813,7 +813,9 @@ fn rpo_index(p: &ir::Program) -> Vec<usize> {
 /// * `target` is reachable from entry `0`;
 /// * every path from `0` that avoids `target` is finite, acyclic, contains
 ///   no `Exit::End` or `Exit::Indirect`, and has no unconditional back-edge
-///   (so no lane can leave via `abort_block` before reaching `target`).
+///   (so no lane can leave via `abort_block` before reaching `target`);
+/// * no path leads from `target` back to it: in a loop round the skip each
+///   thread may run it its own number of times.
 fn outer_every(p: &ir::Program, outer: &[&Skip]) -> bool {
     let n = p.blocks.len();
     let mut skip_join = vec![None; n];
@@ -831,18 +833,22 @@ fn outer_every(p: &ir::Program, outer: &[&Skip]) -> bool {
         }
     };
 
-    // Reachability from entry in the collapsed graph.
-    let mut reached = vec![false; n];
-    let mut stack = vec![0];
-    while let Some(b) = stack.pop() {
-        if !std::mem::replace(&mut reached[b], true) {
-            stack.extend(succs(b));
+    // Reachability in the collapsed graph.
+    let reached_from = |from: Vec<usize>| {
+        let mut reached = vec![false; n];
+        let mut stack = from;
+        while let Some(b) = stack.pop() {
+            if !std::mem::replace(&mut reached[b], true) {
+                stack.extend(succs(b));
+            }
         }
-    }
+        reached
+    };
+    let reached = reached_from(vec![0]);
 
     for s in outer {
         let target = s.at;
-        if !reached[target] {
+        if !reached[target] || reached_from(succs(target))[target] {
             return false;
         }
         // DFS from 0 stopping at `target`: must see no End/Indirect and no cycle.
