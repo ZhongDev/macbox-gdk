@@ -1186,8 +1186,9 @@ pub struct Options {
     /// read is kept for) no longer takes lane-dependent inputs as such:
     /// the inline sources 251-254
     /// (VCCZ, EXECZ, SCC, the LDS direct read) and attribute operands, the
-    /// destination's old value that a MAC, a `c` dot product, `v_swap_b32`
-    /// or an M0-relative move reads in every lane
+    /// destination's old value that a MAC, a `c` dot product, `v_swap_b32`,
+    /// a 16-bit write (the half it keeps) or an M0-relative move reads in
+    /// every lane
     /// (`lower::halves::reads_destination`), every dword of a scalar
     /// operand (a 64-bit mask's high one), and constant or opaque lane
     /// masks whose lane bit differs (`v_div_fmas`'s VCC, which no operand

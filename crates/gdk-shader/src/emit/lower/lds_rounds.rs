@@ -250,6 +250,9 @@ impl ValuesCtx {
                 base_same.push(v);
             }
         }
+        if x.mac.uniform_strict {
+            base_same.extend(super::halves::unset_vgprs(x));
+        }
         let StageIo::Cs(cs) = &x.native.io else {
             return Self {
                 base_same,
@@ -400,8 +403,8 @@ fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
             // value lanes outside EXEC keep); unguarded, every lane holding
             // the result ran it, so only its operands count. But for one
             // whose result is made from that old value in every lane too
-            // (a MAC's accumulator, a `c` dot product's sum: `halves::
-            // reads_destination`), which counts under
+            // (a MAC's accumulator, a `c` dot product's sum, a kept half:
+            // `halves::reads_destination`), which counts under
             // `Mac::uniform_strict`.
             let keeps_old = x.mac.uniform_strict && super::halves::reads_destination(name);
             let operands = |v: &crate::gfx10::Valu| {

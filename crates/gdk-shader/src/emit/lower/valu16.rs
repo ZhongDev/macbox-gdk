@@ -2,6 +2,63 @@
 
 use super::*;
 
+const FLOAT2: &[&str] = &[
+    "v_add_f16",
+    "v_sub_f16",
+    "v_subrev_f16",
+    "v_mul_f16",
+    "v_max_f16",
+    "v_min_f16",
+];
+const FLOAT3: &[&str] = &[
+    "v_fma_f16",
+    "v_fmac_f16",
+    "v_max3_f16",
+    "v_min3_f16",
+    "v_med3_f16",
+];
+const FLOAT1: &[&str] = &[
+    "v_rcp_f16",
+    "v_sqrt_f16",
+    "v_rsq_f16",
+    "v_log_f16",
+    "v_exp_f16",
+    "v_fract_f16",
+    "v_trunc_f16",
+    "v_floor_f16",
+    "v_ceil_f16",
+    "v_rndne_f16",
+    "v_sin_f16",
+    "v_cos_f16",
+    "v_cvt_f16_u16",
+    "v_cvt_f16_i16",
+];
+const INT: &[&str] = &[
+    "v_add_nc_u16",
+    "v_sub_nc_u16",
+    "v_mul_lo_u16",
+    "v_lshlrev_b16",
+    "v_lshrrev_b16",
+    "v_ashrrev_i16",
+    "v_max_u16",
+    "v_max_i16",
+    "v_min_u16",
+    "v_min_i16",
+    "v_cvt_u16_f16",
+    "v_cvt_i16_f16",
+    "v_cvt_norm_i16_f16",
+    "v_cvt_norm_u16_f16",
+];
+
+/// Whether the operation writes one half of its VGPR and keeps the other
+/// ([`Lower::write_half`]).
+pub(super) fn writes_half(name: &str) -> bool {
+    name == "v_cvt_f16_f32"
+        || [FLOAT1, FLOAT2, FLOAT3, INT]
+            .iter()
+            .any(|l| l.contains(&name))
+}
+
 impl<'a> Lower<'a> {
     /// Source `k` of a 16-bit float operation in the low 16 bits (the
     /// rest 0): op_sel (or an SDWA word select) picks the high half; inline
@@ -119,72 +176,13 @@ impl<'a> Lower<'a> {
         name: &str,
         guard: Option<V>,
     ) -> Option<Result<(), Why>> {
-        const FLOAT2: &[&str] = &[
-            "v_add_f16",
-            "v_sub_f16",
-            "v_subrev_f16",
-            "v_mul_f16",
-            "v_max_f16",
-            "v_min_f16",
-        ];
-        const FLOAT3: &[&str] = &[
-            "v_fma_f16",
-            "v_fmac_f16",
-            "v_max3_f16",
-            "v_min3_f16",
-            "v_med3_f16",
-        ];
-        const FLOAT1: &[&str] = &[
-            "v_rcp_f16",
-            "v_sqrt_f16",
-            "v_rsq_f16",
-            "v_log_f16",
-            "v_exp_f16",
-            "v_fract_f16",
-            "v_trunc_f16",
-            "v_floor_f16",
-            "v_ceil_f16",
-            "v_rndne_f16",
-            "v_sin_f16",
-            "v_cos_f16",
-            "v_cvt_f16_u16",
-            "v_cvt_f16_i16",
-        ];
-        const INT: &[&str] = &[
-            "v_add_nc_u16",
-            "v_sub_nc_u16",
-            "v_mul_lo_u16",
-            "v_lshlrev_b16",
-            "v_lshrrev_b16",
-            "v_ashrrev_i16",
-            "v_max_u16",
-            "v_max_i16",
-            "v_min_u16",
-            "v_min_i16",
-            "v_cvt_u16_f16",
-            "v_cvt_i16_f16",
-            "v_cvt_norm_i16_f16",
-            "v_cvt_norm_u16_f16",
-        ];
-        let all = [FLOAT1, FLOAT2, FLOAT3, INT];
-        if !all.iter().any(|l| l.contains(&name))
-            && !matches!(name, "v_cvt_f16_f32" | "v_cvt_f32_f16")
-        {
+        if !writes_half(name) && name != "v_cvt_f32_f16" {
             return None;
         }
-        Some(self.valu16_op(inst, name, guard, FLOAT1, FLOAT2, FLOAT3))
+        Some(self.valu16_op(inst, name, guard))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn valu16_op(
-        &mut self,
-        inst: &Inst,
-        name: &str,
-        guard: Option<V>,
-        float1: &[&str],
-        float2: &[&str],
-        float3: &[&str],
-    ) -> Result<(), Why> {
+    fn valu16_op(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -209,7 +207,7 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
-        if float2.contains(&name) {
+        if FLOAT2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
@@ -221,7 +219,7 @@ impl<'a> Lower<'a> {
             };
             return float_result(self, r);
         }
-        if float3.contains(&name) {
+        if FLOAT3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let acc = if name == "v_fmac_f16" {
                 // The accumulator is the destination's half that is written.
@@ -269,7 +267,7 @@ impl<'a> Lower<'a> {
             };
             return float_result(self, r);
         }
-        if float1.contains(&name) {
+        if FLOAT1.contains(&name) {
             let r = match name {
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
                     let mut x = self.half_int_src(inst, 0)?;

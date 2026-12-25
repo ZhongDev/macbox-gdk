@@ -592,18 +592,23 @@ fn wave_tid(x: &Parts) -> Option<Value> {
         .map(|(_, v)| *v)
 }
 
-/// Vector instructions that also read their destination's old value in
-/// every lane they run in, beyond the operands they name: a MAC's
-/// accumulator (`v_fmac`, `v_mac`, their legacy and packed forms), the
-/// `c` dot products' sum, a swap's other side, and the M0-relative moves
+/// Instructions that also read their destination's old value in every lane
+/// they run in, beyond the operands they name: a MAC's accumulator
+/// (`v_fmac`, `v_mac`, their legacy and packed forms), the `c` dot
+/// products' sum, a swap's other side, the half of the register that a
+/// 16-bit operation or LDS load (`_d16`) keeps, and the M0-relative moves
 /// whose destination is a range of registers each kept or replaced lane by
 /// lane. Each lane's result depends on its own old value
 /// ([`lane_uniform`], and `lds_rounds` under the same switch).
 pub(in crate::emit) fn reads_destination(name: &str) -> bool {
     name.contains("mac_")
+        || super::valu16::writes_half(name)
+        || name.starts_with("ds_read") && name.contains("_d16")
         || matches!(
             name,
             "v_swap_b32"
+                | "v_fma_mixlo_f16"
+                | "v_fma_mixhi_f16"
                 | "v_dot2c_f32_f16"
                 | "v_dot4c_i32_i8"
                 | "v_movreld_b32"
@@ -611,6 +616,15 @@ pub(in crate::emit) fn reads_destination(name: &str) -> bool {
                 | "v_movrelsd_2_b32"
                 | "v_swaprel_b32"
         )
+}
+
+/// The VGPRs that hold nothing on entry: each reads 0 in every lane
+/// (`Lower::inputs`).
+pub(super) fn unset_vgprs(x: &Parts) -> impl Iterator<Item = Value> {
+    let set = |v: Value| x.io.inputs.iter().any(|i| i.0 == v);
+    (x.p.inputs.iter())
+        .filter(move |(r, v)| matches!(r, Reg::V(_)) && !set(*v))
+        .map(|r| r.1)
 }
 
 /// VGPR values that are the same in every lane of a console wave holding
@@ -647,7 +661,11 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
         let lo = other_low.get(&v).copied().unwrap_or(v);
         st.other.get(&lo).copied()
     };
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut same: HashSet<Value> = if strict {
+        unset_vgprs(x).collect()
+    } else {
+        HashSet::new()
+    };
     loop {
         let alike_atom = |same: &HashSet<Value>, a: &Atom| match *a {
             Atom::Uniform(_) => true,
@@ -697,6 +715,14 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                 }
             }
             let known = |next: &HashSet<Value>, v: &Value| next.contains(v) || same.contains(v);
+            // Implicit vector reads outside the operands: a MAC's
+            // accumulator, a dot product's sum, a swap's other side, a kept
+            // half, the registers an M0-relative destination may keep.
+            let implicit = |next: &HashSet<Value>, inst: &Inst| {
+                !strict
+                    || !reads_destination(inst.name())
+                    || (inst.reads.iter()).all(|(r, x)| !matches!(r, Reg::V(_)) || known(next, x))
+            };
             for (i, inst) in block.insts.iter().enumerate() {
                 let name = inst.name();
                 // Under a condition: only one every lane holds alike, and
@@ -758,7 +784,9 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                     && name.starts_with("ds_read")
                     && data.is_empty()
                 {
-                    if inst.read(Reg::V(*reg)).is_some_and(|a| known(&next, &a)) {
+                    if inst.read(Reg::V(*reg)).is_some_and(|a| known(&next, &a))
+                        && implicit(&next, inst)
+                    {
                         next.extend(
                             inst.writes
                                 .iter()
@@ -850,16 +878,7 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                     Operand::Const(251..=254) | Operand::Attr { .. } => !strict,
                     _ => true,
                 });
-                // Implicit vector reads outside the operands: a MAC's
-                // accumulator, a dot product's sum, a swap's other side, the
-                // registers an M0-relative destination may keep.
-                let implicit = !strict
-                    || !reads_destination(name)
-                    || inst
-                        .reads
-                        .iter()
-                        .all(|(r, x)| !matches!(r, Reg::V(_)) || known(&next, x));
-                if alike && implicit {
+                if alike && implicit(&next, inst) {
                     next.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                 }
             }
@@ -1149,6 +1168,40 @@ mod tests {
                 "strict: {what} is not one value per wave: {new:?}"
             );
             assert!(old[0].1 && new[0].1, "{old:?} {new:?}");
+        }
+    }
+
+    /// What keeps half of its old destination in every lane (16-bit
+    /// operations, a 16-bit LDS load) gives one value per console wave only
+    /// over an old value that is one: another alike value, or a register
+    /// nothing wrote, which reads 0. A conversion that writes the whole
+    /// register keeps nothing.
+    #[test]
+    fn a_kept_half_is_one_value_per_wave_only_when_the_old_value_is() {
+        let ops: [(&str, &[u32]); 7] = [
+            ("v_add_f16", &[0x6408_1108]),                    // v4, v8, v8
+            ("v_cvt_f16_f32", &[0x7E08_1508]),                // v4, v8
+            ("v_lshlrev_b16", &[0xD714_0004, 0x0002_1108]),   // v4, v8, v8
+            ("v_fma_mixhi_f16", &[0xCC22_0004, 0x0422_1108]), // v4, v8, v8, v8
+            ("ds_read_u16_d16", &[0xDA98_0000, 0x0400_0008]), // v4, v8
+            ("ds_read_u8_d16_hi", &[0xDA8C_0000, 0x0400_0008]),
+            ("v_cvt_f32_f16", &[0x7E08_1708]),                // v4, v8
+        ];
+        // v_mov_b32 v4, v0 (the thread id) or v8, or nothing.
+        for (old, old_alike) in [(&[0x7E08_0300][..], false), (&[0x7E08_0308], true), (&[], true)] {
+            for (name, op) in ops {
+                let mut words = vec![0x7E10_02F2]; // v_mov_b32 v8, 1.0
+                words.extend(old);
+                words.extend(op);
+                words.push(0xBF81_0000); // s_endpgm
+                for strict in [false, true] {
+                    let w = alike_writes_of(&words, strict);
+                    let (got, alike) = &w[w.len() - 2];
+                    assert_eq!(got, name);
+                    let want = !strict || old_alike || name == "v_cvt_f32_f16";
+                    assert_eq!(*alike, want, "strict {strict}: {w:?}");
+                }
+            }
         }
     }
 

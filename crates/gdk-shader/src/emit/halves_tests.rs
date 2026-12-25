@@ -1259,6 +1259,43 @@ fn a_first_lane_read_of_an_accumulator_matches_the_console_on_every_gpu() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// `v_readfirstlane_b32` of a 16-bit sum every lane holds alike (1.0 + 1.0)
+/// whose register keeps the lane's own thread id in its high half: the
+/// console's first lane gives 0x4000 to all 64 lanes.
+fn first_lane_of_a_kept_half() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x3402_0090, // v_lshlrev_b32 v1, 16, v0
+        0x7E10_02FF,
+        0x0000_3C00, // v_mov_b32 v8, 0x3C00
+        0x6402_1108, // v_add_f16 v1, v8, v8
+        0x7E18_0501, // v_readfirstlane_b32 s12, v1
+        0x7E04_020C, // v_mov_b32 v2, s12
+    ]);
+    w.extend(store(2, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`first_lane_of_a_kept_half`] in halves on every hardware adapter, with
+/// `Mac::uniform_strict`: lanes 32 to 63 get lane 0's half too, not lane
+/// 32's.
+#[test]
+fn a_first_lane_read_of_a_kept_half_matches_the_console_on_every_gpu() {
+    let n = native(&first_lane_of_a_kept_half(), true, 64, 0);
+    let strict = lower::Mac {
+        uniform_strict: true,
+        ..Default::default()
+    };
+    let forms = [(
+        "halves",
+        shader(lowered_mac(&n, true, false, strict).expect("halves")),
+    )];
+    let failed = differences_of(&forms, 64, 1, &[0x4000; 64]);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// [`in_halves`] on every hardware adapter: in halves, and as one wave64
 /// where the adapter runs 64-lane waves; both give the console's results.
 #[test]

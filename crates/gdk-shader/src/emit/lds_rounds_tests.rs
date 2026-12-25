@@ -389,12 +389,15 @@ fn accumulated(op: u32) -> Vec<u32> {
 }
 const V_FMAC: u32 = 0x560A_1309;
 const V_DOT4C: u32 = 0x1A0A_1309;
+const V_ADD_F16: u32 = 0x640A_1309;
 
 #[test]
 fn a_count_accumulated_over_each_lanes_own_value_is_no_group_value() {
     for (op, name) in [
         (V_FMAC, "v_fmac_f32 v5, v9, v9"),
         (V_DOT4C, "v_dot4c_i32_i8 v5, v9, v9"),
+        // The high half stays the thread id's.
+        (V_ADD_F16, "v_add_f16 v5, v9, v9"),
     ] {
         let words = accumulated(op);
         let all = text(&words);
