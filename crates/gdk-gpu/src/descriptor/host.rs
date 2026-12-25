@@ -1217,9 +1217,7 @@ impl HostHeap {
     }
 
     /// The look of [`HostHeap::sync_slots`]: the slots of `first..last`
-    /// whose record differs from what the slot holds (mac: apart, for the
-    /// syncs that compare what they find with what was told,
-    /// `super::reports`).
+    /// whose record differs from what the slot holds.
     pub(crate) fn stale_slots(&self, first: u32, last: u32, start: u64, step: u64) -> Vec<u32> {
         let at = |i: u32| start + u64::from(i) * step;
         // SAFETY: records in title heap memory the caller found mapped.

@@ -4445,9 +4445,6 @@ fn install() {
             crate::memory_kinds::faulted(at);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-            // mac: who wrote a block of the title's view heap last
-            // (`MACBOX_HEAP_REPORTS`; one load without it).
-            crate::descriptor::reports::faulted(at, r.ExceptionAddress as usize);
             if let Some(arrived) = arrived {
                 FAULT_TICKS.add(stamp().saturating_sub(arrived));
             }

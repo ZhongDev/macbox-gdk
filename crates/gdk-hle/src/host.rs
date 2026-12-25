@@ -74,15 +74,7 @@ impl HostPolicy {
         if !self.allows(dll) {
             return None;
         }
-        let address = imp::resolve(dll, symbol)?;
-        // macOS port: with `MACBOX_HEAP_REPORTS` the title's memcpy and
-        // memmove tell of the view records they copy into its view heap
-        // (`gdk_gpu::heap_reports`); the host's own without it.
-        #[cfg(windows)]
-        if let ImportSymbol::Name { name, .. } = symbol {
-            return Some(gdk_gpu::heap_reports::import(name, address));
-        }
-        Some(address)
+        imp::resolve(dll, symbol)
     }
 }
 

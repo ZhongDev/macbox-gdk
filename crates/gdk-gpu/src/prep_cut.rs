@@ -14,11 +14,10 @@
 //!   pages guarded, same bytes copied, the copy after its guard as before.
 //! - `MACBOX_PREP_NULLS=1`: in the heap sync, a slot whose record is no
 //!   view any more (the title's frame allocator reused the memory for other
-//!   data: about 21,000 slots a frame at the cell's
-//!   `MACBOX_HEAP_REPORTS=check`) keeps the host view it had instead of
-//!   being made null, until a view record comes there again (made then as
-//!   ever), a draw reads it through a table (made null there, as before) or
-//!   its texture is given up. No shader reads such a slot as a descriptor:
+//!   data: about 21,000 slots a frame at the cell) keeps the host view it
+//!   had instead of being made null, until a view record comes there again
+//!   (made then as ever), a draw reads it through a table (made null there,
+//!   as before) or its texture is given up. No shader reads such a slot as a descriptor:
 //!   the title wrote none there. Slots whose view marks shader writes are
 //!   made null as before, so no write set changes. `verify`: the same, and
 //!   every such slot a shader reads through the heap afterwards is counted

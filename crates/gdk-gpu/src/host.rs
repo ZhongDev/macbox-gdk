@@ -6317,7 +6317,6 @@ impl Meter {
             crate::descriptor::pool::log(report_frames);
             // mac: `MACBOX_HEAP_SYNC_FAST`'s passes, with it or its A/B only.
             crate::descriptor::host::sync_fast::log(report_frames);
-            crate::descriptor::reports::log(report_frames);
             // mac: `MACBOX_MASK_COUNT=1`'s line, with it only.
             crate::mask_count::log(report_frames);
             let (textures, bytes, used, shared, saved, replaced) = crate::resource::texture_counts();

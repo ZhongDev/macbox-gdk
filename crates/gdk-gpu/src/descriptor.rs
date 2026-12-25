@@ -24,8 +24,6 @@ mod paged;
 #[cfg(any(windows, test))]
 pub(crate) mod pool;
 #[cfg(any(windows, test))]
-pub(crate) mod reports;
-#[cfg(any(windows, test))]
 pub(crate) mod slots;
 // mac: views named whole in their records (`MACBOX_VIEW_INLINE`).
 mod inline;
@@ -411,8 +409,8 @@ pub(crate) fn sync_heaps_ahead(ran: &dyn Fn() -> bool) {
 /// `MACBOX_HEAP_FAST_SKIP=1`: heap syncs look at a written page the way
 /// macOS port does ([`host::HostHeap::sync_slots_bytes`]). Off
 /// unless asked for: this line's syncs have changed since (rounds ahead,
-/// told slots, slot locks), nothing here has run it in a live run, and a
-/// tester of the Mac port reported loading screens that froze with it.
+/// slot locks), nothing here has run it in a live run, and a tester of the
+/// Mac port reported loading screens that froze with it.
 #[cfg(windows)]
 fn fast_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -433,9 +431,8 @@ thread_local! {
     static EXCLUSIVE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Exclusive guard for tests that adopt a heap into global `reports` state and
-/// call `sync_heaps`: prevents concurrent tests' `sync_heaps` calls from
-/// stealing `ASKED`, `written` pages, or `COUNTS`.
+/// Exclusive guard for tests that call `sync_heaps`: prevents concurrent
+/// tests' `sync_heaps` calls from stealing `written` pages.
 ///
 /// Taken after the submission lock, never before it: a submission syncs the
 /// heaps under that lock (`Host::run`), so a holder of this guard that waited
@@ -486,41 +483,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
             }
             if let (Some(twin), Some(step)) = (heap.metal_made(), increment(heap.desc.kind)) {
                 let step = u64::from(step);
-                let told = reports::told(start, heap.desc.count);
-                if told == reports::Told::Use {
-                    let reported = reports::take(start);
-                    if !reported.is_empty() {
-                        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
-                        let mut reg_end = 0u64;
-                        let mut reg_ok = false;
-                        let mut slots_n = 0u64;
-                        for (first, n) in reported {
-                            let end = (first + n).min(heap.desc.count);
-                            let mut cur = first;
-                            while cur < end {
-                                let at = start + u64::from(cur) * step;
-                                if at >= reg_end {
-                                    let (rend, ok) = crate::host::source_region(at as usize);
-                                    reg_end = rend as u64;
-                                    reg_ok = ok;
-                                }
-                                let seg_end =
-                                    ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
-                                let next = seg_end.max(cur + 1).min(end);
-                                if reg_ok && seg_end > cur {
-                                    ranges.push((cur, seg_end));
-                                    slots_n += u64::from(seg_end - cur);
-                                }
-                                cur = next;
-                            }
-                        }
-                        if !ranges.is_empty() {
-                            twin.sync_ranges_parallel(&ranges, slots_n, start, step);
-                        }
-                    }
-                }
-                let need_written = told != reports::Told::Use;
-                if need_written && let Some(written) = &heap.written && !written.clean() {
+                if let Some(written) = &heap.written && !written.clean() {
                     if timed {
                         METAL_SYNC_DIRTY.fetch_add(1, Ordering::Relaxed);
                     }
@@ -602,7 +565,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                 if let Some(t0) = t_fg {
                     METAL_SYNC_FORGOT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                if told != reports::Told::Use && heap.written.is_none() && twin.scan_due(crate::frame::current()) {
+                if heap.written.is_none() && twin.scan_due(crate::frame::current()) {
                     twin.scan(start, step);
                 }
             }
@@ -614,35 +577,17 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
             continue;
         };
         let step = u64::from(step);
-        // mac: the heap whose slots the title's own stores report
-        // (`MACBOX_HEAP_REPORTS`, `reports`; `No` without the switch).
-        let told = reports::told(start, heap.desc.count);
-        if told == reports::Told::Use {
-            // The told slots in place of the written pages; what rounds
-            // ahead left first, as below.
-            if ahead::on() && ran.is_none() {
-                host.sync_left(start, step);
-            }
-            if !sync_told(heap, host, start, step, ran) {
-                return;
-            }
-            // The fallback, in the sync before a submission every so many
-            // frames: the watch asked and its pages looked at whole, below.
-            if ran.is_some() || !reports::ask_due(crate::frame::current()) {
-                continue;
-            }
-        }
         let mut runs = written.take(start as usize, usize::MAX);
         // mac: what rounds ahead left comes first, the slots only before a
         // submission.
         if ahead::on() {
             runs = host.with_left(runs);
-            if ran.is_none() && told != reports::Told::Use {
+            if ran.is_none() {
                 host.sync_left(start, step);
             }
         }
         let mut runs = runs.into_iter();
-        if told == reports::Told::No && crate::mac_switches::heap_sync_fast() {
+        if crate::mac_switches::heap_sync_fast() {
             const AHEAD_BATCH_PAGES: usize = 8;
             let page_size = crate::watch::PAGE;
             let mut batch: Vec<(u32, u32)> = Vec::new();
@@ -707,77 +652,23 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     last.min(u64::from(heap.desc.count)).saturating_sub(first),
                 );
                 let (first, last) = (first as u32, last.min(u64::from(heap.desc.count)) as u32);
-                if told == reports::Told::No {
-                    // macOS port's look, on this line a switch
-                    // (`fast_skip`): the page read once, empty and verified
-                    // slots passed by without the view lock.
-                    if fast_skip() {
-                        let len = end - page;
-                        let mut buf = PAGE_BUF.take();
-                        buf.resize(page_size, 0);
-                        if crate::host::read_into(page as *const u8, &mut buf[..len]) {
-                            host.sync_slots_bytes(first, last, start, step, page as u64, &buf[..len]);
-                        }
-                        PAGE_BUF.set(buf);
-                        continue;
+                // macOS port's look, on this line a switch
+                // (`fast_skip`): the page read once, empty and verified
+                // slots passed by without the view lock.
+                if fast_skip() {
+                    let len = end - page;
+                    let mut buf = PAGE_BUF.take();
+                    buf.resize(page_size, 0);
+                    if crate::host::read_into(page as *const u8, &mut buf[..len]) {
+                        host.sync_slots_bytes(first, last, start, step, page as u64, &buf[..len]);
                     }
-                    host.sync_slots(first, last, start, step);
+                    PAGE_BUF.set(buf);
                     continue;
                 }
-                // mac: what the look finds changed is sorted by what told
-                // of it (`reports`), then made as ever.
-                let stale = host.stale_slots(first, last, start, step);
-                // SAFETY: records on a page of the heap found mapped above.
-                let is_view = |i: u32| unsafe { ((start + u64::from(i) * step) as *const u32).read_unaligned() } == VIEW_TAG;
-                reports::looked(start, first, last, &stale, is_view);
-                host.make_stale(stale, start, step);
+                host.sync_slots(first, last, start, step);
             }
-        }
-        if told == reports::Told::Check && ran.is_none() {
-            reports::clear_rest(start);
         }
     }
-}
-
-/// mac: a heap sync of the slots the title's own stores told of
-/// (`MACBOX_HEAP_REPORTS=1`, [`reports`]) in place of the written pages:
-/// the same look and the same making ([`host::HostHeap::sync_slots`]), of
-/// those slots alone. By 64 KiB page of the title's heap, as the look at
-/// written pages goes: a page with nothing mapped holds no records, and a
-/// round ahead of a submission (`ran`) ends at the next page once the GPU
-/// has run it. False for a round that ended so: the slots it took and did
-/// not look at are told again.
-#[cfg(windows)]
-fn sync_told(heap: &Heap, host: &host::HostHeap, start: u64, step: u64, ran: Option<&dyn Fn() -> bool>) -> bool {
-    let runs = reports::take(start);
-    let page = crate::watch::PAGE as u64;
-    for (k, &(first, n)) in runs.iter().enumerate() {
-        let end = (first + n).min(heap.desc.count);
-        let mut at = first;
-        while at < end {
-            let address = start + u64::from(at) * step;
-            // The slots that start on this page.
-            let next_page = (address / page + 1) * page;
-            let to = end.min((next_page - start).div_ceil(step) as u32);
-            if ran.is_some_and(|ran| ran()) {
-                reports::put_back(start, at, first + n - at);
-                for &(first, n) in &runs[k + 1..] {
-                    reports::put_back(start, first, n);
-                }
-                ahead::cut();
-                return false;
-            }
-            if crate::host::read_into(address as *const u8, &mut [0u8; 4]) {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::SyncSlots, u64::from(to - at));
-                let stale = host.stale_slots(at, to, start, step);
-                reports::changed(stale.len());
-                host.make_stale(stale, start, step);
-            }
-            at = to;
-        }
-    }
-    true
 }
 
 /// mac (`MACBOX_PREP_NULLS=verify`, `crate::prep_cut`): of the slots
@@ -1081,8 +972,6 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write();
         unregister_heap(&mut heaps, at);
-        // mac: its slots are told no more (`MACBOX_HEAP_REPORTS`).
-        reports::let_go(self.start);
         // Nothing can find the heap by now. The table's lock is taken
         // inside the heaps' lock (`memory::bind`), never the other way
         // round, so it is taken here after the heaps' lock is let go.
@@ -2112,25 +2001,13 @@ pub(crate) extern "system" fn create_heap(
         // tracker, so no guard and no write fault on the heap's pages, and
         // `sync_heaps` passes the heap by: the descriptors the title copies
         // in as bytes are not mirrored. A picture risk (see `crate::nmt_pages`).
-        // On Metal with heap reports in `Use` mode, patched stores + memcpy hooks
-        // + on-demand recording mirroring cover the view heap without write-watch
-        // page-guard faults (sampler heaps still keep their tracker).
-        written: (placed
-            && visible
-            && !crate::nmt_pages::heaps()
-            && !(crate::metal::on() && desc.kind == VIEWS_KIND && reports::mode() == reports::Mode::Use))
+        written: (placed && visible && !crate::nmt_pages::heaps())
             .then(|| crate::watch::track_heap(start as usize, size as usize, true))
             .flatten(),
     });
     #[cfg(windows)]
     if placed && visible && crate::nmt_pages::heaps() {
         crate::nmt_pages::heap_untracked();
-    }
-    // mac: the title's own stores tell this heap's slots
-    // (`MACBOX_HEAP_REPORTS`; nothing without it).
-    #[cfg(windows)]
-    if placed && visible && desc.kind == VIEWS_KIND {
-        reports::adopt(start, desc.count);
     }
     #[cfg(windows)]
     let at = std::ptr::from_ref::<Heap>(&heap) as usize;
