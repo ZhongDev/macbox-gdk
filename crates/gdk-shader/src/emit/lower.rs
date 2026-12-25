@@ -1956,8 +1956,10 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             wave_bit_calls: self.s.m.written_calls("dx.op.waveActiveBit.i32"),
             #[cfg(test)]
-            f16_calls: ["dx.op.legacyF32ToF16", "dx.op.tertiary.f32"]
-                .map(|f| self.s.m.written_calls(f)),
+            f16_calls: [
+                self.s.m.written_calls("dx.op.legacyF32ToF16") + self.s.m.written_halves(),
+                self.s.m.written_calls("dx.op.tertiary.f32"),
+            ],
             #[cfg(test)]
             quad_calls: ["dx.op.quadReadLaneAt.i32", "dx.op.quadOp.i32"]
                 .map(|f| self.s.m.written_calls(f)),

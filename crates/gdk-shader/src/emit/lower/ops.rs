@@ -55,6 +55,15 @@ impl<'a> Lower<'a> {
     /// The f16 of the f32 `f`, rounded to nearest even, in the low bits
     /// (`dx.op.legacyF32ToF16`), in `block`.
     pub(super) fn f32_to_f16(&mut self, block: usize, f: V) -> V {
+        if self.f16_host() {
+            // Metal's converter makes `legacyF32ToF16` a truncation behind a
+            // clamp, and a conversion to a half the GPU's own, which rounds
+            // to nearest even.
+            let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+            let h = self.s.m.cast(block, Cast::FpTrunc, f, half);
+            let h = self.s.m.cast(block, Cast::Bitcast, h, i16t);
+            return self.s.m.cast(block, Cast::ZExt, h, self.s.t.i32);
+        }
         self.s.op(
             block,
             "legacyF32ToF16",

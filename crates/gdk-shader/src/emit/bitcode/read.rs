@@ -78,8 +78,10 @@ const BINS: [Bin; 12] = [
     Bin::Add, Bin::Sub, Bin::Mul, Bin::UDiv, Bin::SDiv, Bin::URem, Bin::Shl, Bin::LShr, Bin::AShr, Bin::And, Bin::Or,
     Bin::Xor,
 ];
-const CASTS: [Cast; 8] =
-    [Cast::Trunc, Cast::ZExt, Cast::SExt, Cast::FpToUi, Cast::FpToSi, Cast::UiToFp, Cast::SiToFp, Cast::Bitcast];
+const CASTS: [Cast; 9] = [
+    Cast::Trunc, Cast::ZExt, Cast::SExt, Cast::FpToUi, Cast::FpToSi, Cast::UiToFp, Cast::SiToFp, Cast::FpTrunc,
+    Cast::Bitcast,
+];
 const RMWS: [Rmw; 10] = [
     Rmw::Xchg, Rmw::Add, Rmw::Sub, Rmw::And, Rmw::Or, Rmw::Xor, Rmw::Max, Rmw::Min, Rmw::UMax, Rmw::UMin,
 ];
@@ -106,6 +108,7 @@ impl Module {
                     let def = match code {
                         2 => TypeDef::Void,
                         3 => TypeDef::Float,
+                        10 => TypeDef::Half,
                         7 => TypeDef::Int(ops[0] as u32),
                         8 => TypeDef::Ptr(t(0)?, ops[1] as u32),
                         11 => TypeDef::Array(ops[0] as u32, t(1)?),

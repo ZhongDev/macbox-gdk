@@ -562,6 +562,8 @@ fn run_into(
                         Cast::SiToFp => {
                             u64::from((signed(bits(from_ty).unwrap_or(64), x) as f32).to_bits())
                         }
+                        // The GPU's own: some function of its operand.
+                        Cast::FpTrunc => hash(seed, &[13, x]),
                     };
                     fit(ty, r)
                 }

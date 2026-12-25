@@ -29,6 +29,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     /// Pointee and address space.
     Ptr(Ty, u32),
@@ -129,6 +130,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -275,6 +277,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -658,6 +663,7 @@ impl Module {
             for &i in b.phis.iter().chain(&b.body).filter(|&&i| plan.live[i as usize]) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
+                u.half |= self.types[inst.ty.0 as usize] == TypeDef::Half;
                 for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else { continue };
                 let name = self.funcs[*f as usize].name.as_str();
@@ -764,6 +770,14 @@ impl Module {
     #[cfg(test)]
     pub fn written_calls(&self, name: &str) -> usize {
         self.written_call_blocks(name).len()
+    }
+
+    /// Conversions to a half that [`Module::write`] writes.
+    #[cfg(test)]
+    pub fn written_halves(&self) -> usize {
+        let plan = self.plan();
+        let body = plan.layout.iter().flat_map(|&b| &self.blocks[b].body);
+        body.filter(|&&i| plan.live[i as usize] && matches!(self.insts[i as usize].op, Op::Cast(Cast::FpTrunc, _))).count()
     }
 
     /// Argument `arg` (the opcode is argument 0) of each written call of
@@ -1572,6 +1586,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
@@ -1919,6 +1934,8 @@ pub struct Uses {
     pub wave: bool,
     /// 64-bit integers.
     pub int64: bool,
+    /// Halves.
+    pub half: bool,
     /// The signature inputs loaded, a bit for each id.
     pub inputs: u64,
 }

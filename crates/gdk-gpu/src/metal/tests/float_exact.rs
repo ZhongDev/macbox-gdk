@@ -718,3 +718,77 @@ fn scaling_by_a_power_of_two_is_exact() {
         }
     }
 }
+
+/// `body`, which leaves the f16 of `v1` in the low half of `v0`, against
+/// rounding to nearest even (65,520 and above infinite) or toward zero, f16
+/// denormals kept.
+fn narrows(name: &str, body: &[u32], f16_host: bool, toward_zero: bool) {
+    let Some(m) = bridge(name) else { return };
+    // `x` (finite) rounded, by f64 arithmetic alone.
+    let want = |x: f32| {
+        let (sign, a) = ((x.to_bits() >> 16) & 0x8000, f64::from(x.abs()));
+        if a >= 65520.0 {
+            return sign | if toward_zero { 0x7BFF } else { 0x7C00 };
+        }
+        let e = if a < 2f64.powi(-14) { -14 } else { a.log2().floor() as i32 };
+        let n = a / 2f64.powi(e - 10);
+        let n = if toward_zero { n.floor() } else { n.round_ties_even() } as u32;
+        sign | if a < 2f64.powi(-14) { n } else { (((e + 15) as u32) << 10) + n - 1024 }
+    };
+    let half = |h: u32| {
+        if h < 0x400 { h as f32 * 2f32.powi(-24) } else { f32::from_bits((h << 13) + 0x3800_0000) }
+    };
+    // Every finite positive f16 below the largest, with the f32 a quarter, a
+    // half and three quarters of the way to the next, and both signs.
+    let mut inputs: Vec<f32> = (0..0x7BFF)
+        .flat_map(|h| {
+            let (a, b) = (half(h), half(h + 1));
+            [0.0, 0.25, 0.5, 0.75].map(|t| a + (b - a) * t)
+        })
+        .flat_map(|x| [x, -x])
+        .collect();
+    inputs.extend([65504.0, 65519.0, 65520.0, 65536.0, 1e6]);
+    let cases: Vec<[u32; 4]> = inputs.iter().map(|x| [x.to_bits(), 0, 0, 0]).collect();
+    let options = Options { f16_host, ..Options::default() };
+    let Some((got, _)) = run(m, name, body, &cases, options) else { return };
+    let wrong: Vec<String> = inputs
+        .iter()
+        .zip(&got)
+        .filter(|&(&x, &g)| g & 0xFFFF != want(x))
+        .map(|(&x, g)| format!("{x:e}: {g:#06x}, not {:#06x}", want(x)))
+        .collect();
+    let first = &wrong[..wrong.len().min(8)];
+    assert!(wrong.is_empty(), "{} of {} wrong: {first:#?}", wrong.len(), inputs.len());
+}
+
+const V_CVT_F16_F32: u16 = 0x180 + 0x0A;
+
+#[test]
+fn v_cvt_f16_f32_rounds_to_nearest_even_in_the_exact_form() {
+    let name = "v_cvt_f16_f32_rounds_to_nearest_even_in_the_exact_form";
+    narrows(name, &vop3(V_CVT_F16_F32, 0, v(1), 0, 0), false, false);
+}
+
+/// `Options::f16_host`, the default on Metal, whose converter makes the plain
+/// `legacyF32ToF16` a truncation.
+#[test]
+fn v_cvt_f16_f32_rounds_to_nearest_even_through_the_host() {
+    let name = "v_cvt_f16_f32_rounds_to_nearest_even_through_the_host";
+    narrows(name, &vop3(V_CVT_F16_F32, 0, v(1), 0, 0), true, false);
+}
+
+/// As the conversion instructions, what a load narrows (d16).
+#[test]
+fn a_d16_load_rounds_to_nearest_even_through_the_host() {
+    // tbuffer_load_format_d16_x v0, v7, s[8:11], 0 offen format:32_FLOAT:
+    // the lane's first input again.
+    let body = [0xE800_0000 | 22 << 19 | 1 << 12, 128 << 24 | 1 << 21 | 2 << 16 | 7];
+    narrows("a_d16_load_rounds_to_nearest_even_through_the_host", &body, true, false);
+}
+
+/// `v_cvt_pkrtz_f16_f32` takes the same conversion and a step back.
+#[test]
+fn v_cvt_pkrtz_f16_f32_rounds_toward_zero_through_the_host() {
+    let name = "v_cvt_pkrtz_f16_f32_rounds_toward_zero_through_the_host";
+    narrows(name, &vop3(0x100 + 0x2F, 0, v(1), v(1), 0), true, true);
+}

@@ -177,6 +177,8 @@ pub(crate) mod flags {
     /// Ray tracing tier 1.1: the program makes a ray query.
     pub const RAY_QUERY: u64 = 1 << 25;
     pub const ATOMIC64_TYPED: u64 = 1 << 27;
+    /// 16-bit types, of their own size: "present" and "native".
+    pub const HALVES: u64 = 1 << 5 | 1 << 23;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
     pub const ATOMIC64_HEAP: u64 = 1 << 32;
@@ -731,6 +733,7 @@ impl Shader {
             (flags::SAMPLER_HEAP, uses.sampler_heap),
             (flags::WAVE_OPS, uses.wave),
             (flags::INT64, uses.int64),
+            (flags::HALVES, uses.half),
         ] {
             self.flags = if used { self.flags | flag } else { self.flags & !flag };
         }
@@ -1113,6 +1116,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::HALVES != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RAY_QUERY != 0 {
             features |= 0x10_0000;

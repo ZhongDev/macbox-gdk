@@ -972,6 +972,9 @@ fn the_switch_narrows_through_the_hosts_conversion() {
             "{what}: the exact form converts in integers"
         );
         assert_eq!(host.f16_calls, [conversions, fmads], "{what}");
+        // The feature flag of native 16-bit types.
+        let halves = [&exact, &host].map(|l| super::has_feature(&l.dxil, 0x4_0000));
+        assert_eq!(halves, [false, true], "{what}");
         // The exact rounding is some 20 to 50 operations a result.
         let saved = exact.shape.instructions - host.shape.instructions;
         assert!(

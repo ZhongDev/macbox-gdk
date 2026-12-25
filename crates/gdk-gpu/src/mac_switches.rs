@@ -1745,8 +1745,10 @@ mod wide_load_tests {
 /// f16 ulp). D3DMetal's conversion is measured by
 /// `tools/macos/f16-host-probe.sh`. Measured on the M4 Pro: D3DMetal's
 /// f32-to-f16 conversion truncates (217,095 of about 508,000 probed inputs
-/// one f16 step toward zero), so the switch is not exact here and must stay
-/// off by default.
+/// one f16 step toward zero), so the switch stays off by default there. On
+/// Metal, where it is on, it is a conversion to a half
+/// (`Lower::f32_to_f16`), which rounds to nearest even
+/// (`metal/tests/float_exact.rs`).
 pub(crate) fn f16_host() -> bool {
     f16_host_rule().0
 }
