@@ -176,12 +176,7 @@ fn replay(r: Replay) -> Result<()> {
     // one, with its own switches.
     let mut again = Vec::new();
     for text in &r.also {
-        let words = std::iter::once("replay".to_owned())
-            .chain(std::iter::once(r.folder.display().to_string()))
-            .chain(words(text));
-        let mut more = <Again as clap::Parser>::try_parse_from(words)
-            .with_context(|| format!("--also {text}"))?
-            .replay;
+        let mut more = also(&r.folder, text).with_context(|| format!("--also {text}"))?;
         more.names = r.names.clone();
         again.push((text.clone(), options(more)));
     }
@@ -213,11 +208,27 @@ fn replay(r: Replay) -> Result<()> {
 }
 
 /// One more run of a capture: the switches of `--also`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(clap::Parser)]
 struct Again {
     #[command(flatten)]
     replay: Replay,
+}
+
+/// The run of `folder` that the text of an `--also` asks for.
+#[cfg(any(windows, test))]
+fn also(folder: &std::path::Path, text: &str) -> Result<Replay> {
+    let words = std::iter::once("replay".to_owned())
+        .chain(std::iter::once(folder.display().to_string()))
+        .chain(words(text));
+    let more = <Again as clap::Parser>::try_parse_from(words)?.replay;
+    if more.retranslate.is_some() || more.listing.is_some() || more.summary {
+        anyhow::bail!("--retranslate, --listing and --summary are not runs of the frame");
+    }
+    if let Some(image) = &more.image {
+        gdk_core::ensure_outside_repo(image)?;
+    }
+    Ok(more)
 }
 
 /// The words of a text, those in double quotes as one.
@@ -302,5 +313,20 @@ mod tests {
             ["--pace", "5", "--skip-shader", "macbox: clamp", "--compare"]
         );
         assert!(super::words("  ").is_empty());
+    }
+
+    /// What `--also` writes stays out of the source tree, as what the first
+    /// run writes does.
+    #[test]
+    fn also_writes_no_picture_into_the_repository() {
+        let folder = std::path::Path::new("capture");
+        let inside = concat!(env!("CARGO_MANIFEST_DIR"), "/frame-b.png");
+        assert!(super::also(folder, &format!("--image \"{inside}\"")).is_err());
+        let outside = std::env::temp_dir().join("frame-b.png");
+        let more = super::also(folder, &format!("--loops 7 --image \"{}\"", outside.display())).unwrap();
+        assert_eq!((more.loops, more.image), (7, Some(outside)));
+        for text in ["--retranslate x", "--listing 0", "--summary"] {
+            assert!(super::also(folder, text).is_err(), "{text}");
+        }
     }
 }
