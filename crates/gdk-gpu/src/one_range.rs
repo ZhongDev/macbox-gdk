@@ -24,7 +24,7 @@
 //! state and calls it under its lock.
 
 // `crate::alias_physical` uses it on Windows; the tests everywhere.
-#![allow(dead_code)]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::ops::Range;

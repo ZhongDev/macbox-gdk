@@ -25,7 +25,7 @@
 //!   so UI and explicit draws never flicker.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -387,11 +387,8 @@ struct Job {
 }
 
 static JOB: OnceLock<Job> = OnceLock::new();
-/// Held by whoever runs the texture pass (the worker, or an urgent recording
-/// thread preempting it via [`urgent`]).
+/// Held by whoever runs the texture pass.
 static PASS: Mutex<()> = Mutex::new(());
-/// Set while an urgent caller is waiting for [`PASS`].
-static URGENT: AtomicBool = AtomicBool::new(false);
 
 /// Wakes the background worker to sweep `heap`. Returns `false` if the worker
 /// is disabled or could not be spawned (the caller falls back synchronously).
@@ -434,25 +431,6 @@ pub(crate) fn kick(heap: &Heap) -> bool {
     }
     job.wake.notify_one();
     true
-}
-
-/// Preempts the worker for an urgent synchronous caller (e.g. a one-time bake
-/// draw on a recording thread): the worker yields [`PASS`] and flushes what it
-/// has staged so far.
-#[allow(dead_code)] // used by tests and Phase 2 bake-source pre-upload
-pub(crate) fn urgent() -> MutexGuard<'static, ()> {
-    if let Ok(pass) = PASS.try_lock() {
-        return pass;
-    }
-    URGENT.store(true, Relaxed);
-    let pass = lock(&PASS);
-    URGENT.store(false, Relaxed);
-    pass
-}
-
-/// Whether the worker must pause and hand [`PASS`] to an urgent caller.
-pub(crate) fn make_way() -> bool {
-    URGENT.load(Relaxed)
 }
 
 /// Periodic frame-log summary for `MACBOX_HEAP_WORKER`.
@@ -499,9 +477,6 @@ fn worker() {
             process_heap(heap.heap());
         }
         STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        while make_way() {
-            std::thread::yield_now();
-        }
     }
 }
 
@@ -529,7 +504,7 @@ fn process_heap(heap: &Heap) {
     //    1:1 interleaving of retries and fresh slots.
     let due = host.texture_slots_due(frame, 4096);
     for (index, write) in due {
-        if make_way() || READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
+        if READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
             break;
         }
         let Some(handle) = heap.handle(index) else {
@@ -653,7 +628,7 @@ fn process_heap(heap: &Heap) {
     // 2. Refresh already-published `used_recently` textures whose title memory
     //    changed (e.g. streamed mip arrivals or dynamic CPU-updated textures).
     for r in host.viewed.texture_resources() {
-        if make_way() || READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
+        if READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
             break;
         }
         if !handled_resources.insert(r) {
@@ -752,53 +727,6 @@ impl Drop for EnableForTest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
-    use std::time::Duration;
-
-    /// Urgent preemption hands `PASS` from a busy worker loop to the urgent
-    /// caller promptly without deadlock.
-    #[test]
-    fn urgent_preempts_worker_without_deadlock() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let yields = Arc::new(AtomicU32::new(0));
-        let stop_w = stop.clone();
-        let yields_w = yields.clone();
-        let handle = std::thread::spawn(move || {
-            while !stop_w.load(Relaxed) {
-                {
-                    let _pass = lock(&PASS);
-                    for _ in 0..500 {
-                        if make_way() {
-                            yields_w.fetch_add(1, Relaxed);
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_micros(50));
-                    }
-                }
-                while make_way() {
-                    std::thread::yield_now();
-                }
-            }
-        });
-        // Give the worker a moment to enter `PASS`.
-        std::thread::sleep(Duration::from_millis(5));
-        for _ in 0..8 {
-            let started = Instant::now();
-            let _guard = urgent();
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "urgent() took too long to preempt worker"
-            );
-            drop(_guard);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        stop.store(true, Relaxed);
-        handle.join().unwrap();
-        assert!(
-            yields.load(Relaxed) > 0,
-            "worker should have observed make_way()"
-        );
-    }
 
     /// Worker staging chunks are isolated from `crate::texture::recycle`:
     /// recycling the synchronous pools never resets or drops a worker chunk

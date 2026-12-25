@@ -8,7 +8,7 @@
 //! Plain std, so its tests run everywhere.
 
 // `crate::shadow` uses it on Windows; the tests everywhere.
-#![allow(dead_code)]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::BTreeMap;
 use std::ops::Range;

@@ -17,9 +17,7 @@
 //! Plain std, so its tests run everywhere.
 
 // `crate::alias_verify` uses it on Windows; the tests everywhere.
-#![allow(dead_code)]
-
-use std::ops::Range;
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::tile_plan::{HeapTile, PAGE, Plan};
 
@@ -246,18 +244,6 @@ pub(crate) fn words(bytes: &[u8]) -> [u32; 4] {
     w
 }
 
-/// The heap tile range `[first, first + n)` of a run's section view, as the
-/// tiles of its section buffer: the buffer's first tile (`tile0`) is the
-/// heap piece's, `j * per`.
-pub(crate) fn section_tile0(first: u32, per: u32) -> u32 {
-    first.checked_div(per).map_or(0, |j| j * per)
-}
-
-/// Pages `[from, to)` reaches, for counting ranges over one page.
-pub(crate) fn pages_of(range: &Range<usize>) -> Range<usize> {
-    range.start / PAGE..range.end.div_ceil(PAGE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,8 +415,7 @@ mod tests {
         // heap piece 1 (tiles 8..16, 8 a piece) starts at tile 8, so the
         // run's view starts at byte (10 - 8) * PAGE + its offset in the page.
         let plan = plan_with(&[(1, tile(0, 10)), (2, tile(0, 11)), (3, tile(0, 12))], 4);
-        let tile0 = section_tile0(10, 8);
-        assert_eq!(tile0, 8);
+        let tile0 = 8;
         let reach = Reach::Section {
             heap: 0,
             tile0,

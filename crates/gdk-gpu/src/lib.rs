@@ -429,17 +429,7 @@ pub fn title_memory_reserved(at: usize, len: usize) {
     }
 }
 
-/// Defers the GPU wait when unmapping an XMem view backed by a `MetalPhysicalHeap`.
-#[cfg(windows)]
-pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
-    if metal::on() && at != 0 {
-        metal::memory::unwrap_deferred(at, len)
-    } else {
-        None
-    }
-}
-
-/// Batched version of [`metal_memory_unmapping_physical`] for multi-view unmaps.
+/// Defers the GPU wait when unmapping XMem views backed by a `MetalPhysicalHeap`.
 #[cfg(windows)]
 pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     if metal::on() && !ranges.is_empty() {

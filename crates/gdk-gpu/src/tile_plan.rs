@@ -30,7 +30,7 @@
 
 // `crate::alias_physical` uses it on Windows (I3b); `Never::Sink` and parts of
 // `Flush` are for tests and the counts.
-#![allow(dead_code)]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;

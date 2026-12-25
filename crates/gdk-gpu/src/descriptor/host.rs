@@ -129,25 +129,7 @@ impl UploadQueue {
         }
     }
 
-    #[allow(dead_code)] // hook for urgent bake-source pre-upload
-    pub(crate) fn requeue(&mut self, indices: &[u32], frame: u64) {
-        for &index in indices {
-            if !self.slots.contains_key(&index) {
-                self.next_write += 1;
-                self.slots.insert(
-                    index,
-                    QueuedSlot {
-                        write: self.next_write,
-                        due_frame: frame,
-                        looks: 0,
-                        urgent: true,
-                    },
-                );
-            }
-        }
-    }
-
-    #[allow(dead_code)] // hook for urgent bake-source pre-upload
+    #[cfg(test)]
     pub(crate) fn queued(&self, indices: &[u32]) -> Vec<(u32, u64)> {
         indices
             .iter()
@@ -1608,22 +1590,6 @@ impl HostHeap {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .prioritize(indices, frame);
-    }
-
-    #[allow(dead_code)] // hook for urgent bake-source pre-upload
-    pub(crate) fn requeue_texture_slots(&self, indices: &[u32], frame: u64) {
-        self.uploads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .requeue(indices, frame);
-    }
-
-    #[allow(dead_code)] // hook for urgent bake-source pre-upload
-    pub(crate) fn texture_slots_queued(&self, indices: &[u32]) -> Vec<(u32, u64)> {
-        self.uploads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queued(indices)
     }
 
     pub(crate) fn has_queued_textures(&self) -> bool {
@@ -4379,8 +4345,7 @@ mod tests {
         );
     }
 
-    /// Tier-0 read-marked slots preempt retries and fresh slots, `requeue`
-    /// restores unqueued slots without disturbing queued ones, and relook
+    /// Tier-0 read-marked slots preempt retries and fresh slots, and relook
     /// backoff clamps to `(MACBOX_RELOOK_MS / frame_ms).clamp(16, 1024)`.
     #[test]
     fn upload_queue_prioritizes_tier0_reads_and_respects_relook_cap() {
@@ -4409,14 +4374,6 @@ mod tests {
         q.prioritize(&[50], 1);
         let first = q.due_with(80, 3, true);
         assert_eq!(first[0].0, 50, "Tier-0 read-marked slot comes first");
-
-        // `requeue` adds unqueued slot 60 as urgent without resetting slot 11.
-        let before11 = q.queued(&[11]);
-        q.requeue(&[11, 60], 80);
-        assert_eq!(q.queued(&[11]), before11);
-        let due = q.due_with(80, 4, true);
-        assert_eq!(due[0].0, 60);
-        assert_eq!(due[1].0, 50);
     }
 
     /// publication invariant: a slot published with its matching key
