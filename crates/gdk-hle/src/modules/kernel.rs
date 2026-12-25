@@ -814,32 +814,34 @@ mod tests {
         worker.join().unwrap();
     }
 
-    /// The start routine of a title's thread that counts.
+    /// Start routines of the title's threads: one that counts, and one that
+    /// jumps to where its argument points. The title is a host DLL, loaded as
+    /// one of its images, with both written over its entry point, once: the
+    /// tests share the image.
     #[cfg(windows)]
-    fn counting_routine() -> *const c_void {
-        // rcx: the count, then the word that stops it.
-        title_routine(&[
-            0xF0, 0x48, 0xFF, 0x01, // lock inc qword [rcx]
-            0x48, 0x83, 0x79, 0x08, 0x00, // cmp qword [rcx + 8], 0
-            0x74, 0xF5, // je to the start
-            0x31, 0xC0, 0xC3, // return 0
-        ])
-    }
-
-    /// `code` in the title: a host DLL, loaded as one of its images, with it
-    /// written over the entry point.
-    #[cfg(windows)]
-    fn title_routine(code: &[u8]) -> *const c_void {
-        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        let dll = std::fs::read(system.join(r"System32\version.dll")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let image = gdk_loader::load(&gdk_loader::prepare(&dll).unwrap(), dir.path()).unwrap();
-        let rva = image.info().entry_rva;
-        let entry = image.base() + rva as usize;
-        // SAFETY: the mapped image's own code.
-        let original = unsafe { std::slice::from_raw_parts(entry as *const u8, code.len()) }.to_vec();
-        assert!(gdk_loader::patch_code(image.base() as u64, rva, &original, code));
-        entry as *const c_void
+    fn title_routines() -> [*const c_void; 2] {
+        static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let at = *AT.get_or_init(|| {
+            let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+            let dll = std::fs::read(system.join(r"System32\version.dll")).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let image = gdk_loader::load(&gdk_loader::prepare(&dll).unwrap(), dir.path()).unwrap();
+            let rva = image.info().entry_rva;
+            let entry = image.base() + rva as usize;
+            // rcx: the count, then the word that stops it.
+            let code = [
+                0xF0, 0x48, 0xFF, 0x01, // lock inc qword [rcx]
+                0x48, 0x83, 0x79, 0x08, 0x00, // cmp qword [rcx + 8], 0
+                0x74, 0xF5, // je to the start
+                0x31, 0xC0, 0xC3, // return 0
+                0xFF, 0x21, // jmp [rcx]
+            ];
+            // SAFETY: the mapped image's own code.
+            let original = unsafe { std::slice::from_raw_parts(entry as *const u8, code.len()) }.to_vec();
+            assert!(gdk_loader::patch_code(image.base() as u64, rva, &original, &code));
+            entry
+        });
+        [at as _, (at + 14) as _]
     }
 
     /// A thread the title starts through the C runtime begins in the runtime,
@@ -852,7 +854,7 @@ mod tests {
         use windows_sys::Win32::System::Threading::{INFINITE, ResumeThread, WaitForSingleObject};
         static WORDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
         let count = || WORDS[0].load(Ordering::SeqCst);
-        let (words, start) = (WORDS.as_ptr().cast_mut().cast(), counting_routine());
+        let (words, start) = (WORDS.as_ptr().cast_mut().cast(), title_routines()[0]);
         let begin = crate::registry::lookup("ucrtbase.dll", "_beginthreadex").unwrap();
         assert_eq!(begin, _beginthreadex as *const () as usize);
         let thread = _beginthreadex(std::ptr::null(), 0, start, words, 0, std::ptr::null_mut());
@@ -891,7 +893,7 @@ mod tests {
             WaitForSingleObject,
         };
         static WORDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-        let (words, start) = (WORDS.as_ptr().cast_mut().cast(), counting_routine());
+        let (words, start) = (WORDS.as_ptr().cast_mut().cast(), title_routines()[0]);
         // Every other one is made suspended; the rest load the CPU.
         let threads: Vec<_> = (0..64)
             .map(|i| {
@@ -949,7 +951,7 @@ mod tests {
             }
             0
         }
-        let routine = title_routine(&[0xFF, 0x21]); // jmp [rcx]
+        let routine = title_routines()[1];
         let target: &'static usize = Box::leak(Box::new(stops_itself as *const () as usize));
         let argument = std::ptr::from_ref(target).cast_mut().cast::<c_void>();
         let done = AtomicBool::new(false);
@@ -965,7 +967,8 @@ mod tests {
                 let flags = if i % 2 == 0 { CREATE_SUSPENDED } else { 0 };
                 // SAFETY: the routine takes one argument, which is never freed.
                 let thread = unsafe {
-                    CreateThread(std::ptr::null(), 0, Some(std::mem::transmute(routine)), argument, flags, std::ptr::null_mut())
+                    let routine = std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> u32>(routine);
+                    CreateThread(std::ptr::null(), 0, Some(routine), argument, flags, std::ptr::null_mut())
                 };
                 let was = SuspendThread(thread);
                 // SAFETY: the thread's handle.
