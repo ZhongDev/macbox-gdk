@@ -192,9 +192,14 @@ pub(super) fn rgb(
                     let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
                     out.extend([(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8]);
                 }
-                9..=14 => {
+                9 | 10 => {
                     let p = row.get(x * 8..x * 8 + 6)?;
                     out.extend([half(p), half(&p[2..]), half(&p[4..])]);
+                }
+                // 16 bits a channel, 0 to 1: the high byte is the 8-bit value.
+                11 => {
+                    let p = row.get(x * 8..x * 8 + 6)?;
+                    out.extend([p[1], p[3], p[5]]);
                 }
                 _ => return None,
             }
@@ -233,6 +238,11 @@ mod tests {
             rgb(1, 1, 8, 10, &[0, 0x3c, 0, 0x38, 0, 0xbc, 0, 0]).unwrap(),
             [255, 127, 0]
         );
+        // The same bytes are no halves in a format of 16-bit fractions, and
+        // integers and signed fractions are not shown.
+        let v = [0, 0x80, 0, 0x3c, 0xff, 0xff, 0, 0];
+        assert_eq!(rgb(1, 1, 8, 11, &v).unwrap(), [128, 60, 255]);
+        assert!((12..=14).all(|format| rgb(1, 1, 8, format, &v).is_none()));
         assert!(rgb(1, 1, 4, 41, &[0; 4]).is_none());
         assert!(rgb(2, 2, 8, 28, &[0; 12]).is_none(), "too few rows");
         assert_eq!(psnr(&[1, 2], &[1, 2]), f64::INFINITY);
