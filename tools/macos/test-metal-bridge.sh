@@ -775,6 +775,45 @@ static void check_counts(void)
     }
 }
 
+// A stream refused after part of it went to the GPU: that part still reads
+// its own arguments, not those of the submission after it, and is done once
+// the refusal is known.
+static void check_refused(void)
+{
+    start(NULL);
+    NSError *e = nil;
+    // The loop is there to take time, and its result (0) to keep the argument
+    // from being read before it ends.
+    id<MTLLibrary> lib = [device newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "kernel void k(device uint *b [[buffer(0)]], device const uint *a [[buffer(2)]]) {\n"
+         "    uint x = b[0];\n"
+         "    for (uint i = 0; i < a[1]; i++) x = x * 1664525u + (x >> 7);\n"
+         "    b[a[0]] = a[x] + 100;\n"
+         "}\n"
+        options:nil error:&e];
+    u64 pipe = hand_out([device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&e]);
+    id<MTLBuffer> out = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    make_resident(out);
+    const uint32_t *got = out.contents;
+    uint32_t args[2][2] = { { 1, 2000000 }, { 2, 0 } };
+    u64 w[14] = { K_DISPATCH | 12ull << 16, pipe, hand_out(out), 0, (u64)(uintptr_t)args[0], sizeof(args[0]), 1, 1, 1, 1, 1, 1,
+                  K_COMMIT | 1ull << 16, 0xffff | 1ull << 16 };
+    struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = 14 };
+    submit(&sa);
+    CHECK(!sa.ok && sa.bad == 13, "not refused at word 13 (ok %llu, word %llu)", sa.ok, sa.bad);
+    uint32_t at_return = got[1];
+    w[4] = (u64)(uintptr_t)args[1];
+    sa = (struct submit_args){ .stream = (u64)(uintptr_t)w, .words = 12 };
+    submit(&sa);
+    CHECK(sa.ok, "the next one refused at word %llu", sa.bad);
+    u64 done = 0;
+    wait_ms(sa.serial, 10000, &done);
+    CHECK(done >= sa.serial && !atomic_load(&errors), "done %llu of %llu, %llu errors", done, sa.serial, (u64)atomic_load(&errors));
+    CHECK(at_return == 101, "still running when the refusal was known (%u)", at_return);
+    CHECK(got[1] == 101 && got[2] == 102, "the dispatches wrote %u and %u, not 101 and 102", got[1], got[2]);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -791,6 +830,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "barrier")) check_barrier();
         else if (!strcmp(what, "timed")) check_timed();
         else if (!strcmp(what, "counts")) check_counts();
+        else if (!strcmp(what, "refused")) check_refused();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -809,7 +849,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts}
+checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

@@ -5878,7 +5878,9 @@ static NTSTATUS submit(void *p)
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0, st_irun = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_br = 0, st_bw = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
-        int depth_scratch_dirty = 0, cb_encoded = 0, sub_cb_committed = 0;
+        int depth_scratch_dirty = 0, cb_encoded = 0;
+        // The command buffers committed before the last one.
+        NSMutableArray<id<MTLCommandBuffer>> *sent = nil;
         static int tbdr_pipeline = -1;
         if (tbdr_pipeline < 0) {
             const char *v = getenv("MACBOX_METAL_TBDR_PIPELINE");
@@ -6066,6 +6068,7 @@ static NTSTATUS submit(void *p)
             } \
             os_unfair_lock_unlock(&residency_lock); \
         } while (0)
+#define SENT(cb) do { if (!sent) sent = [NSMutableArray new]; [sent addObject:(cb)]; } while (0)
 #define FLUSH_PRE_MFX() do { \
             if (render || rfence_armed) { BLIT END_BLIT } \
             else { END_COMPUTE END_BLIT END_RENDER END_ACCEL } \
@@ -6090,9 +6093,9 @@ static NTSTATUS submit(void *p)
                 }]; \
                 attach_residency(_pre_cb); \
                 [_pre_cb commit]; \
+                SENT(_pre_cb); \
                 commands = new_command_buffer(queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:after-mfx", (unsigned long long)_pre_ser] : nil); \
                 cb_encoded = 0; \
-                sub_cb_committed = 1; \
                 st_extra_cbs++; \
             } \
         } while (0)
@@ -7449,7 +7452,7 @@ static NTSTATUS submit(void *p)
                             attach_residency(mfx_cb);
                             watch_gpu_gap(mfx_cb, 0, last_serial + 1);
                             [mfx_cb commit];
-                            sub_cb_committed = 1;
+                            SENT(mfx_cb);
                             st_extra_cbs++;
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
@@ -7624,7 +7627,7 @@ static NTSTATUS submit(void *p)
                             attach_residency(mfx_cb);
                             watch_gpu_gap(mfx_cb, 0, last_serial + 1);
                             [mfx_cb commit];
-                            sub_cb_committed = 1;
+                            SENT(mfx_cb);
                             st_extra_cbs++;
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
@@ -7761,7 +7764,7 @@ static NTSTATUS submit(void *p)
                             attach_residency(mfx_cb);
                             watch_gpu_gap(mfx_cb, 0, last_serial + 1);
                             [mfx_cb commit];
-                            sub_cb_committed = 1;
+                            SENT(mfx_cb);
                             st_extra_cbs++;
                             encoded = 1;
                         }
@@ -8168,6 +8171,7 @@ static NTSTATUS submit(void *p)
 #undef END_RENDER
 #undef END_ACCEL
 #undef FLUSH_PRE_MFX
+#undef SENT
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
 #undef BLIT
@@ -8175,9 +8179,19 @@ static NTSTATUS submit(void *p)
 #undef TIME_COMPUTE
 #undef TIMED_NUMBER
         if (!ok) {
-            if (!sub_cb_committed) {
+            if (!sent) {
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
+            } else {
+                // The part committed already has no serial to wait for: the
+                // caller takes all of it as done, and the next submission its
+                // scratch and argument buffers. Those of no ring, and what
+                // `cb_retain` holds, live until the GPU is done with them too.
+                if (!cb_retain) cb_retain = [NSMutableArray new];
+                id<MTLBuffer> used[] = { scratch, tlab, rect_scratch, depth_scratch };
+                for (int i = 0; i < 4; i++) if (used[i]) [cb_retain addObject:used[i]];
+                for (id<MTLCommandBuffer> cb in sent) [cb waitUntilCompleted];
+                [cb_retain removeAllObjects];
             }
             free(gprof_recs);
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
