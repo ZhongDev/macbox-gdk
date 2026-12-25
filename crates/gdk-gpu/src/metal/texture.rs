@@ -3484,6 +3484,102 @@ mod tests {
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
     }
 
+    /// Upload passes over several textures, some of them split between
+    /// workers, finish; with `reserving`, while the title makes and releases
+    /// reservations of physical pages. All workers but four are kept from the
+    /// passes, so that one that waits for part of a texture finds others left
+    /// to do also where nothing is optimized (built with
+    /// `CARGO_PROFILE_TEST_OPT_LEVEL=2` it does without that, once in some
+    /// ten passes).
+    fn upload_passes_finish(name: &'static str, reserving: bool) {
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const RGBA8_UNORM: u32 = 28;
+        const PASSES: u64 = 1000;
+        const RESERVED: usize = 0x74_0000_0000;
+        static PASS: AtomicU64 = AtomicU64::new(0);
+        PASS.store(0, Ordering::Relaxed);
+        let nested = || crate::watch::NESTED_GUARDS.load(Ordering::Relaxed);
+        let before = nested();
+        for _ in 4..rayon::current_num_threads() {
+            rayon::spawn(|| {
+                while PASS.load(Ordering::Relaxed) < PASSES {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+        }
+        std::thread::spawn(|| {
+            // 1 MiB each, which a pass splits, and 16 KiB each.
+            let kinds = [(512u32, 12usize), (64, 24)].map(|(side, count)| {
+                let (_, desc) =
+                    crate::resource::texture_memory(crate::resource::test_texture(u64::from(side), side, RGBA8_UNORM, 1)).expect("desc");
+                let bytes = (side * side * 4) as usize;
+                // SAFETY: a fresh allocation of ours.
+                let mem = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+                assert!(!mem.is_null());
+                // SAFETY: all of it.
+                unsafe { mem.write_bytes(0x5a, bytes) };
+                (mem as usize, desc, count)
+            });
+            for pass in 1..=PASSES {
+                let mut textures = Vec::new();
+                for (mem, desc, count) in &kinds {
+                    textures.extend((0..*count).map(|_| Arc::new(make(*mem, desc, 0).expect("Metal texture"))));
+                }
+                for t in &textures {
+                    add_slot(t);
+                }
+                let mut stream = Stream::default();
+                let staging = refresh_viewed((1 << 40) + pass, &mut stream);
+                assert!(!staging.is_empty(), "the pass uploads");
+                drop(staging);
+                for t in &textures {
+                    remove_slot(t);
+                }
+                VIEWED.write().unwrap_or_else(|e| e.into_inner()).retain(|e| !textures.iter().any(|t| Arc::ptr_eq(&e.tex, t)));
+                PASS.store(pass, Ordering::Relaxed);
+            }
+        });
+        let (mut seen, mut since) = (0, std::time::Instant::now());
+        let mut changes = 0u64;
+        let (changed, count) = std::sync::mpsc::channel();
+        if reserving {
+            std::thread::spawn(move || {
+                while PASS.load(Ordering::Relaxed) < PASSES {
+                    crate::watch::metal_physical_reserved(RESERVED, 1 << 16);
+                    crate::watch::metal_physical_released(RESERVED);
+                    let _ = changed.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+        }
+        while seen < PASSES {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            changes += count.try_iter().count() as u64;
+            let now = PASS.load(Ordering::Relaxed);
+            if now != seen {
+                (seen, since) = (now, std::time::Instant::now());
+            }
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(10),
+                "{name}: no upload pass finished for 10 s after {seen} passes, {changes} reservations made and released and {} guards taken inside another", nested() - before
+            );
+        }
+        println!("{name}: {seen} passes, {changes} reservations made and released, {} guards taken inside another", nested() - before);
+    }
+
+    #[test]
+    fn upload_passes_finish_alone() {
+        upload_passes_finish("upload_passes_finish_alone", false);
+    }
+
+    #[test]
+    fn upload_passes_finish_while_the_title_reserves() {
+        upload_passes_finish("upload_passes_finish_while_the_title_reserves", true);
+    }
+
     const BUDGET: Budget = Budget { unused_high: 100, unused_low: 50, total_high: 400, hard_high: 600 };
 
     /// Candidates `(last used, bytes, GPU-written, name)` and their tally.

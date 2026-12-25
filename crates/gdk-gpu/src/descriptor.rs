@@ -458,6 +458,13 @@ pub(crate) fn exclusive_sync() -> ExclusiveSync {
     ExclusiveSync(guard)
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    /// Run once by this thread's next sync of a placed heap on Metal, while it
+    /// holds the reservations.
+    pub(crate) static IN_PLACED_SYNC: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(windows)]
 fn sync(ran: Option<&dyn Fn() -> bool>) {
     #[cfg(test)]
@@ -524,6 +531,10 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     }
                     let heap_bytes = u64::from(heap.desc.count).saturating_mul(step) as usize;
                     crate::watch::with_metal_physical_read(start as usize, heap_bytes, |in_direct_res| {
+                        #[cfg(test)]
+                        if let Some(f) = IN_PLACED_SYNC.with(|f| f.take()) {
+                            f();
+                        }
                         let t_vq = timed.then(std::time::Instant::now);
                         let mut ranges: Vec<(u32, u32)> = Vec::new();
                         let mut reg_end = 0u64;
@@ -2212,6 +2223,81 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// A sync of a placed view heap that meets a constant view, of memory a
+    /// wrap holds or (`!held`) of an address none does, finishes; with
+    /// `reserving`, while the title waits to note a reservation.
+    #[cfg(windows)]
+    fn a_heap_sync_finishes(name: &'static str, held: bool, reserving: bool) {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const RESERVED: usize = 0x72_0000_0000;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        let (tell, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            const SLOTS: u32 = 2048;
+            #[repr(C)]
+            struct Extended(HeapDesc, Placement);
+            let memory = crate::watch::tests::pool(1);
+            let desc = HeapDesc { kind: VIEWS_KIND, count: SLOTS, flags: SHADER_VISIBLE, nodes: 1 };
+            let extended = Extended(desc, Placement { address: memory as u64, size: u64::from(SLOTS) * 32 });
+            let mut h = std::ptr::null();
+            assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut h), crate::object::S_OK);
+            heap(h).metal_span().expect("the heap's twin");
+            let _sync = exclusive_sync();
+            sync_heaps();
+            // SAFETY: a fresh allocation of ours.
+            let own = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            crate::metal::memory::wrap(own as usize, 1 << 16);
+            // A buffer, or the view would name 4 MiB around it for the run.
+            crate::shadow::register(0x7301, own, 1 << 16);
+            let view = if held { own } else { 0x73_0000_1000 };
+            // The view's record, copied in as bytes as titles do.
+            let mut record = [0u64; 4];
+            create_cbv(std::ptr::null(), &[view as u32, (view >> 32) as u32, 256, 0], record.as_mut_ptr() as u64);
+            // SAFETY: slot 5 of the heap's memory.
+            unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), (memory + 5 * 32) as *mut u64, 4) };
+            if reserving {
+                IN_PLACED_SYNC.set(Some(|| {
+                    std::thread::spawn(|| crate::watch::metal_physical_reserved(RESERVED, 1 << 16));
+                    // Until that thread waits for the lock.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }));
+            }
+            sync_heaps();
+            assert!(IN_PLACED_SYNC.take().is_none(), "the sync came by the hook");
+            crate::watch::metal_physical_released(RESERVED);
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(h, 0x10)(h);
+            crate::shadow::unregister(0x7301, own);
+            crate::metal::memory::unwrap(own as usize, 0);
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) };
+            crate::watch::tests::free(memory);
+            let _ = tell.send(());
+        });
+        let finished = done.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(finished, Ok(()), "{name}: the sync did not finish in 10 s");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_heap_sync_finishes_with_an_unheld_view() {
+        a_heap_sync_finishes("a_heap_sync_finishes_with_an_unheld_view", false, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_heap_sync_finishes_with_a_held_view_while_the_title_reserves() {
+        a_heap_sync_finishes("a_heap_sync_finishes_with_a_held_view_while_the_title_reserves", true, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_heap_sync_finishes_with_an_unheld_view_while_the_title_reserves() {
+        a_heap_sync_finishes("a_heap_sync_finishes_with_an_unheld_view_while_the_title_reserves", false, true);
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.

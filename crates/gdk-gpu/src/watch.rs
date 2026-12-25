@@ -1370,20 +1370,36 @@ fn write_watched(at: usize) -> bool {
 static METAL_PHYSICAL_RESERVATIONS: std::sync::RwLock<std::collections::BTreeMap<usize, usize>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
+/// Changes the reservations once no thread reads them, without queueing for
+/// the lock: std's makes every new reader wait behind a queued writer, and a
+/// thread that holds them shared can ask again (a heap sync that wraps the
+/// memory of a view, an upload's worker that takes another texture while it
+/// waits for part of one). Queued, the writer and that thread waited for each
+/// other for good.
+///
+/// shortcut: readers that always overlap would keep a change waiting; they
+/// hold the lock for parts of a frame, and changes are rare.
+fn change_reservations(change: impl FnOnce(&mut BTreeMap<usize, usize>)) {
+    loop {
+        match METAL_PHYSICAL_RESERVATIONS.try_write() {
+            Ok(mut map) => return change(&mut map),
+            Err(std::sync::TryLockError::Poisoned(e)) => return change(&mut e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_micros(100)),
+        }
+    }
+}
+
 /// Registers `[base, base + len)` as a direct-mapped Metal physical reservation
 /// so write-watch vetting treats it as runtime physical memory without `VirtualQuery`.
 pub(crate) fn metal_physical_reserved(base: usize, len: usize) {
     if base != 0 && len != 0 {
-        METAL_PHYSICAL_RESERVATIONS
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(base, base.saturating_add(len));
+        change_reservations(|map| _ = map.insert(base, base.saturating_add(len)));
     }
 }
 
 /// Removes the direct-mapped Metal physical reservation starting at `base`.
 pub(crate) fn metal_physical_released(base: usize) {
-    METAL_PHYSICAL_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner()).remove(&base);
+    change_reservations(|map| _ = map.remove(&base));
 }
 
 pub(crate) fn metal_physical_reservation_end(at: usize) -> Option<usize> {
@@ -1422,8 +1438,39 @@ pub(crate) fn in_metal_physical_map(map: &BTreeMap<usize, usize>, at: usize, len
 /// Runs `f` while holding one shared read guard on `METAL_PHYSICAL_RESERVATIONS`,
 /// letting callers check many ranges without re-acquiring the `RwLock` per item.
 pub(crate) fn with_metal_physical_guard<R>(f: impl FnOnce(&BTreeMap<usize, usize>) -> R) -> R {
+    #[cfg(test)]
+    let _depth = GuardDepth::enter();
     let map = METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
     f(&map)
+}
+
+/// Guards of [`with_metal_physical_guard`] taken by a thread that held one.
+#[cfg(test)]
+pub(crate) static NESTED_GUARDS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static GUARD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct GuardDepth;
+
+#[cfg(test)]
+impl GuardDepth {
+    fn enter() -> Self {
+        if GUARD_DEPTH.replace(GUARD_DEPTH.get() + 1) > 0 {
+            NESTED_GUARDS.fetch_add(1, Ordering::Relaxed);
+        }
+        GuardDepth
+    }
+}
+
+#[cfg(test)]
+impl Drop for GuardDepth {
+    fn drop(&mut self) {
+        GUARD_DEPTH.set(GUARD_DEPTH.get() - 1);
+    }
 }
 
 /// Runs `f` while holding a shared read guard on `METAL_PHYSICAL_RESERVATIONS`,
