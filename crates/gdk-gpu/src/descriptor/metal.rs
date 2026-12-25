@@ -4,7 +4,7 @@
 //! of ours wrapped for the GPU. Translated shaders index it at the title's
 //! slot positions, as they index the D3D12 path's host heap.
 //!
-//! Entries come from the views the title's records name (`view_at`): a
+//! Entries come from the views the title's records name (`view_or_rest`): a
 //! buffer or constant buffer is its range's GPU address (through the wraps
 //! of title memory, `crate::metal::memory`) and size; a sampler, a Metal
 //! sampler state (one per distinct description); a texture, its Metal
@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, VirtualQuery,
 };
 
-use super::{VIEW_TAG, View, view_at};
+use super::{VIEW_TAG, View, view_or_rest};
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
@@ -881,6 +881,7 @@ impl MetalHeap {
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
             let mut drop_item = None;
+            let mut rest = Vec::new();
             let mut cache_insert = Vec::new();
             let mut placed_insert = Vec::new();
             let mut forgot_before = 0u64;
@@ -924,7 +925,7 @@ impl MetalHeap {
                         super::note_metal_sync_kinds(0, 0, 0, 0, 0, 1);
                     }
                     forgot_before = super::views_forgot();
-                    let view = view_at(i, generation);
+                    let view = view_or_rest(i, generation, &mut rest);
                     let epoch_before = crate::metal::memory::wrap_epoch();
                     let (d, n, cached) = self.write_view_in_stripe(&mut stripe, idx, key, generation, view, epoch_before);
                     drop_item = d;
@@ -948,10 +949,11 @@ impl MetalHeap {
                     self.note_use_chunk(wrap_id, chunk);
                 }
             }
-            drop(drop_item);
+            drop((drop_item, rest));
             return;
         }
         let mut drops = Vec::new();
+        let mut rest = Vec::new();
         let (mut k_clr, mut k_cbv, mut k_plc, mut k_vhit, mut k_phit, mut k_miss) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         {
             let _building = crate::metal::memory::BUILDING.read();
@@ -1063,7 +1065,7 @@ impl MetalHeap {
                 }
                 if !batch_keys.is_empty() {
                     let forgot_before = super::views_forgot();
-                    let pins = super::views_at_batch(&batch_keys);
+                    let pins = super::views_at_batch(&batch_keys, &mut rest);
                     for ((idx, key, i, generation), pin) in stripe_live.iter().copied().zip(pins) {
                         let (drop_item, use_item, cached) =
                             self.write_view_in_stripe(&mut stripe, idx, key, generation, pin, epoch_before);
@@ -1099,7 +1101,7 @@ impl MetalHeap {
         if timed {
             super::note_metal_sync_kinds(k_clr, k_cbv, k_plc, k_vhit, k_phit, k_miss);
         }
-        drop(drops);
+        drop((drops, rest));
     }
 
     #[inline]
@@ -1559,6 +1561,7 @@ impl MetalHeap {
             return;
         }
         let frame = crate::frame::current();
+        let mut rest = Vec::new();
         let drop_item = {
             let _building = crate::metal::memory::BUILDING.read();
             let mut stripe = self.slot_locks[(index as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
@@ -1590,7 +1593,7 @@ impl MetalHeap {
                 (self.write_cached_in_stripe(&mut stripe, index, key, hit), None)
             } else {
                 forgot_before = super::views_forgot();
-                let view = view_at(i, generation);
+                let view = view_or_rest(i, generation, &mut rest);
                 let epoch_before = crate::metal::memory::wrap_epoch();
                 let (d, n, cached) = self.write_view_in_stripe(&mut stripe, index, key, generation, view, epoch_before);
                 if let Some(c) = cached {
@@ -1614,7 +1617,7 @@ impl MetalHeap {
             }
             drop_item
         };
-        drop(drop_item);
+        drop((drop_item, rest));
     }
 
     /// Records that chunk `chunk` of this heap references wrap `wrap_id`, then

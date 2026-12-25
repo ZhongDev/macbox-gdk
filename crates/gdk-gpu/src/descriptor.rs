@@ -1683,7 +1683,7 @@ pub(crate) fn forget(resource: usize) {
 /// release never waits for it. A release that would have been the last runs
 /// at the pin's drop instead, on whichever thread drops it, so a pin is
 /// dropped outside the locks the destructor takes (`VIEWS`, `bindless`,
-/// `shadow`).
+/// `shadow`, and `metal::memory::BUILDING`, which freeing its memory takes).
 #[cfg(any(windows, test))]
 pub(crate) struct ViewPin {
     view: View,
@@ -1735,6 +1735,15 @@ impl Drop for ViewPin {
 /// for it.
 #[cfg(any(windows, test))]
 fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
+    view_or_rest(i, generation, &mut Vec::new())
+}
+
+/// [`view_at`]; where a resource of the view's was already gone, `rest` takes
+/// the references on the others. They may be their last: a caller that
+/// holds `metal::memory::BUILDING`, which freeing a resource's memory takes,
+/// drops them once it let go of it.
+#[cfg(any(windows, test))]
+fn view_or_rest(i: u32, generation: u32, rest: &mut Vec<ViewPin>) -> Option<ViewPin> {
     // mac: a view named whole in its record (`inline`) names no resource
     // object: nothing to pin.
     if inline::kind(generation) != 0 {
@@ -1760,18 +1769,20 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
         }
     }
     drop(views);
-    // Dropped here, with the lock released, if a resource was already gone:
-    // the references taken on the others may be their last.
     let pin = ViewPin { view, held };
-    all.then_some(pin)
+    if all {
+        return Some(pin);
+    }
+    rest.push(pin);
+    None
 }
 
 /// Resolves a batch of `(index, generation)` records under at most one shared
-/// [`VIEWS`] lock, dropping any partially-pinned references after releasing it.
+/// [`VIEWS`] lock; `rest` takes the partially-pinned references, for the
+/// caller to drop as [`view_or_rest`] says.
 #[cfg(windows)]
-fn views_at_batch(records: &[(u32, u32)]) -> Vec<Option<ViewPin>> {
+fn views_at_batch(records: &[(u32, u32)], rest: &mut Vec<ViewPin>) -> Vec<Option<ViewPin>> {
     let mut out: Vec<Option<ViewPin>> = Vec::with_capacity(records.len());
-    let mut failed: Vec<ViewPin> = Vec::new();
     let mut views = None;
     for &(i, generation) in records {
         if inline::kind(generation) != 0 {
@@ -1804,12 +1815,11 @@ fn views_at_batch(records: &[(u32, u32)]) -> Vec<Option<ViewPin>> {
         if all {
             out.push(Some(pin));
         } else {
-            failed.push(pin);
+            rest.push(pin);
             out.push(None);
         }
     }
     drop(views);
-    drop(failed);
     out
 }
 
@@ -2790,6 +2800,40 @@ pub(crate) mod tests {
         drop(second);
         assert!(freed(address), "the last pin freed it");
         assert!(view(at).is_none(), "stale after the last pin");
+    }
+
+    /// A view whose counter is on its way out is not current, and what was
+    /// pinned of it is the caller's to drop: the title may have released the
+    /// rest meanwhile, and freeing takes locks the caller may hold.
+    #[cfg(windows)]
+    #[test]
+    fn the_rest_of_a_view_half_gone_is_the_callers_to_drop() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for batch in [false, true] {
+            let slots = [0u64; 4];
+            let at = slots.as_ptr() as u64;
+            let resource = crate::object::test_object(release_resource_like);
+            let counter = crate::object::test_object(release_resource_like);
+            let address = resource as usize;
+            FREED.lock().unwrap().retain(|&a| a != address);
+            create_uav(std::ptr::null(), resource, counter, std::ptr::null(), at);
+            // SAFETY: the slot is in `slots`; the counter is an object of ours.
+            let ([_, i, generation], refs) = unsafe { (*(at as *const [u32; 3]), &(*counter).refs) };
+            // As between its last release and its destructor's `forget`.
+            refs.store(0, Relaxed);
+            let mut rest = Vec::new();
+            if batch {
+                assert!(views_at_batch(&[(i, generation)], &mut rest)[0].is_none());
+            } else {
+                assert!(view_or_rest(i, generation, &mut rest).is_none());
+            }
+            refs.store(1, Relaxed);
+            assert_eq!(crate::object::release_ref(resource), 1, "the title's last reference, not the last");
+            assert!(!freed(address), "freed before the caller dropped it");
+            drop(rest);
+            assert!(freed(address));
+            assert_eq!(crate::object::release_ref(counter), 0);
+        }
     }
 
     /// A record the title copies into its shader-visible heap as bytes (no

@@ -40,6 +40,9 @@ pub(crate) struct Wrap {
     /// True if this wrap owns `handle` and must bury it on unwrap; false for
     /// views/virtual spans sharing a `PhysicalHeap` backing buffer.
     pub(crate) owned: bool,
+    /// Made by [`cover_committed`] around a view, not for the memory's owner:
+    /// it may cover part of an allocation, or several.
+    pub(crate) on_demand: bool,
     /// True once `translate` or `span` handed out this wrap to GPU work.
     pub(crate) touched: AtomicBool,
     /// Frame when this wrap or span was last returned to GPU work (for cold span eviction).
@@ -569,6 +572,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 id: None,
                 wrap_id: next_wrap_id(),
                 owned: false,
+                on_demand: false,
                 touched: AtomicBool::new(true),
                 last_used: AtomicU64::new(now),
             },
@@ -597,6 +601,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 id: None,
                 wrap_id: next_wrap_id(),
                 owned: true,
+                on_demand: false,
                 touched: AtomicBool::new(true),
                 last_used: AtomicU64::new(now),
             },
@@ -1193,6 +1198,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
                 id: None,
                 wrap_id: next_wrap_id(),
                 owned: false,
+                on_demand: false,
                 touched: AtomicBool::new(true),
                 last_used: AtomicU64::new(now),
             },
@@ -1221,6 +1227,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
                 id: None,
                 wrap_id: next_wrap_id(),
                 owned: true,
+                on_demand: false,
                 touched: AtomicBool::new(true),
                 last_used: AtomicU64::new(now),
             },
@@ -1314,6 +1321,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     id,
                     wrap_id: next_wrap_id(),
                     owned: false,
+                    on_demand: false,
                     touched: AtomicBool::new(false),
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
@@ -1357,6 +1365,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 id,
                 wrap_id: next_wrap_id(),
                 owned: false,
+                on_demand: false,
                 touched: AtomicBool::new(false),
                 last_used: AtomicU64::new(crate::frame::current()),
             },
@@ -1456,26 +1465,35 @@ fn committed_range(va: u64, len: u64) -> Option<(usize, usize)> {
 /// the read lock while it asks, and replacing a wrap from there would wait
 /// on itself.
 fn wrap_fresh(at: usize, len: usize) -> bool {
-    let Some(m) = super::metal() else { return false };
-    if len == 0 || at == 0 {
+    if super::metal().is_none() || len == 0 || at == 0 {
         return false;
     }
     let mut map = WRAPS.write();
     if map.get(&at).is_some_and(|w| w.len == len) {
         return true;
     }
-    if has_overlap(&map, at, len) {
+    if has_overlap(&map, at, len) || insert_fresh(&mut map, at, len, true).is_none() {
         return false;
     }
+    drop(map);
+    crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+    true
+}
+
+/// Wraps `[at, at + len)`, which no wrap overlaps; the new wrap's id. The
+/// caller tells `wraps_arrived` once it let go of `map`.
+fn insert_fresh(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize, on_demand: bool) -> Option<u64> {
+    let m = super::metal()?;
     let Some(w) = wrap_writable(m, at, len) else {
         if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
         }
-        return false;
+        return None;
     };
     let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
         || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
     let id = super::pages::added(at as u64, len as u64, w.gpu);
+    let wrap_id = next_wrap_id();
     map.insert(
         at,
         Wrap {
@@ -1484,8 +1502,9 @@ fn wrap_fresh(at: usize, len: usize) -> bool {
             base_offset: 0,
             gpu: w.gpu,
             id,
-            wrap_id: next_wrap_id(),
+            wrap_id,
             owned: true,
+            on_demand,
             touched: AtomicBool::new(false),
             last_used: AtomicU64::new(crate::frame::current()),
         },
@@ -1495,9 +1514,89 @@ fn wrap_fresh(at: usize, len: usize) -> bool {
     if adj_touched {
         note_grown_wrap(at);
     }
+    Some(wrap_id)
+}
+
+/// Readable committed bytes from `at` on, whole [`COVER_ALIGN`] units, `most`
+/// at most.
+fn committed_len(at: usize, most: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query of our own address space; it does not read `at`.
+    if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+        || info.State != MEM_COMMIT
+        || !cover_readable(info.Protect)
+    {
+        return 0;
+    }
+    (info.BaseAddress as usize + info.RegionSize - at).min(most) & !(COVER_ALIGN - 1)
+}
+
+/// Wraps a resource's or heap's memory `[at, at + len)`, whole 64 KiB units,
+/// as one, for [`unwrap_own`] to take away; the wrap's id. None if the title
+/// had it wrapped, whose wrap then stays. `ours`: from our own allocator, so
+/// a wrap there is of memory freed before.
+///
+/// A window made on demand for a view ([`cover_committed`]) does not count: it
+/// may hold only part of the memory, or old pages of it. It goes, and what it
+/// covered on either side is wrapped again at once.
+pub(crate) fn wrap_own(at: usize, len: usize, ours: bool) -> Option<u64> {
+    super::metal()?;
+    // The title's own mapping wraps physical pages, and wraps them again when
+    // it unmaps a part.
+    if !ours && crate::watch::metal_physical_reservation_end(at).is_some() {
+        return None;
+    }
+    let end = at.checked_add(len).filter(|&end| end > at)?;
+    let arrived = |at: usize, len: usize| crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+    {
+        // Without an overlap nothing goes, so [`BUILDING`] is not needed.
+        let mut map = WRAPS.write();
+        if !has_overlap(&map, at, len) {
+            let id = insert_fresh(&mut map, at, len, false);
+            drop(map);
+            arrived(at, len);
+            return id;
+        }
+    }
+    let building = BUILDING.write();
+    let mut map = WRAPS.write();
+    let over = || map.range(..end).rev().take_while(|&(&start, w)| start + w.len > at);
+    if !ours && over().any(|(_, w)| !w.on_demand) {
+        return None;
+    }
+    let sides: Vec<(usize, usize)> = over()
+        .filter(|(_, w)| w.on_demand)
+        .flat_map(|(&start, w)| [(start, at), (end, start + w.len)])
+        .filter(|(from, to)| from < to)
+        .collect();
+    let removed = remove_in(&mut map, at, len);
+    let id = insert_fresh(&mut map, at, len, false);
+    let mut made = vec![(at, len)];
+    for (from, to) in sides {
+        let len = committed_len(from, to - from);
+        if len != 0 && insert_fresh(&mut map, from, len, true).is_some() {
+            made.push((from, len));
+        }
+    }
     drop(map);
-    crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
-    true
+    drop(building);
+    finish_deferred_removed(removed);
+    made.into_iter().for_each(|(at, len)| arrived(at, len));
+    id
+}
+
+/// Takes away the wrap `id` that [`wrap_own`] made at `at`, unless another has
+/// its place. Waits for no work of the GPU's.
+pub(crate) fn unwrap_own(at: usize, id: u64) {
+    let removed = {
+        let _building = BUILDING.write();
+        let mut map = WRAPS.write();
+        let Some(len) = map.get(&at).filter(|w| w.wrap_id == id).map(|w| w.len) else { return };
+        super::rays::unmapped(at as u64, len as u64);
+        remove_in(&mut map, at, len)
+    };
+    finish_deferred_removed(removed);
 }
 
 /// A buffer view of title memory no wrap holds. XMem commits are wrapped
@@ -1553,6 +1652,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
                             id,
                             wrap_id: next_wrap_id(),
                             owned: true,
+                            on_demand: false,
                             touched: AtomicBool::new(false),
                             last_used: AtomicU64::new(crate::frame::current()),
                         },
@@ -1608,6 +1708,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
                         id,
                         wrap_id: next_wrap_id(),
                         owned: true,
+                        on_demand: false,
                         touched: AtomicBool::new(false),
                         last_used: AtomicU64::new(crate::frame::current()),
                     },
@@ -2744,6 +2845,7 @@ mod tests {
                         id: Some(at as u32 >> 16),
                         wrap_id: at as u64,
                         owned: true,
+                        on_demand: false,
                         touched: AtomicBool::new(false),
                         last_used: AtomicU64::new(0),
                     },

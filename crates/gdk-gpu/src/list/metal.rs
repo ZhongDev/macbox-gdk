@@ -5631,8 +5631,12 @@ mod tests {
             }
         };
         for wrapped in [false, true] {
-            if wrapped {
-                [from, to].into_iter().for_each(|b| crate::metal::memory::wrap(bytes(b).as_ptr() as usize, 1 << 16));
+            for at in [from, to].map(|b| bytes(b).as_ptr() as usize) {
+                if wrapped {
+                    crate::metal::memory::wrap(at, 1 << 16);
+                } else {
+                    crate::metal::memory::unwrap(at, 1 << 16);
+                }
             }
             bytes(to).fill(0x55);
             let mut r = Recording::default();
@@ -6395,6 +6399,73 @@ mod tests {
     #[test]
     fn a_clear_between_two_draws_of_an_unbound_target_runs_between_them() {
         a_clear_between_two_draws("a_clear_between_two_draws_of_an_unbound_target_runs_between_them", true);
+    }
+
+    /// What the CPU writes to a buffer placed in an upload heap a buffer copy
+    /// takes to one placed in another heap; with `wrapped`, the heaps' memory
+    /// wrapped for the GPU by hand first.
+    fn a_copy_between_placed_buffers(name: &str, wrapped: bool) {
+        use crate::resource::{test_heap, test_placed_buffer};
+        let Some((m, list)) = TestList::new(name) else { return };
+        const SIZE: usize = 1 << 20;
+        let [(from, src), (to, dst)] = [2, 1].map(|kind| test_placed_buffer(test_heap(SIZE as u64, kind), 1 << 16, 1 << 16));
+        if wrapped {
+            for at in [src, dst] {
+                crate::metal::memory::wrap(at as usize - (1 << 16), SIZE);
+            }
+        }
+        // SAFETY: each buffer's 64 KiB, touched while the GPU is idle.
+        let [src, dst] = [src, dst].map(|at| unsafe { std::slice::from_raw_parts_mut(at, 1 << 16) });
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i * 7 + 1) as u8;
+        }
+        copy_buffer_region(list.list, to, 0, from, 0, 1 << 16);
+        let mut recorded = Vec::new();
+        with_state(list.list, |r| recorded = kinds(r));
+        list.run(m);
+        let wrong = src.iter().zip(dst.iter()).filter(|(a, b)| a != b).count();
+        assert_eq!((recorded, wrong), (vec![crate::metal::stream::Kind::Copy as u64], 0), "commands recorded, bytes not copied");
+    }
+
+    #[test]
+    fn a_copy_between_placed_buffers_runs_in_memory_wrapped_by_hand() {
+        a_copy_between_placed_buffers("a_copy_between_placed_buffers_runs_in_memory_wrapped_by_hand", true);
+    }
+
+    #[test]
+    fn a_copy_between_placed_buffers_runs() {
+        a_copy_between_placed_buffers("a_copy_between_placed_buffers_runs", false);
+    }
+
+    /// A heap's memory is wrapped until the last of the heap and what is
+    /// placed in it goes, which waits for no work of the GPU's.
+    #[test]
+    fn a_heaps_memory_is_wrapped_until_it_is_freed() {
+        use crate::metal::{memory, queue};
+        use crate::resource::{test_heap, test_placed_buffer};
+        let name = "a_heaps_memory_is_wrapped_until_it_is_freed";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        // Not a whole number of pages.
+        const SIZE: u64 = (1 << 20) + 5;
+        let heap = test_heap(SIZE, 2);
+        let (buffer, at) = test_placed_buffer(heap, 1 << 16, 1 << 16);
+        let base = at as usize - (1 << 16);
+        assert!(memory::translate(base as u64, SIZE).is_some(), "used by the GPU");
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        release(heap);
+        assert!(!memory::range_unwrapped(at as usize, at as usize + (1 << 16)), "the buffer keeps the heap");
+        // Work queued that the worker is kept from.
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        *queue::BEFORE_EMPTY.lock().unwrap() = Some(Box::new(move || _ = may_go.recv_timeout(std::time::Duration::from_secs(3))));
+        queue::hold(base, Arc::new(Segment::default()));
+        let since = std::time::Instant::now();
+        release(buffer);
+        assert!(since.elapsed() < std::time::Duration::from_secs(1), "the release waited {:?}", since.elapsed());
+        let _ = go.send(());
+        assert!(memory::range_unwrapped(base, base + SIZE as usize), "unwrapped once freed");
     }
 
     /// D3D12 makes the pipeline `CreateCommandList` names current, as

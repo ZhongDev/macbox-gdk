@@ -725,6 +725,19 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// The wrap we made of it for Metal ([`wrap`]), which goes before it is
+    /// freed.
+    #[cfg(windows)]
+    wrap: Option<u64>,
+}
+
+/// Has the GPU see the memory at `at` on Metal, if it was asked for in whole
+/// 64 KiB pages (a descriptor heap's is not); a title's own commits are
+/// wrapped as they are made ([`crate::metal::memory::wrap_own`]).
+#[cfg(windows)]
+fn wrap(at: usize, layout: Layout, ours: bool) -> Option<u64> {
+    let whole = [at, layout.size(), layout.align()].iter().all(|&n| (n as u64).is_multiple_of(KIB_64));
+    (whole && crate::metal::on()).then(|| crate::metal::memory::wrap_own(at, layout.size(), ours)).flatten()
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -788,6 +801,8 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            #[cfg(windows)]
+            wrap: wrap(ptr.as_ptr() as usize, layout, false),
         })
     }
 
@@ -813,12 +828,19 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            #[cfg(windows)]
+            wrap: wrap(ptr.as_ptr() as usize, layout, true),
         })
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        // Without a wait: a title releases what the GPU is done with.
+        #[cfg(windows)]
+        if let Some(id) = self.wrap {
+            crate::metal::memory::unwrap_own(self.ptr.as_ptr() as usize, id);
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -853,8 +875,12 @@ pub(crate) extern "system" fn create_heap(
     if desc.alignment != 0 && !desc.alignment.is_power_of_two() {
         return E_INVALIDARG;
     }
+    // Whole pages, for [`wrap`].
+    let Some(size) = desc.size.checked_next_multiple_of(KIB_64) else {
+        return E_INVALIDARG;
+    };
     let info = AllocationInfo {
-        size: desc.size,
+        size,
         alignment: desc.alignment.max(KIB_64),
     };
     let memory = match Memory::new(info) {
@@ -3350,6 +3376,38 @@ pub(crate) fn test_map(this: This, range: Option<[usize; 2]>) {
     assert_eq!(out, resource(this).data());
 }
 
+/// A heap of `size` bytes, of `kind` (1: default, 2: upload).
+#[cfg(all(test, windows))]
+pub(crate) fn test_heap(size: u64, kind: u32) -> This {
+    let properties = HeapProperties { kind, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let desc = HeapDesc { size, properties, alignment: 0, flags: 0 };
+    let mut out = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &desc, &HEAP_IIDS[0], &mut out), S_OK);
+    out
+}
+
+/// A buffer of `width` bytes at `offset` in `heap`, and its mapping.
+#[cfg(all(test, windows))]
+pub(crate) fn test_placed_buffer(heap: This, offset: u64, width: u64) -> (This, *mut u8) {
+    let desc = ResourceDesc {
+        dimension: BUFFER,
+        alignment: 0,
+        width,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 0,
+    };
+    let (mut out, mut at) = (std::ptr::null(), std::ptr::null_mut());
+    assert_eq!(create_placed(std::ptr::null(), heap, offset, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+    assert_eq!(map(out, 0, std::ptr::null(), &mut at), S_OK);
+    (out, at)
+}
+
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
     let heap = HeapProperties {
@@ -3390,6 +3448,71 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that a view had wrapped over part of a resource's memory, or
+    /// over its neighbours' too, does not stand in for the resource's own wrap,
+    /// and the neighbours stay wrapped.
+    #[cfg(windows)]
+    #[test]
+    fn a_window_made_for_a_view_gives_way_to_a_resources_wrap() {
+        use crate::metal::memory;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let name = "a_window_made_for_a_view_gives_way_to_a_resources_wrap";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const PAGE: usize = 1 << 16;
+        let layout = Layout::from_size_align(4 * PAGE, PAGE).unwrap();
+        for ours in [false, true] {
+            // SAFETY: a fresh allocation, released below.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(at, 0);
+            assert!(memory::cover_committed(at as u64, 256));
+            assert_eq!(memory::first_gap(at as u64, 16 << 16), None, "one window over it all");
+            let own = wrap(at + 4 * PAGE, layout, ours).expect("a window is not the title's wrap");
+            assert_eq!(memory::first_gap(at as u64, 16 << 16), None, "the neighbours lost their window");
+            // A neighbour of ours comes and goes; the first keeps its wrap.
+            let other = wrap(at + 10 * PAGE, layout, true).unwrap();
+            memory::unwrap_own(at + 10 * PAGE, other);
+            assert!(memory::translate((at + 4 * PAGE) as u64, 4 << 16).is_some_and(|p| p.left >= 4 << 16));
+            memory::unwrap_own(at + 4 * PAGE, own);
+            assert!(memory::range_unwrapped(at + 4 * PAGE, at + 8 * PAGE));
+            memory::unwrap(at, 16 * PAGE);
+            // SAFETY: allocated above, in no wrap.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// Memory a title's allocator gave that the title had wrapped is not ours
+    /// to wrap or unwrap; what is not wrapped yet is.
+    #[cfg(windows)]
+    #[test]
+    fn only_memory_no_wrap_holds_is_wrapped_for_a_resource() {
+        use crate::metal::memory;
+        let name = "only_memory_no_wrap_holds_is_wrapped_for_a_resource";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let layout = Layout::from_size_align(1 << 20, 1 << 16).unwrap();
+        // SAFETY: the size is not zero.
+        let at = unsafe { alloc_zeroed(layout) } as usize;
+        memory::wrap(at, layout.size());
+        assert_eq!(wrap(at, layout, false), None, "the title's");
+        memory::unwrap(at, layout.size());
+        let id = wrap(at, layout, false).unwrap();
+        // The title wraps it anew: ours is gone, and its own stays.
+        memory::unwrap(at, layout.size());
+        memory::wrap(at, layout.size());
+        memory::unwrap_own(at, id);
+        assert!(memory::translate(at as u64, 1 << 20).is_some(), "another's wrap was removed");
+        memory::unwrap(at, layout.size());
+        assert_eq!(wrap(at, Layout::from_size_align(1 << 20, 64).unwrap(), true), None, "not asked for in pages");
+        assert!(memory::range_unwrapped(at, at + layout.size()));
+        // SAFETY: allocated above.
+        unsafe { dealloc(at as *mut u8, layout) };
+    }
 
     /// The swizzle mode a texture's memory is looked up by is its layout's,
     /// or the description's field where it has no layout.
