@@ -1095,6 +1095,7 @@ fn one_console_wave(p: &ir::Program, st: &Structured, threads: [u32; 3], exec: V
                 defs.insert(v, (b, i));
             }
             if let Fields::Valu(val) = &inst.fields
+                && whole_registers(val)
                 && inst.name() == "v_lshrrev_b32"
                 && let [Operand::Const(k @ 128..=192), Operand::Vector { reg, .. }] = val.src[..]
                 && ((k - 128) & 31) == 6
@@ -1117,7 +1118,7 @@ fn one_console_wave(p: &ir::Program, st: &Structured, threads: [u32; 3], exec: V
         let Fields::Valu(val) = &inst.fields else {
             return (all_waves, all_waves);
         };
-        let Some(cmp) = cmp_kind(inst.name()) else {
+        let Some(cmp) = cmp_kind(inst.name()).filter(|_| whole_registers(val)) else {
             return (all_waves, all_waves);
         };
         let [lhs, rhs] = &val.src[..] else {
@@ -1284,6 +1285,12 @@ fn one_console_wave(p: &ir::Program, st: &Structured, threads: [u32; 3], exec: V
         &mut Map::default(),
     );
     may_true.count_ones() <= 1
+}
+
+/// Whether the instruction reads its own lane's registers whole: no SDWA
+/// byte or word of one, no DPP read of another lane's.
+fn whole_registers(v: &crate::gfx10::Valu) -> bool {
+    v.sdwa.is_none() && v.dpp.is_none()
 }
 
 #[derive(Clone, Copy)]

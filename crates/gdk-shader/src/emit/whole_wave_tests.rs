@@ -751,6 +751,38 @@ fn a_region_in_a_loop_does_not_run_in_group_lockstep() {
     }
 }
 
+/// A compare of a byte of the thread id (SDWA) holds in more console waves
+/// than the same compare of all of it: in a group of 320 threads the low
+/// byte is below 64 in waves 0 and 4, so such a region is no single wave's.
+#[test]
+fn a_byte_of_the_thread_id_does_not_name_the_console_wave() {
+    let whole: [(&[u32], &str); 2] = [
+        (&WAVE_0, "v_cmpx_gt_u32 exec, 64, v0"),
+        // v3 = v0 >> 6 first.
+        (&[0x2C06_0086, 0x7DA4_0680], "v_cmpx_eq_u32 exec, 0, v3"),
+    ];
+    for (inside, compare) in whole {
+        let words = around(&one_wave_region(inside));
+        assert!(text(&words).iter().any(|t| t == compare), "{:#?}", text(&words));
+        assert!(in_lockstep(&words, 320), "{compare}");
+    }
+    let bytes: [(&[u32], &str); 2] = [
+        (&[0x7DA8_00F9, 0x0086_00C0], "v_cmpx_gt_u32"),
+        (&[0x2C06_00F9, 0x0086_0686, 0x7DA4_0680], "v_lshrrev_b32"),
+    ];
+    for (inside, name) in bytes {
+        let words = around(&one_wave_region(inside));
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let selected = gfx10::decode(&code).expect("decode").iter().any(|i| {
+            i.name() == Some(name)
+                && matches!(i.fields(true), gfx10::Fields::Valu(v)
+                    if v.sdwa.is_some_and(|s| s.src_sel[1] == 0 && s.src_sel[0] == 6))
+        });
+        assert!(selected, "{:#?}", text(&words));
+        assert!(!in_lockstep(&words, 320), "{name} of a byte");
+    }
+}
+
 /// Each lane stores its id and loads what another lane stored, with no
 /// barrier between: a program [`super::halves_order_sites`] reports.
 fn store_then_load() -> Vec<u32> {
