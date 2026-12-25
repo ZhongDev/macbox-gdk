@@ -28,8 +28,9 @@ thread left once the stream is released, and stops. To verify the wait for a ful
 buffer, run `tools/macos/tests/mmdevapi-spatial-stream-wait.sh`: like the mock-device
 test it needs the sources Wine was built from, not the patch installed, and plays nothing.
 
-`tools/macos/build-crossover-wine.sh` takes the files the patches change from the
-source archive again when a patch is newer than the one in an existing source tree.
+`tools/macos/build-crossover-wine.sh` takes the files that patches changed in an existing
+source tree from the source archive again before it applies the patches. A Wine of another
+CrossOver version is never changed in part: the script stops and says which folder to remove.
 
 ## Running a GDK Executable
 

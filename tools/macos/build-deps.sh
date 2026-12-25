@@ -13,11 +13,6 @@ JOBS="$(sysctl -n hw.ncpu)"
 . "${0:A:h}/native-build-tools.sh"
 x86() { arch -x86_64 /usr/bin/env PATH="$NATIVE_TOOLS:$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$@"; }
 
-if [[ -f $PREFIX/lib/libgnutls.30.dylib && -f $PREFIX/lib/libfreetype.6.dylib && -f $PREFIX/lib/libSDL2-2.0.0.dylib ]]; then
-  echo "libraries already built"
-  exit 0
-fi
-
 # Each entry is a tarball, its SHA-256 and the mirrors that serve it.
 DEPS=(
   "gmp-6.3.0.tar.xz a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 https://ftpmirror.gnu.org/gnu/gmp https://mirrors.kernel.org/gnu/gmp https://ftp.gnu.org/gnu/gmp"
@@ -26,6 +21,18 @@ DEPS=(
   "freetype-2.14.3.tar.xz 36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f https://downloads.sourceforge.net/project/freetype/freetype2/2.14.3 https://mirrors.sarata.com/non-gnu/freetype https://download.savannah.gnu.org/releases/freetype"
   "SDL2-2.32.10.tar.gz 5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165 https://github.com/libsdl-org/SDL/releases/download/release-2.32.10 https://www.libsdl.org/release"
 )
+# A tarball is kept once it is downloaded, so one that is missing is a version
+# that was never built here: every library is built again, as they link to each
+# other.
+for entry in $DEPS; do
+  [[ -f $SRC/${entry%% *} ]] && continue
+  rm -rf "$WORK" "$PREFIX"/lib/lib{gmp.10,nettle.8,gnutls.30,freetype.6,SDL2-2.0.0}.dylib
+  break
+done
+if [[ -f $PREFIX/lib/libgnutls.30.dylib && -f $PREFIX/lib/libfreetype.6.dylib && -f $PREFIX/lib/libSDL2-2.0.0.dylib ]]; then
+  echo "libraries already built"
+  exit 0
+fi
 mkdir -p "$SRC" "$WORK"
 # Each tarball is tried from every mirror in turn, and a broken download is
 # resumed. The checksum decides what is kept, so a mirror cannot change it.
@@ -49,8 +56,8 @@ common=(--host=x86_64-apple-darwin --build=aarch64-apple-darwin --prefix="$PREFI
 export CC="clang -arch x86_64" CXX="clang++ -arch x86_64"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" CPPFLAGS="-I$PREFIX/include" LDFLAGS="-L$PREFIX/lib"
 # build <library it installs> <source folder> <configure options>. A library
-# already in the prefix is kept, so a prefix from before a library was added
-# gets only that one built.
+# already in the prefix is kept, so a run after an interrupted one goes on
+# where that stopped.
 build() {
   local lib="$1" dir="$WORK/$2"; shift 2
   [[ -f $PREFIX/lib/$lib ]] && return

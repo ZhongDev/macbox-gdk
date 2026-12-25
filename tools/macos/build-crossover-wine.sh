@@ -11,13 +11,16 @@
 # bus, CoreAudio, win32u, Mac driver, mmdevapi, dbghelp and setupapi rebuilt,
 # and
 #   tools/macos/build-crossover-wine.sh --stamp
-# prints the patch/SDL2 stamp that setup.sh compares with the install's.
+# prints the stamp of the CrossOver version, the patches and the libraries
+# that setup.sh and run.sh compare with the install's.
 set -eu
 VERSION="${CROSSOVER_VERSION:-26.3.0}"
 ROOT="${0:A:h:h:h}"
 PATCHES=("${0:A:h}"/patches/*.patch(N))
-# Include SDL2 so setup.sh upgrades Wine installs built without it.
-stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; } | shasum -a 256 | cut -c1-64; }
+# The libraries' versions are in the stamp, so that a newer one reaches an
+# installed Wine.
+LIBS="$(sed -n 's/^  "\([^ ]*\.tar\.[^ ]*\) .*/\1/p' "$ROOT/tools/macos/build-deps.sh")"
+stamp() { print -r -- "$VERSION $({ cat "${PATCHES[@]}" /dev/null; print -r -- "$LIBS"; } | shasum -a 256 | cut -c1-64)"; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi
 DEPS_REAL="${DEPS:?set DEPS to an x86_64 prefix with FreeType, GnuTLS and SDL2}"
 # Wine's build splits flags at spaces, and both the project and the deps
@@ -29,8 +32,8 @@ ln -sfn "$ROOT/target" "$ALIAS/target"
 # The deps are copied, and each library's recorded path is pointed at the
 # copy, because a prefix built elsewhere may record a folder that is gone.
 DEPS="$ALIAS/target/deps"
-# Refresh a dependency copy made before SDL2 was added.
-if [[ ! -f $DEPS/.relinked || ! -f $DEPS/lib/libSDL2-2.0.0.dylib ]]; then
+# Refresh a copy of other versions.
+if [[ "$(cat "$DEPS/.relinked" 2> /dev/null)" != "$LIBS" || ! -f $DEPS/lib/libSDL2-2.0.0.dylib ]]; then
   rm -rf "$DEPS"
   ditto "$DEPS_REAL" "$DEPS"
   for lib in "$DEPS"/lib/*.dylib(.N); do
@@ -42,7 +45,7 @@ if [[ ! -f $DEPS/.relinked || ! -f $DEPS/lib/libSDL2-2.0.0.dylib ]]; then
     done
     codesign -f -s - "$lib" 2> /dev/null || true
   done
-  touch "$DEPS/.relinked"
+  print -r -- "$LIBS" > "$DEPS/.relinked"
 fi
 [[ -f $DEPS/lib/libSDL2-2.0.0.dylib ]] || { echo "$DEPS_REAL has no SDL2: build it with tools/macos/build-deps.sh" >&2; exit 1; }
 WORK="$ALIAS/target/crossover"
@@ -52,7 +55,7 @@ BREW="${BREW:-/opt/homebrew}"
 . "${0:A:h}/native-build-tools.sh"
 x86() { arch -x86_64 /usr/bin/env PATH="$NATIVE_TOOLS:$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$@"; }
 
-mkdir -p "$WORK" "$OBJ"
+mkdir -p "$WORK"
 TAR="$WORK/crossover-sources-$VERSION.tar.gz"
 verify_source_tar() {
   [[ $VERSION != 26.3.0 ]] ||
@@ -68,20 +71,10 @@ fetch_source_tar() {
     mv "$partial" "$TAR"
   )
 }
-if [[ ! -d $WORK/sources/wine ]]; then
-  fetch_source_tar
-  tar -xzf "$TAR" -C "$WORK"
-fi
-SRC="$WORK/sources/wine"
-
-# CrossOver's win32u names libvulkan even when Wine is built without
-# Vulkan. A fallback name lets it compile, and loading it then fails
-# cleanly at run time. D3DMetal does not use Vulkan.
-VK="$SRC/dlls/win32u/vulkan.c"
-if ! grep -q 'macbox-gdk fallback' "$VK"; then
-  printf '%s\n' '/* macbox-gdk fallback */' '#ifndef SONAME_LIBVULKAN' '#define SONAME_LIBVULKAN "libvulkan.1.dylib"' '#endif' | cat - "$VK" > "$VK.new"
-  mv "$VK.new" "$VK"
-fi
+# The files the patches change. FILES keeps those that patches in this source
+# changed, some of which may be gone from the repository since.
+patched() { grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | sort -u; }
+FILES="$WORK/sources/.macbox-files"
 
 # An installed Wine has D3DMetal's DLLs copied over Wine's own, and make
 # install would put Wine's back. Rebuild the server, the ntdll, HID bus,
@@ -93,7 +86,12 @@ fi
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
-  outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' |
+  # Parts of one version do not work in a Wine of another. A stamp from before
+  # they named the version is of 26.3.0.
+  have="$(cat "$PREFIX/.macbox-patches" 2> /dev/null || true)"
+  [[ $have == *' '* ]] || have="26.3.0 $have"
+  [[ ${have%% *} == $VERSION ]] || { echo "the installed Wine is CrossOver ${have%% *}, not $VERSION: remove $PREFIX and run ./setup.sh again" >&2; exit 1; }
+  outside=($({ patched; cat "$FILES" 2> /dev/null; } | sort -u |
     grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/ntdll/sync\.c$' \
       -e '^dlls/ntdll/loader\.c$' -e '^dlls/ntdll/ntdll_misc\.h$' \
       -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' -e '^dlls/mmdevapi/spatialaudio\.c$' \
@@ -103,30 +101,56 @@ if [[ -x $PREFIX/bin/wine ]]; then
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 
-# Each patch goes in once: one that already reverses cleanly is in. A patch
-# is applied only after a dry run shows all of it applies. One that neither
-# applies nor reverses has changed since it went into this source, or a patch
-# to the same file has, so the files the patches change are taken from the
-# source archive again and patched afresh. If it still does not apply, the
-# build stops.
-misfit() {
-  local p
-  for p in $PATCHES; do
-    patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
-    patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { print -r -- "${p:t}"; return; }
-    echo "applying ${p:t}" >&2
-    patch -d "$SRC" -p1 -f -s < "$p" >&2 || { print -r -- "${p:t}"; return; }
-  done
-}
-bad="$(misfit)"
-if [[ -n $bad ]]; then
-  echo "$bad does not fit this source, taking the patched files from ${TAR:t} again"
+# The source is unpacked beside its place and moved there whole, so that an
+# interrupted run leaves no part of one. Another version's source goes, and the
+# build folder with it: its objects and Makefile are of that source. A source
+# without a version is from before it was kept, of 26.3.0.
+if [[ ! -d $WORK/sources/wine || "$(cat "$WORK/sources/.macbox-version" 2> /dev/null || print 26.3.0)" != $VERSION ]]; then
   fetch_source_tar
-  tar -xzf "$TAR" -C "$WORK" $(grep -h '^+++ ' "${PATCHES[@]}" | awk '{sub(/^b\//, "sources/wine/", $2); print $2}' | sort -u)
-  bad="$(misfit)"
-  [[ -z $bad ]] || { echo "$bad does not apply to CrossOver $VERSION" >&2; exit 1; }
+  new="$WORK/sources.part"
+  rm -rf "$new"
+  mkdir "$new"
+  tar -xzf "$TAR" -C "$new" || { rm -rf "$new"; exit 1; }
+  print -r -- "$VERSION" > "$new/sources/.macbox-version"
+  : > "$new/sources/.macbox-files"
+  rm -rf "$WORK/sources" "$OBJ"
+  mv "$new/sources" "$WORK/sources"
+  rmdir "$new"
+fi
+SRC="$WORK/sources/wine"
+
+# The files that patches in this source changed are taken from the archive
+# again and all patches go in afresh, so nothing of a removed or changed one
+# stays. -m dates the files now: make would keep the objects of one that no
+# patch changes any more. A source without the list is from before it was kept,
+# with patches to the files that they change now. The list is written before
+# any patch goes in, so that the next run makes good an interrupted one.
+# shortcut: the archive does not have a file that a patch adds, so tar would
+# stop here at the next run; leave such files out when a patch adds one.
+[[ -f $FILES ]] || patched > "$FILES"
+old=(${(f)"$(cat "$FILES")"})
+{ print -rl -- $old; patched; } | sed '/^$/d' | sort -u > "$FILES.new"
+mv "$FILES.new" "$FILES"
+if (( ${#old} )); then
+  fetch_source_tar
+  tar -xmzf "$TAR" -C "$WORK" sources/wine/$^old
+fi
+for p in $PATCHES; do
+  echo "applying ${p:t}"
+  patch -d "$SRC" -p1 -f -s < "$p" >&2 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
+done
+patched > "$FILES"
+
+# CrossOver's win32u names libvulkan even when Wine is built without
+# Vulkan. A fallback name lets it compile, and loading it then fails
+# cleanly at run time. D3DMetal does not use Vulkan.
+VK="$SRC/dlls/win32u/vulkan.c"
+if ! grep -q 'macbox-gdk fallback' "$VK"; then
+  printf '%s\n' '/* macbox-gdk fallback */' '#ifndef SONAME_LIBVULKAN' '#define SONAME_LIBVULKAN "libvulkan.1.dylib"' '#endif' | cat - "$VK" > "$VK.new"
+  mv "$VK.new" "$VK"
 fi
 
+mkdir -p "$OBJ"
 cd "$OBJ"
 # Reconfigure a cached build that was made without SDL2.
 if [[ ! -f Makefile ]] || ! grep -q '^#define SONAME_LIBSDL2 ' include/config.h 2> /dev/null; then
@@ -172,15 +196,15 @@ if (( installed )); then
   install -m 755 dlls/winecoreaudio.drv/winecoreaudio.so "$PREFIX/lib/wine/x86_64-unix/winecoreaudio.so"
   install -m 755 dlls/win32u/win32u.so "$PREFIX/lib/wine/x86_64-unix/win32u.so"
   install -m 755 dlls/winemac.drv/winemac.so "$PREFIX/lib/wine/x86_64-unix/winemac.so"
-  # Replace the inode so Rosetta cannot retain an old cached code signature.
-  install -m 755 "$DEPS/lib/libSDL2-2.0.0.dylib" "$PREFIX/lib/"
 else
   echo "building CrossOver Wine"
   x86 make -j"$(sysctl -n hw.ncpu)" > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
   x86 make install > install.log 2>&1
-  for lib in gmp.10 nettle.8 hogweed.6 gnutls.30 freetype.6 SDL2-2.0.0; do
-    install -m 755 "$DEPS/lib/lib$lib.dylib" "$PREFIX/lib/"
-  done
 fi
+# install replaces the inode, so Rosetta cannot retain an old cached code
+# signature.
+for lib in gmp.10 nettle.8 hogweed.6 gnutls.30 freetype.6 SDL2-2.0.0; do
+  install -m 755 "$DEPS/lib/lib$lib.dylib" "$PREFIX/lib/"
+done
 stamp > "$PREFIX/.macbox-patches"
 echo "installed in $PREFIX"
