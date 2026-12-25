@@ -360,13 +360,20 @@ impl Port {
                             let canceled = task.is_canceled();
                             task.run(canceled);
                         }
-                        None if Arc::strong_count(&worker) == 1 => break,
+                        None if worker.is_done() => break,
                         None => {}
                     }
                 }
             });
         }
         port
+    }
+
+    /// Whether only the caller holds the port and nothing is left to run.
+    /// The tasks are looked at second: the last queue may have submitted one
+    /// just before it went, and nothing can be submitted after that.
+    fn is_done(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) == 1 && lock(&self.tasks).is_empty()
     }
 
     /// Queues or runs `task`; gives it back if its queue was terminated,
@@ -3851,6 +3858,21 @@ mod terminate_tests {
     }
 
     extern "system" fn nothing(_: *mut c_void, _: bool) {}
+
+    /// A callback queued just before the last queue on a port went is still
+    /// there to run, so a serialized port's worker does not end yet.
+    #[test]
+    fn a_port_with_a_callback_left_is_not_done() {
+        // Manual, so no worker takes the callback or holds the port.
+        let port = Port::new(Mode::Manual);
+        let q = Queue::new([port.clone(), port.clone()]);
+        assert_eq!(q.submit(WORK, 0, Task::new(std::ptr::null_mut(), nothing)), S_OK);
+        assert!(!port.is_done(), "a queue still uses it");
+        drop(q);
+        assert!(!port.is_done(), "the callback would be lost");
+        port.take(0, || false).unwrap().run(false);
+        assert!(port.is_done());
+    }
 
     /// Queued callbacks hold the queue's accounting, not the queue: closing
     /// the last handle frees the queue and its ports at once.
