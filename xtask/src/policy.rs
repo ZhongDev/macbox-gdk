@@ -268,11 +268,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if ext.as_deref() == Some("patch") && has_binary_patch(content) {
         problems.push("a binary patch (embedded data)".to_owned());
     }
+    let run = longest_encoded_run(content);
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if let Some(run) = longest_encoded_run(content)
-        && run > MAX_ENCODED_RUN
-    {
+    } else if run > MAX_ENCODED_RUN {
         problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
     } else {
         let digits = longest_hex_literal_run(content);
@@ -293,10 +292,25 @@ fn has_binary_patch(content: &[u8]) -> bool {
         .any(|line| line.starts_with(b"GIT binary patch"))
 }
 
-/// Longest run of characters that could be hex or base64 payload.
-fn longest_encoded_run(content: &[u8]) -> Option<usize> {
+/// Longest run of characters that could be hex or base64 payload. Lines of
+/// nothing else, one after the other, are one run: `base64` and `xxd -p` wrap
+/// their output. (Quotes, commas and backslashes around a line, as in a list
+/// of strings, and a patch's `+` do not count.)
+fn longest_encoded_run(content: &[u8]) -> usize {
+    // Shorter lines are words and numbers.
+    const WRAPPED: usize = 40;
     let is_payload = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
-    content.split(|b| !is_payload(b)).map(<[u8]>::len).max()
+    let inside = |b: &u8| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b'\\' | b'+');
+    let (mut wrapped, mut longest) = (0, 0);
+    for line in content.split(|&b| b == b'\n') {
+        let from = line.iter().position(inside).unwrap_or(0);
+        let to = line.iter().rposition(inside).map_or(0, |i| i + 1);
+        let whole = to - from >= WRAPPED && line[from..to].iter().all(is_payload);
+        wrapped = if whole { wrapped + to - from } else { 0 };
+        let run = line.split(|b| !is_payload(b)).map(<[u8]>::len).max().unwrap_or(0);
+        longest = longest.max(wrapped).max(run);
+    }
+    longest
 }
 
 /// Most hex digits in `\xNN` escapes or `0x` literals with only commas,
@@ -439,6 +453,24 @@ mod tests {
     fn rejects_data_smuggled_into_text() {
         let blob = format!("const DATA: &str = \"{}\";", "A1".repeat(400));
         assert!(!check("src/blob.rs", blob.as_bytes()).is_empty());
+    }
+
+    /// As `base64` and `xxd -p` write 1 KiB: in lines of 76 and of 60.
+    #[test]
+    fn rejects_data_wrapped_into_lines() {
+        const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let base64: String = synthetic(1368).map(|b| char::from(DIGITS[b as usize % 64])).collect();
+        let hex: String = synthetic(1024).map(|b| format!("{b:02x}")).collect();
+        for (data, width) in [(base64, 76), (hex, 60)] {
+            let lines: Vec<&str> = (0..data.len()).step_by(width).map(|at| &data[at..data.len().min(at + width)]).collect();
+            assert!(!check("notes.txt", lines.join("\n").as_bytes()).is_empty(), "{width}");
+            assert!(!check("notes.md", lines.join("\r\n    ").as_bytes()).is_empty(), "{width}, indented");
+            assert!(!check("p.patch", format!("+{}\n", lines.join("\n+")).as_bytes()).is_empty(), "{width}, patch");
+            let strings = format!("const DATA: &[&str] = &[\n    \"{}\",\n];\n", lines.join("\",\n    \""));
+            assert!(!check("data.rs", strings.as_bytes()).is_empty(), "{width}, strings");
+            // A few such lines, as a list of checksums has, are no payload.
+            assert!(check("notes.txt", lines[..6].join("\n").as_bytes()).is_empty(), "{width}, short");
+        }
     }
 
     /// Synthetic bytes, never game data.
