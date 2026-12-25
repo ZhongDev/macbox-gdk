@@ -1871,6 +1871,9 @@ fn queue(this: QueueRef, command: Command) {
             }
             let reads = lanes.submit(id);
             scheduler.wake(&lanes, reads);
+            // Entries with no read before them are done already, and no
+            // read may be left to end the wait below.
+            continue;
         } else if !lane.auto_submit && !lane.unsubmitted.is_empty() {
             // mac: full of requests that wait for a Submit the title cannot
             // make while it waits here (`MACBOX_DSTORAGE_OPTIONS`).
@@ -1880,6 +1883,9 @@ fn queue(this: QueueRef, command: Command) {
             }
             let reads = lanes.submit(id);
             scheduler.wake(&lanes, reads);
+            // Entries with no read before them are done already, and no
+            // read may be left to end the wait below.
+            continue;
         }
         lanes = scheduler.wait_finished(lanes);
     }
@@ -4418,6 +4424,45 @@ mod tests {
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
         queue
+    }
+
+    /// A full queue of status entries alone, with auto-submit off or held for
+    /// a Submit, completes them and takes the next: with no read to finish,
+    /// nothing would end a wait for room. (Another test's read would, so this
+    /// shows the fault only with one test thread.)
+    #[test]
+    fn a_full_queue_without_reads_takes_the_next_entry() {
+        for held in [false, true] {
+            let (queue, array) = (small_queue(4), status_array(4));
+            // SAFETY: the queue just created.
+            let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+            let lane = |change: &dyn Fn(&mut Lane)| {
+                change(scheduler().unwrap().lock().lanes.get_mut(&id).unwrap());
+            };
+            lane(&|lane| lane.auto_submit = false);
+            for index in 0..3 {
+                enqueue_status(queue, array, index);
+            }
+            if held {
+                lane(&|lane| {
+                    let commands = std::mem::take(&mut lane.unsubmitted);
+                    lane.held = commands.into_iter().map(|c| (None, c)).collect();
+                });
+            }
+            let (done, enqueued) = std::sync::mpsc::channel();
+            let (at, statuses) = (queue as usize, array as usize);
+            std::thread::spawn(move || {
+                enqueue_status(at as *mut c_void, statuses as *mut c_void, 3);
+                let _ = done.send(());
+            });
+            let taken = enqueued.recv_timeout(Duration::from_secs(5));
+            assert!(taken.is_ok(), "still waiting for room (held: {held})");
+            void(queue, 0x30);
+            for index in 0..4 {
+                assert_eq!(wait(array, index), S_OK);
+            }
+            void(queue, 0x40);
+        }
     }
 
     #[test]
