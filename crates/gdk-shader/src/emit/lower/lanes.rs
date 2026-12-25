@@ -79,6 +79,8 @@ impl<'a> Lower<'a> {
             Atom::Opaque(v) if self.console_lanes => {
                 let hi = match self.pair_high(v) {
                     Some(h) => Some(self.get(h)?),
+                    // Lanes 32 to 63 would test the low dword.
+                    None if self.x.native.wave64 => return Err("an opaque lane mask"),
                     None => None,
                 };
                 let lo = self.get(v)?;
@@ -160,10 +162,16 @@ impl<'a> Lower<'a> {
     }
 
     /// The value of the high dword of the wave64 register pair whose low
-    /// dword holds `lo` (none in wave32).
+    /// dword holds `lo` (none in wave32, or where two uses pair it with
+    /// different ones).
     fn pair_high(&self, lo: Value) -> Option<Value> {
         if !self.x.native.wave64 {
             return None;
+        }
+        // The pair as its uses read it: another instruction may have
+        // written the high dword since.
+        if self.x.st.other.contains_key(&lo) {
+            return self.x.st.other_highs.get(&lo).copied();
         }
         let p = self.x.p;
         let pick = |reg: Reg| match reg {
@@ -188,11 +196,7 @@ impl<'a> Lower<'a> {
             .iter()
             .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
         let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
-        // Mac (`exchange`): a pair written one dword at a time is the pair
-        // its uses read.
-        let paired = || self.x.st.other_highs.get(&lo).copied();
         inst.write(pick(reg)?)
-            .or_else(|| self.x.mac.exchange.then(paired).flatten())
     }
 
     pub(super) fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {

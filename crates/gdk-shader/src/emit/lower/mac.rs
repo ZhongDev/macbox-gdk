@@ -156,10 +156,7 @@ pub(crate) struct Mac {
     pub whole_wave_no_lds: bool,
     /// In halves, a read across them in a block every lane runs once is
     /// handed over through group-shared memory, exact across the halves
-    /// ([`super::exchange`], `emit::Options::halves_exchange`). Also: a
-    /// lane mask held as a number whose two dwords different instructions
-    /// write is tested by both ([`Lower::pair_high`]), not by the low one
-    /// alone.
+    /// ([`super::exchange`], `emit::Options::halves_exchange`).
     pub exchange: bool,
     /// A size query on a writable image (`getDimensions`) asks for level 0
     /// instead of an undefined level (`emit::Options::uav_size_level0`).

@@ -119,6 +119,27 @@ fn numeric_mask() -> Vec<u32> {
     w
 }
 
+/// [`numeric_mask`], then its high dword cleared and the select made again
+/// (at `+4`): one low dword in two masks.
+fn two_high_dwords() -> Vec<u32> {
+    let mut w = numeric_mask();
+    w.pop();
+    w.push(sop1(7, 0x03, 128)); // s_mov_b32 s7, 0
+    w.extend(vop3(6, V_CNDMASK_B32, k(0), v(0), 6)); // v_cndmask_b32 v6, 0, v0, s[6:7]
+    w.extend(store(6, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`numeric_mask`] with both dwords cleared by one instruction, and the
+/// high one then written again.
+fn high_dword_written_again() -> Vec<u32> {
+    let mut w = numeric_mask();
+    let low = w.iter().position(|&x| x == sop1(6, 0x03, 128)).expect("s_mov_b32 s6, 0");
+    w[low] = sop1(6, 0x04, 128); // s_mov_b64 s[6:7], 0
+    w
+}
+
 /// A read that only some lanes reach: the lanes whose thread id is not 5
 /// read lane 40 under a branch.
 fn under_a_branch() -> Vec<u32> {
@@ -490,27 +511,46 @@ fn lane_reads_take_turns_whatever_is_handed_over_between() {
 }
 
 /// A numeric mask whose dwords two instructions write is known as a pair
-/// from its use, and with the setting the lane tests the dword of its own
-/// half instead of the low one for every lane: another translation, in
-/// halves and on a host of 64-lane waves alike. (The builder's prefix sums
-/// end with this mask: without the high dword the upper half never adds
-/// the lower half's total.)
+/// from its use, and the lane tests the dword of its own half, with the
+/// setting or without, in halves and on a host of 64-lane waves alike. (The
+/// builder's prefix sums end with this mask: without the high dword the
+/// upper half never adds the lower half's total.)
 #[test]
 fn a_numeric_mask_written_a_dword_at_a_time_keeps_its_high_dword() {
-    for words in [numeric_mask(), upper_half_adds_lane_31()] {
+    for words in [numeric_mask(), upper_half_adds_lane_31(), high_dword_written_again()] {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = ir::build(&code, true, 32).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         assert_eq!(st.other_highs.len(), 1);
     }
-    let words = numeric_mask();
     for host_wave32 in [true, false] {
-        let dxil = |mac| {
-            lowered(&words, 64, 0, host_wave32, false, mac)
+        let dxil = |words: &[u32], mac| {
+            lowered(words, 64, 0, host_wave32, false, mac)
                 .expect("translates")
                 .dxil
         };
-        assert_ne!(dxil(exchange()), dxil(Mac::default()));
+        let mut low_only = numeric_mask();
+        low_only.retain(|&x| x != sop1(7, 0x03, 193));
+        low_only.insert(PROLOGUE.len(), sop1(7, 0x03, 128)); // s_mov_b32 s7, 0
+        let want = dxil(&numeric_mask(), exchange());
+        assert_ne!(want, dxil(&low_only, exchange()));
+        assert!(want == dxil(&numeric_mask(), Mac::default()), "without the setting");
+        assert!(want == dxil(&high_dword_written_again(), exchange()), "written again");
+    }
+}
+
+/// One low dword in two masks with different high ones: which one a lane of
+/// the upper half would test is not known, so the program is refused, not
+/// given the low dword's bit.
+#[test]
+fn a_low_dword_in_two_masks_is_refused() {
+    for host_wave32 in [true, false] {
+        for mac in [Mac::default(), exchange()] {
+            let e = lowered(&two_high_dwords(), 64, 0, host_wave32, false, mac)
+                .err()
+                .expect("refused");
+            assert!(e.to_string().contains("an opaque lane mask"), "{e}");
+        }
     }
 }
 
@@ -794,7 +834,9 @@ mod gpu {
     #[test]
     fn a_numeric_mask_selects_the_upper_half_on_every_gpu() {
         let want: Vec<u32> = (0..64).map(|l| if l < 32 { 0 } else { l }).collect();
-        let failed = differences("numeric mask", &numeric_mask(), 64, 1, &want);
+        let mut failed = differences("numeric mask", &numeric_mask(), 64, 1, &want);
+        let again = high_dword_written_again();
+        failed.extend(differences("high dword written again", &again, 64, 1, &want));
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
