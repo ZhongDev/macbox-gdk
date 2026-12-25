@@ -379,7 +379,8 @@ pub(crate) fn buffer_summary(name: &str, bytes: &[u8]) -> String {
 /// digits; a shorter prefix matches every hash it starts), or
 /// `name:<text>` for shaders whose debug name ([`debug_name`]) holds that
 /// text (any case); comma- or space-separated. `size:<W>x<H>` names
-/// textures instead ([`Filter::wants_size`]). Other words (not hex
+/// textures instead ([`Filter::wants_size`]), `volumes` every 3D one, and
+/// `frames:<n>` takes that many frames in a row. Other words (not hex
 /// digits) are left out with a warning, so stray text in `go` does not
 /// arm a filter by accident. A pass matches when one of its stages does.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -388,9 +389,15 @@ pub(crate) struct Filter {
     hashes: Vec<String>,
     names: Vec<String>,
     sizes: Vec<[u32; 2]>,
+    /// 3D textures of any size that a barrier moves on from a write.
+    pub(crate) volumes: bool,
+    frames: Option<u32>,
 }
 
 impl Filter {
+    /// Frames in a row one snapshot takes at most.
+    const FRAMES: u32 = 16;
+
     /// `text` as a filter; `None` when it names nothing.
     pub(crate) fn parse(text: &str) -> Option<Filter> {
         let mut f = Filter::default();
@@ -403,13 +410,17 @@ impl Filter {
                 }
             } else if let Some(size) = word.strip_prefix("size:").and_then(|s| s.split_once('x')).and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])) {
                 f.sizes.push(size);
+            } else if word == "volumes" {
+                f.volumes = true;
+            } else if let Some(n) = word.strip_prefix("frames:").and_then(|n| n.parse().ok()).filter(|n| (1..=Self::FRAMES).contains(n)) {
+                f.frames = Some(n);
             } else if word.chars().all(|c| c.is_ascii_hexdigit()) {
                 f.hashes.push(word.to_ascii_lowercase());
             } else {
-                tracing::warn!(word, "metal snapshot: a filter word that is neither hex digits, `*`, `name:<text>` nor `size:<W>x<H>`; left out");
+                tracing::warn!(word, "metal snapshot: a filter word that is neither hex digits, `*`, `name:<text>`, `size:<W>x<H>`, `volumes` nor `frames:<1 to 16>`; left out");
             }
         }
-        (f.all || !f.hashes.is_empty() || !f.names.is_empty() || !f.sizes.is_empty()).then_some(f)
+        (f.all || !f.hashes.is_empty() || !f.names.is_empty() || !f.sizes.is_empty() || f.volumes).then_some(f)
     }
 
     /// Whether a pass whose stages have shader hashes `hashes` and, those
@@ -429,6 +440,11 @@ impl Filter {
     /// larger (titles pad them).
     pub(crate) fn wants_size(&self, width: u32, height: u32) -> bool {
         self.sizes.iter().any(|&[w, h]| (w..=w.saturating_add(w / 8)).contains(&width) && (h..=h.saturating_add(h / 8)).contains(&height))
+    }
+
+    /// How many frames in a row it takes.
+    pub(crate) fn frames(&self) -> u32 {
+        self.frames.unwrap_or(1)
     }
 
     /// Whether it names passes by debug name.
@@ -890,6 +906,11 @@ mod tests {
         assert!(!sized.wants_size(320, 180) && !sized.wants_size(1280, 720) && !sized.wants_size(640, 720));
         assert!(!sized.matches(["0011223344556677"], []) && !all.wants_size(640, 360), "textures and passes are named apart");
         assert_eq!(Filter::parse("size:640"), None);
+        assert!(!sized.volumes && sized.frames() == 1);
+        let burst = Filter::parse("volumes frames:4").expect("a filter");
+        assert!(burst.volumes && burst.frames() == 4 && !burst.wants_size(640, 360));
+        assert_eq!(Filter::parse("frames:4"), None, "a count alone names nothing");
+        assert_eq!(Filter::parse("volumes frames:0 frames:17").expect("a filter").frames(), 1, "out of range");
         assert_eq!(Filter::parse("go\nnow, please"), None, "words that are not hex digits name nothing");
         assert_eq!(Filter::parse("snap 00ff"), Filter::parse("00ff"), "and are left out");
     }

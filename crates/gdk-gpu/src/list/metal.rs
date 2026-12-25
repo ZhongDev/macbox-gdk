@@ -3681,9 +3681,9 @@ impl Recording {
         }
     }
 
-    /// `MACBOX_SNAP_DIR` dumps by size (`size:<W>x<H>`): copies of those of
-    /// the resources a barrier call moves on from a write that are textures
-    /// of a size named, labelled with the pipeline bound last.
+    /// `MACBOX_SNAP_DIR` dumps by size (`size:<W>x<H>`, `volumes`):
+    /// copies of those of the resources a barrier call moves on from a write
+    /// that are textures of a size named, or 3D, labelled with the pipeline bound last.
     fn snap_written(&mut self, written: &[usize]) {
         use crate::metal::snap;
         let Some(m) = crate::metal::metal() else { return };
@@ -3691,7 +3691,7 @@ impl Recording {
         for (i, &res) in written.iter().enumerate() {
             if !written[..i].contains(&res)
                 && let Some(t) = crate::metal::texture::existing(res as This)
-                && snap::wants_size(t.width, t.height)
+                && snap::wants_texture(&t)
             {
                 self.snap_view(&crate::descriptor::View::Unordered(res, 0, None), format!("t{:x}", t.handle), &mut parts, &mut notes);
             }
@@ -7389,6 +7389,56 @@ mod tests {
         assert_eq!(dumps.len(), 1, "one texture, at one barrier");
         assert!(dumps[0].ran());
         assert!(dumps[0].item(0).chunks(256).all(|row| row[..96].chunks(4).all(|t| t == 77u32.to_le_bytes())));
+    }
+
+    /// `volumes` snapshots: a 3D texture of any size is dumped whole, layer
+    /// after layer, at the barrier that moves it on from a write; a 2D one
+    /// is not.
+    #[test]
+    fn a_barrier_dumps_written_volumes_whole() {
+        use crate::barrier_groups::{self as bg, Group, TextureRecord};
+        use crate::metal::snap;
+        let name = "a_barrier_dumps_written_volumes_whole";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let _guard = snap::test_guard();
+        snap::arm(crate::snap_image::Filter::parse("volumes").expect("a filter"));
+        const R32_UINT: u32 = 42;
+        const DEPTH: u32 = 20; // more layers than a view's dump takes
+        let volume = crate::resource::test_volume(8, 4, DEPTH as u16, R32_UINT, 4);
+        let flat = crate::resource::test_texture_flagged(8, 4, R32_UINT, 1, 1, 1, 4);
+        let t = crate::metal::texture::texture(volume).expect("volume");
+        crate::metal::texture::texture(flat).expect("texture");
+        let texels: Vec<u32> = (0..DEPTH).flat_map(|z| [100 + z; 32]).collect();
+        let source = m.new_buffer(texels.len() * 4).expect("buffer");
+        // SAFETY: a shared buffer of that many bytes, not in use yet.
+        unsafe { std::ptr::copy_nonoverlapping(texels.as_ptr(), source.cpu as *mut u32, texels.len()) };
+        let mut r = new_recording();
+        r.current.stream.upload(source.handle, 0, 32, 128, t.handle, 0, 0, [0; 3], [8, 4, DEPTH]);
+        let records = [flat, volume].map(|res| TextureRecord {
+            sync: [0x80, 0x80],
+            access: [0x10, 0x80], // UNORDERED_ACCESS to SHADER_RESOURCE
+            layout: [3, 6],
+            resource: res as usize,
+            subresources: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 0,
+        });
+        let g = [Group { kind: bg::TEXTURE, count: 2, records: records.as_ptr().cast() }];
+        r.barrier_groups(1, g.as_ptr().cast(), false);
+        run(m, r);
+        assert_eq!(m.errors(), 0);
+        let dumps = snap::disarm();
+        assert_eq!(dumps.len(), 1);
+        assert!(dumps[0].ran());
+        let bytes = dumps[0].item(0);
+        assert_eq!(bytes.len(), 256 * 4 * DEPTH as usize, "every layer, nothing else");
+        for (z, layer) in bytes.chunks(256 * 4).enumerate() {
+            let want = (100 + z as u32).to_le_bytes();
+            assert!(layer.chunks(256).all(|row| row[..32].chunks(4).all(|t| t == want)), "layer {z}");
+        }
+        m.release(source.handle);
     }
 
     /// Runs a list's segments on the GPU.

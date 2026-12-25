@@ -3281,14 +3281,7 @@ pub(crate) fn test_texture_sampled(
     flags: u32,
     samples: u32,
 ) -> This {
-    let heap = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 0,
-        visible_nodes: 0,
-    };
-    let desc = ResourceDesc {
+    test_committed(&ResourceDesc {
         dimension: 3,
         alignment: 0,
         width,
@@ -3300,13 +3293,42 @@ pub(crate) fn test_texture_sampled(
         sample_quality: 0,
         layout,
         flags,
+    })
+}
+
+/// A 3D texture of one level and `depth` layers with resource `flags`.
+#[cfg(all(test, windows))]
+pub(crate) fn test_volume(width: u64, height: u32, depth: u16, format: u32, flags: u32) -> This {
+    test_committed(&ResourceDesc {
+        dimension: 4,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: depth,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags,
+    })
+}
+
+#[cfg(all(test, windows))]
+fn test_committed(desc: &ResourceDesc) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(
         std::ptr::null(),
         &heap,
         0,
-        &desc,
+        desc,
         0,
         std::ptr::null(),
         &RESOURCE_IIDS[0],

@@ -23,7 +23,9 @@
 //! a line each in `summary.txt`; a pass whose list did not run before that
 //! present is listed as such, not saved as zeros. `size:<W>x<H>` also
 //! copies every texture of about that size at each enhanced barrier that
-//! moves it on from a write, which finds what heap-indexed views wrote.
+//! moves it on from a write, which finds what heap-indexed views wrote;
+//! `volumes` every 3D one, whole, as one `.bin`. `frames:<n>` takes `n`
+//! frames in a row.
 //!
 //! The copies are encoded on the submit worker right before the present,
 //! so they follow the frame's work on the GPU; decoding, hashing and
@@ -65,6 +67,18 @@ pub(crate) struct Snaps {
     poll: Mutex<Poll>,
     /// A snapshot is being written (or the trigger could not be cleared).
     busy: AtomicBool,
+    burst: Mutex<Burst>,
+}
+
+/// The frames in a row one `go` takes (`frames:<n>`).
+#[derive(Default)]
+struct Burst {
+    filter: Option<Filter>,
+    /// Frames still to arm after the armed one.
+    more: u32,
+    /// Frames not written yet: `go` goes with the last.
+    writing: u32,
+    files: Vec<PathBuf>,
 }
 
 fn snaps() -> Option<&'static Snaps> {
@@ -147,7 +161,7 @@ pub(crate) struct Due {
 impl Snaps {
     /// Snapshots into `dir` (checked outside the source tree by the caller).
     pub(crate) fn new(dir: PathBuf) -> Snaps {
-        Snaps { dir, poll: Mutex::new(Poll::new(EVERY)), busy: AtomicBool::new(false) }
+        Snaps { dir, poll: Mutex::new(Poll::new(EVERY)), busy: AtomicBool::new(false), burst: Mutex::default() }
     }
 
     /// [`before_present`] at `now`. Pass dumps are armed and disarmed here,
@@ -157,6 +171,14 @@ impl Snaps {
         // Passes armed at the title's last present: their frame is this one.
         if ARMED.load(Ordering::Acquire) {
             let passes = disarm();
+            let mut burst = self.burst();
+            if burst.more > 0
+                && let Some(filter) = burst.filter.clone()
+            {
+                burst.more -= 1;
+                arm(filter);
+            }
+            drop(burst);
             tracing::info!(frame, passes = passes.len(), "metal snapshot: the armed frame is presented");
             return Some(Due { armed: true, passes });
         }
@@ -172,6 +194,8 @@ impl Snaps {
                 tracing::warn!("metal snapshot: passes named by debug name, but no shader made so far carries one");
             }
             tracing::info!(frame, ?filter, "metal snapshot: dumping the next frame's passes");
+            *self.burst() =
+                Burst { filter: Some(filter.clone()), more: filter.frames() - 1, writing: filter.frames(), files: Vec::new() };
             arm(filter);
             return None;
         }
@@ -215,8 +239,21 @@ impl Snaps {
         self.write(m, frame, texture, overlay, due)
     }
 
-    /// The snapshot is written (`files`): `go` goes, `done` lists them.
+    fn burst(&self) -> std::sync::MutexGuard<'_, Burst> {
+        self.burst.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A frame is written (`files`): with the last of the snapshot, `go`
+    /// goes and `done` lists them all.
     fn finish(&self, files: &[PathBuf]) {
+        let mut burst = self.burst();
+        burst.files.extend_from_slice(files);
+        burst.writing = burst.writing.saturating_sub(1);
+        if burst.writing > 0 {
+            return;
+        }
+        let files = std::mem::take(&mut burst.files);
+        drop(burst);
         let cleared = std::fs::remove_file(self.dir.join("go"));
         let list: String = files.iter().map(|f| format!("{}\n", f.display())).collect();
         if let Err(error) = write(&self.dir.join("done"), list.as_bytes()) {
@@ -593,12 +630,15 @@ pub(crate) fn claim(call: &str, hashes: &[&str]) -> Option<(u32, String)> {
     Some((seq, label))
 }
 
-/// Whether the armed snapshot dumps textures of `width` by `height` texels.
-pub(crate) fn wants_size(width: u32, height: u32) -> bool {
-    CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| c.filter.wants_size(width, height))
+/// Whether the armed snapshot dumps texture `t` when a barrier moves it on
+/// from a write.
+pub(crate) fn wants_texture(t: &MetalTexture) -> bool {
+    CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| {
+        c.filter.wants_size(t.width, t.height) || (c.filter.volumes && t.kind == super::texture::kind::THREE)
+    })
 }
 
-/// The number of a dump of textures ([`wants_size`]) in the armed snapshot.
+/// The number of a dump of textures ([`wants_texture`]) in the armed snapshot.
 pub(crate) fn claim_written() -> Option<u32> {
     CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.number()
 }
@@ -738,12 +778,23 @@ pub(crate) fn record(
                 let three = t.kind == super::texture::kind::THREE;
                 let (w, h) = ((t.width >> level).max(1), (t.height >> level).max(1));
                 let layers = if three { (t.depth_or_layers >> level).max(1) } else { t.depth_or_layers.max(1) };
+                let whole = three && count == u32::MAX;
                 let count = count.min(layers.saturating_sub(first));
+                let row = (w as usize * tb).next_multiple_of(256);
+                let image = row * h as usize;
+                if whole {
+                    let name = format!("{name}-{w}x{h}x{count}-{}", snap_image::format_name(decode));
+                    items.push((name, at, Item::Buffer { len: image * count as usize }));
+                    for z in first..first + count {
+                        let (row, image, to) = (row as u64, image as u64, at as u64);
+                        copies.push(Copy::Texture { handle: t.handle, level, slice: 0, z, size: [w, h], row, image, to });
+                        at += image as usize;
+                    }
+                    continue;
+                }
                 if count > LAYERS {
                     notes.push(format!("{name}: {count} slices, the first {LAYERS} dumped"));
                 }
-                let row = (w as usize * tb).next_multiple_of(256);
-                let image = row * h as usize;
                 for k in first..first + count.min(LAYERS) {
                     let item = if count > 1 { format!("{name}-s{k}") } else { name.clone() };
                     items.push((item, at, Item::Image { format: decode, width: w, height: h, row }));
@@ -920,6 +971,34 @@ mod tests {
         std::fs::write(dir.join("go"), b"").expect("go");
         let due = snaps.before_present(5, t0 + ms(1800)).expect("the present alone");
         assert!(!due.armed && due.passes.is_empty() && !armed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `frames:3` takes three presents in a row, each with its own dumps;
+    /// `go` stays until the last is written, and `done` lists them all.
+    #[test]
+    fn a_burst_takes_frames_in_a_row_and_finishes_with_the_last() {
+        let _guard = test_guard();
+        let dir = std::env::temp_dir().join(format!("macbox-snap-burst-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("folder");
+        let snaps = Snaps::new(dir.clone());
+        let t0 = Instant::now();
+        std::fs::write(dir.join("go"), b"* frames:3").expect("go");
+        assert!(snaps.before_present(1, t0).is_none());
+        for frame in 2..5 {
+            assert_eq!(claim("draw", &["0123456789abcdef"]).map(|(seq, _)| seq), Some(0), "frame {frame} counts its own passes");
+            assert!(snaps.before_present(frame, t0).expect("taken").armed);
+            assert_eq!(armed(), frame < 4, "armed again until the last");
+        }
+        let later = t0 + Duration::from_secs(1);
+        assert!(snaps.before_present(5, later).is_none(), "the three are still being written");
+        for frame in 2..5 {
+            assert!(std::fs::File::open(dir.join("go")).is_ok(), "go stays before frame {frame} is written");
+            snaps.finish(&[dir.join(format!("{frame}.png"))]);
+        }
+        assert!(std::fs::File::open(dir.join("go")).is_err(), "go removed");
+        assert_eq!(std::fs::read_to_string(dir.join("done")).expect("done").lines().count(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
