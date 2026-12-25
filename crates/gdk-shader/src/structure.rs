@@ -1672,9 +1672,10 @@ impl<'a> Lanes<'a> {
                     l.masks.insert(k, m);
                     l.active.insert(k.0);
                 };
-                // A select reads a mask nothing else may: a join of compare
-                // results is resolved here, as for EXEC.
-                if name == "v_cndmask_b32"
+                // A select, or a sum's carry in, reads a mask nothing else
+                // may: a join of compare results is resolved here, as for
+                // EXEC.
+                if (name == "v_cndmask_b32" || name.ends_with("_co_ci_u32"))
                     && let Some(&Operand::Scalar { code, .. }) = v.src.get(2)
                     && code != NULL
                     && let Some(k) = self.key(|r| inst.read(r), code)

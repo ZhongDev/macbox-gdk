@@ -2789,6 +2789,40 @@ fn a_buffer_atomic_subtraction_adds_the_negation() {
     }
 }
 
+/// The carry into a vector sum may be a mask no compare made, as a select's
+/// may: a constant, and SCC spread over the lanes.
+#[test]
+fn a_carry_in_may_be_a_mask_made_by_scalar_code() {
+    for wave64 in [false, true] {
+        let spread = if wave64 { 0x85EA_80C1 } else { 0x856A_80C1 };
+        for (what, mask, carry) in [
+            ("s_mov vcc, -1", vec![if wave64 { 0xBEEA_04C1 } else { 0xBEEA_03C1 }], 1),
+            ("s_mov vcc, 0", vec![if wave64 { 0xBEEA_0480 } else { 0xBEEA_0380 }], 0),
+            ("s_cselect vcc, -1, 0, SCC set", vec![0xBF06_8080, spread], 1),
+            ("s_cselect vcc, -1, 0, SCC clear", vec![0xBF06_8180, spread], 0),
+        ] {
+            // v_<add|sub|subrev>_co_ci_u32 v1, vcc, 5, v1, vcc
+            for (op, sum) in [(0x28, 5 + 9 + carry), (0x29, 5 - 9 - carry), (0x2A, 9 - 5 - carry)] {
+                let (layout, used) = pointers_and_a_uav();
+                let mut words = vec![0xBE85_0380]; // s_mov_b32 s5, 0
+                words.extend(s_load(2, 8, 4, 0)); // s_load_dwordx4 s[8:11], s[4:5], 0
+                words.push(0x7E02_0289); // v_mov_b32 v1, 9
+                words.extend(&mask);
+                words.extend([
+                    op << 25 | 1 << 17 | 1 << 9 | 133,
+                    0xE070_0000,
+                    0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+                    S_ENDPGM,
+                ]);
+                let l = lower_wave(&words, layout, used, wave64)
+                    .unwrap_or_else(|e| panic!("{what}, {op:#x}, wave64 {wave64}: {e}"));
+                let sum = Some(sum as u32);
+                assert_eq!(l.stored_constants, [sum], "{what}, {op:#x}, wave64 {wave64}");
+            }
+        }
+    }
+}
+
 /// Mac: with `wide_loads`, the dwords of one scalar load are read four a
 /// call; without it, a call each.
 #[test]
