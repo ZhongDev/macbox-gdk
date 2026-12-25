@@ -639,11 +639,21 @@ impl Timer {
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
-    monitors: Mutex<Vec<(u64, usize, usize)>>,
+    monitors: Mutex<Monitors>,
+    /// A monitor's call ended.
+    monitor_returned: Condvar,
     accounting: Arc<Accounting>,
     /// Delayed callbacks still waiting out their delay, in submission
     /// order: terminating the queue cancels them with the queued ones.
     delayed: Mutex<BTreeMap<u64, ScheduledTask>>,
+}
+
+#[derive(Default)]
+struct Monitors {
+    /// Token, context and callback.
+    registered: Vec<(u64, usize, usize)>,
+    /// Calls under way, by token and thread.
+    running: Vec<(u64, std::thread::ThreadId)>,
 }
 
 /// Where a terminate found the queue's callbacks it canceled.
@@ -660,6 +670,7 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
+            monitor_returned: Condvar::new(),
             accounting: Accounting::new(),
             delayed: Mutex::default(),
         })
@@ -717,12 +728,28 @@ impl Queue {
     /// Hands `task` to its port; gives it back if the queue was terminated.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
         self.ports[port as usize].submit(task)?;
-        // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
-        for (_, context, callback) in monitors {
+        // Copied out: a monitor may unregister itself. One unregistered since
+        // does not run, and `XTaskQueueUnregisterMonitor` waits for one that
+        // runs: the title may free its context after that.
+        let monitors = lock(&self.monitors).registered.clone();
+        let me = std::thread::current().id();
+        for monitor in monitors {
+            let (token, context, callback) = monitor;
+            {
+                let mut monitors = lock(&self.monitors);
+                if !monitors.registered.contains(&monitor) {
+                    continue;
+                }
+                monitors.running.push((token, me));
+            }
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
+            let mut monitors = lock(&self.monitors);
+            if let Some(i) = monitors.running.iter().position(|&r| r == (token, me)) {
+                monitors.running.swap_remove(i);
+            }
+            self.monitor_returned.notify_all();
         }
         Ok(())
     }
@@ -1035,15 +1062,28 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    lock(&queue.monitors)
+        .registered
+        .push((id, context as usize, callback as usize));
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
 }
 
+/// Returns once no call of the monitor is under way, so the title may free
+/// its context; at once from inside such a call, which cannot wait for itself.
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let me = std::thread::current().id();
+        let mut monitors = lock(&queue.monitors);
+        monitors.registered.retain(|m| m.0 != token);
+        if !monitors.running.contains(&(token, me)) {
+            drop(
+                queue
+                    .monitor_returned
+                    .wait_while(monitors, |m| m.running.iter().any(|r| r.0 == token)),
+            );
+        }
     }
 }
 
@@ -3858,6 +3898,69 @@ mod terminate_tests {
     }
 
     extern "system" fn nothing(_: *mut c_void, _: bool) {}
+
+    /// Unregistering a monitor waits for a call of it on another thread, and
+    /// one whose turn had not come is not called any more: the title may free
+    /// either's context as soon as the call returns.
+    #[test]
+    fn an_unregistered_monitor_is_not_called() {
+        extern "system" fn held(context: *mut c_void, _: *const Queue, _: u32) {
+            gated(context, false);
+        }
+        extern "system" fn counted(context: *mut c_void, _: *const Queue, _: u32) {
+            // SAFETY: the test's `Counts`, alive for the test.
+            let counts = unsafe { &*context.cast::<Counts>() };
+            counts.ran.fetch_add(1, Ordering::SeqCst);
+        }
+        let q = manual_queue();
+        let (gate, entered, release) = Gate::new();
+        let counts = Counts::default();
+        let (mut first, mut second) = (0, 0);
+        assert_eq!(XTaskQueueRegisterMonitor(q, ctx(&*gate), Some(held), &mut first), S_OK);
+        assert_eq!(XTaskQueueRegisterMonitor(q, ctx(&counts), Some(counted), &mut second), S_OK);
+        let at = q as usize;
+        let submit = std::thread::spawn(move || {
+            let q = at as *const Queue;
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(nothing))
+        });
+        entered.recv_timeout(LONG).unwrap();
+        // Its turn comes after the one held now.
+        XTaskQueueUnregisterMonitor(q, second);
+        let (done, returned) = channel();
+        std::thread::spawn(move || {
+            XTaskQueueUnregisterMonitor(at as *const Queue, first);
+            let _ = done.send(());
+        });
+        assert!(returned.recv_timeout(SHORT).is_err(), "returned under the monitor's call");
+        release.send(()).unwrap();
+        returned.recv_timeout(LONG).unwrap();
+        assert_eq!(gate.events(), ["in flight done"]);
+        assert_eq!(submit.join().unwrap(), S_OK);
+        assert_eq!(counts.ran.load(Ordering::SeqCst), 0, "called after it was unregistered");
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A monitor may unregister itself from inside its call.
+    #[test]
+    fn a_monitor_may_unregister_itself() {
+        extern "system" fn once(context: *mut c_void, queue: *const Queue, _: u32) {
+            // SAFETY: the test's token and count, alive for the test.
+            let (token, calls) = unsafe { &*context.cast::<(AtomicU64, AtomicU64)>() };
+            calls.fetch_add(1, Ordering::SeqCst);
+            XTaskQueueUnregisterMonitor(queue, token.load(Ordering::SeqCst));
+        }
+        let q = manual_queue();
+        let seen = (AtomicU64::new(0), AtomicU64::new(0));
+        let mut token = 0;
+        assert_eq!(XTaskQueueRegisterMonitor(q, ctx(&seen), Some(once), &mut token), S_OK);
+        seen.0.store(token, Ordering::SeqCst);
+        for _ in 0..2 {
+            let hr = XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(nothing));
+            assert_eq!(hr, S_OK);
+        }
+        assert_eq!(seen.1.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(q);
+    }
 
     /// A callback queued just before the last queue on a port went is still
     /// there to run, so a serialized port's worker does not end yet.
