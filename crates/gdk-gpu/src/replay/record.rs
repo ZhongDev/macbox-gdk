@@ -602,7 +602,6 @@ impl Recorder {
             0
         };
         let placed = matches!(place, Place::Placed { .. });
-        let late = self.watching.load(Ordering::SeqCst);
         {
             let mut states = lock(&self.states);
             if !is_buffer {
@@ -616,23 +615,31 @@ impl Recorder {
         if va != 0 {
             write(&self.addresses).insert(va, (desc.width, id));
         }
-        let res = Arc::new(Res {
-            id,
-            ptr: p as usize,
-            place,
-            desc,
-            made_in,
-            clear,
-            subs,
-            seen,
-            late,
-            castable,
-        });
-        write(&self.resources).insert(id, res);
-        self.ids.set(p as usize, id);
-        if late {
-            lock(&self.held).insert(id, ID3D12Resource::clone(&object));
+        {
+            // Held before anyone sees it: a submission of the captured frame
+            // takes one that is listed and not held for one that is dying,
+            // and never looks at it again. And a capture that starts now
+            // lists the resources after this one is in.
+            let mut resources = write(&self.resources);
+            let late = self.watching.load(Ordering::SeqCst);
+            if late {
+                lock(&self.held).insert(id, ID3D12Resource::clone(&object));
+            }
+            let res = Res {
+                id,
+                ptr: p as usize,
+                place,
+                desc,
+                made_in,
+                clear,
+                subs,
+                seen,
+                late,
+                castable,
+            };
+            resources.insert(id, Arc::new(res));
         }
+        self.ids.set(p as usize, id);
         self.tell_gone(
             &*object,
             Gone::Resource {
@@ -3012,6 +3019,45 @@ const _: () = assert!(ALL == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resource made while a frame is captured is held once anyone can see
+    /// it (skipped without a D3D12 host).
+    #[test]
+    fn a_resource_made_during_a_capture_is_held_when_it_is_listed() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) };
+        let Some(device) = made.ok().and(device) else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let buffer = gpu::buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE).unwrap().0;
+        let dir = tempfile::tempdir().unwrap();
+        let r = Recorder::new(Settings {
+            folder: dir.path().to_owned(),
+            at: At::Trigger,
+            frames: 1,
+            always: false,
+        })
+        .unwrap();
+        r.watching.store(true, Ordering::SeqCst);
+        let p = buffer.as_raw() as usize;
+        std::thread::scope(|s| {
+            // `add` stops where it holds the resource: at this lock.
+            let held = lock(&r.held);
+            let adding = s.spawn(|| r.add(p as Ptr, Place::BackBuffer {}, 0, None, Vec::new()));
+            let began = std::time::Instant::now();
+            while began.elapsed() < std::time::Duration::from_millis(500) {
+                let listed = r.resources.try_read().is_ok_and(|all| !all.is_empty());
+                assert!(!listed, "a submission now would skip the buffer for the rest of the capture");
+                std::thread::yield_now();
+            }
+            drop(held);
+            let id = adding.join().unwrap();
+            assert!(read(&r.resources)[&id].late);
+            assert!(lock(&r.held).contains_key(&id));
+        });
+    }
 
     #[test]
     fn descriptor_heaps_are_found_by_address() {
