@@ -18,7 +18,7 @@ pub const TITLE_PROVIDER: Guid = Guid::new(
     0x4d0f,
     [0x84, 0x57, 0x56, 0xc5, 0x34, 0x89, 0x2b, 0x29],
 );
-/// As Minecraft (2022) asks for it.
+/// As a title of 2022 asks for it.
 pub const TITLE_IID: Guid = Guid::new(
     0x2549_f142,
     0x6419,

@@ -93,8 +93,8 @@ pub(crate) fn is_device(iid: *const Iid) -> bool {
     object::is(iid, &[IID]) || object::is(iid, &LEVEL_IIDS)
 }
 
-/// The interface version these layouts were checked against (2.4). Both
-/// Minecraft (March 2022) and a console title (April 2026) pass it.
+/// The interface version these layouts were checked against (2.4). Two
+/// console titles, of March 2022 and April 2026, pass it.
 pub const CHECKED_VERSION: u32 = 0x0002_0004;
 
 /// Feature level 12_2, what the console hardware supports.
@@ -160,7 +160,7 @@ pub extern "system" fn create(
 /// queues then have the newer layouts (two more methods each; see
 /// `list` and `queue`), although the interface version stays 2.4.
 /// shortcut: the creation interface is the only sign of the newer layouts
-/// we have (a console title, April 2026, versus Minecraft, March 2022);
+/// we have (console titles of April 2026 and March 2022 differ in it);
 /// look for a better one if a title breaks the rule.
 static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

@@ -282,7 +282,7 @@ mod tests {
     type Indexed = extern "system" fn(This, u32, *mut This) -> HRESULT;
     type Describe = extern "system" fn(This, *mut AdapterDescription) -> HRESULT;
 
-    /// Minecraft's startup: device → DXGI device (newest first) → adapter →
+    /// A title's startup: device → DXGI device (newest first) → adapter →
     /// description, factory, first output.
     #[test]
     fn startup_walks_from_device_to_output() {
