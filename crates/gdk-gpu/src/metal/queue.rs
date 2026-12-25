@@ -689,6 +689,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // are visible to `sync_heaps` and `upload_viewed` on this same frame.
     let t0 = timed.then(std::time::Instant::now);
     complete();
+    let preparing = gpu_gaps::locked(UPLOAD_LOCK.try_lock().ok(), || UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();
@@ -703,6 +704,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
         SYNC_HEAPS_NS.fetch_add(gpu_gaps::note(Stage::Sync, t1), Ordering::Relaxed);
     }
     upload_viewed();
+    drop(preparing);
     let mut s = gpu_gaps::locked(try_state(), state);
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
@@ -802,8 +804,10 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// On later submissions in the same frame, also uploads any newly bound
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
 /// blank for a frame.
-/// Serializes `upload_viewed` so a concurrent `execute` thread waits until
-/// the frame's `SubmitJob::Uploads` is enqueued before submitting its batch.
+/// Held while [`execute`] brings the heaps and textures up to date, so a
+/// concurrent one waits until what this one took of the title's writes is
+/// mirrored and its `SubmitJob::Uploads` enqueued before submitting its batch.
+/// Taken before any other lock.
 pub(crate) static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
@@ -835,8 +839,8 @@ pub(crate) fn take_uploads(frame: u64, full: bool) -> (super::Stream, Vec<super:
     (uploads, staging)
 }
 
+/// Under [`UPLOAD_LOCK`].
 fn upload_viewed() {
-    let _guard = gpu_gaps::locked(UPLOAD_LOCK.try_lock().ok(), || UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
     let frame = crate::frame::current();
     let full = {
         let mut s = state();

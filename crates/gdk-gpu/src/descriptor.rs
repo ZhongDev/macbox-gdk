@@ -2291,6 +2291,63 @@ pub(crate) mod tests {
         assert_eq!(finished, Ok(()), "{name}: the sync did not finish in 10 s");
     }
 
+    /// A submission that comes while another thread's is between taking what
+    /// the title wrote into a heap and mirroring it waits for the mirror: it
+    /// finds nothing left to take, and its lists may read those slots.
+    #[cfg(windows)]
+    #[test]
+    fn a_submission_waits_for_the_heap_sync_of_another() {
+        use std::sync::atomic::AtomicU32;
+        let name = "a_submission_waits_for_the_heap_sync_of_another";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const SLOTS: u32 = 2048;
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+        let memory = crate::watch::tests::pool(1);
+        let desc = HeapDesc { kind: VIEWS_KIND, count: SLOTS, flags: SHADER_VISIBLE, nodes: 1 };
+        let extended = Extended(desc, Placement { address: memory as u64, size: u64::from(SLOTS) * 32 });
+        let mut h = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut h), S_OK);
+        heap(h).metal_span().expect("the heap's twin");
+        sync_heaps();
+        // The view's record, copied in as bytes as titles do.
+        let mut record = [0u64; 4];
+        create_cbv(std::ptr::null(), &[0x1000, 0x73, 256, 0], record.as_mut_ptr() as u64);
+        let slot_at = memory + 5 * 32;
+        // SAFETY: slot 5 of the heap's memory.
+        unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), slot_at as *mut u64, 4) };
+        let waits = || heap(h).metal_made().unwrap().needs_mirror(5, slot_at as u64);
+        assert!(waits());
+        // 1: the first thread took the page; 2: the second is done.
+        static STEP: AtomicU32 = AtomicU32::new(0);
+        fn reached(step: u32, ms: u64) -> bool {
+            let start = std::time::Instant::now();
+            while STEP.load(Ordering::Acquire) < step && start.elapsed() < std::time::Duration::from_millis(ms) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            STEP.load(Ordering::Acquire) >= step
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                IN_PLACED_SYNC.set(Some(|| {
+                    STEP.store(1, Ordering::Release);
+                    reached(2, 300);
+                }));
+                crate::metal::queue::execute(0x1000 as This, &[]);
+            });
+            assert!(reached(1, 5000), "the first came by the hook");
+            crate::metal::queue::execute(0x2000 as This, &[]);
+            let unmirrored = waits();
+            STEP.store(2, Ordering::Release);
+            assert!(!unmirrored, "the second went ahead of the first one's mirror");
+        });
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        crate::watch::tests::free(memory);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_heap_sync_finishes_with_an_unheld_view() {
