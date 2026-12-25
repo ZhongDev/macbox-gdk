@@ -212,4 +212,28 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
     assert_eq!(with[0].1.picture, Some((f64::INFINITY, true)));
     // The frame's draws and its pass, the host layer's clamp and its batch.
     assert!(with[0].1.notes.iter().any(|n| n.starts_with("0 of 4 pipelines made with shaders of")), "{:?}", with[0].1.notes);
+
+    // A damaged capture is an error, or a note for what is only left out:
+    // never a write past a buffer, a panic or an abort.
+    let frame = Player::load(dir.path(), &options).unwrap().frame().clone();
+    let load = |change: &dyn Fn(&mut play::FrameInfo)| {
+        let mut bad = frame.clone();
+        change(&mut bad);
+        bad.write(&capture.join("frame.bin")).unwrap();
+        Player::load(dir.path(), &options)
+    };
+    assert!(load(&|f| f.submits[1].deltas[0].at = 1 << 40).is_err(), "a run past its buffer");
+    // Only what a buffer that is there was given is read.
+    let died = |f: &mut play::FrameInfo| {
+        let id = f.submits[1].deltas[0].res;
+        f.resources.retain(|r| r.id != id);
+        f.submits[1].deltas[0].len = 1 << 60;
+    };
+    load(&died).unwrap();
+    let textures: Vec<u32> = frame.resources.iter().filter(|r| r.desc.dimension != 1).map(|r| r.id).collect();
+    let some = frame.contents.iter().position(|c| textures.contains(&c.res)).unwrap();
+    assert!(load(&|f| f.contents[some].count = u32::MAX).is_err(), "subresources a texture does not have");
+    let mut player = load(&|f| f.codes.iter_mut().for_each(|c| c.len = 1 << 60)).unwrap();
+    let notes = player.run(&options).unwrap().notes;
+    assert!(notes.iter().any(|n| n.contains("pipelines could not be made again")), "{notes:?}");
 }

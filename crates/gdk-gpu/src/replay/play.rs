@@ -35,7 +35,8 @@ use super::states::{
     UNORDERED_ACCESS,
 };
 use super::wire::{
-    self, ALL, Barrier, Cmd, Content, Delta, Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
+    self, ALL, Barrier, Cmd, Content, Delta, Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, fits,
+    slot,
 };
 
 /// An upload buffer contents come back through.
@@ -902,6 +903,16 @@ impl Player {
         if self.frame.submits.is_empty() {
             bail!("the capture has no submission");
         }
+        let resources: HashMap<u32, &wire::Resource> =
+            self.frame.resources.iter().map(|r| (r.id, r)).collect();
+        for c in &self.frame.contents {
+            if let Some(r) = resources.get(&c.res)
+                && r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0
+                && !fits(c.first, c.count.into(), gpu::subresources(&r.desc).into())
+            {
+                bail!("the capture has contents of subresources a texture does not have");
+            }
+        }
         let unknown = self
             .commands
             .iter()
@@ -1280,6 +1291,7 @@ impl Player {
             self.queries.extend(made.map(|m| (q.id, m)));
         }
         let file = File::open(self.folder.join("shaders.bin"))?;
+        let size = file.metadata()?.len();
         let device: ID3D12Device2 = self.device.cast()?;
         let next = AtomicUsize::new(0);
         type Made = std::result::Result<ID3D12PipelineState, String>;
@@ -1294,7 +1306,7 @@ impl Player {
                 scope.spawn(|| {
                     while let Some(p) = frame.pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let recorded = |i: u32| {
-                            let c = frame.codes.get(i as usize)?;
+                            let c = frame.codes.get(i as usize).filter(|c| fits(c.at, c.len, size))?;
                             let mut bytes = vec![0; c.len as usize];
                             read_at(&file, &mut bytes, c.at).ok()?;
                             Some(bytes)
@@ -2153,7 +2165,9 @@ impl Player {
         // submission is part of the frame's start: read into the buffers'
         // own mappings.
         let file = File::open(self.folder.join("deltas.bin"))?;
-        let named = self.named_buffers();
+        let mut named = self.named_buffers();
+        // (One that died during the capture is not there.)
+        named.retain(|id| self.objects.contains_key(id));
         let of = |s: &wire::Submit| {
             s.deltas
                 .iter()
@@ -2177,9 +2191,9 @@ impl Player {
                             unmapped.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        // SAFETY: bytes of the buffer's mapping (the
-                        // recorder took them from inside the buffer), which
-                        // no other thread writes.
+                        // SAFETY: bytes of the buffer's mapping
+                        // (`Frame::read` refuses a run that leaves the
+                        // buffer), which no other thread writes.
                         let to = unsafe {
                             std::slice::from_raw_parts_mut(
                                 (o.mapped + d.at as usize) as *mut u8,
@@ -3604,9 +3618,9 @@ impl Player {
             let Some(o) = self.objects.get(&d.res).filter(|o| o.mapped != 0) else {
                 continue;
             };
-            // SAFETY: bytes of the buffer's mapping (the recorder took them
-            // from inside the buffer) and of what was read of them; no list
-            // in flight uses the buffer (the caller waited).
+            // SAFETY: bytes of the buffer's mapping (`Frame::read` refuses a
+            // run that leaves the buffer) and of what was read of them; no
+            // list in flight uses the buffer (the caller waited).
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.delta_bytes.as_ptr().add(*at as usize),

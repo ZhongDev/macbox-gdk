@@ -557,6 +557,11 @@ wire_struct! {
     }
 }
 
+/// Whether `len` bytes from `at` lie in `size` bytes.
+pub fn fits(at: u64, len: u64, size: u64) -> bool {
+    at.checked_add(len).is_some_and(|end| end <= size)
+}
+
 /// In [`Content::file`].
 pub const ZERO: u64 = u64::MAX;
 
@@ -620,7 +625,26 @@ impl Frame {
         if !from.bytes.is_empty() {
             return Err(Bad("bytes after its end").into());
         }
+        frame.validate()?;
         Ok(frame)
+    }
+
+    /// Refuses what the listing and the replay would index or write outside
+    /// of. (Deltas may name a resource that is not there: one that died
+    /// during the capture. The replay leaves those out.)
+    fn validate(&self) -> Result<(), Bad> {
+        if self.submits.iter().flat_map(|s| &s.lists).any(|&l| l != MISSING && l as usize >= self.lists.len()) {
+            return Err(Bad("a submission of a list that is not there"));
+        }
+        if self.resources.iter().any(|r| r.state.is_empty()) {
+            return Err(Bad("a resource in no state"));
+        }
+        let widths: std::collections::HashMap<u32, u64> =
+            self.resources.iter().map(|r| (r.id, r.desc.width)).collect();
+        if self.submits.iter().flat_map(|s| &s.deltas).any(|d| widths.get(&d.res).is_some_and(|&w| !fits(d.at, d.len, w))) {
+            return Err(Bad("bytes written past a buffer's end"));
+        }
+        Ok(())
     }
 }
 
@@ -1016,5 +1040,22 @@ pub(crate) mod tests {
         assert_eq!(Frame::read(&path).unwrap(), frame);
         std::fs::write(&path, b"VICFRAMEnothing at all").unwrap();
         assert!(Frame::read(&path).is_err());
+        // Whole, but not true to itself: refused too.
+        let refused = |what: &str, change: &dyn Fn(&mut Frame)| {
+            let mut bad = frame.clone();
+            change(&mut bad);
+            bad.write(&path).unwrap();
+            assert!(Frame::read(&path).is_err(), "{what}");
+        };
+        refused("a list that is not there", &|f| f.submits[0].lists.push(1));
+        refused("no state", &|f| f.resources[0].state.clear());
+        refused("a run past the buffer's end", &|f| f.submits[0].deltas[0].at = (1 << 33) - 8191);
+        refused("a run past the end of all numbers", &|f| f.submits[0].deltas[0].at = u64::MAX);
+        // A run to the buffer's last byte, and one of a resource that died.
+        let mut good = frame.clone();
+        good.submits[0].deltas[0].at = (1 << 33) - 8192;
+        good.submits[0].deltas.push(Delta { res: 99, at: u64::MAX, len: 1, file: 0 });
+        good.write(&path).unwrap();
+        assert_eq!(Frame::read(&path).unwrap(), good);
     }
 }
