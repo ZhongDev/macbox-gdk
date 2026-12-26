@@ -4468,8 +4468,12 @@ static id<MTLTexture> mfx_held_exp;
 // (lib/wine/x86_64-unix/wine), which setup.sh signs. csops has no public
 // header: CS_OPS_STATUS is 0 and CS_VALID is 0x1.
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+// Set once its command buffers fail: another could stall for seconds and then
+// end the process, inside Apple's code for the Neural Engine.
+static _Atomic int mfx_temporal_failed;
 static int mfx_temporal_allowed(void)
 {
+    if (atomic_load(&mfx_temporal_failed)) return 0;
     static _Atomic int known = -1;
     int v = atomic_load(&known);
     if (v < 0) {
@@ -7447,12 +7451,17 @@ static NTSTATUS submit(void *p)
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     static _Atomic u64 mfx_err_said;
-                                    if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
+                                    u64 before = atomic_fetch_add(&mfx_err_said, 1);
+                                    if (before < 8) {
                                         say_memory("a MetalFX temporal GPU error");
                                         fprintf(stderr, "macbox_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                         log_encoder_infos(done.error);
                                     }
+                                    // One error of another kind may pass.
+                                    if ((access_revoked(done.error) || before > 0) && !atomic_exchange(&mfx_temporal_failed, 1))
+                                        fprintf(stderr, "macbox_metal: MetalFX temporal upscaling is off for the rest of this run and spatial is used. "
+                                                        "The title still jitters its frames for temporal, so the image shimmers until it is started again.\n");
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                                            && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
