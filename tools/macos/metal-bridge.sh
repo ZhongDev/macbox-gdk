@@ -20,9 +20,13 @@ cc="$2"
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
 so="$out/x86_64-unix/macbox_metal.so"
 dll="$out/x86_64-windows/macbox_metal.dll"
-so_tmp="$so.tmp.$$"
-dll_tmp="$dll.tmp.$$"
-trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
+# A folder of its own, so that the debug bundle clang writes beside the library
+# has the library's name, by which a debugger looks for it.
+tmp="$out/tmp.$$"
+mkdir -p "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+so_tmp="$tmp/macbox_metal.so"
+dll_tmp="$tmp/macbox_metal.dll"
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
@@ -9142,5 +9146,7 @@ pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
 { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+rm -rf "$so.dSYM"
+mv "$so_tmp.dSYM" "$so.dSYM"
 mv -f "$so_tmp" "$so"
 mv -f "$dll_tmp" "$dll"
