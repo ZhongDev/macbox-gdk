@@ -717,7 +717,8 @@ impl Shader {
         // Mac: the clean-up passes, before anything is declared about the
         // code (from staged-copy's `finish_linked`); `uses` below then sees
         // what they left. Exact: the module computes the same values and
-        // has the same effects for every input. Off by default.
+        // has the same effects for every input. The translator's own default
+        // is none; gdk-gpu asks for all of them with the native Metal backend.
         let passes = self.clean;
         #[cfg(test)]
         let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))

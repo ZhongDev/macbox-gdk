@@ -5,6 +5,7 @@
 
 use super::super::check::{self, SEEDS};
 use super::super::{ALL, Attr, Cast, Ty};
+use super::cached::barriers;
 use super::*;
 
 /// A small random number generator (splitmix64).
@@ -732,17 +733,24 @@ fn addresses_and_divisors_are_what_they_were() {
 /// Behind a branch on the mask a store reads the new value alone. A
 /// difference to a neighbour does not: the neighbour, a helper lane of a
 /// pixel program too, may have gone another way, with the old value in its
-/// register. What is made behind the branch it never had.
+/// register. What is made behind the branch it never had. Nor do wave
+/// operations: the host may count lanes that never entered the branch.
 #[test]
 fn what_other_lanes_may_read_is_what_it_was() {
-    for how in 0..5 {
+    for how in 0..7 {
         for (made_behind, selects_left) in [(None, 1), (Some(false), 1), (Some(true), 0)] {
             let m = settled(|k| {
                 let (c, r) = k.guarded();
                 let three = k.m.i32(3);
                 let r = if made_behind == Some(false) { k.bin(Bin::Mul, r, three) } else { r };
+                let bit = k.bit_of(r, 0);
                 k.when(c, |k| {
-                    let r = if made_behind == Some(true) { k.bin(Bin::Mul, r, three) } else { r };
+                    let (r, bit) = if made_behind == Some(true) {
+                        let r = k.bin(Bin::Mul, r, three);
+                        (r, k.bit_of(r, 0))
+                    } else {
+                        (r, bit)
+                    };
                     let x = match how {
                         0 => {
                             let f = k.float(r);
@@ -754,15 +762,45 @@ fn what_other_lanes_may_read_is_what_it_was() {
                         }
                         2 => k.op(k.lane_at, 117, &[r]),
                         3 => k.op(k.quad, 123, &[r]),
+                        4 => k.op(k.wave, 118, &[r]),
+                        5 => k.op(k.ballot, 116, &[bit]),
                         _ => r,
                     };
                     k.store(1, x);
                 });
             });
-            let left = if how == 4 { 0 } else { selects_left };
+            let left = if how == 6 { 0 } else { selects_left };
             assert_eq!(selects(&m), left, "{how} {made_behind:?}");
         }
     }
+}
+
+/// A lane mask made behind a branch and false on the other way, counted
+/// behind the same branch again: the lanes of the other way are not to be
+/// counted, so their false stays.
+#[test]
+fn a_mask_of_lanes_elsewhere_stays_false_for_a_ballot() {
+    let mut no = None;
+    let m = settled(|k| {
+        let (x, z) = (k.input(0), k.input(2));
+        let c = k.bit_of(z, 0);
+        let (from, inside, next) = (k.b, k.m.new_block(), k.m.new_block());
+        k.m.terminate(from, Term::CondBr(c, inside, next));
+        k.b = inside;
+        let mask = k.bit_of(x, 1);
+        k.m.terminate(inside, Term::Br(next));
+        k.b = next;
+        let r = k.m.phi(next, k.bit);
+        let f = k.m.bool(false);
+        k.m.set_phi(r, vec![(mask, inside), (f, from)]);
+        k.when(c, |k| {
+            let n = k.op(k.ballot, 116, &[r]);
+            k.store(1, n);
+        });
+        no = Some((f, from));
+    });
+    let joins: Vec<&Op> = m.blocks.iter().flat_map(|b| &b.phis).map(|&i| &m.insts[i as usize].op).collect();
+    assert!(matches!(joins[..], [Op::Phi(of)] if of.contains(&no.unwrap())), "{joins:?}");
 }
 
 /// A register a loop writes in the lanes of a mask made each round: after
@@ -832,4 +870,31 @@ fn a_part_of_a_condition_of_no_consequence_still_reads_what_it_did() {
     let caught = std::panic::catch_unwind(|| settled(make));
     BROKEN.set(Broken::No);
     assert!(caught.is_err());
+}
+
+/// [`barriers`]: a value handed over that is loaded, in a later block too,
+/// one that is not, and a barrier right after another.
+#[test]
+fn barriers_nothing_needs_are_counted() {
+    let mut k = Kit::new();
+    let (x, zero) = (k.input(0), k.m.i32(0));
+    let array = k.m.array(2, k.i32t);
+    let [read, unread, own] = ["exchange0", "exchange1", "lds"].map(|name| match name {
+        "lds" => k.shared,
+        _ => k.m.global(name, array, 3),
+    });
+    for slots in [read, unread, own] {
+        let at = k.m.element(k.b, slots, zero);
+        k.m.store(k.b, at, x);
+        k.op(k.barrier, 80, &[]);
+    }
+    k.op(k.barrier, 80, &[]);
+    let c = k.bit_of(x, 0);
+    k.when(c, |k| {
+        let at = k.m.element(k.b, read, zero);
+        let x = k.m.load(k.b, at);
+        k.store(1, x);
+        k.op(k.barrier, 80, &[]);
+    });
+    assert_eq!(barriers(&k.end()), [5, 1, 1]);
 }

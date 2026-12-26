@@ -23,13 +23,13 @@
 //! - arithmetic hands its own on. Anything that reads memory, or could trap
 //!   or fault for other operands (an address, a divisor), reads them
 //!   whatever comes of its result, where it runs;
-//! - wave operations over the lanes that run them do so too: a lane's
-//!   value may be read for another's result;
 //! - what may look at a lane that is not there (differences between the
-//!   pixels of a quad, samples that take theirs, a chosen lane's value)
+//!   pixels of a quad, samples that take theirs, wave and quad operations)
 //!   reads its operands under no condition at all: a neighbour may have gone
 //!   another way, or be a helper lane, and its register is read all the
 //!   same, with what the lane put there when it still ran the same blocks.
+//!   A ballot behind a branch may count lanes that never came there
+//!   (`lower::lanes`), which must still hold the mask's false.
 //!
 //! A value's conditions are those common to all its reads, to a fixpoint.
 //! That is enough: take any run of the program. A value something comes of
@@ -87,7 +87,7 @@ pub(super) enum Broken {
     FirstReader,
     /// A join hands on conditions of the round before.
     LastRound,
-    /// Reads of memory and wave operations hand their conditions on.
+    /// Reads of memory hand their conditions on.
     Reads,
     /// Operations that may look at lanes that are elsewhere read under
     /// their block's conditions.
@@ -305,8 +305,7 @@ struct Pass<'a> {
 fn call_reads(name: &str, op: Option<i64>, effect: Effect) -> Reads {
     let name = name.strip_prefix("dx.op.").unwrap_or(name);
     if effect == Effect::Lanes {
-        let elsewhere = name.starts_with("quad") || name.contains("LaneAt");
-        return if elsewhere { Reads::OtherLanes } else { Reads::Here };
+        return Reads::OtherLanes;
     }
     // Samples that take their level from the quad's coordinates, and the
     // differences themselves (`unary` 83 to 86).

@@ -863,7 +863,7 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     let key = if options.need_pass {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"need pass 1");
+        h.update(b"need pass 2");
         *h.finalize().as_bytes()
     } else {
         key
