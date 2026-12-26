@@ -945,6 +945,18 @@ static void log_encoder_infos(NSError *e)
     }
 }
 
+// Whether a command buffer failed because macOS took the GPU away from this
+// process, after too many hangs or timeouts; what that means is said once.
+static int access_revoked(NSError *e)
+{
+    if (e.code != MTLCommandBufferErrorAccessRevoked || ![e.domain isEqualToString:MTLCommandBufferErrorDomain]) return 0;
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1))
+        fprintf(stderr, "macbox_metal: macOS took the GPU away from this process after too many hangs or timeouts, "
+                        "so nothing more can be drawn. Quit the title and start it again.\n");
+    return 1;
+}
+
 // A free timestamp sample buffer from the ring and its sample count
 // (`*out_cap`), else nil.
 static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot, u64 *out_cap)
@@ -5773,17 +5785,15 @@ static double integer_clear_value(float v, int is_signed, int bits)
 // The stages a fence or barrier waits for or covers in a render pass.
 static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
 
-// Report the first few command buffers that caused GPU errors (not the victims
-// of an earlier fault, code 1).
+// Report the first few command buffers that caused GPU errors. The victims of
+// an earlier fault (code 1) and those refused once macOS took the GPU away
+// are counted apart, so that they do not use up the room for a cause.
 static void report_error(id<MTLCommandBuffer> done, u64 serial)
 {
-    static _Atomic u64 said, said_code1;
+    static _Atomic u64 said, said_code1, said_revoked;
     NSError *e = done.error;
-    if (e.code == 1) {
-        if (atomic_fetch_add(&said_code1, 1) >= 4) return;
-    } else if (atomic_fetch_add(&said, 1) >= 10) {
-        return;
-    }
+    _Atomic u64 *count = access_revoked(e) ? &said_revoked : e.code == 1 ? &said_code1 : &said;
+    if (atomic_fetch_add(count, 1) >= (count == &said ? 10 : 4)) return;
     say_memory("a GPU error");
     // With MACBOX_METAL_ERROR_INFO, the label names the command buffer (the
     // submit's serial, or a part of it).

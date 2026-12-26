@@ -814,6 +814,28 @@ static void check_refused(void)
     CHECK(got[1] == 101 && got[2] == 102, "the dispatches wrote %u and %u, not 101 and 102", got[1], got[2]);
 }
 
+// A command buffer that failed, as far as a report looks at one.
+@interface FailedBuffer : NSObject
+@property (nonatomic) NSString *label;
+@property (nonatomic) NSError *error;
+@end
+@implementation FailedBuffer
+@end
+
+// Command buffers refused after macOS took the GPU away leave room in the log
+// for faults (the script counts the lines).
+static void check_errors(void)
+{
+    start(NULL);
+    for (u64 i = 0; i < 102; i++) {
+        FailedBuffer *failed = [FailedBuffer new];
+        failed.error = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                           code:i % 101 ? MTLCommandBufferErrorAccessRevoked : MTLCommandBufferErrorPageFault
+                                       userInfo:nil];
+        report_error((id)failed, i);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -831,6 +853,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "timed")) check_timed();
         else if (!strcmp(what, "counts")) check_counts();
         else if (!strcmp(what, "refused")) check_refused();
+        else if (!strcmp(what, "errors")) check_errors();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -849,10 +872,15 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused}
+checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused errors}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;
+    errors)
+        run "$check" "$check"
+        for want in '2 failed: code 3' '4 failed: code 4' '1 macOS took the GPU away'; do
+            [ "$(grep -c "${want#* }" "$out/log")" -eq "${want%% *}" ] || { echo "test-metal-bridge: errors: not $want" >&2; cat "$out/log" >&2; exit 1; }
+        done ;;
     idle)
         run "$check" "$check"
         for why in 'run no temporal upscale' 'no depth texture' 'motion 256x256' 'only 32x32' 'cannot be read'; do
