@@ -759,6 +759,8 @@ impl Metal {
                 stale_binds = texture::take_stale_binds(),
                 copy_twins = ?texture::take_twin_counts(),
                 late_entries = crate::descriptor::metal::take_late_writes(),
+                // Slots whose memory was unmapped, cleared while the GPU had work.
+                forgotten_in_flight = crate::descriptor::metal::take_forgotten_in_flight(),
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),

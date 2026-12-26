@@ -1699,6 +1699,14 @@ fn use_shard(wrap_id: u64) -> &'static Mutex<Option<UseMap>> {
 /// Slots forgotten because the wrap they named went.
 static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
+/// Of those, the ones cleared at once while the GPU still had work, which
+/// may find them null: since the last [`take_forgotten_in_flight`].
+static FORGOTTEN_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_forgotten_in_flight() -> u64 {
+    FORGOTTEN_IN_FLIGHT.swap(0, Ordering::Relaxed)
+}
+
 /// Slots made null because their wrap went, so far.
 #[cfg(test)]
 pub(crate) fn forgotten() -> u64 {
@@ -1778,6 +1786,10 @@ fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
         }
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
+            use crate::metal::queue::{pending_token, token_finished};
+            if !token_finished(pending_token()) {
+                FORGOTTEN_IN_FLIGHT.fetch_add(added.len() as u64, Ordering::Relaxed);
+            }
             h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
             h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
@@ -4322,6 +4334,37 @@ mod tests {
         assert!(forgotten() > before);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Slots cleared as their wrap goes are counted for the frame summary
+    /// while the last submission is not finished, and not once it is.
+    #[test]
+    fn slots_cleared_while_the_gpu_has_work_are_counted() {
+        use crate::metal::queue;
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED slots_cleared_while_the_gpu_has_work_are_counted: no Metal bridge");
+            return;
+        };
+        // A wrap no other test has.
+        let wrap_id = u64::MAX - 7;
+        let clear_two = || {
+            h.slot_wraps[2].store(wrap_id, Ordering::Relaxed);
+            h.slot_wraps[3].store(wrap_id, Ordering::Relaxed);
+            h.note_use_chunk(wrap_id, 0);
+            take_forgotten_in_flight();
+            drop(forget_uses(wrap_id));
+            take_forgotten_in_flight()
+        };
+        crate::metal::memory::wait_for_serial(queue::pending_token());
+        assert_eq!(clear_two(), 0, "the GPU is idle");
+        // Work queued that the submit worker is kept from.
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        *queue::BEFORE_EMPTY.lock().unwrap() = Some(Box::new(move || _ = may_go.recv_timeout(std::time::Duration::from_secs(3))));
+        queue::hold(Arc::as_ptr(&h) as usize, Arc::default());
+        assert_eq!(clear_two(), 2, "work is under way");
+        let _ = go.send(());
+        crate::metal::memory::wait_for_serial(queue::pending_token());
+        assert_eq!(clear_two(), 0, "it is done");
     }
 
     /// A slot made from a wrap, cleared, asked about (`has_live_uses`, as
