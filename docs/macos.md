@@ -34,7 +34,7 @@ CrossOver version is never changed in part: the script stops and says which fold
 
 ## Running a GDK Executable
 
-`tools/macos/run.sh` defaults to `MACBOX_GPU=metal`, builds `target/metal` automatically if missing or outdated, wires `MACBOX_METAL_DLL`, `MACBOX_MSC_LIB`, `WINEDLLPATH`, and `MACBOX_METAL_CACHE`, sets Apple Silicon RDNA2/D3D12.X compatibility defaults, keeps the default Wine prefix outside the repository (`~/Library/Caches/macbox-gdk/wineprefix`), keeps titles' saves, persistent storage and `T:` drive in `~/Library/Application Support/macbox-gdk/data` (not in the prefix, which Time Machine skips; see `MACBOX_DEFAULT_DATA_DIR`), and converts POSIX `/...` paths in arguments and `MACBOX_*` variables to Wine `Z:\...` paths:
+`tools/macos/run.sh` defaults to `MACBOX_GPU=metal`, builds `target/metal` automatically if missing or outdated, wires `MACBOX_METAL_DLL`, `MACBOX_MSC_LIB`, `WINEDLLPATH`, and `MACBOX_METAL_CACHE`, sets Apple Silicon RDNA2/D3D12.X compatibility defaults, keeps the default Wine prefix outside the repository (`~/Library/Caches/macbox-gdk/wineprefix`), keeps titles' saves, persistent storage and `T:` drive in `~/Library/Application Support/macbox-gdk/data` (not in the prefix, which Time Machine skips; see `MACBOX_DEFAULT_DATA_DIR`), and converts POSIX `/...` paths in arguments and `MACBOX_*` variables, and arguments that name a file relative to the folder it is called from, to Wine `Z:\...` paths:
 
 ```bash
 # Default (Series S profile, native Metal)
