@@ -1125,13 +1125,20 @@ static void stats_maybe_report_locked(void)
     u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
     u64 gap_n2 = atomic_exchange(&gstats_gpu_gap_n2, 0);
     u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
+    // The Mac's thermal state, at first and when it changed: a hot one slows
+    // down, so runs in different states do not compare.
+    static const char *const thermal_states[] = { " thermal=nominal", " thermal=fair", " thermal=serious", " thermal=critical" };
+    static NSInteger thermal_said = -1;
+    NSInteger thermal = NSProcessInfo.processInfo.thermalState;
+    const char *thermal_text = thermal != thermal_said && thermal >= 0 && thermal < 4 ? thermal_states[thermal] : "";
+    thermal_said = thermal;
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f unclamped=%.1f) "
             "bar(c=%.1f+%.1f r=%.1f waits=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG rh=%llu/%.2fG bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
-            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu)\n",
+            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu)%s\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -1154,7 +1161,7 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
             atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures),
-            atomic_load(&archive_dropped));
+            atomic_load(&archive_dropped), thermal_text);
     report_threads(gstats.frames, dt_ns);
     {
         u64 n[2][4], b[2][4];
