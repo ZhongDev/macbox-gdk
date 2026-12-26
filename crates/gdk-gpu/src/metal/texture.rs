@@ -20,7 +20,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::format::{self, mtl};
@@ -3577,7 +3576,8 @@ mod tests {
     /// passes, so that one that waits for part of a texture finds others left
     /// to do also where nothing is optimized (built with
     /// `CARGO_PROFILE_TEST_OPT_LEVEL=2` it does without that, once in some
-    /// ten passes).
+    /// ten passes). Every other pass sleeps while the workers do it all: with
+    /// the uploading thread's help hardly one in 1,000 finds others left.
     fn upload_passes_finish(name: &'static str, reserving: bool) {
         if super::super::metal().is_none() {
             println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
@@ -3619,6 +3619,7 @@ mod tests {
                     add_slot(t);
                 }
                 let mut stream = Stream::default();
+                crate::mac_switches::SUBMITTER_SLEEPS.store(pass % 2 == 1, Ordering::Relaxed);
                 let staging = refresh_viewed((1 << 40) + pass, &mut stream);
                 assert!(!staging.is_empty(), "the pass uploads");
                 drop(staging);
@@ -3655,6 +3656,7 @@ mod tests {
             );
         }
         println!("{name}: {seen} passes, {changes} reservations made and released, {} guards taken inside another", nested() - before);
+        assert!(nested() > before, "{name}: no worker took a guard inside another, which is what could hang");
     }
 
     #[test]

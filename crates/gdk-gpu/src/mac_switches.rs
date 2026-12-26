@@ -147,7 +147,8 @@ pub(crate) fn submitter_helps() -> bool {
 }
 
 /// `MACBOX_SUBMITTER_HELPS=0` for all threads, the benchmarks'
-/// (`crate::descriptor::span_bench`, `crate::upload_bench`).
+/// (`crate::descriptor::span_bench`, `crate::upload_bench`) and that of every
+/// other upload pass of `crate::metal::texture`'s tests.
 #[cfg(all(test, windows))]
 pub(crate) static SUBMITTER_SLEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

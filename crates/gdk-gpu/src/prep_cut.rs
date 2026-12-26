@@ -30,7 +30,8 @@
 //!   is looked at again each time. `verify`: both, the walk's result used,
 //!   the differences counted (0 if the rule holds).
 //!
-//! Plain std, so its tests run everywhere.
+//! Plain std, so its tests run everywhere; but for [`share`], which the Metal
+//! path's rounds go through by default (`MACBOX_SUBMITTER_HELPS`).
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
