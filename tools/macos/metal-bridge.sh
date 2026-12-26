@@ -947,11 +947,11 @@ static void log_encoder_infos(NSError *e)
 
 // Whether a command buffer failed because macOS took the GPU away from this
 // process, after too many hangs or timeouts; what that means is said once.
+static _Atomic int gpu_revoked;
 static int access_revoked(NSError *e)
 {
     if (e.code != MTLCommandBufferErrorAccessRevoked || ![e.domain isEqualToString:MTLCommandBufferErrorDomain]) return 0;
-    static _Atomic int said;
-    if (!atomic_exchange(&said, 1))
+    if (!atomic_exchange(&gpu_revoked, 1))
         fprintf(stderr, "macbox_metal: macOS took the GPU away from this process after too many hangs or timeouts, "
                         "so nothing more can be drawn. Quit the title and start it again.\n");
     return 1;
@@ -4478,12 +4478,13 @@ static id<MTLTexture> mfx_held_exp;
 // (lib/wine/x86_64-unix/wine), which setup.sh signs. csops has no public
 // header: CS_OPS_STATUS is 0 and CS_VALID is 0x1.
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
-// Set once its command buffers fail: another could stall for seconds and then
-// end the process, inside Apple's code for the Neural Engine.
+// Set once its command buffers fail. After that, or once macOS took the GPU
+// away, another could stall for seconds and then end the process, inside
+// Apple's code for the Neural Engine.
 static _Atomic int mfx_temporal_failed;
 static int mfx_temporal_allowed(void)
 {
-    if (atomic_load(&mfx_temporal_failed)) return 0;
+    if (atomic_load(&mfx_temporal_failed) || atomic_load(&gpu_revoked)) return 0;
     static _Atomic int known = -1;
     int v = atomic_load(&known);
     if (v < 0) {
@@ -7469,7 +7470,7 @@ static NTSTATUS submit(void *p)
                                         log_encoder_infos(done.error);
                                     }
                                     // One error of another kind may pass.
-                                    if ((access_revoked(done.error) || before > 0) && !atomic_exchange(&mfx_temporal_failed, 1))
+                                    if (!access_revoked(done.error) && before > 0 && !atomic_exchange(&mfx_temporal_failed, 1))
                                         fprintf(stderr, "macbox_metal: MetalFX temporal upscaling is off for the rest of this run and spatial is used. "
                                                         "The title still jitters its frames for temporal, so the image shimmers until it is started again.\n");
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
