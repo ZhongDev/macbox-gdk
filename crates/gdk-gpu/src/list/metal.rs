@@ -4808,8 +4808,11 @@ extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u
     // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,
     // timestamps the clock, statistics zero.
     let (what, bytes) = super::query_value(kind);
+    // A sum past 64 bits would come out below the buffer.
+    let first = (at as u64).checked_add(offset);
+    let Some(first) = first.filter(|f| f.checked_add(u64::from(count) * bytes).is_some()) else { return };
     for i in 0..u64::from(count) {
-        let address = at as u64 + offset + i * bytes;
+        let address = first + i * bytes;
         // Written 8 bytes at a time, as the D3D12 path does.
         for piece in 0..bytes / 8 {
             if address + (piece + 1) * 8 <= at as u64 + len {
@@ -5862,6 +5865,25 @@ mod tests {
                 assert_eq!(wrong, None, "{what} of {side} beside {colour_side} and {depth_side}: the first texel not cleared");
             }
         }
+    }
+
+    /// Queries resolved at an offset near `u64::MAX` write nothing (the sum
+    /// came out just below the buffer); those that fit are written.
+    #[test]
+    fn queries_resolved_past_64_bits_write_nothing() {
+        let name = "queries_resolved_past_64_bits_write_nothing";
+        let Some((_, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        let buffer = test_buffer(64);
+        let (at, _) = buffer_bytes(buffer).expect("its memory");
+        // Three occlusion results each: the first sums pass 2^64 at once, the second at the last result.
+        for offset in [u64::MAX - 8, u64::MAX - at as u64 - 20, 48] {
+            resolve_queries(list.list, null, 0, 0, 3, buffer, offset);
+        }
+        with_state(list.list, |r| {
+            let written: Vec<u64> = r.current.after.iter().map(|w| w.0).collect();
+            assert_eq!(written, [48, 56].map(|o| at as u64 + o), "only the two that fit");
+        });
     }
 
     /// `MACBOX_TEXTURE_BACK` `linear`: a clear of a linear target is in its
