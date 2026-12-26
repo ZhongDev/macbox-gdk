@@ -47,7 +47,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::{
-    HeldSource, HostHeap, PUBLISHING, SYNC_BLOCK_SLOTS, address_words, buffer_element, element_size,
+    HeldSource, HostHeap, SYNC_BLOCK_SLOTS, address_words, buffer_element, element_size,
     in_buffer, null_view, srv_desc, typed_buffer, uav_desc, under_wine, view_kind, view_stride,
     widened_format, widened_w,
 };
@@ -1017,7 +1017,6 @@ impl HostHeap {
             }
         }
 
-        let worker_on = crate::heap_worker::on();
         let state_ref: &StagedState = &*state;
 
         match split_pool {
@@ -1051,7 +1050,6 @@ impl HostHeap {
                                     &overflow_map,
                                     &overflow_entries,
                                     null_cpu,
-                                    worker_on,
                                 );
                             })
                         });
@@ -1066,7 +1064,6 @@ impl HostHeap {
                         &overflow_map,
                         &overflow_entries,
                         null_cpu,
-                        worker_on,
                     );
                 }
             }
@@ -1080,7 +1077,6 @@ impl HostHeap {
                     &overflow_map,
                     &overflow_entries,
                     null_cpu,
-                    worker_on,
                 );
             }
         }
@@ -1105,7 +1101,6 @@ impl HostHeap {
         overflow_map: &HashMap<u64, Option<usize>, Hashing>,
         overflow_entries: &[OverflowEntry],
         null_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
-        worker_on: bool,
     ) {
         // In place, whichever thread this is and whatever the switch reads
         // now: one pass enters its census one way (`crate::ab`).
@@ -1146,7 +1141,6 @@ impl HostHeap {
                         cached,
                         shadow,
                         state.cpu(cached.slot),
-                        worker_on,
                         &mut census,
                         &mut retired_local,
                     )
@@ -1158,7 +1152,6 @@ impl HostHeap {
                         index,
                         handle,
                         &overflow_entries[r],
-                        worker_on,
                         &mut census,
                         &mut retired_local,
                     )
@@ -1190,7 +1183,6 @@ impl HostHeap {
         cached: &CachedView,
         shadow: &Arc<Shadow>,
         src_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
-        worker_on: bool,
         census: &mut crate::bindless::Batch<'_>,
         retired_local: &mut Vec<ID3D12Resource>,
     ) -> bool {
@@ -1239,12 +1231,6 @@ impl HostHeap {
         );
         self.ready[index as usize].store(key, Ordering::Release);
         drop(made);
-        if worker_on && !PUBLISHING.get() {
-            self.uploads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(index);
-        }
         true
     }
 
@@ -1255,7 +1241,6 @@ impl HostHeap {
         index: u32,
         handle: u64,
         entry: &OverflowEntry,
-        worker_on: bool,
         census: &mut crate::bindless::Batch<'_>,
         retired_local: &mut Vec<ID3D12Resource>,
     ) -> bool {
@@ -1313,12 +1298,6 @@ impl HostHeap {
         );
         self.ready[index as usize].store(key, Ordering::Release);
         drop(made);
-        if worker_on && !PUBLISHING.get() {
-            self.uploads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(index);
-        }
         true
     }
 

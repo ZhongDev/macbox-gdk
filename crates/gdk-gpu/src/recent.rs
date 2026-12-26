@@ -141,7 +141,7 @@ mod tests {
     const FRAME: Duration = Duration::from_millis(33);
     const MIB: usize = 1 << 20;
 
-    /// Chunks as `crate::texture::recycle` keeps them, counted: what each
+    /// Chunks as `crate::texture::recycle_in` keeps them, counted: what each
     /// submission needs is made if the pool does not hold it (a model of
     /// that function's arithmetic; the policy is `Peak`'s).
     struct Chunks {
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!((s.pool.bytes(), s.made), (20 * MIB, 5));
     }
 
-    /// Free staging buffers as `crate::texture::recycle` keeps them, counted:
+    /// Free staging buffers as `crate::texture::recycle_in` keeps them, counted:
     /// each submission needs `need` bytes in buffers, made if the free ones
     /// do not cover them (a model of that function's arithmetic, buffers
     /// taken by size and the oldest dropped; the policy is `Peak`'s).
@@ -448,7 +448,7 @@ mod tests {
         const KEPT_MAX: usize = 256 * MIB;
 
         fn submit(&mut self, now: Instant, need: &[usize]) {
-            // `recycle`: the last submission's buffers are free again.
+            // `recycle_in`: the last submission's buffers are free again.
             let needed = self.last.iter().sum();
             let peak = self.peak.begin(now, needed);
             let kept = peak.clamp(Self::KEPT, Self::KEPT_MAX);

@@ -157,12 +157,7 @@ fn with() -> u32 {
             tracing::warn!("MACBOX_FLIGHTS_WITH={value} does nothing without MACBOX_FLIGHTS=1 and MACBOX_ASYNC_SUBMIT=1");
             return 0;
         }
-        let (taken, refused) = crate::flights::with_names(&value, BUILT, |i| {
-            (i == 0 && crate::heap_worker::on()).then_some(
-                "the background heap worker (MACBOX_HEAP_WORKER=1) reads texture memory at any time, where the \
-                 check before the uploads cannot see it",
-            )
-        });
+        let (taken, refused) = crate::flights::with_names(&value, BUILT, |_| None);
         for why in refused {
             tracing::warn!("MACBOX_FLIGHTS_WITH refused {why}");
         }

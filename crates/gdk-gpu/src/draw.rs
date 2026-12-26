@@ -885,17 +885,6 @@ impl State {
                     if writes {
                         list.mark_widened_heap(&host.viewed);
                     }
-                    // macOS port: the background uploader looks at
-                    // the heap once a frame (`MACBOX_HEAP_WORKER=1`).
-                    if crate::heap_worker::on() {
-                        static KICKED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-                        let frame = crate::queue::presented();
-                        if KICKED_FRAME.load(Ordering::Relaxed) != frame
-                            && KICKED_FRAME.swap(frame, Ordering::Relaxed) != frame
-                        {
-                            crate::heap_worker::kick(title_heap);
-                        }
-                    }
                 }
             }
             crate::bindless::note_draw(writes);

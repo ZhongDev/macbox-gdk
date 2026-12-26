@@ -1103,11 +1103,6 @@ impl HostTexture {
         }
     }
 
-    /// Whether a list has moved this host texture into a GPU write state.
-    pub(crate) fn is_gpu_written(&self) -> bool {
-        self.gpu_written.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     /// A heap slot views it for unordered access.
     pub(crate) fn note_heap_writable(&self) {
         self.heap_writable.store(true, std::sync::atomic::Ordering::Relaxed);

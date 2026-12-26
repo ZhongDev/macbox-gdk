@@ -78,8 +78,6 @@ mod int_clear;
 pub mod external;
 pub mod fence;
 // mac: plain std, so its tests run everywhere.
-#[cfg(windows)]
-mod heap_worker;
 #[cfg(any(windows, test))]
 mod flights;
 // mac: `MACBOX_FLICKER_WATCH` (diagnostics); plain std, so its tests run

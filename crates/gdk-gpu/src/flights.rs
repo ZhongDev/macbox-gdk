@@ -672,9 +672,9 @@ mod tests {
         let (taken, refused) = with_names("alias,bogus", 1, none);
         assert_eq!(taken, 1);
         assert!(refused[0].starts_with("bogus: not a name"), "{refused:?}");
-        let (taken, refused) = with_names("alias,writes", 0b11, |i| (i == 0).then_some("the heap worker"));
+        let (taken, refused) = with_names("alias,writes", 0b11, |i| (i == 0).then_some("a reason"));
         assert_eq!(taken, 0);
-        assert_eq!(refused, ["alias: the heap worker", "writes: it needs alias first"]);
+        assert_eq!(refused, ["alias: a reason", "writes: it needs alias first"]);
         // E2b's `uploads` needs `alias` only, wherever it is in the list.
         let built = 0b100_0011;
         assert_eq!(with_names("alias,uploads", built, none), (0b100_0001, vec![]));
