@@ -2700,6 +2700,58 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ErrorRecordStart, command), 12);
     }
 
+    /// Release benchmark of a write to an address, whose way into the guards
+    /// (`gdk_gpu::kernel_will_write`) and out again crosses the border of two
+    /// crates: what link-time optimization could shorten. No tracker holds
+    /// the memory. Alone, then with the bytes copied in, as a read has them.
+    /// `MACBOX_FAULT_TRACKING=1 tools/macos/test-wine.sh --release -p gdk-hle
+    /// --lib into_destination_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn into_destination_time() {
+        const ROUNDS: usize = 41;
+        let source = pattern(1 << 20);
+        let mut memory = vec![0u8; 16 << 20];
+        for (len, copied) in [
+            (4 << 10, false),
+            (64 << 10, false),
+            (1 << 20, false),
+            (4 << 10, true),
+            (64 << 10, true),
+        ] {
+            let requests: Vec<Request> = memory
+                .chunks_exact_mut(len)
+                .map(|to| request(0, to.as_mut_ptr().cast(), len, std::ptr::null(), 0, len))
+                .collect();
+            let calls = 20_000;
+            let mut times: Vec<f64> = (0..ROUNDS)
+                .map(|_| {
+                    let started = Instant::now();
+                    for request in requests.iter().cycle().take(calls) {
+                        let done = into_destination(std::hint::black_box(request), len, |out| {
+                            if copied {
+                                out.copy_from_slice(&source[..len]);
+                            }
+                            out[0] = 1;
+                            Ok(len)
+                        });
+                        assert!(done.is_ok());
+                    }
+                    started.elapsed().as_nanos() as f64 / calls as f64
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{:5} KiB{}: {:7.1} ns a call (median; best {:.1}, upper quartile {:.1})",
+                len >> 10,
+                if copied { ", copied in" } else { "           " },
+                times[ROUNDS / 2],
+                times[0],
+                times[ROUNDS * 3 / 4]
+            );
+        }
+    }
+
     #[test]
     fn raw_and_zlib_reads_from_a_file() {
         let plain = pattern(300_000);
