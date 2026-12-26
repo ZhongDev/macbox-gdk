@@ -140,14 +140,14 @@ pub(crate) fn submitter_helps() -> bool {
     *ON.get_or_init(|| {
         let on = setting(std::env::var("MACBOX_SUBMITTER_HELPS").ok().as_deref().map(str::trim), true);
         if !on {
-            tracing::info!("MACBOX_SUBMITTER_HELPS=0: the thread that submits sleeps while rayon's workers mirror descriptors");
+            tracing::info!("MACBOX_SUBMITTER_HELPS=0: the thread that submits sleeps while rayon's workers mirror descriptors and detile textures");
         }
         on
     })
 }
 
 /// `MACBOX_SUBMITTER_HELPS=0` for all threads, the benchmarks'
-/// (`crate::descriptor::span_bench`).
+/// (`crate::descriptor::span_bench`, `crate::upload_bench`).
 #[cfg(all(test, windows))]
 pub(crate) static SUBMITTER_SLEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

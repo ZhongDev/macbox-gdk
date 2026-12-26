@@ -20,7 +20,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use rayon::prelude::*;
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
@@ -1082,19 +1081,16 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         for (i, dw) in work.iter().enumerate() {
             buckets[i % workers].push(dw);
         }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>)> = buckets
-            .into_par_iter()
-            .map(|slice| {
-                let mut cmds = Vec::new();
-                let mut batch = StagingBatch::default();
-                crate::watch::with_metal_physical_guard(|phys_map| {
-                    for dw in slice {
-                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map));
-                    }
-                });
-                (cmds, batch.finish())
-            })
-            .collect();
+        let results = crate::prep_cut::share(workers, workers, |i| {
+            let mut cmds = Vec::new();
+            let mut batch = StagingBatch::default();
+            crate::watch::with_metal_physical_guard(|phys_map| {
+                for dw in &buckets[i] {
+                    dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map));
+                }
+            });
+            (cmds, batch.finish())
+        });
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
             for c in cmds {
@@ -1323,24 +1319,21 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             buckets[best].push(&work[idx]);
             loads[best] = loads[best].saturating_add(weight);
         }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>, u64)> = buckets
-            .into_par_iter()
-            .map(|slice| {
-                let mut cmds = Vec::new();
-                let mut batch = StagingBatch::default();
-                let mut false_dirty = 0u64;
-                crate::watch::with_metal_physical_guard(|phys_map| {
-                    for dw in slice {
-                        let before = cmds.len();
-                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map));
-                        if cmds.len() == before {
-                            false_dirty += 1;
-                        }
+        let results = crate::prep_cut::share(workers, workers, |i| {
+            let mut cmds = Vec::new();
+            let mut batch = StagingBatch::default();
+            let mut false_dirty = 0u64;
+            crate::watch::with_metal_physical_guard(|phys_map| {
+                for dw in &buckets[i] {
+                    let before = cmds.len();
+                    dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map));
+                    if cmds.len() == before {
+                        false_dirty += 1;
                     }
-                });
-                (cmds, batch.finish(), false_dirty)
-            })
-            .collect();
+                }
+            });
+            (cmds, batch.finish(), false_dirty)
+        });
         let mut stagings = Vec::new();
         for (cmds, staging, false_dirty) in results {
             if timed {
@@ -3174,14 +3167,15 @@ impl MetalTexture {
                     // Align parallel bands to 16 rows so every band hits microtile detiling.
                     let band_rows = (info.height.div_ceil(4) + 15) & !15;
                     let chunk_bytes = band_rows as usize * row as usize;
-                    linear
-                        .par_chunks_mut(chunk_bytes)
-                        .enumerate()
-                        .try_for_each(|(bi, dst)| {
-                            let r0 = bi as u32 * band_rows;
-                            let r1 = (r0 + band_rows).min(info.height);
-                            layout.detile_rows_band(tiled, mip, slice, dst, row as usize, r0..r1)
-                        })
+                    let bands: Vec<Mutex<&mut [u8]>> = linear.chunks_mut(chunk_bytes).map(Mutex::new).collect();
+                    crate::prep_cut::share(bands.len(), bands.len(), |bi| {
+                        let r0 = bi as u32 * band_rows;
+                        let r1 = (r0 + band_rows).min(info.height);
+                        let mut dst = bands[bi].lock().unwrap_or_else(|e| e.into_inner());
+                        layout.detile_rows_band(tiled, mip, slice, &mut dst, row as usize, r0..r1)
+                    })
+                    .into_iter()
+                    .collect()
                 } else {
                     layout.detile(tiled, mip, slice, linear, row as usize, image as usize)
                 };
@@ -3517,6 +3511,64 @@ mod tests {
         drop(tex);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// The thread that uploads detiles some of the textures itself, and some
+    /// bands of a large one, instead of sleeping until rayon's workers did;
+    /// each texture gets its own texels, whoever detiled them.
+    #[test]
+    fn the_uploading_thread_detiles_beside_the_workers() {
+        let name = "the_uploading_thread_detiles_beside_the_workers";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const RGBA8_UNORM: u32 = 28;
+        // Too small to be split, six at a time; and one that is (1 MiB).
+        const SMALL: (u32, usize) = (256, 6);
+        for (what, (side, count), untried) in
+            [("the frame's pass", SMALL, false), ("the later passes", SMALL, true), ("a large texture", (512, 1), false)]
+        {
+            let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(u64::from(side), side, RGBA8_UNORM, 1)).expect("desc");
+            let bytes = (side * side * 4) as usize;
+            // SAFETY: a fresh allocation of ours, half for the textures and half to read them back.
+            let mem = unsafe { VirtualAlloc(std::ptr::null(), 2 * count * bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!mem.is_null());
+            // SAFETY: all of it; the GPU is done with it whenever it is read.
+            let (texels, out) = unsafe { std::slice::from_raw_parts_mut(mem, 2 * count * bytes) }.split_at_mut(count * bytes);
+            let w = m.wrap(out.as_mut_ptr(), count * bytes).expect("wrap");
+            let mut own = 0;
+            for round in 0..10u64 {
+                for (i, word) in texels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *word = (i as u32 * 10 + round as u32 + 1).to_le_bytes();
+                }
+                let textures: Vec<_> =
+                    (0..count).map(|i| Arc::new(make(mem as usize + i * bytes, &desc, 0).expect("Metal texture"))).collect();
+                for t in &textures {
+                    add_slot(t);
+                }
+                let mut stream = Stream::default();
+                let before = crate::prep_cut::OWN_PIECES.get();
+                let staging = if untried { refresh_untried(1 << 40, &mut stream) } else { refresh_viewed((1 << 40) + round, &mut stream) };
+                own += crate::prep_cut::OWN_PIECES.get() - before;
+                for (i, t) in textures.iter().enumerate() {
+                    stream.download(t.handle, 0, 0, [0; 3], [side, side, 1], w.handle, (i * bytes) as u64, u64::from(side * 4), bytes as u64);
+                }
+                let serial = m.submit(&mut stream).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                assert!(*texels == *out, "{what}: other texels in round {round}");
+                drop(staging);
+                for t in &textures {
+                    remove_slot(t);
+                }
+                VIEWED.write().unwrap_or_else(|e| e.into_inner()).retain(|e| !textures.iter().any(|t| Arc::ptr_eq(&e.tex, t)));
+            }
+            m.release(w.handle);
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+            assert!(own > 0, "{what}: the uploading thread detiled nothing");
+        }
+        assert_eq!(m.errors(), 0);
     }
 
     /// Upload passes over several textures, some of them split between
