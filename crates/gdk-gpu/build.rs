@@ -83,6 +83,7 @@ fn main() {
     for (profile, entry, dst) in [
         ("vs_6_6", "vs_main", "metal-conservative-vs.dxil"),
         ("ps_6_6", "ps_main", "metal-conservative-ps.dxil"),
+        ("ps_6_6", "ps_heavy", "metal-conservative-heavy.dxil"),
         ("ps_6_6", "ps_depth", "metal-conservative-depth.dxil"),
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/conservative-test.hlsl"), dst);

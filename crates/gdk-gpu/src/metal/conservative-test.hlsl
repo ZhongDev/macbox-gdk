@@ -32,6 +32,18 @@ void ps_main(V v, float3 unread : SV_Barycentrics)
     marks.InterlockedOr((v.shape * words + cell / 32) * 4, 1u << (cell % 32));
 }
 
+// As ps_main, after some thirty operations on the pixel, whose result is
+// never the one value that would change the mark.
+void ps_heavy(V v, float3 unread : SV_Barycentrics)
+{
+    uint2 p = (uint2)v.position.xy;
+    float4 x = float4(v.position.xy, v.shape, 1);
+    for (uint i = 0; i < 10; i++)
+        x = sqrt(x * x.yzwx + 1) - 0.5 * x.wxyz;
+    uint cell = p.x + p.y * width;
+    marks.InterlockedOr((v.shape * words + cell / 32) * 4, asuint(x.x) == 0x7f812345 ? 0 : 1u << (cell % 32));
+}
+
 // One the stand-in cannot take: its depth is the triangle's own.
 void ps_depth(V v)
 {

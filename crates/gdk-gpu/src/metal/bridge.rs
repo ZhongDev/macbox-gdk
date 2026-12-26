@@ -439,8 +439,9 @@ pub(crate) struct SamplerArgs {
     pub(crate) lod_bias: u64,
 }
 
-/// The pipeline archive's counters (`archive_stats`); `flush` first waits
-/// for queued registrations and writes them as new shards.
+/// The pipeline archive's counters (`archive_stats`); `flush`, if not 0,
+/// first waits for queued registrations and writes those of each kind that
+/// has at least so many as a new shard.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 #[cfg_attr(not(test), allow(dead_code))]

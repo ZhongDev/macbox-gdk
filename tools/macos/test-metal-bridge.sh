@@ -893,6 +893,175 @@ static void check_temporal(NSInteger code, int title_first, int want)
     CHECK(mfx_encoded == want && mfx_spatial, "the temporal scaler ran %d times, not %d, with errors", mfx_encoded, want);
 }
 
+static NSUInteger tile_of_pass;
+static id (*open_pass)(id, SEL, MTLRenderPassDescriptor *);
+static id open_pass_noting_tile(id cb, SEL sel, MTLRenderPassDescriptor *d)
+{
+    CHECK(d.tileWidth == d.tileHeight, "a tile of %lux%lu", (unsigned long)d.tileWidth, (unsigned long)d.tileHeight);
+    tile_of_pass = d.tileWidth;
+    return open_pass(cb, sel, d);
+}
+
+// MACBOX_METAL_SMALL_TILES=1 gives small passes without targets, and no
+// others, tiles of 16x16, and the same pixels are drawn as without it.
+static void check_tiles(void)
+{
+    start(NULL);
+    NSError *e = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct V { float4 at [[position]]; uint shape [[flat]]; };\n"
+         "vertex V v(uint i [[vertex_id]]) {\n"
+         "    uint n = i * 2654435761u; n ^= n >> 15; n *= 2246822519u; n ^= n >> 13;\n"
+         "    return { float4(float2(n & 0xffff, n >> 16) / 32768 - 1, 0, 1), i / 3 };\n"
+         "}\n"
+         "fragment void f(V in [[stage_in]], uint s [[sample_id]], device atomic_uint *b [[buffer(0)]]) {\n"
+         "    uint2 p = uint2(in.at.xy);\n"
+         "    atomic_fetch_add_explicit(b + p.x + 256 * p.y, (in.shape + 1) << (4 * s), memory_order_relaxed);\n"
+         "}\n"
+        options:nil error:&e];
+    CHECK(lib, "shader: %s", e.localizedDescription.UTF8String ?: "?");
+    id<MTLBuffer> marks = [device newBufferWithLength:256 * 256 * 4 options:MTLResourceStorageModeShared];
+    make_resident(marks);
+    u64 marks_handle = hand_out(marks);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    Method m = class_getInstanceMethod(object_getClass(cb), @selector(renderCommandEncoderWithDescriptor:));
+    open_pass = (void *)method_setImplementation(m, (IMP)open_pass_noting_tile);
+    static const struct { MTLPixelFormat color, depth; u64 w, h, samples, layers; int small; } passes[] = {
+        { 0, 0, 40, 23, 1, 1, 1 }, { 0, 0, 256, 256, 1, 1, 1 }, { 0, 0, 40, 23, 4, 1, 1 }, { 0, 0, 40, 23, 1, 8, 1 },
+        { 0, 0, 257, 23, 1, 1, 0 }, { 0, 0, 40, 257, 1, 1, 0 },
+        { MTLPixelFormatRGBA8Unorm, 0, 40, 23, 1, 1, 0 }, { 0, MTLPixelFormatDepth32Float, 40, 23, 1, 1, 0 },
+    };
+    for (size_t n = 0; n < sizeof(passes) / sizeof(passes[0]); n++) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib newFunctionWithName:@"v"];
+        d.fragmentFunction = [lib newFunctionWithName:@"f"];
+        d.rasterSampleCount = passes[n].samples;
+        d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        d.colorAttachments[0].pixelFormat = passes[n].color;
+        d.depthAttachmentPixelFormat = passes[n].depth;
+        u64 pipe = hand_out([device newRenderPipelineStateWithDescriptor:d error:&e]), target = 0;
+        CHECK(pipe, "pipeline: %s", e.localizedDescription.UTF8String ?: "?");
+        if (passes[n].color || passes[n].depth) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:passes[n].color ?: passes[n].depth
+                                                                                          width:passes[n].w height:passes[n].h mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> t = [device newTextureWithDescriptor:td];
+            make_resident(t);
+            target = hand_out(t);
+        }
+        NSData *drawn[2];
+        for (int on = 0; on < 2; on++) {
+            // Unset, the switch is off.
+            small_tiles = on ? 1 : -1;
+            memset(marks.contents, 0, marks.length);
+            u64 w[80] = {0}, at = 0;
+            u64 *o = PUT(K_PASS, 53);
+            o[passes[n].depth ? 40 : 0] = target;
+            o[48] = passes[n].w; o[49] = passes[n].h; o[50] = passes[n].samples; o[51] = passes[n].layers;
+            PUT(K_RENDER_PIPELINE, 3)[0] = pipe;
+            o = PUT(K_ARGS, 6);
+            o[0] = 1; o[3] = marks_handle;
+            o = PUT(K_DRAW, 6);
+            o[0] = MTLPrimitiveTypeTriangle; o[2] = 3 * 14; o[3] = 1;
+            PUT(K_END_PASS, 1);
+            struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = at };
+            submit(&sa);
+            CHECK(sa.ok, "pass %zu refused at word %llu", n, sa.bad);
+            u64 done = 0;
+            wait_ms(sa.serial, 5000, &done);
+            CHECK(done >= sa.serial && !atomic_load(&errors), "done %llu of %llu, %llu errors", done, sa.serial, (u64)atomic_load(&errors));
+            CHECK(tile_of_pass == (on && passes[n].small ? 16 : 0), "pass %zu, switch %d: tiles of %lu", n, on, (unsigned long)tile_of_pass);
+            drawn[on] = [NSData dataWithBytes:marks.contents length:marks.length];
+        }
+        CHECK([drawn[0] isEqual:drawn[1]], "pass %zu: other pixels with small tiles", n);
+        CHECK(![drawn[0] isEqual:[NSMutableData dataWithLength:marks.length]], "pass %zu: nothing drawn", n);
+    }
+}
+
+// `passes` render passes in a row with `draws` indirect draws each: of the
+// buffer's record at `from` on, 16 bytes each.
+static u64 put_indirect_passes(u64 *w, u64 at, int passes, int draws, u64 pipe, u64 records, u64 from, u64 marks)
+{
+    for (int p = 0; p < passes; p++) {
+        u64 *o = PUT(K_PASS, 53);
+        o[48] = o[49] = 16;
+        PUT(K_RENDER_PIPELINE, 3)[0] = pipe;
+        o = PUT(K_ARGS, 6);
+        o[0] = 0; o[3] = marks;
+        for (int d = 0; d < draws; d++) {
+            // Commands a draw may have between it and the last.
+            PUT(K_RASTER, 8);
+            PUT(K_BLEND_COLOR, 3);
+            PUT(K_STENCIL_REF, 3);
+            o = PUT(K_INDIRECT, 17);
+            o[1] = records; o[2] = from + 16 * (u64)(p * draws + d); o[3] = 16; o[4] = 1; o[7] = ~0u;
+            o[8] = MTLPrimitiveTypeTriangle;
+        }
+        PUT(K_END_PASS, 1);
+    }
+    return at;
+}
+
+// One search for draws to clamp a barrier-free run of passes finds them all,
+// and those behind a barrier are clamped from what was written before it. And
+// what the searches cost the submitting thread, one a run or one a pass.
+static void check_clamps(void)
+{
+    enum { PASSES = 60, DRAWS = 34, RUN = PASSES * DRAWS };
+    setenv("MACBOX_METAL_STATS", "1", 1);
+    start(NULL);
+    NSError *e = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "vertex void v(uint n [[base_instance]], device atomic_uint *b [[buffer(0)]]) {\n"
+         "    atomic_fetch_add_explicit(b + n, 1, memory_order_relaxed);\n"
+         "}\n"
+         "kernel void k(device uint4 *r [[buffer(0)]], uint i [[thread_position_in_grid]]) { r[i].y = 1; }\n"
+        options:nil error:&e];
+    MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = [lib newFunctionWithName:@"v"];
+    rd.rasterizationEnabled = NO;
+    u64 draw = hand_out([device newRenderPipelineStateWithDescriptor:rd error:&e]);
+    CHECK(draw, "pipeline: %s", e.localizedDescription.UTF8String ?: "?");
+    u64 fill = hand_out([device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&e]);
+    id<MTLBuffer> records = [device newBufferWithLength:2 * RUN * 16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> marks = [device newBufferWithLength:2 * RUN * 4 options:MTLResourceStorageModeShared];
+    make_resident(records);
+    make_resident(marks);
+    u64 r = hand_out(records), m = hand_out(marks);
+    u64 *w = calloc(200000, sizeof(u64)), at = put_indirect_passes(w, 0, PASSES, DRAWS, draw, r, 0, m);
+    // The second run's records ask for no instance until this has run.
+    PUT(K_BARRIER, 1);
+    u64 d[11] = { fill, r, 0, 0, 0, 2 * RUN / 8, 1, 1, 8, 1, 1 };
+    memcpy(PUT(K_DISPATCH, 12), d, sizeof(d));
+    PUT(K_BARRIER, 1);
+    at = put_indirect_passes(w, at, PASSES, DRAWS, draw, r, 16 * RUN, m);
+    double best[2] = { 1e9, 1e9 };
+    for (int round = 0; round < 20; round++) {
+        int once = round & 1;
+        clamp_scan_once = once;
+        for (uint32_t i = 0; i < 2 * RUN; i++) memcpy((uint32_t *)records.contents + 4 * i, (uint32_t[4]){ 3, i < RUN, 0, i }, 16);
+        memset(marks.contents, 0, marks.length);
+        u64 unclamped = gstats.ind_r_unclamped, t = now_ns();
+        struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = at };
+        submit(&sa);
+        best[once] = MIN(best[once], (double)(now_ns() - t) / 1e6);
+        CHECK(sa.ok, "refused at word %llu", sa.bad);
+        u64 done = 0;
+        wait_ms(sa.serial, 10000, &done);
+        CHECK(done >= sa.serial && !atomic_load(&errors), "done %llu of %llu, %llu errors", done, sa.serial, (u64)atomic_load(&errors));
+        CHECK(gstats.ind_r_unclamped == unclamped, "once %d: %llu draws had no clamped records", once, gstats.ind_r_unclamped - unclamped);
+        int missing = 0;
+        for (int i = 0; i < 2 * RUN; i++) missing += ((const uint32_t *)marks.contents)[i] != 3;
+        CHECK(!missing, "once %d: %d of %d draws did not run as asked", once, missing, 2 * RUN);
+    }
+    printf("submission of two runs of %d passes with %d indirect draws: a search each pass %.2f ms, each run %.2f ms\n",
+           PASSES, RUN, best[0], best[1]);
+    free(w);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -914,6 +1083,8 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "temporal")) check_temporal(MTLCommandBufferErrorTimeout, 0, 2);
         else if (!strcmp(what, "revoked")) check_temporal(MTLCommandBufferErrorAccessRevoked, 0, 1);
         else if (!strcmp(what, "taken")) check_temporal(MTLCommandBufferErrorAccessRevoked, 1, 0);
+        else if (!strcmp(what, "tiles")) check_tiles();
+        else if (!strcmp(what, "clamps")) check_clamps();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -932,7 +1103,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused errors temporal revoked taken}
+checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused errors temporal revoked taken tiles clamps}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

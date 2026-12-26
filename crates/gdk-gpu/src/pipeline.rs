@@ -1604,6 +1604,7 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+    crate::metal::save_archive();
 }
 
 #[cfg(test)]

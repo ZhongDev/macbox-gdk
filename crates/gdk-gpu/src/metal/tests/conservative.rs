@@ -6,11 +6,11 @@
 use gdk_shader::emit::Cull;
 
 use super::bridge;
-use crate::conservative_bench::{Bench, GRIDS, PLAIN, State, Triangle, scenes, tally};
+use crate::conservative_bench::{Bench, GRIDS, PLAIN, PS, State, Triangle, scenes, tally};
 
 fn bench(test: &str) -> Option<(&'static super::Metal, Bench)> {
     let m = bridge(test)?;
-    match Bench::new(m) {
+    match Bench::new(m, PS) {
         Ok(b) => Some((m, b)),
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {test}: {e}");

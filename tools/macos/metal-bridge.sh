@@ -5841,6 +5841,15 @@ static void fail_serial(id<MTLSharedEvent> ev, _Atomic u64 *errors, u64 serial)
     raise_event(ev, serial);
 }
 
+// `MACBOX_METAL_SMALL_TILES=1`: a pass of at most 256x256 pixels without
+// targets gets tiles of 16x16 pixels. Metal's own choice is 32x32, and as a
+// core takes a tile whole, few cores would share the pixels of a small pass.
+static int small_tiles = -1;
+
+// `MACBOX_METAL_CLAMP_SCAN_ONCE=0`: every render pass searches the rest of its
+// barrier-free run for indirect draws to clamp, not only the run's first.
+static int clamp_scan_once = -1;
+
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
@@ -6185,6 +6194,13 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        // Where a pass's search for draws to clamp stopped: a later pass before
+        // it would stop there too, and find them all clamped.
+        u64 clamp_scanned_to = 0;
+        if (clamp_scan_once < 0) {
+            const char *v = getenv("MACBOX_METAL_CLAMP_SCAN_ONCE");
+            clamp_scan_once = !v || strcmp(v, "0") != 0;
+        }
         u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
             ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
@@ -6565,8 +6581,8 @@ static NTSTATUS submit(void *p)
                 // RENDER -> COMPUTE(clamp) -> RENDER pipeline drains between back-to-back
                 // render passes and keeping TBDR vertex/fragment overlap intact.
                 if (clamped_at && scratch) {
-                    u64 n_jobs = 0;
-                    for (u64 i = at + len, k = indirect_seen; i < a->words;) {
+                    u64 n_jobs = 0, i = at + len;
+                    for (u64 k = indirect_seen; i >= clamp_scanned_to && i < a->words;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
                         if (l == 0) break;
                         if (sk == K_INDIRECT && l == 17) {
@@ -6586,6 +6602,7 @@ static NTSTATUS submit(void *p)
                         }
                         i += l;
                     }
+                    if (clamp_scan_once && i > clamp_scanned_to) clamp_scanned_to = i;
                     if (n_jobs > 0) {
                         u64 jobs_off = scratch_used;
                         scratch_used += n_jobs * sizeof(struct clamp_job);
@@ -6794,6 +6811,12 @@ static NTSTATUS submit(void *p)
                 for (int ci = 0; ci < 8; ci++) {
                     if (o[5 * ci]) { has_color_att = 1; break; }
                 }
+                if (small_tiles < 0) {
+                    const char *v = getenv("MACBOX_METAL_SMALL_TILES");
+                    small_tiles = v && strcmp(v, "1") == 0;
+                }
+                if (small_tiles && !has_color_att && !dp[0] && !st[0] && o[48] <= 256 && o[49] <= 256)
+                    pass.tileWidth = pass.tileHeight = 16;
                 if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
@@ -8872,7 +8895,7 @@ static NTSTATUS make_buffer(void *p)
 }
 
 // 17: the pipeline archive's counters; with `flush`, first waits for queued
-// registrations and writes the shard if it changed.
+// registrations and writes a shard for each kind with that many or more.
 struct archive_stats_args { u64 flush, enabled, hits, misses, shards_loaded, shards_written, add_failures, save_failures, rename_failures; };
 static NTSTATUS archive_stats(void *p)
 {
@@ -8880,7 +8903,9 @@ static NTSTATUS archive_stats(void *p)
     if (a->flush && archive_save_queue) {
         dispatch_sync(archive_save_queue, ^{
             @autoreleasepool {
-                save_archive_on_queue();
+                for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+                    if (atomic_load(&archive_dirty_count[kind]) >= a->flush) save_archive_kind_on_queue(kind);
+                }
             }
         });
     }
