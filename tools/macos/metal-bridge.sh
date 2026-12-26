@@ -5846,9 +5846,9 @@ static void fail_serial(id<MTLSharedEvent> ev, _Atomic u64 *errors, u64 serial)
     raise_event(ev, serial);
 }
 
-// `MACBOX_METAL_SMALL_TILES=1`: a pass of at most 256x256 pixels without
-// targets gets tiles of 16x16 pixels. Metal's own choice is 32x32, and as a
-// core takes a tile whole, few cores would share the pixels of a small pass.
+// A pass of at most 256x256 pixels without targets gets tiles of 16x16 pixels
+// (`MACBOX_METAL_SMALL_TILES=0`: Metal's own choice, 32x32). As a core takes a
+// tile whole, few cores would otherwise share the pixels of a small pass.
 static int small_tiles = -1;
 
 // `MACBOX_METAL_CLAMP_SCAN_ONCE=0`: every render pass searches the rest of its
@@ -6818,7 +6818,7 @@ static NTSTATUS submit(void *p)
                 }
                 if (small_tiles < 0) {
                     const char *v = getenv("MACBOX_METAL_SMALL_TILES");
-                    small_tiles = v && strcmp(v, "1") == 0;
+                    small_tiles = !v || strcmp(v, "0") != 0;
                 }
                 if (small_tiles && !has_color_att && !dp[0] && !st[0] && o[48] <= 256 && o[49] <= 256)
                     pass.tileWidth = pass.tileHeight = 16;

@@ -23,7 +23,7 @@
 //! round with its quartiles.
 //!
 //! All of it twice: with a pixel program of a single atomic, and with one that
-//! first does some thirty operations. `MACBOX_METAL_SMALL_TILES=1` is read once
+//! first does some thirty operations. `MACBOX_METAL_SMALL_TILES=0` is read once
 //! by the bridge: compare whole runs, with and without it in turn.
 //!
 //! Not modelled: a title's own pixel program, which tests the cell itself, so

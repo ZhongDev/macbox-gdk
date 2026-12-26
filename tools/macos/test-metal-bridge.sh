@@ -907,8 +907,8 @@ static id open_pass_noting_tile(id cb, SEL sel, MTLRenderPassDescriptor *d)
     return open_pass(cb, sel, d);
 }
 
-// MACBOX_METAL_SMALL_TILES=1 gives small passes without targets, and no
-// others, tiles of 16x16, and the same pixels are drawn as without it.
+// Small passes without targets, and no others, get tiles of 16x16, and the
+// same pixels are drawn as with MACBOX_METAL_SMALL_TILES=0.
 static void check_tiles(void)
 {
     start(NULL);
@@ -958,8 +958,8 @@ static void check_tiles(void)
         }
         NSData *drawn[2];
         for (int on = 0; on < 2; on++) {
-            // Unset, the switch is off.
-            small_tiles = on ? 1 : -1;
+            // Unset, the switch is on.
+            small_tiles = on ? -1 : 0;
             memset(marks.contents, 0, marks.length);
             u64 w[80] = {0}, at = 0;
             u64 *o = PUT(K_PASS, 53);
