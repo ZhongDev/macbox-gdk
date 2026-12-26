@@ -65,3 +65,4 @@ jobs:
         run: |
           brew install llvm lld mingw-w64
           sh tools/macos/metal-bridge.sh target/metal "$PWD/tools/macos/gnullvm-cc.sh"
+          [ "$(cd target/metal && find . -name '*.dSYM')" = ./x86_64-unix/macbox_metal.so.dSYM ]

@@ -1,13 +1,14 @@
 #!/bin/sh
 # Checks the Metal bridge's MACBOX_METAL_STATS report without Wine or a
 # window: builds the bridge's unix-side source with a small driver that
-# submits a synthetic stream through submit() and prints one report.
+# submits a synthetic stream through submit() and prints reports.
 #   tools/macos/test-metal-stats.sh
 # The stream alternates two compute pipelines with a UAV clear (a helper)
 # between them. At MACBOX_METAL_STATS=3 each pipeline must be ranked on its
 # own (no `multi` entry) with its encoders and dispatches; past one command
 # buffer's timestamps the untimed work must be counted, not lost silently.
-# Results must match at levels 0 and 3. The driver is kept here because the
+# Results must match at levels 0 and 3. The Mac's thermal state must be named in
+# the first report and when it changes. The driver is kept here because the
 # repository's asset policy allows shell scripts but not Objective-C files.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -30,6 +31,20 @@ static u64 make_pipe(id<MTLLibrary> lib, NSString *name, uint8_t fill)
     memset(container, fill, sizeof(container));
     gprof_note_cpipe(h, container, sizeof(container), 64, 1, 1);
     return h;
+}
+
+static NSProcessInfoThermalState thermal;
+static NSProcessInfoThermalState thermal_state(id info, SEL sel) { return thermal; }
+
+// A report as after 5 s of one frame.
+static void report(NSProcessInfoThermalState state)
+{
+    thermal = state;
+    pthread_mutex_lock(&submit_lock);
+    gstats.frames = 0;
+    gstats.last_report_ns = now_ns() - 6000000000ull;
+    stats_maybe_report_locked();
+    pthread_mutex_unlock(&submit_lock);
 }
 
 int main(int argc, char **argv)
@@ -104,12 +119,13 @@ int main(int argc, char **argv)
         make_texture(&t);
         if (!t.ok) { fprintf(stderr, "no texture\n"); return 1; }
     }
-    // The report as after 5 s of one frame.
-    pthread_mutex_lock(&submit_lock);
-    gstats.frames = 0;
-    gstats.last_report_ns = now_ns() - 6000000000ull;
-    stats_maybe_report_locked();
-    pthread_mutex_unlock(&submit_lock);
+    method_setImplementation(class_getInstanceMethod(object_getClass(NSProcessInfo.processInfo), @selector(thermalState)), (IMP)thermal_state);
+    report(NSProcessInfoThermalStateFair);
+    // More without the GPU's part, which is checked in the first.
+    if (metal_stats) metal_stats = 1;
+    report(NSProcessInfoThermalStateFair);
+    report(NSProcessInfoThermalStateSerious);
+    report(NSProcessInfoThermalStateSerious);
     return good ? 0 : 2;
 }
 OBJC
@@ -129,6 +145,8 @@ case "$threads" in *'idle #'*) fail "a thread that slept is listed as busy" ;; e
 grep -q 'residency churn.*added wrap=0/0M buf=3/' "$out/log" || fail "expected three buffers added in the churn line"
 grep -Eq 'added .* heap=1/32M;.*texture heap search n=3 asked=2 search=[0-9.]+ms all=[0-9.]+ms max=' "$out/log" \
     || fail "expected three textures in one new heap in the churn line"
+states=$(grep 'stats/frame' "$out/log" | sed 's/.*arch_fail([^)]*)//' | tr '\n' ';')
+[ "$states" = ' thermal=fair;; thermal=serious;;' ] || fail "expected the thermal state at first and when it changed, not '$states'"
 # Past one command buffer's timestamps (8192 or 4096 samples, two per
 # compute encoder): the rest is counted as dropped.
 MACBOX_METAL_STATS=3 "$out/stats-check" 3000 > "$out/log" 2>&1 || fail "wrong results past the sample cap"

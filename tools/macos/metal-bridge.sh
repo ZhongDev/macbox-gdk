@@ -20,9 +20,13 @@ cc="$2"
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
 so="$out/x86_64-unix/macbox_metal.so"
 dll="$out/x86_64-windows/macbox_metal.dll"
-so_tmp="$so.tmp.$$"
-dll_tmp="$dll.tmp.$$"
-trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
+# A folder of its own, so that the debug bundle clang writes beside the library
+# has the library's name, by which a debugger looks for it.
+tmp="$out/tmp.$$"
+mkdir -p "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+so_tmp="$tmp/macbox_metal.so"
+dll_tmp="$tmp/macbox_metal.dll"
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
@@ -941,6 +945,18 @@ static void log_encoder_infos(NSError *e)
     }
 }
 
+// Whether a command buffer failed because macOS took the GPU away from this
+// process, after too many hangs or timeouts; what that means is said once.
+static _Atomic int gpu_revoked;
+static int access_revoked(NSError *e)
+{
+    if (e.code != MTLCommandBufferErrorAccessRevoked || ![e.domain isEqualToString:MTLCommandBufferErrorDomain]) return 0;
+    if (!atomic_exchange(&gpu_revoked, 1))
+        fprintf(stderr, "macbox_metal: macOS took the GPU away from this process after too many hangs or timeouts, "
+                        "so nothing more can be drawn. Quit the title and start it again.\n");
+    return 1;
+}
+
 // A free timestamp sample buffer from the ring and its sample count
 // (`*out_cap`), else nil.
 static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot, u64 *out_cap)
@@ -1109,13 +1125,20 @@ static void stats_maybe_report_locked(void)
     u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
     u64 gap_n2 = atomic_exchange(&gstats_gpu_gap_n2, 0);
     u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
+    // The Mac's thermal state, at first and when it changed: a hot one slows
+    // down, so runs in different states do not compare.
+    static const char *const thermal_states[] = { " thermal=nominal", " thermal=fair", " thermal=serious", " thermal=critical" };
+    static NSInteger thermal_said = -1;
+    NSInteger thermal = NSProcessInfo.processInfo.thermalState;
+    const char *thermal_text = thermal != thermal_said && thermal >= 0 && thermal < 4 ? thermal_states[thermal] : "";
+    thermal_said = thermal;
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f unclamped=%.1f) "
             "bar(c=%.1f+%.1f r=%.1f waits=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG rh=%llu/%.2fG bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
-            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu)\n",
+            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu)%s\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -1138,7 +1161,7 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
             atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures),
-            atomic_load(&archive_dropped));
+            atomic_load(&archive_dropped), thermal_text);
     report_threads(gstats.frames, dt_ns);
     {
         u64 n[2][4], b[2][4];
@@ -1607,6 +1630,9 @@ static void apply_layer_mode(void)
         layer.colorspace = pq;
         layer.wantsExtendedDynamicRangeContent = YES;
         // Normalized PQ content: the scale is taken as 10,000 (CAEDRMetadata.h).
+        // With this metadata macOS maps the picture to the display itself. A
+        // scale of 100/203 in the shaders, which PQ without metadata needs to
+        // show paper white as SDR white, would darken it a second time.
         layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:(float)hdr_min_nits
                                                              maxLuminance:(float)hdr_max_nits
                                                        opticalOutputScale:10000.0f];
@@ -4452,8 +4478,13 @@ static id<MTLTexture> mfx_held_exp;
 // (lib/wine/x86_64-unix/wine), which setup.sh signs. csops has no public
 // header: CS_OPS_STATUS is 0 and CS_VALID is 0x1.
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+// Set once its command buffers fail. After that, or once macOS took the GPU
+// away, another could stall for seconds and then end the process, inside
+// Apple's code for the Neural Engine.
+static _Atomic int mfx_temporal_failed;
 static int mfx_temporal_allowed(void)
 {
+    if (atomic_load(&mfx_temporal_failed) || atomic_load(&gpu_revoked)) return 0;
     static _Atomic int known = -1;
     int v = atomic_load(&known);
     if (v < 0) {
@@ -5769,17 +5800,15 @@ static double integer_clear_value(float v, int is_signed, int bits)
 // The stages a fence or barrier waits for or covers in a render pass.
 static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
 
-// Report the first few command buffers that caused GPU errors (not the victims
-// of an earlier fault, code 1).
+// Report the first few command buffers that caused GPU errors. The victims of
+// an earlier fault (code 1) and those refused once macOS took the GPU away
+// are counted apart, so that they do not use up the room for a cause.
 static void report_error(id<MTLCommandBuffer> done, u64 serial)
 {
-    static _Atomic u64 said, said_code1;
+    static _Atomic u64 said, said_code1, said_revoked;
     NSError *e = done.error;
-    if (e.code == 1) {
-        if (atomic_fetch_add(&said_code1, 1) >= 4) return;
-    } else if (atomic_fetch_add(&said, 1) >= 10) {
-        return;
-    }
+    _Atomic u64 *count = access_revoked(e) ? &said_revoked : e.code == 1 ? &said_code1 : &said;
+    if (atomic_fetch_add(count, 1) >= (count == &said ? 10 : 4)) return;
     say_memory("a GPU error");
     // With MACBOX_METAL_ERROR_INFO, the label names the command buffer (the
     // submit's serial, or a part of it).
@@ -7433,12 +7462,17 @@ static NTSTATUS submit(void *p)
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     static _Atomic u64 mfx_err_said;
-                                    if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
+                                    u64 before = atomic_fetch_add(&mfx_err_said, 1);
+                                    if (before < 8) {
                                         say_memory("a MetalFX temporal GPU error");
                                         fprintf(stderr, "macbox_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                         log_encoder_infos(done.error);
                                     }
+                                    // One error of another kind may pass.
+                                    if (!access_revoked(done.error) && before > 0 && !atomic_exchange(&mfx_temporal_failed, 1))
+                                        fprintf(stderr, "macbox_metal: MetalFX temporal upscaling is off for the rest of this run and spatial is used. "
+                                                        "The title still jitters its frames for temporal, so the image shimmers until it is started again.\n");
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                                            && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
@@ -9142,5 +9176,7 @@ pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
 { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+rm -rf "$so.dSYM"
+mv "$so_tmp.dSYM" "$so.dSYM"
 mv -f "$so_tmp" "$so"
 mv -f "$dll_tmp" "$dll"

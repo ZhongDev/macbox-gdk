@@ -814,6 +814,85 @@ static void check_refused(void)
     CHECK(got[1] == 101 && got[2] == 102, "the dispatches wrote %u and %u, not 101 and 102", got[1], got[2]);
 }
 
+// A command buffer that failed, as far as a report looks at one.
+@interface FailedBuffer : NSObject
+@property (nonatomic) NSString *label;
+@property (nonatomic) NSError *error;
+@end
+@implementation FailedBuffer
+@end
+
+static id failed_buffer(NSInteger code)
+{
+    FailedBuffer *failed = [FailedBuffer new];
+    failed.error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code userInfo:nil];
+    return failed;
+}
+
+// Command buffers refused after macOS took the GPU away leave room in the log
+// for faults (the script counts the lines).
+static void check_errors(void)
+{
+    start(NULL);
+    for (u64 i = 0; i < 102; i++)
+        report_error(failed_buffer(i % 101 ? MTLCommandBufferErrorAccessRevoked : MTLCommandBufferErrorPageFault), i);
+}
+
+// The command buffers MetalFX encodes into fail with `mfx_error`, if that is
+// set, as their handlers see it.
+static NSInteger mfx_error;
+static int mfx_encoded;
+static id<MTLCommandBuffer> mfx_last;
+static char mfx_failed_key;
+static void (*mfx_encode)(id, SEL, id);
+static MTLCommandBufferStatus (*cb_status)(id, SEL);
+static NSError *(*cb_error)(id, SEL);
+static void encode_failing(id scaler, SEL sel, id cb)
+{
+    mfx_encoded++;
+    mfx_last = cb;
+    if (mfx_error)
+        objc_setAssociatedObject(cb, &mfx_failed_key, [NSError errorWithDomain:MTLCommandBufferErrorDomain code:mfx_error userInfo:nil],
+                                 OBJC_ASSOCIATION_RETAIN);
+    mfx_encode(scaler, sel, cb);
+}
+static NSError *failed_error(id cb, SEL sel) { return objc_getAssociatedObject(cb, &mfx_failed_key) ?: cb_error(cb, sel); }
+static MTLCommandBufferStatus failed_status(id cb, SEL sel)
+{
+    return objc_getAssociatedObject(cb, &mfx_failed_key) ? MTLCommandBufferStatusError : cb_status(cb, sel);
+}
+
+static void *replace(id object, SEL sel, void *with)
+{
+    return (void *)method_setImplementation(class_getInstanceMethod(object_getClass(object), sel), (IMP)with);
+}
+
+// The temporal scaler gets no more work after its second GPU error, or the
+// first once macOS took the GPU away, or none if the title's own work was
+// refused so before: the spatial one takes over after `want` more.
+static void check_temporal(NSInteger code, int title_first, int want)
+{
+    start(NULL);
+    void (^zero)(NSUInteger, NSUInteger, void *) = ^(NSUInteger x, NSUInteger y, void *t) { memset(t, 0, 4); };
+    void (^black)(NSUInteger, NSUInteger, void *) = ^(NSUInteger x, NSUInteger y, void *t) { memset(t, 0, 8); };
+    id<MTLTexture> depth = texture_of(MTLPixelFormatR32Float, 128, 128, 4, zero), motion = texture_of(MTLPixelFormatRG16Float, 128, 128, 4, zero);
+    id<MTLTexture> color = texture_of(MTLPixelFormatRGBA16Float, 128, 128, 8, black), dst = texture_of(MTLPixelFormatRGBA16Float, 256, 256, 8, black);
+    upscale_temporal(color, depth, motion, dst, 128, 128, 0);
+    if (failures) return;
+    CHECK(!mfx_spatial, "the spatial scaler ran before any error");
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    mfx_encode = replace(mfx_temporal, @selector(encodeToCommandBuffer:), encode_failing);
+    cb_status = replace(cb, @selector(status), failed_status);
+    cb_error = replace(cb, @selector(error), failed_error);
+    mfx_error = code;
+    if (title_first) report_error(failed_buffer(code), 1);
+    for (int i = 0; i < 4; i++) {
+        upscale_temporal(color, depth, motion, dst, 128, 128, 0);
+        [mfx_last waitUntilCompleted]; // its handlers too
+    }
+    CHECK(mfx_encoded == want && mfx_spatial, "the temporal scaler ran %d times, not %d, with errors", mfx_encoded, want);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -831,6 +910,10 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "timed")) check_timed();
         else if (!strcmp(what, "counts")) check_counts();
         else if (!strcmp(what, "refused")) check_refused();
+        else if (!strcmp(what, "errors")) check_errors();
+        else if (!strcmp(what, "temporal")) check_temporal(MTLCommandBufferErrorTimeout, 0, 2);
+        else if (!strcmp(what, "revoked")) check_temporal(MTLCommandBufferErrorAccessRevoked, 0, 1);
+        else if (!strcmp(what, "taken")) check_temporal(MTLCommandBufferErrorAccessRevoked, 1, 0);
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -849,10 +932,15 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused}
+checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused errors temporal revoked taken}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;
+    errors)
+        run "$check" "$check"
+        for want in '2 failed: code 3' '4 failed: code 4' '1 macOS took the GPU away'; do
+            [ "$(grep -c "${want#* }" "$out/log")" -eq "${want%% *}" ] || { echo "test-metal-bridge: errors: not $want" >&2; cat "$out/log" >&2; exit 1; }
+        done ;;
     idle)
         run "$check" "$check"
         for why in 'run no temporal upscale' 'no depth texture' 'motion 256x256' 'only 32x32' 'cannot be read'; do
