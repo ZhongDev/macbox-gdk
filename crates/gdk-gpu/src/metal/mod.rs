@@ -49,7 +49,7 @@ pub(crate) fn save_archive() {
     let started = Instant::now();
     let saver = std::thread::Builder::new().spawn(move || done.send(m.archive_flush(LEAST).shards_written));
     match saver.map(|_| wait.recv_timeout(Duration::from_secs(2))) {
-        Ok(Ok(shards)) => tracing::info!(shards, ms = started.elapsed().as_millis() as u64, "metal: pipeline archive saved"),
+        Ok(Ok(shards_this_run)) => tracing::info!(shards_this_run, ms = started.elapsed().as_millis() as u64, "metal: pipeline archive saved"),
         _ => tracing::warn!("metal: the newest pipelines are not in the archive: no time to save them"),
     }
 }
