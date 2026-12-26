@@ -672,7 +672,6 @@ impl HostHeap {
         if !stale.is_empty() {
             let can_stage = !self.sampler
                 && super::quick::on()
-                && !crate::alias_physical::verifying()
                 && host().is_some();
             if can_stage {
                 self.make_stale_staged(&stale, start, step, split_pool);

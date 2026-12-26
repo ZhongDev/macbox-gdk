@@ -38,7 +38,7 @@ pub(crate) struct Wrap {
     /// view's heap slots and typed views).
     pub(crate) wrap_id: u64,
     /// True if this wrap owns `handle` and must bury it on unwrap; false for
-    /// views/virtual spans sharing a `PhysicalHeap` backing buffer.
+    /// views/virtual spans sharing a `MetalPhysicalHeap` backing buffer.
     pub(crate) owned: bool,
     /// Made by [`cover_committed`] around a view, not for the memory's owner:
     /// it may cover part of an allocation, or several.

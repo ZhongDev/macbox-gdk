@@ -734,9 +734,6 @@ impl Host {
             (if tail.is_empty() { &mut group } else { &mut tail }).push(mark.list());
         }
         let queue = self.queue();
-        // mac: stage 2's tile changes (`MACBOX_ALIAS_PHYSICAL=gpu`), on the
-        // queue before the lists; the submission before has been finished.
-        crate::alias_physical::flush(&queue);
         // SAFETY: closed lists; the fence is ours.
         let signalled = unsafe {
             queue.ExecuteCommandLists(&group);

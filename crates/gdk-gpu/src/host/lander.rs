@@ -101,10 +101,10 @@ pub(crate) fn mode() -> Mode {
             tracing::warn!("MACBOX_LANDER: needs MACBOX_ASYNC_SUBMIT=1; off");
             return Mode::Off;
         }
-        // mac (R2): the relay frees lock words and changes tiles only with
-        // nothing in the air, which these switches do after every submission.
-        if matches!(asked, Mode::Relay | Mode::VerifyRelay) && (super::free_locks::on() || crate::alias_physical::on()) {
-            tracing::warn!("MACBOX_LANDER=2|verify2: not with MACBOX_FREE_LOCKS or MACBOX_ALIAS_PHYSICAL=gpu; off");
+        // mac (R2): the relay frees lock words only with nothing in the air,
+        // which this switch does after every submission.
+        if matches!(asked, Mode::Relay | Mode::VerifyRelay) && super::free_locks::on() {
+            tracing::warn!("MACBOX_LANDER=2|verify2: not with MACBOX_FREE_LOCKS; off");
             return Mode::Off;
         }
         if asked == Mode::VerifyRelay {

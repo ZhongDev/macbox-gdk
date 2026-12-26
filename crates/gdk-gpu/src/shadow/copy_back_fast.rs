@@ -105,7 +105,6 @@ impl Shadow {
                                 // and `merge_spans` stored the merged bytes in `self.data`.
                                 let src = unsafe { self.data.add(w_from - start) };
                                 crate::host::write_mapped(w_from as *mut u8, src, w_len);
-                                crate::alias_verify::gpu_wrote(self, w_from, w_len);
                                 written += w_len;
                             }
                         }
@@ -344,9 +343,6 @@ impl Shadow {
         } else {
             writes.iter().map(write_one).sum()
         };
-        for &(p0, p1) in &dirty_pages {
-            crate::alias_verify::gpu_wrote(self, p0 * PAGE, (p1 - p0) * PAGE);
-        }
         writing.finish_and_take(t, taken);
         written
     }

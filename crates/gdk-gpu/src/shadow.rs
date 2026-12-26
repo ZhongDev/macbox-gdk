@@ -119,22 +119,6 @@ pub(crate) struct Shadow {
     /// The last presented frame a view or a list asked for it
     /// ([`Shadow::touch`]), for [`release_idle`].
     used: AtomicU64,
-    /// mac: a view of a piece of a reservation or of a section's heap
-    /// (`crate::alias_physical`, `MACBOX_ALIAS_PHYSICAL=gpu`): aliased, at
-    /// `base` in the piece's or section's buffer, with `data` the title's own
-    /// address; and its claim on the heap tiles it reaches, given back when
-    /// it goes. Never given up by [`release_idle`] (it is aliased).
-    view: bool,
-    hold: Option<crate::alias_physical::Hold>,
-    /// mac: a view's reach: what its buffer's bytes show (`crate::verify_plan`).
-    reach: Option<crate::verify_plan::Reach>,
-    /// mac: with `MACBOX_ALIAS_PHYSICAL=verify`, the view `=gpu` would bind
-    /// in this copy's place, which `crate::alias_verify` checks.
-    pub(crate) verify: crate::alias_verify::Attached,
-    /// mac: a copy the GPU side made over title memory, under the one-range
-    /// rule (`crate::alias_physical::copy_made`): its pages are reached
-    /// through a copy while it lives, so no view reaches their heap tiles.
-    copied: std::sync::OnceLock<crate::alias_physical::CopyHold>,
 }
 
 /// A 16-byte-element host copy of a three-channel 32-bit buffer view. D3DMetal
@@ -584,7 +568,6 @@ impl Shadow {
         {
             t.refreshed(from, host);
         }
-        crate::alias_verify::gpu_wrote(self, from, n);
         #[cfg(test)]
         crate::copy_back_race::hook(crate::copy_back_race::Stage::Wrote, from);
         // Our write is not the title's: the copy holds the page as it is.
@@ -640,11 +623,6 @@ impl Shadow {
             slice,
             aliased: false,
             used: AtomicU64::new(crate::queue::presented()),
-            view: false,
-            hold: None,
-            reach: None,
-            verify: crate::alias_verify::Attached::default(),
-            copied: std::sync::OnceLock::new(),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, (pages(start, len), Arc::downgrade(&shadow)));
@@ -679,118 +657,22 @@ impl Shadow {
             slice: None,
             aliased: true,
             used: AtomicU64::new(crate::queue::presented()),
-            view: false,
-            hold: None,
-            reach: None,
-            verify: crate::alias_verify::Attached::default(),
-            copied: std::sync::OnceLock::new(),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, (pages(start, len), Arc::downgrade(&shadow)));
         }
         shadow
-    }
-
-    /// mac: a view of title memory in a piece of a reservation or in a
-    /// section's heap (`crate::alias_physical`, I4 and I4b): the buffer from
-    /// byte `base` on, whose GPU address there is `gpu`, for the view's title
-    /// range. Its bytes are the title's pages (one RAM), so it is aliased:
-    /// nothing is copied or copied back, and writes through it are only told
-    /// to the other trackers, as for an aliased region.
-    pub(crate) fn new_view(view: crate::alias_physical::View) -> Arc<Shadow> {
-        Shadow::view_marked(view, true)
-    }
-
-    /// mac: [`Shadow::new_view`] for `crate::alias_verify` (`=verify`): the
-    /// view the copy in its place stands for, never bound, so with no marks
-    /// (the bitmap is the copies').
-    pub(crate) fn new_view_checked(view: crate::alias_physical::View) -> Arc<Shadow> {
-        Shadow::view_marked(view, false)
-    }
-
-    fn view_marked(view: crate::alias_physical::View, marked: bool) -> Arc<Shadow> {
-        let crate::alias_physical::View {
-            buffer,
-            gpu,
-            base,
-            range,
-            hold,
-            reach,
-        } = view;
-        let (start, len) = (range.start as u64, range.len() as u64);
-        let marks = if marked { marks().take(pages(start, len)) } else { None };
-        let shadow = Arc::new(Shadow {
-            buffer,
-            data: start as *mut u8,
-            gpu,
-            start,
-            len,
-            tracked: None,
-            pending: Mutex::default(),
-            before: Mutex::default(),
-            marks,
-            widened: Mutex::default(),
-            widened_source: Mutex::default(),
-            has_widened: AtomicBool::new(false),
-            base,
-            slice: None,
-            aliased: true,
-            used: AtomicU64::new(crate::queue::presented()),
-            view: true,
-            hold: Some(hold),
-            reach: Some(reach),
-            verify: crate::alias_verify::Attached::default(),
-            copied: std::sync::OnceLock::new(),
-        });
-        if let Some(base) = marks {
-            self::marks().owners.insert(base, (pages(start, len), Arc::downgrade(&shadow)));
-        }
-        shadow
-    }
-
-    /// mac: this copy is one the GPU side made over title memory (the
-    /// one-range rule, `crate::alias_physical::copy_made`): it holds its pages
-    /// while it lives. The views the rule makes leave go now, outside the
-    /// registries' locks (callers hold none). A second hold is dropped.
-    pub(crate) fn hold_copy(&self, made: Option<(crate::alias_physical::CopyHold, crate::alias_physical::Leave)>) {
-        if let Some((hold, leave)) = made {
-            let _ = self.copied.set(hold);
-            leave.now();
-        }
-    }
-
-    /// mac: whether this copy holds its pages for the one-range rule.
-    pub(crate) fn holds_copy(&self) -> bool {
-        self.copied.get().is_some()
-    }
-
-    /// mac: whether this is a view of a piece of a reservation or of a
-    /// section ([`Shadow::new_view`]).
-    pub(crate) fn is_view(&self) -> bool {
-        self.view
-    }
-
-    /// mac: what a view reaches its pages through (`None`: not a view).
-    pub(crate) fn view_kind(&self) -> Option<crate::alias_physical::Kind> {
-        self.hold.as_ref().map(crate::alias_physical::Hold::kind)
-    }
-
-    /// mac: what a view's buffer bytes show (`None`: not a view).
-    pub(crate) fn reach(&self) -> Option<crate::verify_plan::Reach> {
-        self.reach
     }
 
     /// The root view a shader reads `address` through: the byte of
-    /// `buffer` the view starts at (where the copy starts in it: 0, or a
-    /// view's `base`) and the offset of `address` from there
-    /// (`crate::draw`'s root views; `crate::alias_verify` checks views with
-    /// the same arithmetic).
+    /// `buffer` the view starts at (where the copy starts in it) and the
+    /// offset of `address` from there (`crate::draw`'s root views).
     pub(crate) fn root_place(&self, address: u64) -> (u64, u64) {
         (self.base(), self.offset(address) - self.base())
     }
 
     /// Where the title buffer starts in `buffer`: 0 but for runs of a shared
-    /// buffer and views of a piece. Views of the buffer start there.
+    /// buffer. Views of the buffer start there.
     pub(crate) fn base(&self) -> u64 {
         self.base
     }
@@ -817,7 +699,7 @@ impl Shadow {
     /// Where title address `address` is in the copy's mapping.
     ///
     /// mac: from `data`, which is where the copy starts (a run's start in a
-    /// shared buffer, the title's address in a view), without `base`.
+    /// shared buffer), without `base`.
     pub(crate) fn host_ptr(&self, address: u64) -> *mut u8 {
         // SAFETY: the caller asks about an address inside the copy.
         unsafe { self.data.add((address - self.start) as usize) }
@@ -1014,8 +896,6 @@ impl Shadow {
     /// in the copy and does not go into title memory (they computed it
     /// from memory with no copy, `crate::memory`).
     pub(crate) fn keep_writes(&self, address: usize, len: usize) {
-        // mac: `MACBOX_ALIAS_PHYSICAL=verify`: would a view have let them in?
-        crate::alias_verify::withheld(self, address, len);
         self.copy_back_or_not(address, len, false);
     }
 
@@ -1131,7 +1011,6 @@ impl Shadow {
                             self.race_before_write(crate::copy_back_race::Path::Snapshot, start + at, n, read, false);
                         }
                         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-                        crate::alias_verify::gpu_wrote(self, start + at, n);
                         written += n;
                     }
                     synced.push((start + at) / PAGE);
@@ -1298,7 +1177,6 @@ impl Shadow {
                 // SAFETY: as above.
                 t.refreshed(from, unsafe { std::slice::from_raw_parts(src, len) });
             }
-            crate::alias_verify::gpu_wrote(self, from, len);
             len
         };
         let written = if split && writes.len() >= 2 {
@@ -2973,7 +2851,7 @@ fn enclosing(map: &BTreeMap<(u64, usize), Entry>, span: u64, address: u64, end: 
 
 /// mac: title ranges carved out of aliasing for withheld writes
 /// (`MACBOX_WITHHELD_COPIES`, `crate::carve_set`): a lookup overlapping one
-/// is served by a host copy, never an aliased region or a view.
+/// is served by a host copy, never an aliased region.
 static CARVED: RwLock<crate::carve_set::Carved> = RwLock::new(crate::carve_set::Carved::new());
 static ANY_CARVED: AtomicBool = AtomicBool::new(false);
 
@@ -2983,11 +2861,10 @@ pub(crate) fn carved(from: u64, to: u64) -> bool {
 }
 
 /// mac: a withheld write of `[address, address + len)` landed in title
-/// memory through an alias or a view (or, `MACBOX_WITHHELD_COPIES=all`, is
-/// about to): the innermost title buffer holding it, else its window, is
-/// carved out of aliasing for the rest of the run. Views over it leave the
-/// registries; later lookups get a host copy. Whether anything new was
-/// carved.
+/// memory through an alias (or, `MACBOX_WITHHELD_COPIES=all`, is about to):
+/// the innermost title buffer holding it, else its window, is carved out of
+/// aliasing for the rest of the run; later lookups get a host copy. Whether
+/// anything new was carved.
 pub(crate) fn carve(address: u64, len: u64) -> bool {
     let end = address.saturating_add(len.max(1));
     let buffer = {
@@ -2996,11 +2873,10 @@ pub(crate) fn carve(address: u64, len: u64) -> bool {
             .and_then(|key| map.get(&key).map(|e| key.0..e.end))
     };
     let range = crate::carve_set::carve_range(address, len, buffer, loose_window_bytes());
-    if !CARVED.write().unwrap_or_else(|e| e.into_inner()).insert(range.clone()) {
+    if !CARVED.write().unwrap_or_else(|e| e.into_inner()).insert(range) {
         return false;
     }
     ANY_CARVED.store(true, Ordering::Release);
-    drop_views(range.start, range.end, None);
     changed();
     true
 }
@@ -3363,26 +3239,9 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end);
     };
-    // mac: a copy the GPU side makes holds its pages (the one-range rule),
-    // once the registry's lock is gone.
-    let mut made = None;
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
-        // mac: in one piece of a reservation (`MACBOX_ALIAS_PHYSICAL=gpu`,
-        // `crate::alias_physical`): a view of the piece, no copy. With
-        // `=verify` the view is only kept beside the copy, to be checked
-        // (`crate::alias_verify`).
-        let checked = if crate::alias_physical::verifying() {
-            Some(crate::alias_physical::view(key.0 as usize, entry.end as usize).map(Shadow::new_view_checked))
-        } else {
-            if let Some(view) = crate::alias_physical::view(key.0 as usize, entry.end as usize) {
-                entry.shadow = Some(Shadow::new_view(view));
-                changed();
-                return entry.shadow.clone();
-            }
-            None
-        };
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(1 << 16))?;
@@ -3402,25 +3261,11 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
                 "buffer copied to the host"
             );
         }
-        let copy = Shadow::new(buffer, data, gpu, key.0, len);
-        // mac: where `=gpu` makes a copy too (no view), its pages are held
-        // for the one-range rule, with `=verify` too.
-        if checked.as_ref().is_none_or(Option::is_none) {
-            made = crate::alias_physical::copy_made(key.0 as usize, entry.end as usize).map(|m| (copy.clone(), m));
-        }
-        if let Some(view) = checked {
-            copy.verify.buffer(view);
-        }
-        entry.shadow = Some(copy);
+        entry.shadow = Some(Shadow::new(buffer, data, gpu, key.0, len));
         released().remade(key.0);
         changed();
     }
-    let found = entry.shadow.clone();
-    drop(map);
-    if let Some((copy, made)) = made {
-        copy.hold_copy(Some(made));
-    }
-    found
+    entry.shadow.clone()
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (a console
@@ -3476,23 +3321,6 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end) {
         return Some(shadow.clone());
     }
-    // mac: in a piece of a reservation (`MACBOX_ALIAS_PHYSICAL=gpu`): a
-    // view, no copy. With `=gpu`, of the section for a run of a section's
-    // pages (the run inside the window and its heap piece), else of the piece
-    // over the range's own pages; with `=gpu-tiles`, of the piece over the
-    // 256 MiB block holding the range, cut to the piece.
-    // (With `=verify` the copy below is made, and `crate::alias_verify` asks
-    // for the view at each check of a range in it.)
-    if !crate::alias_physical::verifying()
-        && let Some(view) = crate::alias_physical::window(address as usize, end as usize, window as usize)
-    {
-        let (from, n) = (view.range.start as u64, view.range.len() as u64);
-        let shadow = Shadow::new_view(view);
-        LOOSE_SPAN.fetch_max(n, Ordering::Relaxed);
-        map.insert((from, n), shadow.clone());
-        changed();
-        return Some(shadow);
-    }
     if !crate::texture::committed(address as *const u8, 1) {
         return None;
     }
@@ -3506,20 +3334,10 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
         "loose memory copied to the host"
     );
     let shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.verify.window();
-    // mac: the window's copy holds its pages for the one-range rule (with
-    // `=verify`, `crate::alias_verify` does as `=gpu` would).
-    let made = if crate::alias_physical::verifying() {
-        None
-    } else {
-        crate::alias_physical::copy_made(start as usize, (start + len) as usize)
-    };
     released().remade(start);
     LOOSE_SPAN.fetch_max(len, Ordering::Relaxed);
     map.insert((start, len), shadow.clone());
     changed();
-    drop(map);
-    shadow.hold_copy(made);
     Some(shadow)
 }
 
@@ -3602,15 +3420,7 @@ fn exact(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
     let (buffer, data, gpu, slice) = arena().take(len, element)?;
     let shadow = Shadow::new_at(buffer, data, gpu, address, len, Some(slice));
     map.insert((address, len, element), Arc::downgrade(&shadow));
-    // mac: a copy of the view's own bytes holds its pages for the one-range
-    // rule (with `=verify`, `crate::alias_verify` does as `=gpu` would).
-    let made = if crate::alias_physical::verifying() {
-        None
-    } else {
-        crate::alias_physical::copy_made(address as usize, address.saturating_add(len) as usize)
-    };
     drop(guard);
-    shadow.hold_copy(made);
     #[cfg(feature = "diagnostics")]
     {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3711,100 +3521,6 @@ impl Arena {
         }
         free.insert(at, n);
     }
-}
-
-/// mac: the views (`crate::alias_physical`) over any of title memory
-/// `[from, to)`, of kind `kind` or (`None`) of either, leave the registries:
-/// their piece fell back to copies, the title reserved that memory again, or
-/// remapped a page under them. New copies or views take their ranges at the
-/// next lookups; lists holding them keep them. How many left.
-pub(crate) fn drop_views(from: u64, to: u64, kind: Option<crate::alias_physical::Kind>) -> usize {
-    drop_views_counted(from, to, kind).0
-}
-
-/// mac: [`drop_views`], with the bytes of the views that left.
-pub(crate) fn drop_views_counted(from: u64, to: u64, kind: Option<crate::alias_physical::Kind>) -> (usize, u64) {
-    if crate::alias_physical::verifying() {
-        return drop_checked(from, to, kind);
-    }
-    let over = |s: &Shadow| {
-        s.view && s.start < to && from < s.start + s.len && (kind.is_none() || s.view_kind() == kind)
-    };
-    let mut gone: Vec<Arc<Shadow>> = Vec::new();
-    {
-        let mut map = buffers();
-        let lowest = from.saturating_sub(MAX_SPAN.load(Ordering::Relaxed));
-        for (_, entry) in map.range_mut((lowest, 0)..(to, 0)) {
-            if entry.shadow.as_deref().is_some_and(over) {
-                gone.extend(entry.shadow.take());
-            }
-        }
-    }
-    {
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        let lowest = from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed));
-        let keys: Vec<(u64, u64)> = map
-            .range((lowest, 0)..(to, 0))
-            .filter(|(_, s)| over(s))
-            .map(|(&k, _)| k)
-            .collect();
-        for key in keys {
-            gone.extend(map.remove(&key));
-        }
-    }
-    if !gone.is_empty() {
-        changed();
-    }
-    for shadow in &gone {
-        if let Some(hold) = &shadow.hold {
-            crate::alias_physical::left(hold);
-        }
-    }
-    // The last references may go here, outside the registries' locks.
-    (gone.len(), gone.iter().map(|s| s.len).sum())
-}
-
-/// mac, tests: the windows (views and copies) over `[from, to)` leave the
-/// registries, `crate::alias_verify`'s too, so that later tests' memory there
-/// starts clean.
-#[cfg(test)]
-pub(crate) fn forget_windows(from: u64, to: u64) {
-    let gone: Vec<Arc<Shadow>> = {
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map.keys().filter(|&&(s, n)| s < to && from < s + n).copied().collect();
-        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
-    };
-    changed();
-    drop(gone);
-    crate::alias_verify::forget_windows(from, to);
-}
-
-/// mac: [`drop_views`] with `=verify`: the views kept beside title buffers'
-/// copies (`crate::alias_verify::Attached`) and windows' (`crate::alias_verify`'s
-/// own registry) over `[from, to)` leave, as views leave the registries with
-/// `=gpu`. The copies stay. How many left.
-fn drop_checked(from: u64, to: u64, kind: Option<crate::alias_physical::Kind>) -> (usize, u64) {
-    let mut gone: Vec<Arc<Shadow>> = Vec::new();
-    {
-        let map = buffers_read();
-        let lowest = from.saturating_sub(MAX_SPAN.load(Ordering::Relaxed));
-        for (_, entry) in map.range((lowest, 0)..(to, 0)) {
-            if let Some(copy) = &entry.shadow
-                && copy.start < to
-                && from < copy.start + copy.len
-                && let Some(view) = copy.verify.drop_over(from, to, kind)
-            {
-                gone.push(view);
-            }
-        }
-    }
-    gone.extend(crate::alias_verify::drop_windows(from, to, kind));
-    for view in &gone {
-        if let Some(hold) = &view.hold {
-            crate::alias_physical::left(hold);
-        }
-    }
-    (gone.len(), gone.iter().map(|s| s.len).sum())
 }
 
 /// Every host copy of title memory made so far (buffers, aliases, and windows).

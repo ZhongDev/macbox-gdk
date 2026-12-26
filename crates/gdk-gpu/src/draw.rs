@@ -732,7 +732,6 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
-            crate::alias_verify::check(crate::alias_verify::Bind::Vertex, &shadow, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size,
@@ -752,7 +751,6 @@ impl State {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
-            crate::alias_verify::check(crate::alias_verify::Bind::Index, &shadow, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size,
@@ -1161,7 +1159,7 @@ impl State {
             return index.map(|slot| (slot, 0));
         }
         // mac: `MACBOX_WITHHELD_COPIES=all`: a program using title memory
-        // writes a host copy, never an alias or a view.
+        // writes a host copy, never an alias.
         if uav
             && list.writes_memory()
             && crate::mac_switches::withheld_copies() == crate::mac_switches::WithheldCopies::All
@@ -1173,8 +1171,7 @@ impl State {
             not_run("a root view outside title buffers");
             return None;
         };
-        // mac: from where the copy starts in its buffer (a view of a piece
-        // of a reservation starts at its `base` there, `crate::alias_physical`).
+        // mac: from where the copy starts in its buffer.
         let (first, offset) = shadow.root_place(address);
         let Some(offset) = u32::try_from(offset).ok() else {
             not_run("a root view 4 GiB or more into its copy");
@@ -1192,13 +1189,6 @@ impl State {
             (address, len)
         };
         shadow.refresh(list, refresh_at, refresh_len);
-        // mac: `MACBOX_ALIAS_PHYSICAL=verify`: the view `=gpu` would bind.
-        crate::alias_verify::check(
-            if uav { crate::alias_verify::Bind::RootUav } else { crate::alias_verify::Bind::Root },
-            &shadow,
-            address,
-            len,
-        );
         if uav {
             // Writes through the view are marked wherever they land in the
             // copy; else declared for 1 MiB.
@@ -2223,16 +2213,6 @@ impl State {
         if let Some((s, at)) = &counter {
             s.refresh(list, *at, 4);
         }
-        // mac: `MACBOX_ALIAS_PHYSICAL=verify`: the views `=gpu` would bind.
-        crate::alias_verify::check(
-            crate::alias_verify::Bind::Arguments,
-            &args,
-            arguments,
-            len.min(args.left(arguments)),
-        );
-        if let Some((s, at)) = &counter {
-            crate::alias_verify::check(crate::alias_verify::Bind::Count, s, *at, 4);
-        }
         let in_batch = batched.is_some();
         let (clamped, clamped_at) = match (hoisted, batched) {
             (Some(h), _) => {
@@ -2408,22 +2388,6 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
         }),
         _ => crate::descriptor::host::view_copy(view),
     };
-    // mac: `MACBOX_ALIAS_PHYSICAL=verify`: the view `=gpu` would bind.
-    if crate::alias_physical::verifying() {
-        let uav = u.kind == ResourceType::Uav;
-        let layout = match *view {
-            View::Constant(address, size) => Some((address, u64::from(size), 4)),
-            _ => crate::descriptor::host::view_layout(view),
-        };
-        if let Some((address, len, element)) = layout {
-            let bind = match (view, uav) {
-                (View::Constant(..), _) => crate::alias_verify::Bind::Constant,
-                (_, true) => crate::alias_verify::Bind::TableUav,
-                (_, false) => crate::alias_verify::Bind::Table,
-            };
-            crate::alias_verify::table(bind, address, len, element);
-        }
-    }
     if let Some((shadow, address, len)) = range
         && len > 0
     {

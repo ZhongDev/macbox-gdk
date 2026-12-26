@@ -2581,163 +2581,14 @@ pub(crate) fn heap_sync_threads(value: Option<&str>, split: bool, most: usize) -
     if split { asked.clamp(1, most.max(1)) } else { 1 }
 }
 
-/// mac: what `MACBOX_ALIAS_PHYSICAL` asks of the title's physical pages
-///.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AliasPhysical {
-    /// Unset, empty or `0`: nothing, not even the counts (`crate::physical_runs`);
-    /// each section is a pagefile section, as before.
-    Off,
-    /// `count`, or a value that names nothing built: stage 2's counts alone.
-    Count,
-    /// `cpu`: each section is backed by a CPU-visible D3D12 heap and every
-    /// title view of its pages is remapped onto it (macOS port's
-    /// section heap): the heap backing alone, with the counts; the GPU still
-    /// reads the pages through host copies.
-    Cpu,
-    /// `gpu`: `cpu`, and one reserved buffer per piece of each placeholder
-    /// reservation, tiled from the heaps as the title maps its pages
-    /// (`crate::alias_physical`). A range that is one unbroken run of one
-    /// section's pages is a view of a placed buffer over that section's heap
-    /// (canonical: every title address of a page reaches one GPU range);
-    /// other ranges in one piece are views of the piece.
-    Gpu,
-    /// `gpu-tiles`: `gpu` without the section views: every range in one piece
-    /// is a view of the piece (I4's order, for comparison).
-    GpuTiles,
-    /// `gpu-single`: `gpu-tiles`, but a range with a page shown at two or
-    /// more addresses keeps its copy.
-    GpuSingle,
-    /// `verify`: `gpu`'s heaps, pieces, tile flushes and views, but nothing
-    /// is drawn through the views: every lookup keeps its host copy, as with
-    /// the switch off, and each view `gpu` would have bound is checked on the
-    /// CPU against the title's bytes (`crate::alias_verify`,
-    /// `internal notes`).
-    Verify,
-    /// `verify-tiles`: `verify` in `gpu-tiles`' order (no section views).
-    VerifyTiles,
-    /// `gpu-sections`: `gpu`'s views of sections alone: no reserved pieces,
-    /// no tile mappings, no sink and no flush. A range that is one run of one
-    /// section's pages is a view of the placed buffer over the section's heap
-    /// (every title address of a page reaches that one GPU range); every other
-    /// range keeps its host copy, as with the switch off
-    ///.
-    GpuSections,
-    /// `verify-sections`: `verify` for `gpu-sections` (views of sections only,
-    /// checked, never drawn through).
-    VerifySections,
-    /// `gpu-ranges-old`: `gpu` with I4b's rule for views beside copies (a
-    /// lookup over tiles views of the other kind hold keeps a copy, and
-    /// nothing else), for comparison with the one-range rule.
-    GpuRangesOld,
-    /// `verify-ranges-old`: `verify` with I4b's rule, as `gpu-ranges-old`.
-    VerifyRangesOld,
-}
-
-impl AliasPhysical {
-    /// Whether the title's sections get heaps.
-    pub(crate) fn heaps(self) -> bool {
-        matches!(
-            self,
-            AliasPhysical::Cpu
-                | AliasPhysical::Gpu
-                | AliasPhysical::GpuTiles
-                | AliasPhysical::GpuSingle
-                | AliasPhysical::Verify
-                | AliasPhysical::VerifyTiles
-                | AliasPhysical::GpuSections
-                | AliasPhysical::VerifySections
-                | AliasPhysical::GpuRangesOld
-                | AliasPhysical::VerifyRangesOld
-        )
-    }
-
-    /// Whether the GPU side is on (`crate::alias_physical`): the GPU reads the
-    /// pages through views of the sections' heaps and (but `gpu-sections`)
-    /// of the reservations' pieces, or (`verify`) their views are checked
-    /// and not used.
-    pub(crate) fn gpu(self) -> bool {
-        matches!(
-            self,
-            AliasPhysical::Gpu
-                | AliasPhysical::GpuTiles
-                | AliasPhysical::GpuSingle
-                | AliasPhysical::Verify
-                | AliasPhysical::VerifyTiles
-                | AliasPhysical::GpuSections
-                | AliasPhysical::VerifySections
-                | AliasPhysical::GpuRangesOld
-                | AliasPhysical::VerifyRangesOld
-        )
-    }
-
-    /// Whether the reservations get pieces, reserved buffers tiled from the
-    /// heaps as the title maps its pages (all GPU modes but `gpu-sections`
-    /// and `verify-sections`, which never map a tile).
-    pub(crate) fn pieces(self) -> bool {
-        self.gpu() && !matches!(self, AliasPhysical::GpuSections | AliasPhysical::VerifySections)
-    }
-
-    /// Whether runs of a section's pages are views of the section's heap
-    /// (`=gpu`, canonical views first; `=verify` checks them).
-    pub(crate) fn canonical(self) -> bool {
-        matches!(
-            self,
-            AliasPhysical::Gpu
-                | AliasPhysical::Verify
-                | AliasPhysical::GpuSections
-                | AliasPhysical::VerifySections
-                | AliasPhysical::GpuRangesOld
-                | AliasPhysical::VerifyRangesOld
-        )
-    }
-
-    /// Whether a heap tile is reached through one GPU range at most while
-    /// views reach it (`crate::one_range`): all canonical modes but
-    /// `gpu-ranges-old` and `verify-ranges-old`, which keep I4b's rule.
-    pub(crate) fn one_range(self) -> bool {
-        self.canonical() && !matches!(self, AliasPhysical::GpuRangesOld | AliasPhysical::VerifyRangesOld)
-    }
-
-    /// Whether the views are only checked, never drawn through (`verify`,
-    /// `verify-tiles`, `verify-sections`, `verify-ranges-old`).
-    pub(crate) fn verify(self) -> bool {
-        matches!(
-            self,
-            AliasPhysical::Verify
-                | AliasPhysical::VerifyTiles
-                | AliasPhysical::VerifySections
-                | AliasPhysical::VerifyRangesOld
-        )
-    }
-
-    /// The switch as written.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            AliasPhysical::Off => "MACBOX_ALIAS_PHYSICAL unset",
-            AliasPhysical::Count => "MACBOX_ALIAS_PHYSICAL=count",
-            AliasPhysical::Cpu => "MACBOX_ALIAS_PHYSICAL=cpu",
-            AliasPhysical::Gpu => "MACBOX_ALIAS_PHYSICAL=gpu",
-            AliasPhysical::GpuTiles => "MACBOX_ALIAS_PHYSICAL=gpu-tiles",
-            AliasPhysical::GpuSingle => "MACBOX_ALIAS_PHYSICAL=gpu-single",
-            AliasPhysical::Verify => "MACBOX_ALIAS_PHYSICAL=verify",
-            AliasPhysical::VerifyTiles => "MACBOX_ALIAS_PHYSICAL=verify-tiles",
-            AliasPhysical::GpuSections => "MACBOX_ALIAS_PHYSICAL=gpu-sections",
-            AliasPhysical::VerifySections => "MACBOX_ALIAS_PHYSICAL=verify-sections",
-            AliasPhysical::GpuRangesOld => "MACBOX_ALIAS_PHYSICAL=gpu-ranges-old",
-            AliasPhysical::VerifyRangesOld => "MACBOX_ALIAS_PHYSICAL=verify-ranges-old",
-        }
-    }
-}
-
 /// mac: `MACBOX_WITHHELD_COPIES` (`internal notes`, "Withheld
 /// writes"): which ranges written by programs using title memory stop being
-/// written through an alias (`MACBOX_ALIAS_BUFFERS`) or a view
-/// (`MACBOX_ALIAS_PHYSICAL=gpu`) and get a host copy instead.
+/// written through an alias (`MACBOX_ALIAS_BUFFERS`) and get a host copy
+/// instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WithheldCopies {
     /// Unset, empty or `0`: none, as before (withheld writes through an
-    /// alias or a view are in title memory and stay).
+    /// alias are in title memory and stay).
     Off,
     /// `1`: a range in which a withheld write landed in title memory, from
     /// then on (carved at the submission's finish).
@@ -2756,7 +2607,7 @@ pub(crate) fn withheld_copies() -> WithheldCopies {
         let rule = withheld_copies_rule(value.as_deref());
         if rule != WithheldCopies::Off {
             tracing::info!(
-                "MACBOX_WITHHELD_COPIES={}: {} gets a host copy, never an alias or a view, so that what \
+                "MACBOX_WITHHELD_COPIES={}: {} gets a host copy, never an alias, so that what \
                  programs using title memory write while it is withheld stays out of title memory; frame line \
                  'withheld writes'",
                 value.as_deref().unwrap_or_default().trim(),
@@ -2776,48 +2627,6 @@ fn withheld_copies_rule(value: Option<&str>) -> WithheldCopies {
         Some("1") => WithheldCopies::Evidence,
         Some("all") => WithheldCopies::All,
         _ => WithheldCopies::Off,
-    }
-}
-
-/// [`AliasPhysical`], read once (at the title's first `xmem` call that asks).
-/// Any other value gives the counts alone, with a warning.
-pub(crate) fn alias_physical() -> AliasPhysical {
-    static RULE: OnceLock<AliasPhysical> = OnceLock::new();
-    *RULE.get_or_init(|| {
-        let value = std::env::var("MACBOX_ALIAS_PHYSICAL").ok();
-        let (rule, known) = alias_physical_rule(value.as_deref());
-        if !known {
-            tracing::warn!(
-                "MACBOX_ALIAS_PHYSICAL={}: not one of count, cpu, gpu, gpu-tiles, gpu-single, gpu-sections, gpu-ranges-old, \
-                 verify, verify-tiles, verify-sections and verify-ranges-old; stage 2's counts alone",
-                value.as_deref().unwrap_or_default()
-            );
-        }
-        if rule != AliasPhysical::Off {
-            tracing::info!(
-                "MACBOX_ALIAS_PHYSICAL: stage 2's counts of the title's physical pages, in the physical pages line"
-            );
-        }
-        rule
-    })
-}
-
-/// [`alias_physical`]'s rule, and whether the value names something built.
-fn alias_physical_rule(value: Option<&str>) -> (AliasPhysical, bool) {
-    match value.map(str::trim) {
-        None | Some("" | "0") => (AliasPhysical::Off, true),
-        Some("count") => (AliasPhysical::Count, true),
-        Some("cpu") => (AliasPhysical::Cpu, true),
-        Some("gpu") => (AliasPhysical::Gpu, true),
-        Some("gpu-tiles") => (AliasPhysical::GpuTiles, true),
-        Some("gpu-single") => (AliasPhysical::GpuSingle, true),
-        Some("verify") => (AliasPhysical::Verify, true),
-        Some("verify-tiles") => (AliasPhysical::VerifyTiles, true),
-        Some("gpu-sections") => (AliasPhysical::GpuSections, true),
-        Some("verify-sections") => (AliasPhysical::VerifySections, true),
-        Some("gpu-ranges-old") => (AliasPhysical::GpuRangesOld, true),
-        Some("verify-ranges-old") => (AliasPhysical::VerifyRangesOld, true),
-        Some(_) => (AliasPhysical::Count, false),
     }
 }
 
@@ -2903,7 +2712,7 @@ pub(crate) fn key(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        AliasPhysical, WithheldCopies, alias_physical_rule, withheld_copies_rule, copy_order, epoch, heap_locks, copy_back_spans_rule, heap_sync_fast_rule, heap_sync_pause,
+        WithheldCopies, withheld_copies_rule, copy_order, epoch, heap_locks, copy_back_spans_rule, heap_sync_fast_rule, heap_sync_pause,
         on_unless_zero, heap_sync_threads, key, overlapping_rule, paired_cap, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
@@ -2916,86 +2725,6 @@ pub(crate) mod tests {
         assert_eq!(paired_cap(Some("x")), 0);
         assert_eq!(paired_cap(Some(" 64 ")), 64);
         assert_eq!(paired_cap(Some("0")), 0);
-    }
-
-    #[test]
-    fn alias_physical_counts_only_when_set() {
-        assert!(AliasPhysical::Gpu.heaps() && AliasPhysical::Gpu.gpu());
-        assert!(AliasPhysical::Gpu.canonical() && !AliasPhysical::Gpu.verify());
-        for tiles in [AliasPhysical::GpuTiles, AliasPhysical::GpuSingle] {
-            assert!(tiles.heaps() && tiles.gpu() && !tiles.canonical() && !tiles.verify(), "{tiles:?}");
-        }
-        // Verify modes run the GPU side's bookkeeping and only check its views.
-        let v = AliasPhysical::Verify;
-        assert!(v.heaps() && v.gpu() && v.canonical() && v.verify());
-        let v = AliasPhysical::VerifyTiles;
-        assert!(v.heaps() && v.gpu() && !v.canonical() && v.verify());
-        assert!(!AliasPhysical::Cpu.verify() && !AliasPhysical::Count.verify());
-        // Sections alone: no pieces, no tiles.
-        for s in [AliasPhysical::GpuSections, AliasPhysical::VerifySections] {
-            assert!(s.heaps() && s.gpu() && s.canonical() && !s.pieces(), "{s:?}");
-        }
-        assert!(AliasPhysical::VerifySections.verify() && !AliasPhysical::GpuSections.verify());
-        for pieces in [
-            AliasPhysical::Gpu,
-            AliasPhysical::Verify,
-            AliasPhysical::GpuTiles,
-            AliasPhysical::GpuSingle,
-            AliasPhysical::VerifyTiles,
-        ] {
-            assert!(pieces.pieces(), "{pieces:?}");
-        }
-        assert!(!AliasPhysical::Cpu.pieces() && !AliasPhysical::Off.pieces());
-        // The one-range rule: every canonical mode but the old ones.
-        for one in [
-            AliasPhysical::Gpu,
-            AliasPhysical::Verify,
-            AliasPhysical::GpuSections,
-            AliasPhysical::VerifySections,
-        ] {
-            assert!(one.one_range(), "{one:?}");
-        }
-        for old in [AliasPhysical::GpuRangesOld, AliasPhysical::VerifyRangesOld] {
-            assert!(old.gpu() && old.canonical() && old.pieces() && !old.one_range(), "{old:?}");
-        }
-        assert!(AliasPhysical::VerifyRangesOld.verify() && !AliasPhysical::GpuRangesOld.verify());
-        for tiles in [AliasPhysical::GpuTiles, AliasPhysical::GpuSingle, AliasPhysical::VerifyTiles] {
-            assert!(!tiles.one_range(), "{tiles:?}");
-        }
-        assert!(AliasPhysical::Cpu.heaps() && !AliasPhysical::Cpu.gpu());
-        assert!(!AliasPhysical::Count.heaps() && !AliasPhysical::Off.heaps());
-        for off in [None, Some(""), Some("0")] {
-            assert_eq!(
-                alias_physical_rule(off),
-                (AliasPhysical::Off, true),
-                "{off:?}"
-            );
-        }
-        for (value, rule) in [
-            ("count", AliasPhysical::Count),
-            (" count ", AliasPhysical::Count),
-            ("cpu", AliasPhysical::Cpu),
-            (" cpu ", AliasPhysical::Cpu),
-            ("gpu", AliasPhysical::Gpu),
-            ("gpu-tiles", AliasPhysical::GpuTiles),
-            ("gpu-single", AliasPhysical::GpuSingle),
-            ("verify", AliasPhysical::Verify),
-            (" verify-tiles", AliasPhysical::VerifyTiles),
-            ("gpu-sections", AliasPhysical::GpuSections),
-            ("verify-sections ", AliasPhysical::VerifySections),
-            ("gpu-ranges-old", AliasPhysical::GpuRangesOld),
-            ("verify-ranges-old", AliasPhysical::VerifyRangesOld),
-        ] {
-            assert_eq!(alias_physical_rule(Some(value)), (rule, true), "{value:?}");
-        }
-        // Any other value: the counts, with a warning.
-        for other in [Some("1"), Some("GPU"), Some("CPU"), Some("yes")] {
-            assert_eq!(
-                alias_physical_rule(other),
-                (AliasPhysical::Count, false),
-                "{other:?}"
-            );
-        }
     }
 
     #[test]

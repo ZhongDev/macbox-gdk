@@ -2277,9 +2277,6 @@ impl Host {
                 group.push(mark.list());
             }
             let queue = self.queue();
-            // mac: stage 2's tile changes (`MACBOX_ALIAS_PHYSICAL=gpu`), on
-            // the queue before the lists; the GPU is idle here.
-            crate::alias_physical::flush(&queue);
             // SAFETY: closed lists; the fence and event are ours.
             let waited = unsafe {
                 // All native calls share the existing fence signal and wait.
@@ -2498,8 +2495,7 @@ impl Host {
         let mut withheld_by: std::collections::HashMap<(usize, usize, usize), Vec<String>> =
             std::collections::HashMap::new();
         let carving = crate::mac_switches::withheld_copies();
-        let report_withheld = crate::alias_physical::verifying()
-            || carving != crate::mac_switches::WithheldCopies::Off;
+        let report_withheld = carving != crate::mac_switches::WithheldCopies::Off;
         // Shaders that read memory with no copy computed something else than
         // the console's: it stays out of title memory, where it broke the
         // title's own data (runs c1, c4), and so does what every program
@@ -2528,7 +2524,7 @@ impl Host {
                     let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
                     // A range both kinds declare is withheld whole.
                     let goes_back = !(missed && *memory);
-                    // mac: who writes what is withheld (`crate::alias_verify`).
+                    // mac: who writes what is withheld.
                     if !goes_back && shadow.is_aliased() && report_withheld {
                         withheld_by.entry(key).or_insert_with(|| list.memory_programs());
                     }
@@ -2563,10 +2559,9 @@ impl Host {
             b.3 = !held.iter().any(|&(c, a, n)| c == copy && a < b.1 + b.2 && b.1 < a + n);
         }
         // mac: withheld writes kept out of title memory (copies) and in it
-        // anyway (aliased regions, views): counted for the frame line; with
+        // anyway (aliased regions): counted for the frame line; with
         // `MACBOX_WITHHELD_COPIES` each landed range is carved out of
-        // aliasing, so that the next ones stay out (`crate::shadow::carve`);
-        // with `MACBOX_ALIAS_PHYSICAL=verify` reported by region.
+        // aliasing, so that the next ones stay out (`crate::shadow::carve`).
         if crate::alias::enabled() {
             let (mut kept, mut landed, mut ranges) = (0u64, 0u64, 0u64);
             for (shadow, address, len, goes_back) in &back {
@@ -2579,20 +2574,16 @@ impl Host {
                 }
                 landed += *len as u64;
                 ranges += 1;
-                let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
-                if crate::alias_physical::verifying() {
-                    crate::alias_verify::landed(shadow, *address, *len, withheld_by.get(&key));
-                }
                 if carving != crate::mac_switches::WithheldCopies::Off {
+                    let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
                     let new = crate::shadow::carve(*address as u64, *len as u64);
                     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if new && LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
                         let (start, n) = shadow.range();
                         tracing::warn!(
-                            "MACBOX_WITHHELD_COPIES: a withheld write landed in title memory through {} \
+                            "MACBOX_WITHHELD_COPIES: a withheld write landed in title memory through the aliased region \
                              {start:#x}+{n:#x} at {address:#x}+{len:#x}; its range is carved out of aliasing \
                              from now on (programs {:?})",
-                            if shadow.is_view() { "a view" } else { "the aliased region" },
                             withheld_by.get(&key).map_or(&[][..], |p| &p[..]),
                         );
                     }
@@ -4482,8 +4473,6 @@ impl HostList {
                     batch.in_title_copy = true;
                     batch.title_copied(dst, len);
                     batch.in_title_copy = false;
-                    // mac: `MACBOX_ALIAS_PHYSICAL=verify`: into view memory?
-                    crate::alias_verify::title_copy(dst, len);
                     crate::alias::title_copy(dst, len, std::mem::take(&mut batch.cut));
                     if on_gpu {
                         // (Its bytes come with the GPU copy.)

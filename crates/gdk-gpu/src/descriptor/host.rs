@@ -789,8 +789,7 @@ impl HostHeap {
 
     /// Makes slots `index` and `index + 1` (dynamic ones) a raw shader
     /// resource view and a raw unordered access view of `bytes` (a multiple
-    /// of 4) of `buffer` from byte `first` on (mac: a view of a piece of a
-    /// reservation starts at its base there), which they hold; null views for
+    /// of 4) of `buffer` from byte `first` on, which they hold; null views for
     /// no buffer.
     pub(crate) fn raw_pair_at(
         &self,
@@ -1874,14 +1873,6 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
         base + buffer.FirstElement * element,
         u64::from(buffer.NumElements) * element,
     ))
-}
-
-/// mac: a buffer view's title range and its element's bytes, as
-/// [`view_copy`] asks [`crate::shadow::for_view`] for them
-/// (`crate::alias_verify`, `MACBOX_ALIAS_PHYSICAL=verify`).
-pub(crate) fn view_layout(view: &View) -> Option<(u64, u64, u64)> {
-    let (address, len) = buffer_range(view)?;
-    Some((address, len, u64::from(view_stride(view))))
 }
 
 /// The host copy a buffer view's bytes are in (the one its host view

@@ -21,9 +21,6 @@
 mod ab;
 #[cfg(windows)]
 mod alias;
-// mac: stage 2's GPU side (`MACBOX_ALIAS_PHYSICAL=gpu`).
-#[cfg(windows)]
-mod alias_physical;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod alias_plan;
@@ -226,27 +223,12 @@ mod clear_merge;
 mod texback;
 #[cfg(windows)]
 mod texture;
-// mac: stage 2's tile plan (`MACBOX_ALIAS_PHYSICAL`); plain std, so its
-// tests run everywhere.
-#[cfg(any(windows, test))]
-mod tile_plan;
 #[cfg(windows)]
 mod twin;
-// mac: stage 2's verify mode (`MACBOX_ALIAS_PHYSICAL=verify`): the compare
-// over the tile plan in plain std, so its tests run everywhere; the hooks on
-// Windows.
-#[cfg(any(windows, test))]
-mod verify_plan;
 // mac: title ranges carved out of aliasing for withheld writes
 // (`MACBOX_WITHHELD_COPIES`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod carve_set;
-// mac: stage 2's one-range rule (one GPU range per physical page while views
-// reach it); plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
-mod one_range;
-#[cfg(windows)]
-mod alias_verify;
 // mac: which pages the guards made read-only, as a table of bits; plain std,
 // so its tests run everywhere.
 #[cfg(any(windows, test))]
@@ -291,10 +273,6 @@ mod conservative_bench;
 // Whether the host opens heaps over process memory (ignored by default).
 #[cfg(all(windows, test))]
 mod inplace_probe;
-// mac: whether a reserved buffer tiled from CPU-visible memory is that
-// memory, and the nearest alternatives (ignored by default).
-#[cfg(all(windows, test))]
-mod tile_probe;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use copystat::CountingAlloc;
@@ -303,9 +281,8 @@ pub use alias::{
     alias_region, committed as alias_committed, enabled as alias_buffers, unalias_region,
     uncommitted as alias_uncommitted,
 };
-// mac: in every build (`MACBOX_ALIAS_PHYSICAL=cpu`).
 #[cfg(windows)]
-pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_detach_view, metal_physical_heaps, physical_heap};
+pub use alias::{MetalPhysicalHeap, metal_detach_view, metal_physical_heaps};
 
 /// Registers a direct-mapped Metal physical-page reservation `[base, base + len)`
 /// with the write watch so vetting needs no `VirtualQuery` syscalls.
@@ -441,24 +418,6 @@ pub fn metal_wait_serial(serial: u64) {
         metal::memory::wait_for_serial(serial);
     }
 }
-// mac: stage 2's counts.
-#[cfg(windows)]
-pub use physical_runs::{
-    counting as physical_counts, mapped_in as physical_mapped_in,
-    pages_changed as physical_pages_changed, reserved as physical_reserved,
-    section as physical_section, shown_changed as physical_shown_changed,
-    shown_delta as physical_shown_delta, tally_call as physical_tally_call,
-    view_remap_retried as physical_view_remap_retried,
-};
-// mac: stage 2's GPU side.
-#[cfg(windows)]
-pub use alias_physical::{
-    flush_now as alias_physical_flush_now, mapped as alias_physical_mapped,
-    reserved as alias_physical_reserved, tile_at as alias_physical_tile_at,
-    unmapped as alias_physical_unmapped,
-};
-#[cfg(windows)]
-pub use physical_runs::gpu_mode as physical_gpu_mode;
 // mac: `MACBOX_MEMORY_KINDS` (diagnostics).
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 #[cfg(windows)]

@@ -500,7 +500,6 @@ impl Shared {
                         ONCE.call_once(|| tracing::warn!("no descriptor slots for a title memory copy's views: it reads as missing"));
                         continue;
                     };
-                    // mac: a view of a piece starts at its base in the buffer.
                     heap.raw_pair_at(
                         slot,
                         Some(&c.buffer),
@@ -511,10 +510,6 @@ impl Shared {
                     slot
                 }
             };
-            // mac: `MACBOX_ALIAS_PHYSICAL=verify`: the pair `=gpu` would
-            // make of the view in the copy's place.
-            let (start, len) = c.range();
-            crate::alias_verify::check(crate::alias_verify::Bind::PageTable, &c, start, len);
             named.push(c);
             slots.push(slot);
         }
