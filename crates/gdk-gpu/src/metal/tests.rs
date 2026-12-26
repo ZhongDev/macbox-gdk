@@ -362,8 +362,9 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     }
     let exe = std::env::current_exe().unwrap();
     let mut outcome = Ok(());
-    let split = format!(r"{root}\split");
+    let (split, end) = (format!(r"{root}\split"), format!(r"{root}\end"));
     std::fs::create_dir_all(&split).unwrap();
+    std::fs::create_dir_all(&end).unwrap();
     // The bridge's test hook: the split phase's first save of two or more
     // pipelines is refused once.
     let refuse = format!(r"{split}\macbox-test-archive-refuse-once");
@@ -380,6 +381,7 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
         ("split", &split),
         ("split-hit", &split),
         ("blocked", &blocked),
+        ("end", &end),
     ] {
         let renamed = (phase == last).then(|| {
             let folder = cache_folder(cache);
@@ -520,6 +522,22 @@ fn archive_phase(phase: &str) {
             assert!(after.rename_failures + after.save_failures > 0, "the failed write went unreported: {after:?}");
             // Rendering goes on after the failure.
             draw();
+        }
+        "end" => {
+            // The save at the end of a run: nothing without new pipelines
+            // or for a few, and the shard without its usual 30 s for more.
+            let save = |written| {
+                let since = std::time::Instant::now();
+                crate::pipeline::save_pipeline_cache();
+                assert!(since.elapsed() < Duration::from_secs(4), "it took {:?}", since.elapsed());
+                let after = m.archive_stats(false);
+                assert_eq!((after.shards_written, shard.exists()), (written, written > 0), "{after:?}");
+            };
+            save(0);
+            draw();
+            save(0);
+            (0..7).for_each(|_| draw());
+            save(1);
         }
         _ => panic!("unknown phase {phase}"),
     }

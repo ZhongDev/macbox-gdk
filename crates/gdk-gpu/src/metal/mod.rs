@@ -37,6 +37,23 @@ use bridge::{
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
 
+/// At the end of a run: writes the pipelines made since the archive's last
+/// save, else compiled again in the next run. For two seconds at most; what
+/// is not written by then is lost, as it was before.
+pub(crate) fn save_archive() {
+    // A kind has 256 files at most, and a run may end often: a few pipelines
+    // are not worth one.
+    const LEAST: u64 = 8;
+    let Some(m) = made() else { return };
+    let (done, wait) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let saver = std::thread::Builder::new().spawn(move || done.send(m.archive_flush(LEAST).shards_written));
+    match saver.map(|_| wait.recv_timeout(Duration::from_secs(2))) {
+        Ok(Ok(shards)) => tracing::info!(shards, ms = started.elapsed().as_millis() as u64, "metal: pipeline archive saved"),
+        _ => tracing::warn!("metal: the newest pipelines are not in the archive: no time to save them"),
+    }
+}
+
 /// Whether `MACBOX_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -458,9 +475,15 @@ impl Metal {
     }
 
     /// The pipeline archive's counters; with `flush`, after queued
-    /// registrations are written as new shards (tests only: it waits).
+    /// registrations are written as new shards, which it waits for.
     pub(crate) fn archive_stats(&self, flush: bool) -> ArchiveStatsArgs {
-        let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
+        self.archive_flush(u64::from(flush))
+    }
+
+    /// [`Self::archive_stats`], after the kinds with at least `least`
+    /// registrations waiting (0: none) are written.
+    fn archive_flush(&self, least: u64) -> ArchiveStatsArgs {
+        let mut a = ArchiveStatsArgs { flush: least, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::ArchiveStats, &mut a) };
         a

@@ -8861,7 +8861,7 @@ static NTSTATUS make_buffer(void *p)
 }
 
 // 17: the pipeline archive's counters; with `flush`, first waits for queued
-// registrations and writes the shard if it changed.
+// registrations and writes a shard for each kind with that many or more.
 struct archive_stats_args { u64 flush, enabled, hits, misses, shards_loaded, shards_written, add_failures, save_failures, rename_failures; };
 static NTSTATUS archive_stats(void *p)
 {
@@ -8869,7 +8869,9 @@ static NTSTATUS archive_stats(void *p)
     if (a->flush && archive_save_queue) {
         dispatch_sync(archive_save_queue, ^{
             @autoreleasepool {
-                save_archive_on_queue();
+                for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+                    if (atomic_load(&archive_dirty_count[kind]) >= a->flush) save_archive_kind_on_queue(kind);
+                }
             }
         });
     }
