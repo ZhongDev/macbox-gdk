@@ -816,7 +816,10 @@ impl MetalHeap {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 32_768 && ranges.len() >= 8 {
+        // One thread looks through 131,072 slots in the time it takes to bring
+        // the others in (`span_bench`).
+        let alone = if crate::mac_switches::submitter_helps() { 131_072 } else { 32_767 };
+        let (changed, scanned) = if slots_n > alone && ranges.len() >= 8 {
             let workers = rayon::current_num_threads().clamp(1, 6);
             let chunks: Vec<&[(u32, u32)]> = ranges.chunks(ranges.len().div_ceil(workers)).collect();
             let parts =
@@ -4353,7 +4356,7 @@ mod tests {
             }
             // Too few slots to look for the changed ones on several threads.
             let before = own();
-            shared.sync_ranges_parallel(&ranges, 0, slots, 32);
+            shared.sync_ranges_parallel(&ranges, u64::from(SLOTS), slots, 32);
             made[0] += own() - before;
             alone.sync_ranges(&ranges, slots, 32);
             for i in 0..SLOTS as usize {
@@ -4364,6 +4367,8 @@ mod tests {
             // Nothing left to make: only the looking.
             let before = own();
             shared.sync_ranges_parallel(&ranges, u64::from(SLOTS), slots, 32);
+            assert_eq!(own(), before, "{SLOTS} slots are looked through by one thread");
+            shared.sync_ranges_parallel(&ranges, u64::MAX, slots, 32);
             made[1] += own() - before;
         }
         crate::metal::memory::unwrap(at as usize, 0);
