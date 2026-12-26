@@ -33,7 +33,8 @@
 //!
 //! Which of the others run is `emit::Options::shader_clean`
 //! (`MACBOX_SHADER_CLEAN=1`, `MACBOX_SHADER_CLEAN_PASSES`), part of the
-//! translation and so of the shader cache's key; off by default, and then
+//! translation and so of the shader cache's key: every pass by default with
+//! the native Metal backend, none elsewhere. With no pass at all
 //! [`Module::optimise`] is never called.
 //!
 //! Mac: ported from staged-copy (upstream), `emit/bitcode/opt.rs`. Left out

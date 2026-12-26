@@ -1647,13 +1647,15 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 
 /// The clean-up passes over each translated module
 /// (`gdk_shader::emit::Options::shader_clean`; from staged-copy's
-/// `emit/bitcode/opt.rs`): `MACBOX_SHADER_CLEAN=1` turns them on, every
+/// `emit/bitcode/opt.rs`): on by default with the native Metal backend, off
+/// elsewhere; `MACBOX_SHADER_CLEAN=1` or `0` says so by hand. Every
 /// pass unless `MACBOX_SHADER_CLEAN_PASSES` names some (a mask of
 /// `gdk_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
 /// 2 constants and identities, 4 one instruction for one value, 8 what a
-/// branch taken says, 16 one read for one place within a block). Off by
-/// default. Exact: fewer instructions, the same results. It changes every
-/// translation, so the first run with it translates every program again.
+/// branch taken says, 16 one read for one place within a block).
+/// Exact: fewer instructions, the same results. It changes every
+/// translation, so the first run after a change translates every program
+/// again.
 pub(crate) fn shader_clean() -> u32 {
     static PASSES: OnceLock<u32> = OnceLock::new();
     *PASSES.get_or_init(|| {
