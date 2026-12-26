@@ -2658,8 +2658,16 @@ impl MetalTexture {
     /// memory: it is the last upload's, and no level is asked for, or that
     /// upload was of all its pages and some are gone since, whose texels stay.
     fn holds(&self, sum: u64, mip_needed: bool) -> bool {
+        let whole = |sum: u64| sum & 1 == 1 && sum != 1;
         let last = self.sum.load(Ordering::Relaxed);
-        last == sum && !mip_needed || last & 1 == 1 && last != 1 && sum & 1 == 0
+        if whole(last) && !whole(sum) {
+            // Asked for still: the pages may come back as they were.
+            if mip_needed {
+                self.needs_mip_upload.store(true, Ordering::Release);
+            }
+            return true;
+        }
+        last == sum && !mip_needed
     }
 
     fn take_dirty(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
@@ -4077,6 +4085,27 @@ mod tests {
         p.map(2, 0x22);
         assert!(p.check());
         assert_eq!(p.texels(0), [0x11, 0x22, 0x13, 0x14]);
+
+        // All of them gone, and back one by one.
+        (0..5).for_each(|i| p.unmap(i));
+        assert!(!p.check(), "no page is left");
+        (0..4).for_each(|i| p.map(i, 0x30 + i as u8));
+        assert!(!p.check(), "one is missing still");
+        assert_eq!(p.texels(0), [0x11, 0x22, 0x13, 0x14]);
+        p.map(4, 0x34);
+        assert!(p.check());
+        assert_eq!((p.texels(0), p.texels(1)), ([0x31, 0x32, 0x33, 0x34], [0x30; 4]));
+
+        // Level 0 found no staging memory, and a page is gone when it is
+        // tried again: it is uploaded once that is back, though unchanged.
+        (0..5).for_each(|i| p.write(i, 0x40 + i as u8));
+        TEST_NO_STAGING.set(true);
+        assert!(p.check(), "level 1 is uploaded");
+        p.unmap(2);
+        assert!(!p.check());
+        p.map(2, 0x42);
+        assert!(p.check(), "level 0 is tried again");
+        assert_eq!((p.texels(0), p.texels(1)), ([0x41, 0x42, 0x43, 0x44], [0x40; 4]));
         assert_eq!(m.errors(), 0);
     }
 
