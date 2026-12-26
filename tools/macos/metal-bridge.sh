@@ -5812,6 +5812,11 @@ static void fail_serial(id<MTLSharedEvent> ev, _Atomic u64 *errors, u64 serial)
     raise_event(ev, serial);
 }
 
+// `MACBOX_METAL_SMALL_TILES=1`: a pass of at most 256x256 pixels without
+// targets gets tiles of 16x16 pixels. Metal's own choice is 32x32, and as a
+// core takes a tile whole, few cores would share the pixels of a small pass.
+static int small_tiles = -1;
+
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
@@ -6765,6 +6770,12 @@ static NTSTATUS submit(void *p)
                 for (int ci = 0; ci < 8; ci++) {
                     if (o[5 * ci]) { has_color_att = 1; break; }
                 }
+                if (small_tiles < 0) {
+                    const char *v = getenv("MACBOX_METAL_SMALL_TILES");
+                    small_tiles = v && strcmp(v, "1") == 0;
+                }
+                if (small_tiles && !has_color_att && !dp[0] && !st[0] && o[48] <= 256 && o[49] <= 256)
+                    pass.tileWidth = pass.tileHeight = 16;
                 if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;

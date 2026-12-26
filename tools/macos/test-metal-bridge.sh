@@ -814,6 +814,93 @@ static void check_refused(void)
     CHECK(got[1] == 101 && got[2] == 102, "the dispatches wrote %u and %u, not 101 and 102", got[1], got[2]);
 }
 
+static NSUInteger tile_of_pass;
+static id (*open_pass)(id, SEL, MTLRenderPassDescriptor *);
+static id open_pass_noting_tile(id cb, SEL sel, MTLRenderPassDescriptor *d)
+{
+    CHECK(d.tileWidth == d.tileHeight, "a tile of %lux%lu", (unsigned long)d.tileWidth, (unsigned long)d.tileHeight);
+    tile_of_pass = d.tileWidth;
+    return open_pass(cb, sel, d);
+}
+
+// MACBOX_METAL_SMALL_TILES=1 gives small passes without targets, and no
+// others, tiles of 16x16, and the same pixels are drawn as without it.
+static void check_tiles(void)
+{
+    start(NULL);
+    NSError *e = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct V { float4 at [[position]]; uint shape [[flat]]; };\n"
+         "vertex V v(uint i [[vertex_id]]) {\n"
+         "    uint n = i * 2654435761u; n ^= n >> 15; n *= 2246822519u; n ^= n >> 13;\n"
+         "    return { float4(float2(n & 0xffff, n >> 16) / 32768 - 1, 0, 1), i / 3 };\n"
+         "}\n"
+         "fragment void f(V in [[stage_in]], uint s [[sample_id]], device atomic_uint *b [[buffer(0)]]) {\n"
+         "    uint2 p = uint2(in.at.xy);\n"
+         "    atomic_fetch_add_explicit(b + p.x + 256 * p.y, (in.shape + 1) << (4 * s), memory_order_relaxed);\n"
+         "}\n"
+        options:nil error:&e];
+    CHECK(lib, "shader: %s", e.localizedDescription.UTF8String ?: "?");
+    id<MTLBuffer> marks = [device newBufferWithLength:256 * 256 * 4 options:MTLResourceStorageModeShared];
+    make_resident(marks);
+    u64 marks_handle = hand_out(marks);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    Method m = class_getInstanceMethod(object_getClass(cb), @selector(renderCommandEncoderWithDescriptor:));
+    open_pass = (void *)method_setImplementation(m, (IMP)open_pass_noting_tile);
+    static const struct { MTLPixelFormat color, depth; u64 w, h, samples, layers; int small; } passes[] = {
+        { 0, 0, 40, 23, 1, 1, 1 }, { 0, 0, 256, 256, 1, 1, 1 }, { 0, 0, 40, 23, 4, 1, 1 }, { 0, 0, 40, 23, 1, 8, 1 },
+        { 0, 0, 257, 23, 1, 1, 0 }, { 0, 0, 40, 257, 1, 1, 0 },
+        { MTLPixelFormatRGBA8Unorm, 0, 40, 23, 1, 1, 0 }, { 0, MTLPixelFormatDepth32Float, 40, 23, 1, 1, 0 },
+    };
+    for (size_t n = 0; n < sizeof(passes) / sizeof(passes[0]); n++) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib newFunctionWithName:@"v"];
+        d.fragmentFunction = [lib newFunctionWithName:@"f"];
+        d.rasterSampleCount = passes[n].samples;
+        d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        d.colorAttachments[0].pixelFormat = passes[n].color;
+        d.depthAttachmentPixelFormat = passes[n].depth;
+        u64 pipe = hand_out([device newRenderPipelineStateWithDescriptor:d error:&e]), target = 0;
+        CHECK(pipe, "pipeline: %s", e.localizedDescription.UTF8String ?: "?");
+        if (passes[n].color || passes[n].depth) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:passes[n].color ?: passes[n].depth
+                                                                                          width:passes[n].w height:passes[n].h mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> t = [device newTextureWithDescriptor:td];
+            make_resident(t);
+            target = hand_out(t);
+        }
+        NSData *drawn[2];
+        for (int on = 0; on < 2; on++) {
+            // Unset, the switch is off.
+            small_tiles = on ? 1 : -1;
+            memset(marks.contents, 0, marks.length);
+            u64 w[80] = {0}, at = 0;
+            u64 *o = PUT(K_PASS, 53);
+            o[passes[n].depth ? 40 : 0] = target;
+            o[48] = passes[n].w; o[49] = passes[n].h; o[50] = passes[n].samples; o[51] = passes[n].layers;
+            PUT(K_RENDER_PIPELINE, 3)[0] = pipe;
+            o = PUT(K_ARGS, 6);
+            o[0] = 1; o[3] = marks_handle;
+            o = PUT(K_DRAW, 6);
+            o[0] = MTLPrimitiveTypeTriangle; o[2] = 3 * 14; o[3] = 1;
+            PUT(K_END_PASS, 1);
+            struct submit_args sa = { .stream = (u64)(uintptr_t)w, .words = at };
+            submit(&sa);
+            CHECK(sa.ok, "pass %zu refused at word %llu", n, sa.bad);
+            u64 done = 0;
+            wait_ms(sa.serial, 5000, &done);
+            CHECK(done >= sa.serial && !atomic_load(&errors), "done %llu of %llu, %llu errors", done, sa.serial, (u64)atomic_load(&errors));
+            CHECK(tile_of_pass == (on && passes[n].small ? 16 : 0), "pass %zu, switch %d: tiles of %lu", n, on, (unsigned long)tile_of_pass);
+            drawn[on] = [NSData dataWithBytes:marks.contents length:marks.length];
+        }
+        CHECK([drawn[0] isEqual:drawn[1]], "pass %zu: other pixels with small tiles", n);
+        CHECK(![drawn[0] isEqual:[NSMutableData dataWithLength:marks.length]], "pass %zu: nothing drawn", n);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -831,6 +918,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "timed")) check_timed();
         else if (!strcmp(what, "counts")) check_counts();
         else if (!strcmp(what, "refused")) check_refused();
+        else if (!strcmp(what, "tiles")) check_tiles();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
     }
     return failures ? 1 : 0;
@@ -849,7 +937,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused}
+checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused tiles}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

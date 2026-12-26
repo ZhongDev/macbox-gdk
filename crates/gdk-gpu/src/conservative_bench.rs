@@ -22,11 +22,15 @@
 //! rounds, and beside the stand-in's the median of the difference in the same
 //! round with its quartiles.
 //!
-//! Not modelled: a title's own pixel program, which costs more a cell than
-//! this one's single atomic and tests the cell itself, so that extra cells
-//! cost it time and change nothing; what a title loses to the missed cells.
+//! All of it twice: with a pixel program of a single atomic, and with one that
+//! first does some thirty operations. `MACBOX_METAL_SMALL_TILES=1` is read once
+//! by the bridge: compare whole runs, with and without it in turn.
 //!
-//! `MACBOX_BENCH_ROUNDS` sets the rounds (200, about half a minute).
+//! Not modelled: a title's own pixel program, which tests the cell itself, so
+//! that extra cells cost it time and change nothing; what a title loses to the
+//! missed cells.
+//!
+//! `MACBOX_BENCH_ROUNDS` sets the rounds (200, about a minute).
 
 use std::time::{Duration, Instant};
 
@@ -38,6 +42,8 @@ use crate::metal::{Metal, Program, RenderPipeline, RenderTargets, SharedBuffer};
 
 pub(crate) const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-conservative-vs.dxil"));
 pub(crate) const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-conservative-ps.dxil"));
+/// [`PS`] with a pixel's worth of arithmetic before the atomic.
+const HEAVY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-conservative-heavy.dxil"));
 
 /// A corner before the division, as the vertex shader gives it.
 pub(crate) type Corner = [f32; 4];
@@ -59,6 +65,7 @@ pub(crate) const PLAIN: State = State { cull: Cull::None, ccw: true, clip: true 
 /// The plain pipeline and buffers for both ways to draw.
 pub(crate) struct Bench {
     m: &'static Metal,
+    pixel: &'static [u8],
     plain: RenderPipeline,
     corners: SharedBuffer,
     marks: SharedBuffer,
@@ -81,19 +88,19 @@ pub(crate) fn words(grid: (u32, u32)) -> usize {
 }
 
 impl Bench {
-    pub(crate) fn new(m: &'static Metal) -> Result<Bench, String> {
+    pub(crate) fn new(m: &'static Metal, pixel: &'static [u8]) -> Result<Bench, String> {
         let targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
         let stage = |code| with_root_signature(code, &roots(true).serialize()).expect("container");
-        let plain = m.render_pipeline(Program::Vertex(&stage(VS)), Some(&stage(PS)), &targets, &[])?;
+        let plain = m.render_pipeline(Program::Vertex(&stage(VS)), Some(&stage(pixel)), &targets, &[])?;
         let buffer = |len| m.new_buffer(len).expect("a buffer");
-        Ok(Bench { m, plain, corners: buffer(CORNERS), marks: buffer(MARKS) })
+        Ok(Bench { m, pixel, plain, corners: buffer(CORNERS), marks: buffer(MARKS) })
     }
 
     pub(crate) fn stand_in(&self, state: State) -> RenderPipeline {
         let targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
         let stage = |code: &[u8], layout: RootLayout| with_root_signature(code, &layout.serialize()).expect("container");
         let geometry = conservative_gs(VS, state.cull, state.ccw, state.clip).expect("the geometry shader");
-        let (vertex, pixel) = (stage(VS, roots(true)), stage(PS, roots(true)));
+        let (vertex, pixel) = (stage(VS, roots(true)), stage(self.pixel, roots(true)));
         let program = Program::Geometry { vertex: &vertex, geometry: &stage(&geometry, roots(false)) };
         self.m.render_pipeline(program, Some(&pixel), &targets, &[]).expect("the stand-in's pipeline")
     }
@@ -353,35 +360,37 @@ fn quantile(mut v: Vec<f64>, q: f64) -> f64 {
 fn cells_and_times() {
     // Only ever run on purpose: no skipping.
     let m = crate::metal::metal().expect("a Metal bridge (tools/macos/test-metal.sh)");
-    let b = Bench::new(m).expect("the plain pipeline");
-    let stand_in = b.stand_in(PLAIN);
     let rounds = std::env::var("MACBOX_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200usize).max(1);
     println!("cells touched, then missed and extra, and us a scene: the plain rasterizer | the stand-in (and against plain); {rounds} rounds");
-    for grid in GRIDS {
-        println!("{}x{}", grid.0, grid.1);
-        for (what, scene) in scenes(4096) {
-            let plain = tally(&scene, &b.cells(None, &scene, grid, PLAIN), grid, true);
-            let ours = tally(&scene, &b.cells(Some(&stand_in), &scene, grid, PLAIN), grid, true);
-            let (mut old, mut new) = (b.draw(None, scene.len(), grid, PLAIN), b.draw(Some(&stand_in), scene.len(), grid, PLAIN));
-            let mut spent = [Vec::new(), Vec::new()];
-            // A round before those that count, for the clocks.
-            for r in 0..=rounds {
-                let mut t = [0.0; 2];
-                for k in if r % 2 == 0 { [0, 1] } else { [1, 0] } {
-                    t[k] = b.run(if k == 0 { &mut old } else { &mut new });
+    for (program, pixel) in [("a single atomic a pixel", PS), ("a heavier pixel program", HEAVY)] {
+        let b = Bench::new(m, pixel).expect("the plain pipeline");
+        let stand_in = b.stand_in(PLAIN);
+        for grid in GRIDS {
+            println!("{}x{}, {program}", grid.0, grid.1);
+            for (what, scene) in scenes(4096) {
+                let plain = tally(&scene, &b.cells(None, &scene, grid, PLAIN), grid, true);
+                let ours = tally(&scene, &b.cells(Some(&stand_in), &scene, grid, PLAIN), grid, true);
+                let (mut old, mut new) = (b.draw(None, scene.len(), grid, PLAIN), b.draw(Some(&stand_in), scene.len(), grid, PLAIN));
+                let mut spent = [Vec::new(), Vec::new()];
+                // A round before those that count, for the clocks.
+                for r in 0..=rounds {
+                    let mut t = [0.0; 2];
+                    for k in if r % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        t[k] = b.run(if k == 0 { &mut old } else { &mut new });
+                    }
+                    if r > 0 {
+                        spent.iter_mut().zip(t).for_each(|(all, t)| all.push(t));
+                    }
                 }
-                if r > 0 {
-                    spent.iter_mut().zip(t).for_each(|(all, t)| all.push(t));
-                }
+                let more: Vec<f64> = spent[1].iter().zip(&spent[0]).map(|(a, b)| a - b).collect();
+                let [low, mid, high] = [0.25, 0.5, 0.75].map(|q| quantile(more.clone(), q));
+                let [old, new] = spent.map(|t| quantile(t, 0.5));
+                println!(
+                    "  {what:<25}{:9} | {:8} {:6} {old:8.1} | {:6} {:6} {new:8.1} {mid:+8.1} ({low:+.1} to {high:+.1})",
+                    plain.touched, plain.missed, plain.extra, ours.missed, ours.extra,
+                );
             }
-            let more: Vec<f64> = spent[1].iter().zip(&spent[0]).map(|(a, b)| a - b).collect();
-            let [low, mid, high] = [0.25, 0.5, 0.75].map(|q| quantile(more.clone(), q));
-            let [old, new] = spent.map(|t| quantile(t, 0.5));
-            println!(
-                "  {what:<25}{:9} | {:8} {:6} {old:8.1} | {:6} {:6} {new:8.1} {mid:+8.1} ({low:+.1} to {high:+.1})",
-                plain.touched, plain.missed, plain.extra, ours.missed, ours.extra,
-            );
         }
+        m.release(stand_in.handle);
     }
-    m.release(stand_in.handle);
 }
