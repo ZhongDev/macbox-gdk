@@ -816,9 +816,9 @@ impl MetalHeap {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        // One thread looks through 131,072 slots in the time it takes to bring
-        // the others in (`span_bench`).
-        let alone = if crate::mac_switches::submitter_helps() { 131_072 } else { 32_767 };
+        // One thread looks through 65,536 slots in half the time it takes with
+        // the others, or, just woken, in a little more (`span_bench`).
+        let alone = if crate::mac_switches::submitter_helps() { 65_536 } else { 32_767 };
         let (changed, scanned) = if slots_n > alone && ranges.len() >= 8 {
             let workers = rayon::current_num_threads().clamp(1, 6);
             let chunks: Vec<&[(u32, u32)]> = ranges.chunks(ranges.len().div_ceil(workers)).collect();
