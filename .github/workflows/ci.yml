@@ -61,6 +61,7 @@ jobs:
           zsh tools/macos/tests/controller-build.sh
           sh tools/macos/tests/run-wine-stamp.sh
           sh tools/macos/tests/run-arguments.sh
+          sh tools/macos/tests/metal-bridge-age.sh
           sh tools/macos/tests/mesh-probe-waits.sh
       - name: Metal bridge
         run: |
