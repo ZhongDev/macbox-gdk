@@ -1,8 +1,7 @@
 //! mac: E1 of `internal notes`: lines only, so that the arms
 //! of an overlap A/B can be read side by side. Nothing counted here changes
-//! what runs or when. The line is made only with `MACBOX_ASYNC_SUBMIT=1`
-//! (flights or not), but the counting and timing run in every run, whatever
-//! the switches:
+//! what runs or when. The line is made only with `MACBOX_ASYNC_SUBMIT=1`,
+//! but the counting and timing run in every run, whatever the switches:
 //!
 //! - bottom-of-pipe writes made, and those into aliased memory (a later
 //!   submission in the air could read them on the GPU before we write them):

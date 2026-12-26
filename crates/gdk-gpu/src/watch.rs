@@ -344,17 +344,16 @@ impl Guards {
             || self.alias_of.get(&page).is_some_and(|o| o.iter().any(|a| self.holders.contains_key(a)))
     }
 
-    fn add_alias_link(&mut self, x: usize, y: usize) -> bool {
+    fn add_alias_link(&mut self, x: usize, y: usize) {
         let links = self.alias_of.entry(x).or_default();
         if links.contains(&y) {
-            return false;
+            return;
         }
         let was_many = links.len() > crate::nmt_pages::MANY_VIEWS;
         links.push(y);
         if !was_many && links.len() > crate::nmt_pages::MANY_VIEWS {
             MANY_VIEW_PAGES.fetch_add(1, Ordering::Release);
         }
-        true
     }
 
     fn remove_alias_page_into(&mut self, page: usize, unlinked: &mut Vec<usize>) {
@@ -3499,9 +3498,6 @@ fn changed_collect_guarded(g: &mut Guards, first: usize, last: usize, save: bool
 /// leaving their protection as it is. With `save`, before the write lands:
 /// trackers armed for a page they had taken keep its bytes.
 fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
-    // mac (E2c of flights): whether a tracker other than a buffer copy's
-    // (a texture's staging) was marked ([`texture_marks`]).
-    let mut texture = false;
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
             let first_write = {
@@ -3523,31 +3519,10 @@ fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
             if first_write {
                 crate::memory_kinds::marked(page * PAGE);
             }
-            texture |= !c.3;
         }
         #[cfg(feature = "diagnostics")]
         g.written.insert(page);
     }
-    if texture {
-        // After the dirty bits: a reader that sees this count sees them.
-        TEXTURE_MARKS.fetch_add(1, Ordering::Release);
-    }
-}
-
-/// mac: how many times a tracker other than a buffer copy's was marked
-/// changed so far ([`mark_changed`], every way a write is told: faults,
-/// writes we make, a landing's copy-back and tells, remaps).
-static TEXTURE_MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// mac (E2c of flights, `MACBOX_FLIGHTS_WITH=alias,uploads2`):
-/// [`TEXTURE_MARKS`] now. Read at an upload check and again once the
-/// submission left is finished: the same count means no texture's tracker
-/// was marked in between, so none of the check's textures was told of a
-/// change (a texture's tracker is marked only here; a refresh of ours that
-/// could not stage what it took puts it back, `Tracked::retry`, for the
-/// next check, as without flights).
-pub(crate) fn texture_marks() -> u64 {
-    TEXTURE_MARKS.load(Ordering::Acquire)
 }
 
 /// At each presented frame (diagnostics): counts the tracked pages written
@@ -3856,10 +3831,6 @@ fn remapped_piece((first, last): (usize, usize), end: usize) {
         // no orphan guards remain in `g.protected`; those in this piece and the
         // next are opened with their own.
         let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
-        // mac: under the guard lock, as [`LINKS_MADE`] (`MACBOX_FLIGHTS_FOOTPRINT`).
-        if !stale.is_empty() {
-            LINKS_GONE.fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
         let mut unlinked = Vec::new();
         for page in stale {
             g.remove_alias_page_into(page, &mut unlinked);
@@ -4012,7 +3983,6 @@ fn mark_copies(g: &Guards, first: usize, last: usize) {
 /// and descriptor heaps, which do not ask that of a wrap, are left alone.
 pub(crate) fn retake_textures(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    let mut marked = false;
     // Marks only the trackers' own sets, under their own locks.
     let g = guards_read();
     for (&page, holders) in g.holders.range(first..last) {
@@ -4020,11 +3990,7 @@ pub(crate) fn retake_textures(at: usize, len: usize) {
             let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
             set_dirty(c.2, true);
             set.insert(page);
-            marked = true;
         }
-    }
-    if marked {
-        TEXTURE_MARKS.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -4061,9 +4027,7 @@ fn aliased_many(items: &[(usize, Vec<usize>)], at_once: usize) {
             }
             for &other in others {
                 for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
-                    if g.add_alias_link(x, y) {
-                        LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Release);
-                    }
+                    g.add_alias_link(x, y);
                 }
             }
             if others.iter().any(|&o| g.protected.contains(&(o / PAGE))) && g.is_watched(page) {
@@ -4116,11 +4080,7 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
         }
         for &other in others {
             for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
-                if g.add_alias_link(x, y) {
-                    // mac: under the guard lock, so that a reader of the links
-                    // that saw this count saw the links before it.
-                    LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Release);
-                }
+                g.add_alias_link(x, y);
             }
         }
         others.iter().any(|&o| g.protected.contains(&(o / PAGE))) && g.is_watched(page)
@@ -4149,44 +4109,6 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
 pub(crate) fn aliased(at: usize, len: usize) -> bool {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     guards_read().alias_of.range(first..last).next().is_some()
-}
-
-/// mac: links between addresses made so far ([`title_memory_aliased`]):
-/// what [`shown_elsewhere`] found is still all there is while this has not
-/// moved (links that go only make it find more than there is).
-static LINKS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// mac: [`LINKS_MADE`] now: read before [`shown_elsewhere`], it tells
-/// whether a link was made after that look.
-pub(crate) fn links_made() -> u64 {
-    LINKS_MADE.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// mac: remappings that took links away so far ([`title_memory_remapped`]):
-/// with [`LINKS_MADE`], what [`shown_elsewhere`] finds is the same while
-/// neither has moved (`MACBOX_FLIGHTS_FOOTPRINT=fast` keeps it).
-static LINKS_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// mac: [`LINKS_GONE`] now (read as [`links_made`]).
-pub(crate) fn links_gone() -> u64 {
-    LINKS_GONE.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// mac: the title addresses of the pages that show a page of `ranges`
-/// elsewhere, as the runtime told when it mapped them (a write there marks
-/// the trackers here too, [`notify_written`]): pushed to `out`, once per
-/// page of a range. One take of the guard lock (`crate::host::unwaited::
-/// flights`, for the submission left to the GPU).
-pub(crate) fn shown_elsewhere(ranges: impl Iterator<Item = (usize, usize)>, out: &mut Vec<usize>) {
-    let g = guards_read();
-    if g.alias_of.is_empty() {
-        return;
-    }
-    for (from, to) in ranges {
-        for (_, others) in g.alias_of.range(from / PAGE..to.div_ceil(PAGE)) {
-            out.extend(others.iter().map(|&o| o * PAGE));
-        }
-    }
 }
 
 #[cfg(target_arch = "x86_64")]

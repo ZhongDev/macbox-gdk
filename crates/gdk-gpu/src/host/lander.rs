@@ -74,9 +74,7 @@ pub(crate) enum Mode {
 #[cfg(test)]
 pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// `MACBOX_LANDER`: `1` or `verify`; only with `MACBOX_ASYNC_SUBMIT=1`
-/// and not with `MACBOX_FLIGHTS` (which finishes beside the next one its
-/// own way).
+/// `MACBOX_LANDER`: `1` or `verify`; only with `MACBOX_ASYNC_SUBMIT=1`.
 pub(crate) fn mode() -> Mode {
     #[cfg(test)]
     match FORCED.load(Relaxed) {
@@ -85,9 +83,6 @@ pub(crate) fn mode() -> Mode {
         3 => return Mode::Verify,
         4 => return Mode::Relay,
         5 => return Mode::VerifyRelay,
-        // A test that forces flights on (asked each time: the switch below
-        // is read once, with whatever test came first).
-        _ if super::unwaited::flights::on() => return Mode::Off,
         _ => {}
     }
     static MODE: OnceLock<Mode> = OnceLock::new();
@@ -102,8 +97,8 @@ pub(crate) fn mode() -> Mode {
         if asked == Mode::Off {
             return Mode::Off;
         }
-        if !super::unwaited::on() || super::unwaited::flights::on() {
-            tracing::warn!("MACBOX_LANDER: needs MACBOX_ASYNC_SUBMIT=1 and no MACBOX_FLIGHTS; off");
+        if !super::unwaited::on() {
+            tracing::warn!("MACBOX_LANDER: needs MACBOX_ASYNC_SUBMIT=1; off");
             return Mode::Off;
         }
         // mac (R2): the relay frees lock words and changes tiles only with

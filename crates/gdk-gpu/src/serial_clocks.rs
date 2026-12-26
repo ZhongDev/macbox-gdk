@@ -57,7 +57,7 @@ pub(crate) enum Part {
     /// The heap sync before the submission (`crate::descriptor::sync_heaps`).
     HeapSync,
     /// The upload list: textures gathered, read and recorded
-    /// (`crate::bindless::uploads_after`).
+    /// (`crate::bindless::uploads`).
     Uploads,
     /// The lists' preludes (`HostList::prelude`).
     Preludes,
@@ -65,7 +65,7 @@ pub(crate) enum Part {
     Flush,
     /// `Batch::count_zero_copy`.
     ZeroCopy,
-    /// The give: the one beside finished (flights) up to `prepared`.
+    /// The give: from `count_zero_copy` up to `prepared`.
     Give,
 }
 const PARTS: usize = 8;
@@ -146,11 +146,9 @@ const ROLE_NAMES: [&str; ROLES] = ["write faults", "texture workers", "submissio
 
 // Where each total is in [`TOTALS`]. First those of preparing, which the
 // preparing thread keeps until its submission's [`commit`].
-/// Preparing: `prepared - started`, the time finishing the one beside in it.
+/// Preparing: `prepared - started`.
 const SPAN: usize = 0;
-/// Of it, finishing the one beside (flights): not in the frame line's preparing.
-const ASIDE: usize = 1;
-const PART0: usize = 2;
+const PART0: usize = 1;
 const STEP0: usize = PART0 + PARTS;
 /// Of the uploads, `crate::texture::refresh_all`.
 const TEXTURES: usize = STEP0 + STEPS;
@@ -258,9 +256,8 @@ pub(crate) fn since(at: Option<Instant>, part: Part) {
 }
 
 /// The last part, [`Part::Give`], ended at `prepared`: the submission's
-/// preparing (`span`, `aside` of it finishing the one beside) and its parts
-/// go to the totals together.
-pub(crate) fn commit(at: Option<Instant>, prepared: Instant, span: Duration, aside: Duration) {
+/// preparing (`span`) and its parts go to the totals together.
+pub(crate) fn commit(at: Option<Instant>, prepared: Instant, span: Duration) {
     if !on() {
         return;
     }
@@ -271,7 +268,6 @@ pub(crate) fn commit(at: Option<Instant>, prepared: Instant, span: Duration, asi
         }
         k.open.set(false);
         k.totals[SPAN].set(nanos(span));
-        k.totals[ASIDE].set(nanos(aside));
         for (i, t) in k.totals.iter().enumerate() {
             total(i, t.replace(0));
         }
@@ -487,9 +483,8 @@ fn line(v: &[f64; TOTALS_LEN]) -> String {
     let (guards, guards_t) = named(&ROLE_NAMES, &v[GUARD0..GUARD0 + ROLES]);
     format!(
         "serial path (ms/frame, wall time on the thread that runs it, summed over threads): preparing {} = {} \
-         (of it texture refreshes {}) + steps {} ({steps}) + {} + not accounted {}; in preparing, finishing the \
-         one beside {} (not in the frame line's preparing), asleep for the texture workers {} ({asleep_in}), for \
-         the heap sync threads {} in {:.1} waits/frame; beside preparing: before giving {}, finish before its \
+         (of it texture refreshes {}) + steps {} ({steps}) + {} + not accounted {}; in preparing, asleep \
+         for the texture workers {} ({asleep_in}), for the heap sync threads {} in {:.1} waits/frame; beside preparing: before giving {}, finish before its \
          copying back {} and after it {}, rounds ahead after the GPU finished {} in {:.1} tails/frame, asleep for \
          the texture workers {} ({asleep_out}), for the heap sync threads {} in {:.1} waits/frame; submission lock \
          waits to prepare, by what its holder did as they began, {} ({locks}), other waits for it {}; guard lock \
@@ -500,7 +495,6 @@ fn line(v: &[f64; TOTALS_LEN]) -> String {
         ms(steps_t),
         rest.join(" + "),
         ms(preparing - summed),
-        ms(tenths(v[ASIDE])),
         ms(asleep_in_t),
         ms(tenths(v[POOL_IN])),
         v[POOL_IN_N],
@@ -558,7 +552,6 @@ mod tests {
         for (span, scale) in [(122.04, 1.0), (124.6, 0.37), (3.0, 2.0)] {
             let v: [f64; TOTALS_LEN] = std::array::from_fn(|i| match i {
                 SPAN => span,
-                ASIDE => 0.0,
                 TEXTURES => 2.5,
                 i if i < STEP0 => scale * (1.0 + i as f64 * 1.13),
                 i if i < TEXTURES => scale * (0.26 + i as f64 * 0.71),
@@ -630,7 +623,7 @@ mod tests {
         let kept = KEEP.with(|k| k.totals[PART0 + Part::HeapSync as usize].get());
         assert!(kept >= 2_000_000);
         let prepared = Instant::now();
-        commit(at, prepared, prepared - started, Duration::ZERO);
+        commit(at, prepared, prepared - started);
         assert!(!KEEP.with(|k| k.open.get()));
         asleep(Parallel::Marked, Some(Instant::now() - Duration::from_millis(5)));
         pool_wait(Some(Instant::now() - Duration::from_millis(1)));

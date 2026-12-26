@@ -59,8 +59,6 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use super::*;
 
-/// mac: the next submission prepared while this one runs (`MACBOX_FLIGHTS`).
-pub(crate) mod flights;
 /// mac: the overlap line's counts.
 pub(crate) mod lines;
 
@@ -127,10 +125,6 @@ pub(crate) fn prewarms() -> bool {
 /// Needs our thread: with nothing else waiting, it is what finishes the
 /// submission.
 fn signals() -> bool {
-    #[cfg(test)]
-    if flights::FORCED.load(Relaxed) && tests::ours() {
-        return on() && idler().is_some();
-    }
     // mac: with the lander a Signal goes behind the submission and its
     // landing, which tells it (`super::lander::tell`), whatever else is set.
     if super::lander::on() {
@@ -138,9 +132,7 @@ fn signals() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     on() && *ON.get_or_init(|| {
-        // mac: with flights, also with `MACBOX_ASYNC_SETTLE_ALL=1`.
-        let asked = (crate::switch::on("MACBOX_ASYNC_SIGNALS") && !all()) || flights::on();
-        let on = asked && idler().is_some();
+        let on = crate::switch::on("MACBOX_ASYNC_SIGNALS") && !all() && idler().is_some();
         if on {
             tracing::info!(
                 "MACBOX_ASYNC_SIGNALS: a queue's Signal does not wait for the submission left to the host GPU; \
@@ -206,13 +198,9 @@ struct Left {
     /// Whether one of them runs programs that use title memory, which
     /// write host copies at addresses they compute (`crate::memory`).
     memory: bool,
-    /// mac: with [`flights`] (else empty): title memory its shaders may
-    /// write as its lists declared, and that its work for after lands in
-    /// (address, end); its bottom-of-pipe writes in order (address, the
-    /// value if it is one, bytes); whether it runs an upload list of ours.
-    declared: Vec<(usize, usize)>,
+    /// mac (`super::relay::verifying`, else empty): its bottom-of-pipe
+    /// writes in order (address, the value if it is one, bytes).
     values: Vec<(usize, Option<u64>, usize)>,
-    uploads: bool,
     ran: Ran,
     /// mac (`super::relay`): it was given with the submission mark.
     marked: bool,
@@ -314,8 +302,7 @@ pub(crate) fn settle_signal(queue: usize) -> bool {
     }
     // Read after the value: a submission of `queue` cannot be left
     // meanwhile, as its Signal and its submissions come one at a time.
-    // mac: with flights, every queue's Signal goes behind it (`signal_after`).
-    if !of_queue(queue) && !(all() && !flights::on()) {
+    if !of_queue(queue) && !all() {
         SPARED[0].fetch_add(1, Relaxed);
         return false;
     }
@@ -331,13 +318,11 @@ pub(crate) fn settle_signal(queue: usize) -> bool {
 /// wait for the queue's work either. False (nothing done) with the switch
 /// off, with nothing of the queue's left, or while it is being finished.
 pub(crate) fn signal_behind(queue: usize, fence: usize, value: u64) -> bool {
-    // mac: with flights, any queue's (hyphennn 578d459: a fence signalled
-    // while flights are in the air is set behind them).
     // mac: with the lander also while one lands, and any queue's.
     let lander = super::lander::on();
     if !signals()
         || (VALUE.load(Acquire) == 0 && !(lander && super::lander::landing()))
-        || (!of_queue(queue) && !flights::on() && !lander)
+        || (!of_queue(queue) && !lander)
     {
         return false;
     }
@@ -404,33 +389,20 @@ pub(crate) fn settle_waits(
         relay_settle(super::lander::Why::Value);
     }
     if VALUE.load(Acquire) != 0 {
-        let flights = flights::on();
         // mac (`verify2`): the waits the relay would meet ahead, read back
         // after the finish (`relay::verify_ahead`).
         let mut ahead = Vec::new();
         let owed = match LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            // mac: with flights, not for a value its writes are known to
-            // leave there: the pump read that already ([`pending_value`]),
-            // and finishing it first would not change what the wait sees.
             Some(left) => {
                 if super::relay::verifying() {
                     ahead = super::relay::verify_ahead(waits, &left.values);
                 }
-                left.writes.iter().any(|&(at, n)| {
-                    waits.iter().any(|w| {
-                        w.reads(at, n)
-                            && !(flights
-                                && matches!(
-                                    crate::flights::after_writes(&left.values, w.address as usize, usize::from(w.bytes)),
-                                    Some(Some(_))
-                                ))
-                    })
-                })
+                left.writes.iter().any(|&(at, n)| waits.iter().any(|w| w.reads(at, n)))
             }
             // Being finished right now: `settle` waits for that.
             None => true,
         };
-        if owed || (all() && !flights) {
+        if owed || all() {
             let next: Vec<&HostList> = next.iter().map(|l| &***l).collect();
             settle_before(By::Wait, &next);
             super::relay::verify_ahead_found(&ahead);
@@ -440,22 +412,6 @@ pub(crate) fn settle_waits(
     }
     let now = finished();
     std::mem::replace(seen, now) != now
-}
-
-/// mac: with [`flights`], what the `bytes` at `address` (a held wait's
-/// value) will hold once the submission left is finished, if one of its
-/// bottom-of-pipe writes stores all of them and its value is known (else
-/// `None`: memory says). The wait's work is then prepared beside it, and
-/// goes to the GPU behind it, which is the order the wait asks for
-/// (hyphennn 578d459, `late_met`).
-pub(crate) fn pending_value(address: u64, bytes: u8) -> Option<u64> {
-    if VALUE.load(Acquire) == 0 || !flights::on() {
-        return None;
-    }
-    let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-    let value = crate::flights::after_writes(&left.as_ref()?.values, address as usize, usize::from(bytes))??;
-    flights::MET.fetch_add(1, Relaxed);
-    Some(value)
 }
 
 /// The thread that finishes a submission left to the host GPU when nothing
@@ -521,13 +477,7 @@ fn idle() {
         }
         // SAFETY: a plain query of our fence.
         if unsafe { host.fence.GetCompletedValue() } >= value {
-            // mac: with flights the lock may be held by the next
-            // submission's preparation, which finishes it itself.
-            if !flights::on() {
-                settle(By::Idle);
-            } else if !host.settle_if_free(value) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            settle(By::Idle);
             continue;
         }
         if let Some(pause) = crate::descriptor::ahead::pause() {
@@ -652,7 +602,6 @@ pub(super) fn log(frames: f64) {
         );
     }
     crate::descriptor::ahead::log(frames);
-    flights::log(frames);
     lines::log(frames);
     if !prewarms() {
         return;
@@ -713,23 +662,6 @@ impl Host {
         }
     }
 
-    /// mac: our thread's finish with [`flights`]: only if nothing holds the
-    /// submission lock and the submission left is still the one with fence
-    /// value `value` (which the GPU has run). Whether the lock was had.
-    fn settle_if_free(&self, value: u64) -> bool {
-        let mut submitted = match self.submitted.try_lock() {
-            Ok(submitted) => submitted,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-        };
-        if VALUE.load(Acquire) == value {
-            self.finish_left(&mut submitted, By::Idle);
-        }
-        drop(submitted);
-        take_done().into_iter().for_each(crate::list::recycle);
-        true
-    }
-
     /// Runs the title's own lists (a queue's piece, `crate::queue`), and
     /// returns the lists that have run, to give back: these when they were
     /// waited for, else those of submissions finished since.
@@ -775,7 +707,6 @@ impl Host {
         mark: Option<&Mark>,
         (title_queue, title): (usize, &[std::sync::Arc<HostList>]),
         ran: Ran,
-        uploads: bool,
         relay: Option<super::relay::Plan>,
     ) {
         // mac (`super::relay`): the mark only with nothing else in the air
@@ -850,31 +781,19 @@ impl Host {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let memory = (prewarms() || flights::on())
+        let memory = prewarms()
             && title.iter().any(|l| {
                 l.deferred()
                     .copies
                     .iter()
                     .any(|s| matches!(s, Step::Memory(_)))
             });
-        // mac: what flights need to know of it (`flights::Footprint`).
-        let (mut declared, mut values) = (Vec::new(), Vec::new());
-        // mac (`verify2`): the bottom-of-pipe values too, for the waits the
+        // mac (`verify2`): the bottom-of-pipe values, for the waits the
         // relay would meet ahead (`relay::verify_ahead`).
-        let verifying = super::relay::verifying();
-        if flights::on() || verifying {
+        let mut values = Vec::new();
+        if super::relay::verifying() {
             for l in title {
-                let deferred = l.deferred();
-                if flights::on() {
-                    for step in &deferred.copies {
-                        if let &Step::GpuWrite(_, at, n, _, _) = step {
-                            declared.push((at, at + n));
-                        }
-                    }
-                    declared.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n)));
-                    declared.extend(deferred.texture_backs.iter().map(|b| b.lands()));
-                }
-                values.extend(deferred.writes.iter().map(|&(at, what, n)| {
+                values.extend(l.deferred().writes.iter().map(|&(at, what, n)| {
                     let value = match what {
                         crate::queue::Written::Value(v) => Some(v),
                         _ => None,
@@ -891,9 +810,7 @@ impl Host {
             writes,
             signals: Vec::new(),
             memory,
-            declared,
             values,
-            uploads,
             ran,
             marked: mark.is_some(),
         };
@@ -1475,7 +1392,7 @@ impl Host {
         // heap itself write through its unordered views with no list
         // declaring it (`crate::bindless::written`), and marked views mark
         // the pages they write. Until the look: what those views reach in
-        // each such copy (a view reaches only its range: `written_ranges`),
+        // each such copy (a view reaches only its range: `written_reach`),
         // in whole pages (the first `=2` runs took each copy whole; the
         // texture and value-wait gates then met most of title memory),
         // as a marked declaration. mac (, `super::relay::heaps`):
@@ -1719,20 +1636,16 @@ mod tests {
     }
 
     /// Exclusive access to the host submission path for tests that toggle
-    /// `FORCED`, `flights::FORCED`, or `IDLE_HELD` (and, under them,
-    /// `flights::FORCED_ALIAS`, `FORCED_WRITES`, `FORCED_UPLOADS(2)`). Settles
-    /// any in-flight submission and resets all switches on drop, even on
-    /// panic: memory a test's submission writes is declared before this, to
-    /// outlive it.
+    /// `FORCED` or `IDLE_HELD`. Settles any in-flight submission and resets
+    /// all switches on drop, even on panic: memory a test's submission
+    /// writes is declared before this, to outlive it.
     struct Exclusive(std::sync::RwLockWriteGuard<'static, ()>);
 
     impl Exclusive {
-        fn enter(forced: bool, flights_on: bool, idle_held: bool) -> Exclusive {
+        fn enter(forced: bool) -> Exclusive {
             let guard = EXCLUSIVE.write().unwrap_or_else(|e| e.into_inner());
             OWNS_EXCLUSIVE.with(|f| f.set(true));
             settle(By::Signal);
-            IDLE_HELD.store(idle_held, Relaxed);
-            flights::FORCED.store(flights_on, Relaxed);
             FORCED.store(forced, Relaxed);
             Exclusive(guard)
         }
@@ -1748,13 +1661,6 @@ mod tests {
             // test binary.
             let settled = std::panic::catch_unwind(|| settle(By::Signal));
             IDLE_HELD.store(false, Relaxed);
-            // mac: a test that failed with one of these on (they are set
-            // under this guard) leaves it on no longer than the guard.
-            flights::FORCED_ALIAS.store(false, Relaxed);
-            flights::FORCED_WRITES.store(false, Relaxed);
-            flights::FORCED_UPLOADS.store(false, Relaxed);
-            flights::FORCED_UPLOADS2.store(false, Relaxed);
-            flights::FORCED.store(false, Relaxed);
             FORCED.store(false, Relaxed);
             // mac: after the settle, which waited for a landing.
             crate::host::lander::FORCED.store(0, Relaxed);
@@ -1767,329 +1673,6 @@ mod tests {
                 std::panic::resume_unwind(panic);
             }
         }
-    }
-
-    /// mac: both switches on (`MACBOX_ASYNC_SUBMIT`, `MACBOX_FLIGHTS`),
-    /// and our thread held off, exclusively, until dropped.
-    struct Flights {
-        _exclusive: Exclusive,
-    }
-
-    impl Flights {
-        fn on() -> Flights {
-            Flights {
-                _exclusive: Exclusive::enter(true, true, true),
-            }
-        }
-    }
-
-    /// Finishes left by flights so far (every [`flights::Why`]).
-    fn finished_beside() -> u64 {
-        flights::finished_beside()
-    }
-
-    /// mac: with flights, the title's next submission is prepared while
-    /// the one left runs, and that one is finished before the next goes to
-    /// the host GPU: its work for after, then its bottom-of-pipe write,
-    /// come before the next one's, and its pending value is read from it
-    /// until then.
-    #[test]
-    fn with_flights_the_one_left_is_finished_before_the_next_runs() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        // (Before the guard: written by what the guard's drop finishes.)
-        let word = Box::new(AtomicU64::new(0));
-        let flights = Flights::on();
-        settle(By::Signal);
-        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let at = word.as_ptr() as u64;
-        let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-        for (i, list) in lists.iter().enumerate() {
-            let log = order.clone();
-            let word_at = word.as_ptr() as usize;
-            list.defer_after(move || {
-                // SAFETY: the test's word, alive until the end.
-                let seen = unsafe { (*(word_at as *const AtomicU64)).load(Acquire) };
-                log.lock().unwrap().push((i, seen));
-            });
-            list.defer_write(word.as_ptr().cast(), crate::queue::Written::Value(5 + i as u64), 8);
-            list.close();
-        }
-        let before = finished_beside();
-        let mut back = host.execute_title(1, vec![lists[0].clone()]);
-        // Left (unless a diagnostics build captures): its value is known
-        // before it is in memory.
-        if VALUE.load(Acquire) != 0 {
-            assert_eq!(pending_value(at, 8), Some(5));
-            assert_eq!(pending_value(at, 4), Some(5));
-            assert_eq!(pending_value(at + 8, 8), None);
-        }
-        back.extend(host.execute_title(1, vec![lists[1].clone()]));
-        settle(By::Signal);
-        drop(flights);
-        assert_eq!(
-            *order.lock().unwrap(),
-            [(0, 0), (1, 5)],
-            "the first's work for after ran first, and its write was there before the second's"
-        );
-        assert_eq!(word.load(Acquire), 6, "the second's write is the last");
-        assert_eq!(pending_value(at, 8), None, "nothing is left");
-        // (A diagnostics build that captures waits for every submission.)
-        #[cfg(not(feature = "diagnostics"))]
-        assert!(finished_beside() > before, "the first was finished beside the second");
-        let _ = before;
-        drop(back);
-        drop(take_done());
-    }
-
-    /// mac: with flights, a step of ours that writes only the list's own
-    /// memory (`Step::Own`) does not finish the one left; one that reads
-    /// what the one left writes (here its bottom-of-pipe word) waits for it.
-    #[test]
-    fn with_flights_a_step_on_the_lists_own_memory_does_not_wait() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        let word = Box::new(AtomicU64::new(0));
-        let flights = Flights::on();
-        settle(By::Signal);
-        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let at = word.as_ptr() as usize;
-        for reads_the_word in [false, true] {
-            order.lock().unwrap().clear();
-            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-            let log = order.clone();
-            lists[0].defer_after(move || log.lock().unwrap().push("the first has run"));
-            lists[0].defer_write(word.as_ptr().cast(), crate::queue::Written::Value(9), 8);
-            let log = order.clone();
-            let (from, len) = if reads_the_word { (at, 8) } else { (0, 0) };
-            lists[1].defer_own(from, len, move || {
-                // SAFETY: the test's word, alive until the end.
-                let seen = unsafe { (*(at as *const AtomicU64)).load(Acquire) };
-                log.lock().unwrap().push(if seen == 9 { "the second's step, after" } else { "the second's step, before" });
-            });
-            lists.iter().for_each(|l| l.close());
-            let before = flights::finished_for(flights::Why::Host);
-            let mut back = host.execute_title(1, vec![lists[0].clone()]);
-            back.extend(host.execute_title(1, vec![lists[1].clone()]));
-            settle(By::Signal);
-            let order = order.lock().unwrap().clone();
-            if reads_the_word {
-                // Finished first (for the step, or as its GPU work was
-                // done): the word is there when the step reads it.
-                assert_eq!(order, ["the first has run", "the second's step, after"]);
-            } else {
-                assert!(order.contains(&"the first has run") && order.len() == 2, "{order:?}");
-                assert_eq!(
-                    flights::finished_for(flights::Why::Host),
-                    before,
-                    "a step on the list's own memory does not finish the one left"
-                );
-            }
-            word.store(0, Release);
-            drop(back);
-            drop(take_done());
-        }
-        drop(flights);
-    }
-
-    /// mac: with flights, a step of the next submission that could see
-    /// what the one left owes (here a step of ours) finishes it first.
-    #[test]
-    fn with_flights_a_step_of_ours_waits_for_the_one_left() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        let flights = Flights::on();
-        settle(By::Signal);
-        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-        let log = order.clone();
-        lists[0].defer_after(move || log.lock().unwrap().push("the first has run"));
-        let log = order.clone();
-        lists[1].defer_host(move || log.lock().unwrap().push("the second's step"));
-        lists.iter().for_each(|l| l.close());
-        let mut back = host.execute_title(1, vec![lists[0].clone()]);
-        back.extend(host.execute_title(1, vec![lists[1].clone()]));
-        settle(By::Signal);
-        drop(flights);
-        assert_eq!(*order.lock().unwrap(), ["the first has run", "the second's step"]);
-        drop(back);
-        drop(take_done());
-    }
-
-    /// mac: E5's counter: a give
-    /// that finishes the one left while it still runs (held on the GPU) is
-    /// counted once, by what the next had on it: nothing, when its
-    /// bottom-of-pipe word goes to memory of ours; with `alias`, its landing
-    /// writing aliased memory, when the word goes to an aliased page. Needs
-    /// Rosetta (the aliasing) and the heap sync ahead
-    /// (`MACBOX_ASYNC_HEAP_SYNC=1`, else every flight is finished at the
-    /// heap sync, before the give).
-    #[test]
-    fn with_flights_a_give_beside_a_running_one_is_counted_by_its_class() {
-        use super::flights::two::{Class, total};
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        // (Before the guard: written by what the guard's drop finishes.)
-        let word = Box::new(AtomicU64::new(0));
-        let flights = Flights::on();
-        flights::FORCED_ALIAS.store(true, Relaxed);
-        if !crate::watch::rosetta() || !crate::descriptor::ahead::on() {
-            flights::FORCED_ALIAS.store(false, Relaxed);
-            eprintln!("skipped: needs Rosetta and MACBOX_ASYNC_HEAP_SYNC=1");
-            return;
-        }
-        settle(By::Signal);
-        let page = crate::watch::PAGE;
-        let aliased = crate::watch::tests::pool(1);
-        assert!(crate::alias::alias_region(aliased, page, false));
-        for (at, class) in [(word.as_ptr() as usize, Class::Free), (aliased, Class::InPlace)] {
-            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-            lists[0].defer_write((at as *mut u64).cast(), crate::queue::Written::Value(7), 8);
-            lists.iter().for_each(|l| l.close());
-            let counted: Vec<u64> =
-                [Class::Every, Class::Uploads, Class::TwoAddress, Class::InPlace, Class::Free].map(total).to_vec();
-            let gate = hold_queue(host, 300);
-            let mut back = host.execute_title(1, vec![lists[0].clone()]);
-            let left = VALUE.load(Acquire) != 0;
-            back.extend(host.execute_title(1, vec![lists[1].clone()]));
-            gate.join().unwrap();
-            settle(By::Signal);
-            let now: Vec<u64> =
-                [Class::Every, Class::Uploads, Class::TwoAddress, Class::InPlace, Class::Free].map(total).to_vec();
-            // (A diagnostics build that captures waits for every submission.)
-            if cfg!(not(feature = "diagnostics")) && left {
-                let added: Vec<u64> = now.iter().zip(&counted).map(|(n, c)| n - c).collect();
-                let mut wanted = vec![0; 5];
-                wanted[class as usize] = 1;
-                assert_eq!(added, wanted, "{class:?}: the give counted once, there");
-            }
-            // SAFETY: the word written, as the test's memory.
-            assert_eq!(unsafe { (at as *const u64).read_volatile() }, 7, "{class:?}: the word landed");
-            drop(back);
-            drop(take_done());
-        }
-        drop(flights);
-    }
-
-    /// mac: with flights and `MACBOX_FLIGHTS_WITH=alias` (E2 of
-    /// `internal notes`): the next submission's texture
-    /// upload from memory the one left writes (here on the GPU, through an
-    /// aliased buffer, a range it declared) finishes that one first and
-    /// uploads what it wrote; a texture elsewhere is uploaded beside it,
-    /// also while the one left has an upload list of its own (the other
-    /// list and staging are taken). Needs Rosetta (the aliasing) and the
-    /// heap sync ahead (`MACBOX_ASYNC_HEAP_SYNC=1`, as the launcher sets
-    /// it): without it every flight is finished at the heap sync, before
-    /// the uploads.
-    #[test]
-    fn with_flights_an_upload_from_memory_the_one_left_writes_waits() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        let flights = Flights::on();
-        flights::FORCED_ALIAS.store(true, Relaxed);
-        if !crate::watch::rosetta() || !crate::descriptor::ahead::on() {
-            flights::FORCED_ALIAS.store(false, Relaxed);
-            eprintln!("skipped: needs Rosetta and MACBOX_ASYNC_HEAP_SYNC=1");
-            return;
-        }
-        settle(By::Signal);
-        let page = crate::watch::PAGE;
-        // A page of aliased memory, and one elsewhere: an RGBA8 128x128
-        // linear texture over each.
-        let aliased = crate::watch::tests::pool(1);
-        assert!(crate::alias::alias_region(aliased, page, false));
-        let shadow = crate::shadow::find_aliased(aliased as u64, (aliased + page) as u64).expect("an aliased copy");
-        let elsewhere = crate::watch::tests::pool(1);
-        let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
-        let texture = |at: usize| {
-            // SAFETY: the texture's own page.
-            unsafe { std::ptr::write_bytes(at as *mut u8, 0x11, page) };
-            let words: [u32; 14] = [3, 0, 0, 0, 128, 0, 128, 1 | 1 << 16, 28, 1, 0, 0x100, 0, 0];
-            let mut object = std::ptr::null();
-            let made = crate::resource::create_at_address(std::ptr::null(), at as u64, words.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut object);
-            assert_eq!(made, 0);
-            let copy = crate::resource::host_copy(object).expect("a host texture");
-            let staging = crate::texture::staging(object, &copy.texture).expect("staging");
-            // Uploaded once (0x11), so that only a change uploads again.
-            let _one = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = crate::bindless::uploads(&[], &[(staging, copy.clone())]);
-            (object, copy)
-        };
-        for (at, of_the_one_left) in [(elsewhere, false), (aliased, true)] {
-            let (object, copy) = texture(at);
-            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-            // The first writes 0x22 over the aliased page on the GPU, as it
-            // declares; the second samples the texture.
-            let (up, data) = host.upload_buffer(page as u64).expect("an upload buffer");
-            // SAFETY: the upload buffer's own mapping, `page` bytes.
-            unsafe { std::ptr::write_bytes(data, 0x22, page) };
-            // SAFETY: an open list; both buffers hold `page` bytes there.
-            unsafe { lists[0].list.CopyBufferRegion(&shadow.buffer, shadow.offset(aliased as u64), &up, 0, page as u64) };
-            lists[0].keep(&up);
-            shadow.gpu_writes(&lists[0], aliased as u64, page as u64, false);
-            crate::texture::upload(&lists[1], object, &copy.texture);
-            lists.iter().for_each(|l| l.close());
-            let (finishes, uploads) = (flights::finished_for(flights::Why::Uploads), crate::texture::uploads(object));
-            let mut back = host.execute_title(1, vec![lists[0].clone()]);
-            let left = VALUE.load(Acquire) != 0;
-            if !of_the_one_left {
-                // A change the title made itself, which the second uploads.
-                // SAFETY: the texture's own page.
-                unsafe { std::ptr::write_bytes(at as *mut u8, 0x33, page) };
-            }
-            back.extend(host.execute_title(1, vec![lists[1].clone()]));
-            settle(By::Signal);
-            // SAFETY: the texture's own page.
-            let byte = unsafe { (at as *const u8).read_volatile() };
-            assert_eq!(byte, if of_the_one_left { 0x22 } else { 0x33 });
-            assert_eq!(crate::texture::uploads(object), uploads + 1, "uploaded again, the new bytes (the one left's: {of_the_one_left})");
-            // (Left unless a diagnostics build captures.)
-            if left {
-                assert_eq!(
-                    flights::finished_for(flights::Why::Uploads),
-                    finishes + u64::from(of_the_one_left),
-                    "finished for the upload only where it writes the texture's memory"
-                );
-            }
-            drop(back);
-            drop(take_done());
-        }
-        // The one left has an upload list of its own (its texture changed):
-        // the next one's uploads take the other list and staging, and do
-        // not finish it for that.
-        let memory = [0, 1].map(|_| crate::watch::tests::pool(1));
-        let (first, firsts) = texture(memory[0]);
-        let (second, seconds) = texture(memory[1]);
-        let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-        crate::texture::upload(&lists[0], first, &firsts.texture);
-        crate::texture::upload(&lists[1], second, &seconds.texture);
-        lists.iter().for_each(|l| l.close());
-        for at in memory {
-            // SAFETY: a texture's own page.
-            unsafe { std::ptr::write_bytes(at as *mut u8, 0x44, page) };
-        }
-        let finishes = flights::finished_for(flights::Why::Uploads);
-        let slot = crate::texture::upload_slot();
-        let mut back = host.execute_title(1, vec![lists[0].clone()]);
-        let left = VALUE.load(Acquire) != 0;
-        assert_eq!(crate::texture::upload_slot(), slot ^ 1, "the first's uploads took a slot");
-        back.extend(host.execute_title(1, vec![lists[1].clone()]));
-        assert_eq!(crate::texture::upload_slot(), slot, "the second's took the other");
-        settle(By::Signal);
-        assert_eq!(crate::texture::uploads(first), 2);
-        assert_eq!(crate::texture::uploads(second), 2);
-        if left {
-            assert_eq!(flights::finished_for(flights::Why::Uploads), finishes, "not finished for its upload list");
-        }
-        drop(back);
-        drop(take_done());
-        flights::FORCED_ALIAS.store(false, Relaxed);
-        drop(flights);
     }
 
     /// mac: what the host queue runs from now on waits for a fence of the
@@ -2111,235 +1694,6 @@ mod tests {
             // SAFETY: a CPU signal of the test's fence.
             unsafe { gate.0.Signal(1) }.unwrap();
         })
-    }
-
-    /// mac: with flights, a host copy the title had not written when the
-    /// next submission asked for it, beside the one left whose landing then
-    /// writes its memory (as a texture read back into a buffer lands): the
-    /// ask is kept and made after the finish, so the next submission reads
-    /// the landed bytes, not the copy's old ones. Needs the heap sync ahead
-    /// (`MACBOX_ASYNC_HEAP_SYNC=1`, else every flight is finished at the
-    /// heap sync) and tracked memory (`MACBOX_FAULT_TRACKING=1`, else no
-    /// copy is clean).
-    ///
-    /// The same with `alias,uploads2` (E2c), where the ask is set aside and
-    /// made after the finish because the landing told the copy.
-    #[test]
-    fn with_flights_a_clean_copy_the_one_left_lands_in_is_read_after_it() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        a_clean_copy_is_read_after_the_landing(host, None);
-        a_clean_copy_is_read_after_the_landing(host, Some(Rule::E2c));
-    }
-
-    fn a_clean_copy_is_read_after_the_landing(host: &Host, rule: Option<Rule>) {
-        let (flights, switches) = match rule {
-            None => (Some(Flights::on()), None),
-            Some(rule) => match E2b::on(rule) {
-                Some(switches) => (None, Some(switches)),
-                None => return,
-            },
-        };
-        if !crate::descriptor::ahead::on() || !crate::watch::fault_tracking() {
-            eprintln!("skipped: needs MACBOX_ASYNC_HEAP_SYNC=1 and MACBOX_FAULT_TRACKING=1");
-            return;
-        }
-        let counts = flights::uploads2_counts();
-        settle(By::Signal);
-        let page = crate::watch::PAGE;
-        let p = crate::watch::tests::pool(1);
-        // SAFETY: the pool's page.
-        unsafe { std::ptr::write_bytes(p as *mut u8, 0x11, page) };
-        crate::shadow::register(p, p as u64, page as u64);
-        let copy = crate::shadow::find(p as u64, page as u64).expect("a host copy");
-        assert!(!copy.is_aliased());
-        let _ = copy.update(p, page);
-        assert!(copy.clean(), "current and tracked");
-        let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-        // The first lands 0x22 over the page when it is finished.
-        lists[0].note_landing(p, page);
-        lists[0].defer_after(move || {
-            let _writing = crate::watch::writing(p, page);
-            // SAFETY: the pool's page.
-            unsafe { std::ptr::write_bytes(p as *mut u8, 0x22, page) };
-        });
-        // The second asks for the copy: its only step.
-        copy.refresh(&lists[1], p as u64, page as u64);
-        lists.iter().for_each(|l| l.close());
-        let flushes = flights::finished_for(flights::Why::Flush);
-        // The first is held on the host queue until well after the second
-        // was prepared: else its GPU work could be found done (and it
-        // finished) before the second asks.
-        let opener = hold_queue(host, 300);
-        let mut back = host.execute_title(1, vec![lists[0].clone()]);
-        let left = VALUE.load(Acquire) != 0;
-        back.extend(host.execute_title(1, vec![lists[1].clone()]));
-        opener.join().unwrap();
-        // The copy as the second went to the GPU with it.
-        let read = copy.read_host(p as u64, 1)[0];
-        settle(By::Signal);
-        drop(flights);
-        drop(switches);
-        assert_eq!(read, 0x2222_2222, "the second read what the first landed ({rule:?})");
-        // (Left unless a diagnostics build captures.)
-        if left {
-            assert_eq!(flights::finished_for(flights::Why::Flush), flushes + 1, "finished for the held refresh");
-            if rule.is_some() {
-                let now = flights::uploads2_counts();
-                assert_eq!([now[6] - counts[6], now[7] - counts[7]], [1, 1], "set aside, and made as told");
-            }
-        }
-        crate::shadow::unregister(p, p as u64);
-        drop(back);
-        drop(take_done());
-    }
-
-    /// mac: with flights and `MACBOX_FLIGHTS_WITH=alias,writes` (E3 of
-    /// `internal notes`): two submissions declare that their
-    /// shaders write the same unmarked range of an aliased region, and both
-    /// write it on the GPU. The second's declaration does not finish the
-    /// first; each one's copy-back tells the trackers over the range (twice
-    /// the bytes told), and a texture there is uploaded with the second's
-    /// bytes. A declaration on a host copy still finishes the one left.
-    /// Needs Rosetta and the heap sync ahead (`MACBOX_ASYNC_HEAP_SYNC=1`).
-    #[test]
-    fn with_flights_writes_a_declaration_in_aliased_memory_does_not_wait() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        let flights = Flights::on();
-        flights::FORCED_ALIAS.store(true, Relaxed);
-        flights::FORCED_WRITES.store(true, Relaxed);
-        let off = || {
-            flights::FORCED_WRITES.store(false, Relaxed);
-            flights::FORCED_ALIAS.store(false, Relaxed);
-        };
-        if !crate::watch::rosetta() || !crate::descriptor::ahead::on() {
-            off();
-            eprintln!("skipped: needs Rosetta and MACBOX_ASYNC_HEAP_SYNC=1");
-            return;
-        }
-        settle(By::Signal);
-        let page = crate::watch::PAGE;
-        let aliased = crate::watch::tests::pool(1);
-        assert!(crate::alias::alias_region(aliased, page, false));
-        let shadow = crate::shadow::find_aliased(aliased as u64, (aliased + page) as u64).expect("an aliased copy");
-        let plain = crate::watch::tests::pool(1);
-        crate::shadow::register(plain, plain as u64, page as u64);
-        let host_copy = crate::shadow::find(plain as u64, page as u64).expect("a host copy");
-        assert!(!host_copy.is_aliased());
-        // A texture over the aliased page, uploaded once (0x11).
-        // SAFETY: the page.
-        unsafe { std::ptr::write_bytes(aliased as *mut u8, 0x11, page) };
-        let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
-        let words: [u32; 14] = [3, 0, 0, 0, 128, 0, 128, 1 | 1 << 16, 28, 1, 0, 0x100, 0, 0];
-        let mut object = std::ptr::null();
-        let made = crate::resource::create_at_address(std::ptr::null(), aliased as u64, words.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut object);
-        assert_eq!(made, 0);
-        let copy = crate::resource::host_copy(object).expect("a host texture");
-        {
-            let staging = crate::texture::staging(object, &copy.texture).expect("staging");
-            let _one = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = crate::bindless::uploads(&[], &[(staging, copy.clone())]);
-        }
-        // A list writing `byte` over the aliased page on the GPU, as it declares.
-        let writer = |byte: u8| {
-            let list = std::sync::Arc::new(host.new_list().unwrap());
-            let (up, data) = host.upload_buffer(page as u64).expect("an upload buffer");
-            // SAFETY: the upload buffer's own mapping, `page` bytes.
-            unsafe { std::ptr::write_bytes(data, byte, page) };
-            // SAFETY: an open list; both buffers hold `page` bytes there.
-            unsafe { list.list.CopyBufferRegion(&shadow.buffer, shadow.offset(aliased as u64), &up, 0, page as u64) };
-            list.keep(&up);
-            shadow.gpu_writes(&list, aliased as u64, page as u64, false);
-            list
-        };
-        let (first, second) = (writer(0x22), writer(0x33));
-        // The second also declares a write in a host copy, after: that one
-        // finishes the first.
-        host_copy.gpu_writes(&second, plain as u64, page as u64, false);
-        [&first, &second].iter().for_each(|l| l.close());
-        let (told, writes) = (crate::alias::noted_bytes(), flights::finished_for(flights::Why::Write));
-        let finished = finished_beside();
-        // The first stays on the GPU until the second's host-copy
-        // declaration finishes it.
-        let opener = hold_queue(host, 300);
-        let mut back = host.execute_title(1, vec![first.clone()]);
-        let left = VALUE.load(Acquire) != 0;
-        back.extend(host.execute_title(1, vec![second.clone()]));
-        opener.join().unwrap();
-        settle(By::Signal);
-        assert_eq!(crate::alias::noted_bytes() - told, 2 * page as u64, "each submission told its own writes");
-        if left {
-            assert_eq!(finished_beside(), finished + 1, "finished once while the second was prepared");
-            assert_eq!(
-                flights::finished_for(flights::Why::Write),
-                writes + 1,
-                "by the declaration in the host copy, not the one in aliased memory"
-            );
-        }
-        // The texture's next upload has the second's bytes.
-        let reader = std::sync::Arc::new(host.new_list().unwrap());
-        crate::texture::upload(&reader, object, &copy.texture);
-        reader.close();
-        let uploads = crate::texture::uploads(object);
-        back.extend(host.execute_title(1, vec![reader.clone()]));
-        settle(By::Signal);
-        // SAFETY: the page.
-        assert_eq!(unsafe { (aliased as *const u8).read_volatile() }, 0x33);
-        assert_eq!(crate::texture::uploads(object), uploads + 1, "told: uploaded again");
-        off();
-        drop(flights);
-        crate::shadow::unregister(plain, plain as u64);
-        drop(back);
-        drop(take_done());
-    }
-
-    /// mac: the two rules for the texture uploads beside the one left that
-    /// never finish it: E2b (`uploads`) and E2c (`uploads2`).
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Rule {
-        E2b,
-        E2c,
-    }
-
-    /// mac: a rule's switches for a test (flights, `alias`, `uploads` or
-    /// `uploads2`), off again when dropped; `None` (and a line) where the
-    /// test cannot run: it needs Rosetta (the aliasing) and the heap sync
-    /// ahead (`MACBOX_ASYNC_HEAP_SYNC=1`, else every flight is finished at
-    /// the heap sync, before the uploads).
-    struct E2b(#[allow(dead_code)] Flights);
-
-    impl E2b {
-        fn on(rule: Rule) -> Option<E2b> {
-            let flights = Flights::on();
-            if !crate::watch::rosetta() || !crate::descriptor::ahead::on() {
-                eprintln!("skipped: needs Rosetta and MACBOX_ASYNC_HEAP_SYNC=1");
-                return None;
-            }
-            flights::FORCED_ALIAS.store(true, Relaxed);
-            match rule {
-                Rule::E2b => flights::FORCED_UPLOADS.store(true, Relaxed),
-                Rule::E2c => flights::FORCED_UPLOADS2.store(true, Relaxed),
-            }
-            Some(E2b(flights))
-        }
-    }
-
-    impl Drop for E2b {
-        fn drop(&mut self) {
-            flights::FORCED_UPLOADS2.store(false, Relaxed);
-            flights::FORCED_UPLOADS.store(false, Relaxed);
-            flights::FORCED_ALIAS.store(false, Relaxed);
-        }
-    }
-
-    /// mac: whether texture `object` (host texture `copy`) is tracked (E2c:
-    /// else it is read once, after the finish, and no tracker is told).
-    fn tracked(object: crate::object::This, copy: &crate::resource::HostTexture) -> bool {
-        let staging = crate::texture::staging(object, &copy.texture).expect("staging");
-        staging.beside() != crate::flights::Beside::Later(crate::flights::Kept::Untracked)
     }
 
     /// mac: an RGBA8 128x128 linear texture over the page at `at`, its
@@ -2398,251 +1752,6 @@ mod tests {
         (back, data.cast_const(), total as usize)
     }
 
-    /// mac: with flights and `MACBOX_FLIGHTS_WITH=alias,uploads` (E2b of
-    /// `internal notes`): the first submission, held on the
-    /// host queue, writes a texture's title memory on the GPU through an
-    /// aliased buffer (a range it declares); the second, prepared beside it,
-    /// uploads the texture and copies it out. The upload does not finish the
-    /// first: the texture is kept for after its finish (here just before
-    /// the second goes to the GPU) and brought up then, so the second holds
-    /// the first's bytes, not the old ones. A texture elsewhere, which the
-    /// title changed, is uploaded beside it with the title's bytes and not
-    /// kept.
-    ///
-    /// The same with `alias,uploads2` (E2c): the texture the first writes is
-    /// unchanged at the check, so it is not read then; the first's landing
-    /// tells its tracker (the declared range's copy-back), and it is brought
-    /// up after the finish as told (or, not tracked, read once after it).
-    /// The one elsewhere changed where nothing writes in place: read beside.
-    #[test]
-    fn with_flights_uploads_a_texture_the_one_left_writes_is_brought_up_after_it() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        for rule in [Rule::E2b, Rule::E2c] {
-            the_one_left_writes_a_texture(host, rule);
-        }
-    }
-
-    fn the_one_left_writes_a_texture(host: &Host, rule: Rule) {
-        let Some(switches) = E2b::on(rule) else { return };
-        settle(By::Signal);
-        let page = crate::watch::PAGE;
-        let aliased = crate::watch::tests::pool(1);
-        assert!(crate::alias::alias_region(aliased, page, false));
-        let shadow = crate::shadow::find_aliased(aliased as u64, (aliased + page) as u64).expect("an aliased copy");
-        let elsewhere = crate::watch::tests::pool(1);
-        for (at, of_the_one_left) in [(elsewhere, false), (aliased, true)] {
-            let (object, copy) = texture_over(host, at);
-            let is_tracked = tracked(object, &copy);
-            let counts = flights::uploads2_counts();
-            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-            // The first writes 0x22 over the aliased page on the GPU, as it
-            // declares.
-            let (up, data) = host.upload_buffer(page as u64).expect("an upload buffer");
-            // SAFETY: the upload buffer's own mapping, `page` bytes.
-            unsafe { std::ptr::write_bytes(data, 0x22, page) };
-            // SAFETY: an open list; both buffers hold `page` bytes there.
-            unsafe { lists[0].list.CopyBufferRegion(&shadow.buffer, shadow.offset(aliased as u64), &up, 0, page as u64) };
-            lists[0].keep(&up);
-            shadow.gpu_writes(&lists[0], aliased as u64, page as u64, false);
-            let (_back, read, bytes) = upload_and_read(host, &lists[1], object, &copy);
-            lists.iter().for_each(|l| l.close());
-            let finishes = flights::finished_for(flights::Why::Uploads);
-            let kept = flights::kept_for(crate::flights::MET_DECLARED);
-            let (landed, landed_uploads) = flights::landed();
-            let uploads_before = crate::texture::uploads(object);
-            // Held until well after the second was prepared.
-            let opener = hold_queue(host, 300);
-            let mut back = host.execute_title(1, vec![lists[0].clone()]);
-            let left = VALUE.load(Acquire) != 0;
-            if !of_the_one_left {
-                // A change the title made itself, which the second uploads.
-                // SAFETY: the texture's own page.
-                unsafe { std::ptr::write_bytes(at as *mut u8, 0x33, page) };
-            }
-            back.extend(host.execute_title(1, vec![lists[1].clone()]));
-            opener.join().unwrap();
-            settle(By::Signal);
-            let want = if of_the_one_left { 0x22 } else { 0x33 };
-            // SAFETY: the read-back buffer's mapping; its list has run.
-            let texels = unsafe { std::slice::from_raw_parts(read, bytes) };
-            assert!(
-                texels.iter().all(|&b| b == want),
-                "the second's texture holds {want:#x} (the one left's: {of_the_one_left}), first bytes {:x?}",
-                &texels[..8]
-            );
-            assert_eq!(crate::texture::uploads(object), uploads_before + 1, "uploaded again");
-            // (Left unless a diagnostics build captures.)
-            if left {
-                assert_eq!(flights::finished_for(flights::Why::Uploads), finishes, "never finished for the uploads");
-                let more = u64::from(of_the_one_left);
-                if rule == Rule::E2b {
-                    assert_eq!(flights::kept_for(crate::flights::MET_DECLARED), kept + more, "kept only where it writes");
-                    assert_eq!(flights::landed(), (landed + more, landed_uploads + more), "brought up after its finish");
-                } else {
-                    // [changed, kept in place, kept untracked, now, told
-                    // (unchanged), told (read beside), stashed, made].
-                    let now = flights::uploads2_counts();
-                    let d: Vec<u64> = now.iter().zip(&counts).map(|(a, b)| a - b).collect();
-                    let want = match (is_tracked, of_the_one_left) {
-                        // Changed by the title elsewhere: read beside it.
-                        (true, false) => [1, 0, 0, 1, 0, 0],
-                        // Unchanged, told by the first's landing.
-                        (true, true) => [0, 0, 0, 0, 1, 0],
-                        // Not tracked: read once, after its finish.
-                        (false, _) => [1, 0, 1, 0, 0, 0],
-                    };
-                    assert_eq!(d[..6], want, "E2c's path for the texture (tracked {is_tracked}, the first's {of_the_one_left})");
-                }
-            }
-            drop(back);
-            drop(take_done());
-        }
-        drop(switches);
-    }
-
-    /// mac: as above, with the texture over another address of the pages
-    /// the one left lands in: it writes a host copy of one view of two
-    /// (the runtime's links between them), declares that, and its landing
-    /// copies the bytes back there; the texture is over the other view. It
-    /// is kept for after the finish as at another address of such a page,
-    /// and the second holds the landed bytes.
-    ///
-    /// With `uploads2` (E2c): unchanged at the check, not read then; the
-    /// landing's copy-back marks the trackers at both addresses, and it is
-    /// brought up after the finish as told.
-    #[test]
-    fn with_flights_uploads_a_texture_shown_where_the_one_left_lands_is_brought_up_after_it() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        for rule in [Rule::E2b, Rule::E2c] {
-            the_one_left_lands_at_another_address(host, rule);
-        }
-    }
-
-    fn the_one_left_lands_at_another_address(host: &Host, rule: Rule) {
-        let Some(switches) = E2b::on(rule) else { return };
-        settle(By::Signal);
-        let page = crate::watch::PAGE;
-        let (a, b) = crate::watch::tests::twin_views(1);
-        let (object, copy) = texture_over(host, b);
-        let (is_tracked, counts) = (tracked(object, &copy), flights::uploads2_counts());
-        crate::shadow::register(a, a as u64, page as u64);
-        let host_copy = crate::shadow::find(a as u64, page as u64).expect("a host copy");
-        assert!(!host_copy.is_aliased());
-        let _ = host_copy.update(a, page);
-        let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-        // The first writes 0x55 over its host copy of view `a` on the GPU,
-        // as it declares: its landing copies that back into title memory.
-        let (up, data) = host.upload_buffer(page as u64).expect("an upload buffer");
-        // SAFETY: the upload buffer's own mapping, `page` bytes.
-        unsafe { std::ptr::write_bytes(data, 0x55, page) };
-        host_copy.gpu_writes(&lists[0], a as u64, page as u64, false);
-        // SAFETY: an open list; both buffers hold `page` bytes there.
-        unsafe { lists[0].list.CopyBufferRegion(&host_copy.buffer, host_copy.offset(a as u64), &up, 0, page as u64) };
-        lists[0].keep(&up);
-        let (_back, read, bytes) = upload_and_read(host, &lists[1], object, &copy);
-        lists.iter().for_each(|l| l.close());
-        let (finishes, kept) = (flights::finished_for(flights::Why::Uploads), flights::kept_for(crate::flights::MET_OTHER));
-        let opener = hold_queue(host, 300);
-        let mut back = host.execute_title(1, vec![lists[0].clone()]);
-        let left = VALUE.load(Acquire) != 0;
-        back.extend(host.execute_title(1, vec![lists[1].clone()]));
-        opener.join().unwrap();
-        settle(By::Signal);
-        // SAFETY: the other view of the page.
-        assert_eq!(unsafe { (b as *const u8).read_volatile() }, 0x55, "landed, and shown at the texture's address");
-        // SAFETY: the read-back buffer's mapping; its list has run.
-        let texels = unsafe { std::slice::from_raw_parts(read, bytes) };
-        assert!(texels.iter().all(|&x| x == 0x55), "the landed bytes, first bytes {:x?}", &texels[..8]);
-        if left {
-            assert_eq!(flights::finished_for(flights::Why::Uploads), finishes, "never finished for the uploads");
-            if rule == Rule::E2b {
-                assert_eq!(flights::kept_for(crate::flights::MET_OTHER), kept + 1, "kept as at another address");
-            } else {
-                let now = flights::uploads2_counts();
-                let d: Vec<u64> = now.iter().zip(&counts).map(|(a, b)| a - b).collect();
-                // [changed, kept in place, kept untracked, now, told
-                // (unchanged), told (read beside)].
-                let want = if is_tracked { [0, 0, 0, 0, 1, 0] } else { [1, 0, 1, 0, 0, 0] };
-                assert_eq!(d[..6], want, "E2c's path (tracked {is_tracked})");
-            }
-        }
-        crate::shadow::unregister(a, a as u64);
-        drop(back);
-        drop(take_done());
-        drop(switches);
-    }
-
-    /// mac: E2c (`MACBOX_FLIGHTS_WITH=alias,uploads2`): the first
-    /// submission's landing writes the memory of a texture the second
-    /// uploads, with nothing declared (work for after, written as a texture
-    /// copy-back or read-back lands, `crate::watch::writing`). The texture is
-    /// unchanged when the second's uploads are sorted beside the first, so
-    /// it is not read then; the landing's marks bring it up after the
-    /// finish, in the same upload list, from the state it was in, so the
-    /// second holds the landed bytes. A texture beside it that nothing
-    /// wrote is not uploaded at all. Needs tracked memory
-    /// (`MACBOX_FAULT_TRACKING=1`), Rosetta and the heap sync ahead.
-    #[test]
-    fn with_flights_uploads2_a_texture_the_landing_writes_unchanged_is_brought_up_through_its_marks() {
-        let Some(host) = host() else {
-            return; // no host GPU here
-        };
-        if !crate::watch::fault_tracking() {
-            eprintln!("skipped: needs MACBOX_FAULT_TRACKING=1");
-            return;
-        }
-        let Some(switches) = E2b::on(Rule::E2c) else { return };
-        settle(By::Signal);
-        let page = crate::watch::PAGE;
-        let (written, untouched) = (crate::watch::tests::pool(1), crate::watch::tests::pool(1));
-        let (object, copy) = texture_over(host, written);
-        let (other, other_copy) = texture_over(host, untouched);
-        assert!(tracked(object, &copy) && tracked(other, &other_copy), "tracked textures");
-        let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
-        // The first lands 0x44 over the texture's page when it is finished,
-        // declaring nothing.
-        lists[0].defer_after(move || {
-            let _writing = crate::watch::writing(written, page);
-            // SAFETY: the pool's page.
-            unsafe { std::ptr::write_bytes(written as *mut u8, 0x44, page) };
-        });
-        let (_back, read, bytes) = upload_and_read(host, &lists[1], object, &copy);
-        // The other is read by the second too (its bytes on the GPU are not
-        // asked: `texture_over`'s first upload list is never run).
-        crate::texture::upload(&lists[1], other, &other_copy.texture);
-        lists.iter().for_each(|l| l.close());
-        let (finishes, counts) = (flights::finished_for(flights::Why::Uploads), flights::uploads2_counts());
-        let uploads = [object, other].map(crate::texture::uploads);
-        let opener = hold_queue(host, 300);
-        let mut back = host.execute_title(1, vec![lists[0].clone()]);
-        let left = VALUE.load(Acquire) != 0;
-        back.extend(host.execute_title(1, vec![lists[1].clone()]));
-        opener.join().unwrap();
-        settle(By::Signal);
-        // SAFETY: the read-back buffer's mapping; its list has run.
-        let texels = unsafe { std::slice::from_raw_parts(read, bytes) };
-        assert!(texels.iter().all(|&x| x == 0x44), "the landed bytes, first bytes {:x?}", &texels[..8]);
-        assert_eq!(
-            [object, other].map(crate::texture::uploads),
-            [uploads[0] + 1, uploads[1]],
-            "the landed one uploaded once, the other not"
-        );
-        if left {
-            assert_eq!(flights::finished_for(flights::Why::Uploads), finishes, "never finished for the uploads");
-            let now = flights::uploads2_counts();
-            let d: Vec<u64> = now.iter().zip(&counts).map(|(a, b)| a - b).collect();
-            // Both unchanged at the check; the landed one told.
-            assert_eq!(d[..6], [0, 0, 0, 0, 1, 0], "brought up through the landing's marks");
-        }
-        drop(back);
-        drop(take_done());
-        drop(switches);
-    }
-
     /// A title submission left to the host GPU owes its bottom-of-pipe
     /// write until something waits for it; then the write is there, the
     /// mark shows it ran, and its list comes back.
@@ -2652,7 +1761,7 @@ mod tests {
             return; // no host GPU here
         };
         let word = Box::new(AtomicU64::new(0));
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let list = std::sync::Arc::new(host.new_list().unwrap());
         list.defer_write(word.as_ptr().cast(), crate::queue::Written::Value(7), 8);
         list.close();
@@ -2694,7 +1803,7 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let _exclusive = Exclusive::enter(false, false, false);
+        let _exclusive = Exclusive::enter(false);
         let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
         for (forced, split) in [(true, true), (false, true), (true, false)] {
             FORCED.store(forced, Relaxed);
@@ -2756,7 +1865,7 @@ mod tests {
         };
         let title = vec![0u8; 8192];
         let (word, word2) = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(2, Relaxed);
         let at = title.as_ptr() as usize;
         let list = landing_list(host, at, vec![42; 8192], Some(&word), 60);
@@ -2793,7 +1902,7 @@ mod tests {
         };
         let mut x = vec![0u8; 4096];
         let y = vec![9u8; 1024];
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(2, Relaxed);
         let before = crate::host::lander::waits(crate::host::lander::Why::Copy);
         let first = landing_list(host, x.as_ptr() as usize, vec![42; 4096], None, 150);
@@ -2823,7 +1932,7 @@ mod tests {
         let run = |mode: u8| {
             let a = vec![0u8; 4096];
             let mut b = vec![0u8; 4096 * 5];
-            let _exclusive = Exclusive::enter(true, false, false);
+            let _exclusive = Exclusive::enter(true);
             crate::host::lander::FORCED.store(mode, Relaxed);
             let mut backs = Vec::new();
             for k in 0..5u8 {
@@ -2875,7 +1984,7 @@ mod tests {
         let (a, b, c) = (vec![0u8; 4096], vec![0u8; 4096], vec![0u8; 4096]);
         let (word2, word3) = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
         let order = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(4, Relaxed);
         let ahead = crate::host::relay::ahead();
         let mut backs = Vec::new();
@@ -2916,7 +2025,7 @@ mod tests {
         let mut y = vec![0u8; 1024];
         let z = vec![9u8; 1024];
         let order = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(4, Relaxed);
         let before = (waits(Why::Copy), waits(Why::ReadOnly), waits(Why::Cap));
         // Into: the copy's bytes stay over the landing's.
@@ -2971,7 +2080,7 @@ mod tests {
         let x = vec![42u8; 4096];
         let (mut y, mut z) = (vec![0u8; 1024], vec![0u8; 1024]);
         let order = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(4, Relaxed);
         AHEAD_FORCED.store(1, Relaxed);
         ahead_reset();
@@ -3032,7 +2141,7 @@ mod tests {
             let a = vec![0u8; 4096];
             let mut b = vec![0u8; 4096 * 6];
             let c = vec![0u8; 4096];
-            let _exclusive = Exclusive::enter(true, false, false);
+            let _exclusive = Exclusive::enter(true);
             // verify2's counts are the process's: read under the lock, so
             // that no other test's findings fall between the two readings.
             let found = crate::host::relay::verify_found();
@@ -3079,7 +2188,7 @@ mod tests {
     fn refresh_decided_at_the_flush(forced: u8) {
         use crate::host::lander::{Why, waits};
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(4);
         let len = 4 * PAGE;
         crate::shadow::register(p, p as u64, len as u64);
@@ -3155,7 +2264,7 @@ mod tests {
         if host().is_none() {
             return; // no host GPU here
         }
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(4, Relaxed);
         let mem = vec![0u8; 3 * 4096];
         let at = mem.as_ptr() as usize;
@@ -3287,7 +2396,7 @@ mod tests {
             mask: u64::MAX,
         };
         let q = crate::queue::test_queue();
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(4, Relaxed);
         let (ahead, (met, otherwise), settles) = (relay::ahead(), relay::met_ahead_counts(), waits(Why::Value));
         // The flight: its landing (after 150 ms) writes `a`, then 7 at the word.
@@ -3361,7 +2470,7 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let (p, q) = (crate::watch::tests::pool(2), crate::watch::tests::pool(2));
         crate::shadow::register(p, p as u64, (2 * PAGE) as u64);
         crate::shadow::register(q, q as u64, (2 * PAGE) as u64);
@@ -3440,7 +2549,7 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(2);
         crate::shadow::register(p, p as u64, (2 * PAGE) as u64);
         let found = crate::shadow::find(p as u64, (2 * PAGE) as u64);
@@ -3525,7 +2634,7 @@ mod tests {
             eprintln!("marks per flight: no host GPU, not run");
             return; // no host GPU here
         };
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let pools = [0, 1].map(|_| crate::watch::tests::pool(1));
         for &m in &pools {
             crate::shadow::register(m, m as u64, PAGE as u64);
@@ -3677,7 +2786,7 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let Some((buffer, data)) = host.shared_buffer((4 * PAGE) as u64) else {
             return; // no host GPU here
         };
@@ -3763,7 +2872,7 @@ mod tests {
         let Some(_host) = host() else {
             return; // no host GPU here
         };
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(2);
         crate::shadow::register(p, p as u64, (2 * PAGE) as u64);
         let Some(cp) = crate::shadow::find(p as u64, (2 * PAGE) as u64) else {
@@ -3873,7 +2982,7 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
         crate::host::lander::FORCED.store(4, Relaxed);
         let z = [0u8; 64];
@@ -3934,7 +3043,7 @@ mod tests {
             eprintln!("skipped: needs Rosetta (the aliasing)");
             return;
         }
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
         crate::host::lander::FORCED.store(4, Relaxed);
         let page = crate::watch::PAGE;
@@ -4026,7 +3135,7 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(4, Relaxed);
         let page = crate::watch::PAGE;
         let memory = [0, 1].map(|_| crate::watch::tests::pool(1));
@@ -4109,7 +3218,7 @@ mod tests {
     fn relay_verify2_counts_writes_outside_the_plan_and_title_writes_before_the_next_hand_over() {
         use crate::host::relay::{self, Plan};
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(4);
         crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
         let Some(copy) = crate::shadow::find(p as u64, (4 * PAGE) as u64) else {
@@ -4156,7 +3265,7 @@ mod tests {
         use crate::host::lander::WriteSet;
         use crate::host::relay::{self, KIND_DECLARED, KIND_HEAPS, Plan, textures_ahead};
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(5, Relaxed);
         let p = crate::watch::tests::pool(4);
         let plan = |kind| Plan { lands: vec![(p, p + 4 * PAGE)], kinds: vec![(p, p + 4 * PAGE, kind)], ..Default::default() };
@@ -4241,7 +3350,7 @@ mod tests {
     fn relay_texture_refreshes_go_ahead_and_are_done_again_where_the_landing_wrote() {
         use crate::host::lander::{Why, WriteSet, waits};
         use crate::host::relay::{self, KIND_DECLARED, KIND_HEAPS, Plan, textures_ahead};
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         crate::host::lander::FORCED.store(4, Relaxed);
         textures_ahead::FORCED.store(1, Relaxed);
         let mut x = vec![1u8; 4096];
@@ -4319,7 +3428,7 @@ mod tests {
     fn relay_plans_the_copies_the_heaps_unordered_views_reach() {
         use crate::host::relay::{self, Plan};
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(4);
         crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
         let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
@@ -4403,7 +3512,7 @@ mod tests {
         use crate::host::lander::{Why, waits};
         use crate::host::relay::{self, Plan, heaps};
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(4);
         crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
         let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
@@ -4501,7 +3610,7 @@ mod tests {
         use crate::host::lander::{Why, WriteSet, waits};
         use crate::host::relay::{self, KIND_MARKED};
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(4);
         crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
         let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
@@ -4592,7 +3701,7 @@ mod tests {
         use crate::host::lander::WriteSet;
         use crate::host::relay::{self, KIND_MARKED, Plan};
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(4);
         crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
         let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
@@ -4668,7 +3777,7 @@ mod tests {
         use crate::host::lander::{Why, WriteSet, covers, touches, waits};
         use crate::host::relay;
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let (p, q) = (crate::watch::tests::pool(4), crate::watch::tests::pool(2));
         crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
         let done = |copy: Option<std::sync::Arc<crate::shadow::Shadow>>| {
@@ -4777,7 +3886,7 @@ mod tests {
         use crate::host::lander::{Why, waits};
         use crate::host::present_ahead::{self as ahead, FORCED_DUE, MOST, Ring};
         use crate::host::relay::{self, Plan};
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let Some(host) = host() else {
             return; // no host GPU here
         };
@@ -4829,7 +3938,7 @@ mod tests {
     fn relay_verify2_counts_title_writes_over_the_bytes_a_landing_took_from_the_gpu() {
         use crate::host::relay::{self, Plan};
         use crate::watch::PAGE;
-        let _exclusive = Exclusive::enter(true, false, false);
+        let _exclusive = Exclusive::enter(true);
         let p = crate::watch::tests::pool(4);
         crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
         let Some(copy) = crate::shadow::find(p as u64, (4 * PAGE) as u64) else {

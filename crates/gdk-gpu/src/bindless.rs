@@ -47,56 +47,6 @@ pub(crate) struct Viewed {
     /// mac: with `MACBOX_CENSUS_BATCH=1` (and the fast parts): a heap sync
     /// pass holds the updates of its slots ([`Pass`]).
     batch: bool,
-    /// mac: with `MACBOX_FLIGHTS_FOOTPRINT=fast|verify`
-    /// (`crate::host::unwaited::flights`): the copies viewed for unordered
-    /// access as last asked for ([`unordered_copies`]), and the generation
-    /// of that set, moved under the census lock whenever a copy comes into
-    /// it or leaves it ([`Inner::count`]).
-    copies: Option<KeptCopies>,
-}
-
-/// mac: [`Viewed::copies`].
-struct KeptCopies {
-    generation: Arc<AtomicU64>,
-    last: Mutex<Option<Arc<UavCopies>>>,
-}
-
-/// mac (`MACBOX_FLIGHTS_FOOTPRINT=fast|verify`): the copies a census views
-/// for unordered access, what [`written`] names, at one generation of that
-/// set: their addresses (`Arc::as_ptr`, sorted) and their whole ranges
-/// (title addresses, joined).
-pub(crate) struct UavCopies {
-    pub(crate) generation: u64,
-    pub(crate) copies: Vec<usize>,
-    pub(crate) spans: crate::flights::Spans,
-}
-
-impl UavCopies {
-    /// Of `list` (each copy's address, start and end), at `generation`.
-    fn of(generation: u64, list: &[(usize, u64, u64)]) -> UavCopies {
-        let mut copies: Vec<usize> = list.iter().map(|c| c.0).collect();
-        copies.sort_unstable();
-        copies.dedup();
-        let mut spans = crate::flights::Spans::default();
-        for &(_, start, end) in list {
-            spans.add(start as usize, end as usize);
-        }
-        spans.join();
-        UavCopies { generation, copies, spans }
-    }
-
-    /// Whether the copy at `at` (`Arc::as_ptr`) is one of them.
-    pub(crate) fn contains(&self, at: usize) -> bool {
-        self.copies.binary_search(&at).is_ok()
-    }
-}
-
-/// mac: generations of the censuses' sets of unordered copies, none given
-/// twice (a census made where another was gets another).
-static COPIES_GEN: AtomicU64 = AtomicU64::new(1);
-
-fn next_gen() -> u64 {
-    COPIES_GEN.fetch_add(1, Relaxed)
 }
 
 impl Default for Viewed {
@@ -114,20 +64,10 @@ impl Viewed {
     /// A census, with the fast parts (`fast`) and passes holding updates
     /// (`batch`, only with them).
     pub(crate) fn with_batch(fast: bool, batch: bool) -> Self {
-        Viewed::with_copies(fast, batch, crate::host::unwaited::flights::footprint::census_keeps())
-    }
-
-    /// mac: [`Viewed::with_batch`], keeping its unordered copies
-    /// ([`unordered_copies`]) or not (`copies`).
-    pub(crate) fn with_copies(fast: bool, batch: bool, copies: bool) -> Self {
-        let generation = copies.then(|| Arc::new(AtomicU64::new(next_gen())));
-        let mut inner = Inner::new(fast);
-        inner.uav = generation.clone().map(|generation| (HashMap::new(), generation));
         Viewed {
-            inner: Mutex::new(inner),
+            inner: Mutex::new(Inner::new(fast)),
             fast: fast.then(Fast::default),
             batch: fast && batch,
-            copies: generation.map(|generation| KeptCopies { generation, last: Mutex::new(None) }),
         }
     }
 }
@@ -177,15 +117,7 @@ struct Inner {
     /// mac: with `MACBOX_CENSUS_FAST=1`: per slot, the ticket of the making
     /// its entry is from ([`Inner::enter`]).
     tickets: Tickets,
-    /// mac: with `MACBOX_FLIGHTS_FOOTPRINT=fast|verify` ([`Viewed::copies`]):
-    /// per copy with an unordered hull, its whole range (start, end); the
-    /// set's generation, given anew whenever a copy comes or goes.
-    uav: Option<KeptList>,
 }
-
-/// mac: [`Inner::uav`]: each copy's address and whole range, and the set's
-/// generation.
-type KeptList = (HashMap<usize, (u64, u64)>, Arc<AtomicU64>);
 
 impl Inner {
     fn new(fast: bool) -> Self {
@@ -198,21 +130,6 @@ impl Inner {
             ends: HashMap::new(),
             unordered: fast.then(Unordered::new),
             tickets: Tickets::default(),
-            uav: None,
-        }
-    }
-
-    /// mac ([`Inner::uav`]): the copy at `at` has an unordered hull now
-    /// (`came`) or no longer has one.
-    fn uav_copy(&mut self, at: usize, shadow: &Shadow, came: bool) {
-        if let Some((copies, generation)) = &mut self.uav {
-            if came {
-                let (start, len) = shadow.range();
-                copies.insert(at, (start, start + len));
-            } else {
-                copies.remove(&at);
-            }
-            generation.store(next_gen(), std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -281,19 +198,13 @@ impl Inner {
                         (Some(&from), Some(&to)) => Some((shadow.clone(), from, to - from, key.3, shadow.dirty_bit())),
                         _ => None,
                     };
-                    // mac: and an unordered one came or went, its copy with
-                    // it (`MACBOX_FLIGHTS_FOOTPRINT`, [`Inner::uav`]).
                     match hull {
                         Some(hull) => {
-                            if self.hulls.insert((key.0, key.3), hull).is_none() && key.3 {
-                                self.uav_copy(key.0, shadow, true);
-                            }
+                            self.hulls.insert((key.0, key.3), hull);
                         }
                         None => {
                             self.ends.remove(&(key.0, key.3));
-                            if self.hulls.remove(&(key.0, key.3)).is_some() && key.3 {
-                                self.uav_copy(key.0, shadow, false);
-                            }
+                            self.hulls.remove(&(key.0, key.3));
                         }
                     }
                 }
@@ -843,7 +754,7 @@ fn left_kind(view: &View) -> (usize, u64, u64) {
 /// The textures the heaps `heaps` view that shaders read lately and the
 /// host did not write, with their staging, each once (`staged` holds the
 /// stagings in `work` already), in the order the heaps' census lists them:
-/// what [`uploads_after`] brings up of the heaps. Walked under each heap's
+/// what [`uploads`] brings up of the heaps. Walked under each heap's
 /// census lock.
 fn walk_heap_textures(
     heaps: &[Arc<Viewed>],
@@ -990,21 +901,13 @@ fn reuse_heap_textures(
 ///
 /// shortcut: a title copy into texture memory recorded in the same
 /// submission shows from the next one on.
-///
-/// mac: `before` is told what is to be brought up before any of its title
-/// memory is read (flights, `MACBOX_FLIGHTS_WITH=alias`); it says how to
-/// read them ([`Reads`]): now, or some or all only after the submission
-/// left is finished (`alias,uploads`, `alias,uploads2`,
-/// [`Uploads::land_late`]).
-pub(crate) fn uploads_after(
+pub(crate) fn uploads(
     heaps: &[Arc<Viewed>],
     textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
-    before: &mut dyn FnMut(&[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)]) -> Reads,
 ) -> Option<Uploads> {
-    // mac: two, used in turn with flights' `alias`, else the first only: a
-    // submission prepared while the one before still runs takes the list
-    // and staging that one is not using (`crate::texture::upload_slot`);
-    // with the relay's `MACBOX_RELAY_UPLOADS`, up to four in turn.
+    // mac: the first only, but with the relay's `MACBOX_RELAY_UPLOADS` up to
+    // four in turn: a submission prepared while others are in the air takes
+    // the list and staging those are not using (`crate::texture::upload_slot`).
     static LISTS: [Mutex<Holder>; crate::texture::UPLOAD_SLOTS] =
         [const { Mutex::new(Holder(None)) }; crate::texture::UPLOAD_SLOTS];
     // mac (`MACBOX_NMT_TEX`'s line): gathering and recording, by the clock.
@@ -1071,76 +974,8 @@ pub(crate) fn uploads_after(
             }
         }
     }
-    // mac: before their title memory is read; those it names (E2b of
-    // flights) are kept for after the submission left is finished
-    // ([`Uploads::land_late`]): the list notes their states now, for its
-    // prelude, and records their copies then.
-    let mut late = Late::default();
     crate::nmt_tex::since(crate::nmt_tex::C::GatherNs, gathering);
-    // (E2c: the state each texture read beside it was in, for after.)
-    let mut now_states = Vec::new();
-    let later = |item: (Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>), late: &mut Late| {
-        let (first, back) = crate::texture::upload_later(list, &item.1);
-        if let Some(first) = first {
-            // SAFETY: an open list; the barrier names a live texture.
-            unsafe { list.list.ResourceBarrier(&[first]) };
-        }
-        late.back.extend(back);
-        late.work.push(item);
-    };
-    match before(&work) {
-        Reads::Now => {}
-        Reads::Keep(mut kept) if !kept.is_empty() => {
-            kept.sort_unstable();
-            kept.dedup();
-            let mut now = Vec::with_capacity(work.len() - kept.len());
-            let mut kept = kept.into_iter().peekable();
-            for (i, item) in std::mem::take(&mut work).into_iter().enumerate() {
-                if kept.next_if_eq(&i).is_some() {
-                    later(item, &mut late);
-                } else {
-                    now.push(item);
-                }
-            }
-            work = now;
-        }
-        Reads::Keep(_) => {}
-        // mac (E2c, `uploads2`): sorted by what each texture's tracker says
-        // and where its memory is (`crate::flights::Beside`), with nothing
-        // asked of the one left: the changed ones read now unless a page is
-        // in an aliased region or they are not tracked (those after its
-        // finish); every other one is looked at again after its finish,
-        // with the state it is in now.
-        Reads::Again => {
-            let started = std::time::Instant::now();
-            let textures = work.len();
-            late.uploads2 = true;
-            late.marks = crate::watch::texture_marks();
-            let (mut changed, mut kept) = (0, [0usize; 2]);
-            let mut now = Vec::new();
-            for item in std::mem::take(&mut work) {
-                match item.0.beside() {
-                    crate::flights::Beside::Later(why) => {
-                        changed += 1;
-                        kept[why as usize] += 1;
-                        later(item, &mut late);
-                    }
-                    crate::flights::Beside::Now => {
-                        changed += 1;
-                        now_states.push(item.1.state.load(Relaxed));
-                        now.push(item);
-                    }
-                    crate::flights::Beside::Unchanged => {
-                        let state = item.1.state.load(Relaxed);
-                        late.again.push(Again { item, state, read: false });
-                    }
-                }
-            }
-            work = now;
-            crate::host::unwaited::flights::checked(textures, changed, kept, work.len(), started.elapsed());
-        }
-    }
-    let mut recorded = !late.work.is_empty() || !late.again.is_empty();
+    let mut recorded = false;
     // The textures copied into stay alive in `work` until recorded.
     let mut readable = Vec::new();
     let refreshed = crate::texture::refresh_all(&work);
@@ -1157,17 +992,7 @@ pub(crate) fn uploads_after(
         // SAFETY: an open list; the barriers name live textures.
         unsafe { list.list.ResourceBarrier(&readable) };
     }
-    // mac (E2c): those read beside it are looked at again after its finish
-    // too, where its landing may have told their trackers since.
-    if late.uploads2 {
-        late.again.extend(work.into_iter().zip(now_states).map(|(item, state)| Again { item, state, read: true }));
-        recorded |= !late.again.is_empty();
-    }
-    // mac: with textures kept for later, closed once they are recorded.
-    let pending = !late.work.is_empty() || !late.again.is_empty();
-    if !pending {
-        list.close();
-    }
+    list.close();
     crate::nmt_tex::since(crate::nmt_tex::C::RecordNs, recording);
     // A list recording nothing is not run (its reset next time is fine).
     recorded.then(|| {
@@ -1175,19 +1000,8 @@ pub(crate) fn uploads_after(
         Uploads {
             list: guard,
             slot,
-            pending: pending.into(),
-            late: Mutex::new(late),
         }
     })
-}
-
-/// [`uploads_after`] with nothing told first (tests).
-#[cfg(test)]
-pub(crate) fn uploads(
-    heaps: &[Arc<Viewed>],
-    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
-) -> Option<Uploads> {
-    uploads_after(heaps, textures, &mut |_| Reads::Now)
 }
 
 /// The upload list, used under its lock only.
@@ -1196,51 +1010,11 @@ pub(crate) struct Holder(Option<HostList>);
 // submission at a time, under the lock.
 unsafe impl Send for Holder {}
 
-/// mac: how [`uploads_after`] reads the textures of a submission prepared
-/// beside the one left (flights' `alias`, `crate::host::unwaited::flights`).
-pub(crate) enum Reads {
-    /// All now (nothing runs beside, or it was finished first).
-    Now,
-    /// Now, but those named (indices), kept for after its finish (E2b,
-    /// `uploads`).
-    Keep(Vec<usize>),
-    /// Sorted by the textures' own trackers, those not read now looked at
-    /// again after its finish (E2c, `uploads2`, `crate::flights::Beside`).
-    Again,
-}
-
-/// mac (E2b of flights): textures an upload list brings up only once the
-/// submission left is finished, and the barriers that leave them readable.
-#[derive(Default)]
-struct Late {
-    work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)>,
-    back: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>,
-    /// mac (E2c, `uploads2`): the check's other textures, looked at again
-    /// after the finish; the count of texture-page marks at the check
-    /// (`crate::watch::texture_marks`).
-    uploads2: bool,
-    again: Vec<Again>,
-    marks: u64,
-}
-
-/// mac (E2c): a texture of the check not kept: whether it was read beside
-/// the one left, and the state it was in before the submission's preludes
-/// (what the upload list, run first, finds it in on the GPU).
-struct Again {
-    item: (Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>),
-    state: u32,
-    read: bool,
-}
-
 /// The upload list of a submission, ours until it has run.
 pub(crate) struct Uploads {
     list: std::sync::MutexGuard<'static, Holder>,
     /// mac: its upload slot (`crate::texture::upload_slot`).
     slot: usize,
-    /// mac: textures kept for after the submission left is finished: the
-    /// list stays open until [`Uploads::land_late`] records them.
-    pending: std::sync::atomic::AtomicBool,
-    late: Mutex<Late>,
 }
 
 impl Uploads {
@@ -1251,109 +1025,6 @@ impl Uploads {
     /// mac: the upload slot its list and staging are in.
     pub(crate) fn slot(&self) -> usize {
         self.slot
-    }
-
-    /// mac (E2b of flights, `MACBOX_FLIGHTS_WITH=alias,uploads`): once the
-    /// submission left is finished, and before the list goes to the GPU:
-    /// the textures kept for then are brought up from title memory as it
-    /// is now (its shaders' writes and its landing in), their copies and
-    /// the barriers that leave them readable recorded, and the list closed.
-    /// At once and nothing more if none are kept, or after the first call.
-    pub(crate) fn land_late(&self) {
-        if !self.pending.swap(false, Relaxed) {
-            return;
-        }
-        let started = std::time::Instant::now();
-        let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(|e| e.into_inner()));
-        let list = self.list();
-        if late.uploads2 {
-            return land2(list, late, started);
-        }
-        let mut uploaded = 0;
-        for ((staging, copy), upload) in late.work.iter().zip(crate::texture::refresh_all(&late.work)) {
-            if let Some((buffer, at, subresources)) = upload {
-                crate::texture::record_copies(list, copy, staging, (&buffer, at), &subresources);
-                uploaded += 1;
-                #[cfg(feature = "diagnostics")]
-                UPLOADED.fetch_add(1, Relaxed);
-            }
-        }
-        if !late.back.is_empty() {
-            // SAFETY: an open list; the barriers name live textures.
-            unsafe { list.list.ResourceBarrier(&late.back) };
-        }
-        list.close();
-        crate::host::unwaited::flights::landed_late(late.work.len(), uploaded, started.elapsed());
-    }
-}
-
-/// mac (E2c of flights, `uploads2`): [`Uploads::land_late`] once the
-/// submission left is finished. The kept textures are read now, as E2b's
-/// are. Every other texture of the check is brought up if its tracker says
-/// it changed since the check (the one left's landing marks every tracker
-/// over what it writes back; asked only if a texture page was marked at
-/// all since, `crate::watch::texture_marks`): through the list's own
-/// states where it moves the texture already, else from the state it was
-/// in before the submission ([`crate::texture::record_upload_from`]).
-fn land2(list: &HostList, late: Late, started: std::time::Instant) {
-    let mut landed = crate::host::unwaited::flights::Landed2 { kept: late.work.len(), ..Default::default() };
-    for ((staging, copy), upload) in late.work.iter().zip(crate::texture::refresh_all(&late.work)) {
-        if let Some((buffer, at, subresources)) = upload {
-            crate::texture::record_copies(list, copy, staging, (&buffer, at), &subresources);
-            landed.kept_uploaded += 1;
-            #[cfg(feature = "diagnostics")]
-            UPLOADED.fetch_add(1, Relaxed);
-        }
-    }
-    if !late.back.is_empty() {
-        // SAFETY: an open list; the barriers name live textures.
-        unsafe { list.list.ResourceBarrier(&late.back) };
-    }
-    if crate::watch::texture_marks() == late.marks {
-        landed.skipped = late.again.len();
-    } else {
-        landed.asked = late.again.len();
-        let told: Vec<&Again> = late.again.iter().filter(|a| a.item.0.maybe_changed()).collect();
-        let items: Vec<_> = told.iter().map(|a| a.item.clone()).collect();
-        for ((again, (staging, copy)), upload) in told.iter().zip(&items).zip(crate::texture::refresh_all(&items)) {
-            landed.told[usize::from(again.read)] += 1;
-            let Some(upload) = upload else { continue };
-            landed.uploaded += 1;
-            #[cfg(feature = "diagnostics")]
-            UPLOADED.fetch_add(1, Relaxed);
-            if list.moves(copy) {
-                if let Some(readable) = crate::texture::record_upload(list, copy, staging, &upload) {
-                    // SAFETY: an open list; the barrier names a live texture.
-                    unsafe { list.list.ResourceBarrier(&[readable]) };
-                }
-            } else {
-                crate::texture::record_upload_from(list, copy, staging, &upload, again.state);
-            }
-        }
-    }
-    list.close();
-    crate::host::unwaited::flights::landed2(&landed, started.elapsed());
-}
-
-impl Drop for Uploads {
-    /// mac: textures kept for later and never landed (not a path
-    /// `crate::host::Host::run` takes): the list is closed with them left
-    /// readable, so that it can be reset; they are brought up next time.
-    fn drop(&mut self) {
-        if !self.pending.swap(false, Relaxed) {
-            return;
-        }
-        tracing::warn!("texture uploads kept for after the submission before were not made: their list is closed without them");
-        let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(|e| e.into_inner()));
-        for (staging, _) in &late.work {
-            staging.invalidate();
-        }
-        let list = self.list();
-        if !late.back.is_empty() {
-            // SAFETY: an open list; the barriers name live textures.
-            unsafe { list.list.ResourceBarrier(&late.back) };
-        }
-        list.close();
     }
 }
 
@@ -1371,15 +1042,10 @@ impl Drop for Uploads {
 ///
 /// Copies the title has not written since they took it are passed by: a
 /// world submission's heaps reach ~9,000 copies, a few of them written.
-///
-/// mac: while the submission before still runs beside this one (flights),
-/// also the clean copies its landing may tell (`crate::flights::asked`).
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
-    let beside = crate::host::unwaited::flights::landing();
-    let beside = beside.as_deref().map(crate::host::unwaited::flights::Shared::landing);
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     for (shadow, address, len, uav, bit) in inner.hulls.values() {
-        if crate::flights::asked(crate::watch::clean_bit(*bit), beside, *address as usize, *len as usize) {
+        if !crate::watch::clean_bit(*bit) {
             let (address, len) = if *uav && shadow.marked() {
                 shadow.page_range(*address, *len)
             } else {
@@ -1392,95 +1058,24 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
 
 /// The copies the heap views for unordered access: what shaders that take
 /// views from the heap itself may write with no list declaring it
-/// (`crate::host::unwaited`, for a submission still running). mac: how many
-/// hulls it looked at (the flights line's clocks).
-pub(crate) fn written(viewed: &Viewed, mut each: impl FnMut(&Arc<Shadow>)) -> usize {
+/// (`crate::host::unwaited`, for a submission still running).
+pub(crate) fn written(viewed: &Viewed, mut each: impl FnMut(&Arc<Shadow>)) {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     for (shadow, _, _, uav, _) in inner.hulls.values() {
         if *uav {
             each(shadow);
         }
     }
-    inner.hulls.len()
-}
-
-/// mac (`MACBOX_FLIGHTS_FOOTPRINT=fast|verify`): what [`written`] names,
-/// as [`UavCopies`], from a census that keeps them ([`Viewed::copies`]; none
-/// for one that does not): the last answer while the set's generation has
-/// not moved (no census lock taken), else made anew from the census's own
-/// list of them under its lock (not a walk of every hull). Whether it was
-/// the last answer.
-pub(crate) fn unordered_copies(viewed: &Viewed) -> Option<(Arc<UavCopies>, bool)> {
-    let kept = viewed.copies.as_ref()?;
-    let generation = kept.generation.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(last) = kept.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|l| l.generation == generation) {
-        return Some((last.clone(), true));
-    }
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let (copies, generation) = inner.uav.as_ref()?;
-    // Under the lock its writers take: the generation of this list.
-    let generation = generation.load(Relaxed);
-    let list: Vec<(usize, u64, u64)> = copies.iter().map(|(&at, &(start, end))| (at, start, end)).collect();
-    drop(inner);
-    let made = Arc::new(UavCopies::of(generation, &list));
-    *kept.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(made.clone());
-    Some((made, false))
-}
-
-/// mac: [`unordered_copies`]' generation now, without the census lock
-/// (none for a census that does not keep them).
-pub(crate) fn copies_gen(viewed: &Viewed) -> Option<u64> {
-    viewed.copies.as_ref().map(|k| k.generation.load(std::sync::atomic::Ordering::Acquire))
-}
-
-/// mac: what [`written`] names, as [`UavCopies`] (generation 0), from a walk
-/// of every hull under the census lock: for a census that does not keep
-/// them, and the tests. How many hulls it looked at.
-pub(crate) fn walked_copies(viewed: &Viewed) -> (UavCopies, usize) {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let list: Vec<(usize, u64, u64)> = inner
-        .hulls
-        .iter()
-        .filter(|((_, uav), _)| *uav)
-        .map(|(&(at, _), hull)| {
-            let (start, len) = hull.0.range();
-            (at, start, start + len)
-        })
-        .collect();
-    let hulls = inner.hulls.len();
-    drop(inner);
-    (UavCopies::of(0, &list), hulls)
-}
-
-/// mac: what the heap's views for unordered access reach, not the whole
-/// copies they are in ([`written`]): the union of each copy's unordered
-/// ranges (title addresses, `[from, to)`), or the copy's hull of them past
-/// [`UNION_MAX`] ranges. A shader writing through a heap view reaches only
-/// its range (`crate::descriptor::host`'s `buffer_uav` makes the host view
-/// over exactly that range of the copy). For the texture uploads beside a
-/// submission still running (`MACBOX_FLIGHTS_WITH=alias,uploads`).
-pub(crate) fn written_ranges(viewed: &Viewed, mut each: impl FnMut(u64, u64)) {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (&(_, uav), (_, starts, ends)) in &inner.ends {
-        if !uav {
-            continue;
-        }
-        if starts.len() > UNION_MAX {
-            if let (Some(&from), Some(&to)) = (starts.keys().next(), ends.keys().next_back()) {
-                each(from, to);
-            }
-        } else {
-            crate::flights::union_of(starts, ends, &mut each);
-        }
-    }
 }
 
 /// mac (`MACBOX_LANDER=2`, the first runs' settles): what
-/// [`written`] names, each copy with what its unordered views reach (as
-/// [`written_ranges`]: their union, or their hull past [`UNION_MAX`]),
-/// rounded out to whole pages of `page` bytes (what a look's marks name)
-/// and cut to the copy, title addresses `[from, to)`; no copy whose
-/// unordered ranges are all gone. Under the census lock, as [`written`].
+/// [`written`] names, each copy with what its unordered views reach (their
+/// union, or their hull past [`UNION_MAX`]; a shader writing through a heap
+/// view reaches only its range: `crate::descriptor::host`'s `buffer_uav`
+/// makes the host view over exactly that range of the copy), rounded out to
+/// whole pages of `page` bytes (what a look's marks name) and cut to the
+/// copy, title addresses `[from, to)`; no copy whose unordered ranges are
+/// all gone. Under the census lock, as [`written`].
 pub(crate) fn written_reach(viewed: &Viewed, page: usize, mut each: impl FnMut(&Arc<Shadow>, Vec<(usize, usize)>)) {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     for (&(_, uav), (shadow, starts, ends)) in &inner.ends {
@@ -1546,7 +1141,7 @@ pub(crate) fn unordered_near(viewed: &Viewed, below: u64, from: u64, to: u64, mu
     }
 }
 
-/// Past this many unordered ranges in one copy, [`written_ranges`] gives
+/// Past this many unordered ranges in one copy, [`written_reach`] gives
 /// their hull (the walk is done under the heap's lock, per submission).
 const UNION_MAX: usize = 4096;
 
@@ -1568,14 +1163,11 @@ pub(crate) fn refresh_slot(
     index: u32,
     mut add: impl FnMut(&Arc<Shadow>, usize, usize),
 ) {
-    // mac: as in [`refresh`], asked before the lock.
-    let beside = crate::host::unwaited::flights::landing();
-    let beside = beside.as_deref().map(crate::host::unwaited::flights::Shared::landing);
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(&index) else {
         return;
     };
-    if crate::flights::asked(crate::watch::clean_bit(shadow.dirty_bit()), beside, *address as usize, *len as usize) {
+    if !crate::watch::clean_bit(shadow.dirty_bit()) {
         add(shadow, *address as usize, *len as usize);
     }
 }
@@ -1590,14 +1182,12 @@ pub(crate) fn refresh_slot_counted(
     index: u32,
     mut add: impl FnMut(&Arc<Shadow>, usize, usize),
 ) -> (Option<(usize, usize, usize)>, bool, Option<std::time::Duration>) {
-    let beside = crate::host::unwaited::flights::landing();
-    let beside = beside.as_deref().map(crate::host::unwaited::flights::Shared::landing);
     let (inner, waited) = census_locked(viewed);
     let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(&index) else {
         return (None, false, waited);
     };
     let (address, len) = (*address as usize, *len as usize);
-    let asked = crate::flights::asked(crate::watch::clean_bit(shadow.dirty_bit()), beside, address, len);
+    let asked = !crate::watch::clean_bit(shadow.dirty_bit());
     if asked {
         add(shadow, address, len);
     }
@@ -2024,76 +1614,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(unordered_writes(&old).is_none(), "nothing without the switch");
         assert!(!crate::under_wine() || kept > 100, "kept answers are tested: {kept}");
         drop((old, fast));
-        release();
-    }
-
-    /// mac (`MACBOX_FLIGHTS_FOOTPRINT=fast`): a census that keeps its
-    /// unordered copies names the copies a walk of every hull names, with
-    /// their whole ranges, after slots rewritten at random (with and
-    /// without the fast parts, at once and in batches); its last answer is
-    /// given again exactly while the set's generation has not moved.
-    #[test]
-    fn kept_unordered_copies_are_what_a_walk_names() {
-        let memory = vec![0u8; 0x3000];
-        let at = memory.as_ptr() as u64;
-        let (Some(copies), release) = three_copies(&memory) else {
-            eprintln!("skipped: no host GPU here");
-            return;
-        };
-        let mut rng = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-        for fast in [false, true] {
-            let viewed = Viewed::with_copies(fast, fast, true);
-            assert!(Viewed::with_copies(fast, fast, false).copies.is_none());
-            let (mut kept, mut made, mut last) = (0, 0, None);
-            let mut batch = viewed.batch();
-            for step in 0..20_000u32 {
-                let slot = (next() % 100) as u32;
-                let seen = (step % 5 != 0).then(|| {
-                    let k = next() % 3;
-                    let from = at + 0x1000 * k + (next() % 64) * 16;
-                    // Unordered views of a copy are rare, so that its set stays.
-                    Seen::Buffer(copies[k as usize].clone(), from, 16 + next() % 256, next() % 16 == 0)
-                });
-                if next() % 2 == 0 {
-                    batch.set_seen(slot, seen);
-                } else {
-                    viewed.set_seen(slot, seen);
-                }
-                if step % 3 != 0 {
-                    continue;
-                }
-                batch.enter();
-                let now = copies_gen(&viewed).expect("kept");
-                let (answer, was_last) = unordered_copies(&viewed).expect("kept");
-                assert_eq!(answer.generation, now, "step {step}");
-                assert_eq!(was_last, last == Some(now), "step {step}: the last answer exactly while nothing moved");
-                last = Some(answer.generation);
-                let (walked, _) = walked_copies(&viewed);
-                assert_eq!((&answer.copies, &answer.spans), (&walked.copies, &walked.spans), "step {step}");
-                let mut named = Vec::new();
-                written(&viewed, |copy| named.push(Arc::as_ptr(copy) as usize));
-                named.sort_unstable();
-                assert_eq!(answer.copies, named, "step {step}");
-                if was_last {
-                    kept += 1;
-                } else {
-                    made += 1;
-                }
-            }
-            drop(batch);
-            assert!(kept > 100 && made > 10, "both ways are tested: kept {kept}, made {made}");
-        }
-        // Without the switch a census keeps none.
-        assert_eq!(
-            unordered_copies(&Viewed::new(false)).is_some(),
-            crate::host::unwaited::flights::footprint::census_keeps()
-        );
         release();
     }
 

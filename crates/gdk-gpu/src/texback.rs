@@ -954,8 +954,8 @@ fn last_of_each(keys: &[(usize, usize)]) -> Vec<bool> {
 /// of their textures (in list order) land in title memory, of a texture
 /// several lists wrote the last list's alone.
 /// mac: the title memory a copy lands in once its list has run (`[at,
-/// end)`), for a submission prepared while that list still runs
-/// (`crate::host::unwaited::flights`).
+/// end)`), for a submission prepared before that list has landed
+/// (`crate::host::lander`).
 #[cfg(windows)]
 impl Back {
     pub(crate) fn lands(&self) -> (usize, usize) {

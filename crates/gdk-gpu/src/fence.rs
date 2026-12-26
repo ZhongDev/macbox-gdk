@@ -229,18 +229,6 @@ pub(crate) fn take_waited() -> (u64, std::time::Duration) {
     (n, std::time::Duration::from_micros(WAITED.1.swap(0, Ordering::Relaxed)))
 }
 
-/// mac: whether an event of the title's waits for the fence to reach
-/// `value` or less (E5's counter, `crate::host::unwaited::flights::two`).
-#[cfg(windows)]
-pub(crate) fn awaited(this: This, value: u64) -> bool {
-    fence(this)
-        .waiters
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(wanted, _, _)| wanted <= value)
-}
-
 /// A fence's value.
 #[cfg(windows)]
 pub(crate) fn value(this: This) -> u64 {

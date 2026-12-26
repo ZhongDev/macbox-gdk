@@ -58,13 +58,9 @@ pub(crate) const SWITCHES: [&str; 18] = [
 pub(crate) const NOTHING: &str = "none";
 
 /// Switches asked for often that a toggle cannot flip, and why.
-const REFUSED: [(&str, &str); 7] = [
+const REFUSED: [(&str, &str); 6] = [
     (
         "MACBOX_ASYNC_",
-        "the async set (cached by several dependents, a thread started once)",
-    ),
-    (
-        "MACBOX_FLIGHTS",
         "the async set (cached by several dependents, a thread started once)",
     ),
     (

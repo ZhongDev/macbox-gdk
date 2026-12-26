@@ -307,14 +307,7 @@ pub fn enabled() -> bool {
         // reads their bytes, also the commands before them, unless the
         // copy-order split (`MACBOX_COPY_ORDER=split`) has run those first.
         let split = crate::mac_switches::copy_order_split();
-        // With flights the next submission is prepared while the one left
-        // on the GPU still writes: its texture uploads can read aliased
-        // memory those shaders are writing, which host copies only see when
-        // the copy-back lands (`crate::host::unwaited::flights`). mac:
-        // unless `MACBOX_FLIGHTS_WITH=alias` checks the uploads against
-        // what that one may write first (`Host::beside_texture_reads`).
-        let flights = crate::host::unwaited::flights::on() && !crate::host::unwaited::flights::with_alias();
-        let on = decide_enabled(asked, rosetta, warp) && split.is_some() && !flights;
+        let on = decide_enabled(asked, rosetta, warp) && split.is_some();
         if on {
             tracing::info!(
                 "MACBOX_ALIAS_BUFFERS: read-write title memory committed in 64 KiB pages shares its pages with host \
@@ -337,10 +330,6 @@ pub fn enabled() -> bool {
                     "not under Rosetta"
                 } else if warp {
                     "WARP draws in software, its buffers are not the GPU's memory"
-                } else if flights {
-                    "MACBOX_FLIGHTS is on: the next submission is prepared while the one on the GPU still writes \
-                     aliased memory, and its texture uploads could read those writes half done \
-                     (MACBOX_FLIGHTS_WITH=alias checks them)"
                 } else {
                     "MACBOX_COPY_ORDER is not split: without its cuts every command of a submission would read the \
                      bytes of the submission's last title copy into aliased memory, also the commands before the copy"
@@ -386,13 +375,6 @@ static TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn add(c: C, n: u64) {
     COUNTS[c as usize].fetch_add(n, Ordering::Relaxed);
-}
-
-/// mac: the bytes of aliased memory told to the other trackers so far,
-/// since the last frame line ([`noted`]; tests).
-#[cfg(test)]
-pub(crate) fn noted_bytes() -> u64 {
-    COUNTS[C::WrittenBytes as usize].load(Ordering::Relaxed)
 }
 
 /// A submission asked for `bytes` of aliased memory in `ranges` ranges of
@@ -800,7 +782,7 @@ impl Drop for PhysicalHeap {
 /// (`MACBOX_ALIAS_PHYSICAL=cpu`, `gpu` or `gpu-single`, or macOS port's diagnostics trial
 /// `MACBOX_PHYSICAL_TILES=1`), asked once, at the title's first physical
 /// allocation. The switch needs the aliasing on ([`enabled`]: Rosetta, the
-/// copy-order split, no flights; `internal notes`). Both need
+/// copy-order split; `internal notes`). Both need
 /// the remap probe ([`supported`]), which makes the host device if nothing
 /// has yet: a heap needs it, whatever came first.
 pub(crate) fn physical_on() -> bool {
@@ -815,8 +797,7 @@ pub(crate) fn physical_on() -> bool {
         let name = if asked { mode.name() } else { "MACBOX_PHYSICAL_TILES=1" };
         let refused = if asked && !enabled() {
             Some(
-                "it needs MACBOX_ALIAS_BUFFERS on (Rosetta, MACBOX_COPY_ORDER=split, no MACBOX_FLIGHTS), which is off \
-                 or refused",
+                "it needs MACBOX_ALIAS_BUFFERS on (Rosetta, MACBOX_COPY_ORDER=split), which is off or refused",
             )
         } else if supported().is_none() {
             Some("the mach_vm_remap probe failed or could not run (not Rosetta, or no host device)")

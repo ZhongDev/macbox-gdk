@@ -33,8 +33,7 @@
 //! on this thread changes the census; and the title may not write a slot
 //! that lists it submitted read before they ran (D3D12's rule for
 //! descriptors), so its threads should not either. `verify` counts it if
-//! they do. A list run with a gate (`MACBOX_FLIGHTS`: the submission beside
-//! may be finished before any step) keeps the old way.
+//! they do.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -187,9 +186,8 @@ mod lookups {
     }
 
     impl Slots {
-        /// For a list run with a gate before each step (`gated`) the old way.
-        pub(crate) fn new(gated: bool) -> Slots {
-            Slots::with_mode(if gated { Mode::Off } else { mode() })
+        pub(crate) fn new() -> Slots {
+            Slots::with_mode(mode())
         }
 
         pub(crate) fn with_mode(mode: Mode) -> Slots {
@@ -258,10 +256,7 @@ mod lookups {
                 return;
             };
             self.n[BUFFERS] += 1;
-            // As `refresh_slot`: asked before the census lock (none taken here).
-            let beside = crate::host::unwaited::flights::landing();
-            let beside = beside.as_deref().map(crate::host::unwaited::flights::Shared::landing);
-            if crate::flights::asked(crate::watch::clean_bit(shadow.dirty_bit()), beside, address, len) {
+            if !crate::watch::clean_bit(shadow.dirty_bit()) {
                 self.n[ASKED] += 1;
                 add(&shadow, address, len);
             }

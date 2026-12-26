@@ -3,11 +3,10 @@
 //! list and staging are one list and one pool, reset by the next submission
 //! that uploads, so that one waits for the landing of the last flight with
 //! uploads (`relay::uploads`, "texture uploads"). With it the lists and
-//! pools are several upload slots (`crate::texture::upload_slot`, as
-//! flights' `alias` uses two), taken in turn by the submissions that
-//! upload: a submission waits only for the last flight whose uploads took
-//! the slot it takes now, and only for that flight's GPU run (its look),
-//! not its landing (`internal notes` §2 row 1 (a), "two by
+//! pools are several upload slots (`crate::texture::upload_slot`),
+//! taken in turn by the submissions that upload: a submission waits only
+//! for the last flight whose uploads took the slot it takes now, and only
+//! for that flight's GPU run (its look), not its landing (`internal notes` §2 row 1 (a), "two by
 //! parity", widened; `internal notes` "Texture uploads per flight").
 //!
 //! Why that is enough: the list's allocator and the slot's staging (chunks

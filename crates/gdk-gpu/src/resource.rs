@@ -1999,8 +1999,8 @@ pub(crate) fn evict_heap_uav() -> bool {
 static EVICTED_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// mac: whether [`evict_unused`] would run now (once per presented frame),
-/// for a submission prepared while the one before still runs
-/// (`crate::host::unwaited::flights`), which finishes that one first.
+/// for a submission prepared while others are in the air
+/// (`crate::host::relay`), which lands those first.
 #[cfg(windows)]
 pub(crate) fn evict_due() -> bool {
     EVICTED_IN.load(std::sync::atomic::Ordering::Relaxed) != crate::queue::presented()

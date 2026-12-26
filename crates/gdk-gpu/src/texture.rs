@@ -65,7 +65,7 @@ pub(crate) struct Staging {
     /// True once real readable title memory has been uploaded at least once.
     uploaded_once: std::sync::atomic::AtomicBool,
     /// Forces a refresh on the next pass even when a tracker reports clean
-    /// (e.g. an upload kept for later was dropped before reaching the GPU).
+    /// (the relay read the memory too early: `stale`).
     force_refresh: std::sync::atomic::AtomicBool,
     /// Last `crate::queue::presented` frame on which an untracked check ran.
     checked_frame: std::sync::atomic::AtomicU64,
@@ -198,18 +198,15 @@ static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers {
     lately: crate::recent::Peak::new(),
 });
 
-/// mac: the upload slots (lists and staging pools; two with flights'
-/// `alias`, up to all with the relay's `MACBOX_RELAY_UPLOADS`).
+/// mac: the upload slots (lists and staging pools; one, up to all with the
+/// relay's `MACBOX_RELAY_UPLOADS`).
 pub(crate) const UPLOAD_SLOTS: usize = 4;
 
 /// mac: the upload slot whose staging the uploads being made take
 /// ([`recycle_in`]), and the slot the next uploads take. Always 0 but with
-/// flights' `alias` (`MACBOX_FLIGHTS_WITH=alias`), where a submission
-/// prepared while the one before still runs on the GPU takes the slot that
-/// one's upload list and staging are not in: the two are used in turn,
-/// each by the next submission that records uploads (`crate::bindless`);
-/// and with the relay's `MACBOX_RELAY_UPLOADS`, where its slots are used
-/// in turn so (`crate::host::relay::uploads`).
+/// the relay's `MACBOX_RELAY_UPLOADS`, where the slots are used in turn,
+/// each by the next submission that records uploads (`crate::bindless`,
+/// `crate::host::relay::uploads`).
 static SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -217,8 +214,6 @@ static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 pub(crate) fn upload_slot() -> usize {
     if let n @ 1.. = crate::host::relay::uploads::slots() {
         NEXT_SLOT.load(std::sync::atomic::Ordering::Relaxed) % n
-    } else if crate::host::unwaited::flights::with_alias() {
-        NEXT_SLOT.load(std::sync::atomic::Ordering::Relaxed)
     } else {
         0
     }
@@ -228,8 +223,6 @@ pub(crate) fn upload_slot() -> usize {
 pub(crate) fn slot_given(slot: usize) {
     if let n @ 1.. = crate::host::relay::uploads::slots() {
         NEXT_SLOT.store((slot + 1) % n, std::sync::atomic::Ordering::Relaxed);
-    } else if crate::host::unwaited::flights::with_alias() {
-        NEXT_SLOT.store(slot ^ 1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -322,8 +315,7 @@ struct Chunks {
 // SAFETY: the mappings are persistent mappings of the upload buffers.
 unsafe impl Send for Chunks {}
 
-/// mac: one pool per upload slot ([`upload_slot`]; the second is used only
-/// with flights' `alias`).
+/// mac: one pool per upload slot ([`upload_slot`]).
 static CHUNKS: [Mutex<Chunks>; UPLOAD_SLOTS] = [const {
     Mutex::new(Chunks {
         all: Vec::new(),
@@ -569,62 +561,9 @@ pub(crate) fn record_upload(
 const COPY_DEST: u32 = 0x400;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
-/// mac: [`record_upload`] for a texture whose upload is recorded later
-/// (`crate::bindless`, E2b of flights): `list` notes now that it takes the
-/// texture as a copy destination and leaves it readable by shaders, so that
-/// its prelude, made before the copies are recorded, moves it there; the
-/// barrier that leaves it readable, recorded after its copies (or alone if
-/// nothing changed), is returned, and one to record now if the list had it
-/// in another state already.
-pub(crate) fn upload_later(
-    list: &HostList,
-    copy: &Arc<crate::resource::HostTexture>,
-) -> (Option<D3D12_RESOURCE_BARRIER>, Option<D3D12_RESOURCE_BARRIER>) {
-    (list.move_texture(copy, COPY_DEST), list.move_texture(copy, SHADER_RESOURCE))
-}
-
-/// mac (E2c of flights, `MACBOX_FLIGHTS_WITH=alias,uploads2`): an upload
-/// recorded into `list` after its prelude was made, for a texture the list
-/// does not move otherwise ([`HostList::moves`] is false): from `state`,
-/// the one it was in before the submission's preludes (the list runs first,
-/// so it is in that one on the GPU), to the copy destination, its copies,
-/// and back to `state`, which the later lists' preludes start from. The
-/// list then holds the texture in `state` as it holds those it moves
-/// ([`HostList::holds_in`]), so that it lives until the list has run.
-pub(crate) fn record_upload_from(
-    list: &HostList,
-    copy: &Arc<crate::resource::HostTexture>,
-    staging: &Staging,
-    (buffer, at, subresources): &Upload,
-    state: u32,
-) {
-    let dest = copy.legal_state(COPY_DEST);
-    let moves = state != dest;
-    if moves {
-        let to = crate::host::transition(
-            &copy.texture,
-            D3D12_RESOURCE_STATES(state as i32),
-            D3D12_RESOURCE_STATES(dest as i32),
-        );
-        // SAFETY: an open list; the barrier names a live texture.
-        unsafe { list.list.ResourceBarrier(&[to]) };
-    }
-    record_copies(list, copy, staging, (buffer, *at), subresources);
-    if moves {
-        let back = crate::host::transition(
-            &copy.texture,
-            D3D12_RESOURCE_STATES(dest as i32),
-            D3D12_RESOURCE_STATES(state as i32),
-        );
-        // SAFETY: as above.
-        unsafe { list.list.ResourceBarrier(&[back]) };
-    }
-    list.holds_in(copy, state);
-}
-
 /// The copies of an upload into host texture `copy` (in the copy
 /// destination state), its staging kept by `list`, and its counts.
-pub(crate) fn record_copies(
+fn record_copies(
     list: &HostList,
     copy: &Arc<crate::resource::HostTexture>,
     staging: &Staging,
@@ -858,41 +797,6 @@ impl Staging {
         (self.memory as usize, self.layout.size as usize)
     }
 
-    /// Marks staging state dirty again when an upload kept for later was
-    /// dropped before reaching the GPU.
-    pub(crate) fn invalidate(&self) {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        last.valid = false;
-        last.uploaded = false;
-        last.states.clear();
-        // mac (`MACBOX_NMT_TEX=compare`): given back to the budget.
-        last.kept.clear();
-        self.force_refresh
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// mac (E2c of flights, `MACBOX_FLIGHTS_WITH=alias,uploads2`): how the
-    /// upload check of a submission prepared beside the one left reads it
-    /// (`crate::flights::beside`): whether it changed; whether it is
-    /// tracked whole (a tracker with untracked parts has no clean bit, and
-    /// a write to those parts tells nothing); whether a page of its memory,
-    /// or another address of one (the runtime's links), is in an aliased
-    /// region, written in place (asked only of a changed one).
-    pub(crate) fn beside(&self) -> crate::flights::Beside {
-        let changed = self.maybe_changed();
-        let tracked = self.tracked.as_ref().is_some_and(|t| t.bit().is_some());
-        let in_place = changed && tracked && {
-            let (at, len) = self.title_range();
-            let aliased = |at: usize, len: usize| crate::shadow::has_aliased_overlap(at as u64, (at + len) as u64);
-            len > 0 && (aliased(at, len) || {
-                let mut others = Vec::new();
-                crate::watch::shown_elsewhere(std::iter::once((at, at + len)), &mut others);
-                others.iter().any(|&page| aliased(page, crate::watch::PAGE))
-            })
-        };
-        crate::flights::beside(changed, tracked, in_place)
-    }
-
     /// Whether its memory may have changed since it was last detiled (an
     /// untracked texture always may).
     pub(crate) fn maybe_changed(&self) -> bool {
@@ -953,9 +857,8 @@ impl Staging {
             // every touched subresource is read and hashed, as before.
             let split = split_unmapped();
             let take = || if split { t.take_split(start, start + size) } else { (t.take(start, start + size), Vec::new()) };
-            // macOS port: after an upload was dropped (`invalidate`) or
-            // read too early (`stale`), the whole memory again, its changes
-            // taken.
+            // macOS port: after memory was read too early (`stale`), the
+            // whole memory again, its changes taken.
             let (copy, zero) = if forced {
                 let _ = take();
                 (vec![(start, start + size)], Vec::new())

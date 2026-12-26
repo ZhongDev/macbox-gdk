@@ -1921,23 +1921,18 @@ fn census_rule(value: Option<&str>) -> bool {
 /// is left out (`MACBOX_SYNC_EPOCH=1`, `crate::shadow::Shadow::synced`):
 /// `Shadow::update` would copy nothing there, and asking costs the copy's
 /// locks and a place in the submission's batch. Off (unset, `0`, or
-/// anything else): every request is refreshed, as before. Nothing with
-/// `MACBOX_FLIGHTS=1`, where refreshes are asked for while the submission
-/// before still runs and its copy-back can still change title memory.
+/// anything else): every request is refreshed, as before.
 ///
 /// mac: `MACBOX_AB=MACBOX_SYNC_EPOCH` (`crate::ab`) flips it per range
-/// asked; refused with `MACBOX_FLIGHTS=1` ([`ab_blocked`]).
-pub(crate) fn sync_epoch(flights: impl FnOnce() -> bool) -> bool {
+/// asked.
+pub(crate) fn sync_epoch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let a = *ON.get_or_init(|| {
-        let asked = epoch(std::env::var("MACBOX_SYNC_EPOCH").ok().as_deref());
-        let on = asked && !flights();
+        let on = epoch(std::env::var("MACBOX_SYNC_EPOCH").ok().as_deref());
         if on {
             tracing::info!(
                 "MACBOX_SYNC_EPOCH=1: a refresh of a buffer range no page of changed since the copy took it is left out"
             );
-        } else if asked {
-            tracing::warn!("MACBOX_SYNC_EPOCH=1 does nothing with MACBOX_FLIGHTS=1");
         }
         on
     });
@@ -2461,7 +2456,7 @@ mod ab_tests {
         if !unset(&["MACBOX_FLUSH_OVERLAPPING", "MACBOX_SNAPSHOT_SPANS", "MACBOX_HEAP_SYNC_FAST", "MACBOX_COPY_BACK_SPANS", "MACBOX_SYNC_EPOCH", "MACBOX_WIDENED_IN_PLACE"]) {
             return;
         }
-        assert!(!flush_overlapping() && !snapshot_spans() && !heap_sync_fast() && !copy_back_spans() && !sync_epoch(|| false) && !widened_in_place());
+        assert!(!flush_overlapping() && !snapshot_spans() && !heap_sync_fast() && !copy_back_spans() && !sync_epoch() && !widened_in_place());
         with("MACBOX_FLUSH_OVERLAPPING:10", true, || assert!(flush_overlapping()));
         with("MACBOX_FLUSH_OVERLAPPING:10", false, || assert!(!flush_overlapping(), "side A: as set"));
         with("MACBOX_FLUSH_OVERLAPPING=0:10", true, || assert!(!flush_overlapping(), "=0 on side B: off (A/A)"));
@@ -2477,7 +2472,7 @@ mod ab_tests {
             assert!(copy_back_spans());
             assert!(!snapshot_spans(), "another switch keeps side A");
         });
-        with("MACBOX_SYNC_EPOCH:10", true, || assert!(sync_epoch(|| false)));
+        with("MACBOX_SYNC_EPOCH:10", true, || assert!(sync_epoch()));
         // A list's side, not the side now.
         with("MACBOX_WIDENED_IN_PLACE:10", false, || {
             assert!(widened_in_place_at(true) && !widened_in_place_at(false));
@@ -2843,9 +2838,6 @@ fn setting(value: Option<&str>, default: bool) -> bool {
 pub(crate) fn ab_blocked(name: &str, value: Option<&str>) -> Option<String> {
     let _ = value;
     match name {
-        "MACBOX_SYNC_EPOCH" if crate::host::unwaited::flights::on() => {
-            Some("MACBOX_SYNC_EPOCH does nothing with MACBOX_FLIGHTS=1".to_owned())
-        }
         "MACBOX_DISPATCH_CLAMPS" if !batch_clamps()[0] => {
             Some("MACBOX_DISPATCH_CLAMPS does nothing without MACBOX_BATCH_CLAMPS=1 or hoist".to_owned())
         }

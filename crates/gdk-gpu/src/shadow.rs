@@ -876,6 +876,7 @@ impl Shadow {
     /// With `marked`, nothing is kept: the pages are armed instead, so that
     /// a title write there before the copy-back keeps the page's bytes from
     /// before it ([`crate::watch::Tracked::arm`]).
+    #[cfg(test)]
     pub(crate) fn writing(&self, address: usize, len: usize, marked: bool) {
         self.writing_by(address, len, marked, 0);
     }
@@ -3139,17 +3140,6 @@ pub(crate) fn own_copy_over(from: u64, to: u64) -> bool {
     let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let lowest = from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed));
     map.range((lowest, 0)..(to, 0)).any(|(&(s, l), c)| s < to && s.saturating_add(l) > from && !c.is_aliased())
-}
-
-/// mac: whether an aliased region holds any of `[address, end)` (E5's
-/// counter, `crate::host::unwaited::flights::two`).
-pub(crate) fn touches_aliased(address: u64, end: u64) -> bool {
-    if ALIASED_COUNT.load(Ordering::Acquire) == 0 || end <= address {
-        return false;
-    }
-    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
-    let span = ALIASED_SPAN.load(Ordering::Relaxed);
-    map.range(address.saturating_sub(span)..end).any(|(_, s)| s.start + s.len > address)
 }
 
 /// Number of sets in the per-thread 2-way lookup cache (power of two).

@@ -23,7 +23,7 @@
 //!   every such slot a shader reads through the heap afterwards is counted
 //!   (texture views: the read marks; 0 if the rule holds).
 //! - `MACBOX_PREP_GATHER=1`: the upload list's walk of the textures the
-//!   heaps view (`crate::bindless::uploads_after`, under each heap's census
+//!   heaps view (`crate::bindless::uploads`, under each heap's census
 //!   lock, at every submission) is made once and reused until a heap's
 //!   textures, a texture's host copy or a frame change; what can change
 //!   between submissions (read lately, written by the host, staging made)

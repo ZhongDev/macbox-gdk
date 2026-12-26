@@ -1500,8 +1500,8 @@ enum Step {
     /// mac: work that writes only the list's own memory or our own flags,
     /// and reads no title memory but `[address, address + bytes)` (none if
     /// 0 bytes): run as [`Step::Host`]; a submission prepared while the one
-    /// before still runs need not wait for that one first
-    /// (`unwaited::flights`), unless that one may write what it reads.
+    /// before still lands need not wait for that one first ([`lander`]),
+    /// unless that one may write what it reads.
     Own(Box<dyn Fn() + Send>, usize, usize),
     /// Shaders write a range (address, bytes) of a buffer's host copy;
     /// whether they mark the pages they write (no snapshot then), and
@@ -1919,11 +1919,6 @@ impl Host {
             return None;
         }
         if HOLDS_SUBMISSIONS.with(std::cell::Cell::get) {
-            // mac: with flights the submission left may still run while
-            // the next one is prepared under the lock: the GPU first.
-            if unwaited::flights::on() {
-                self.stand_beside();
-            }
             return None;
         }
         #[cfg(test)]
@@ -1957,18 +1952,10 @@ impl Host {
         let by = if title.is_some() { unwaited::By::Next } else { unwaited::By::Ours };
         // (The title's lists are next: their buffer copies may be brought
         // up to date while it still runs, `unwaited::Host::prewarm`.)
-        // mac: with flights, the title's lists are prepared while it runs,
-        // and it is finished at the first step that could see what it owes
-        // (`beside`, `unwaited::flights`), at the latest before they go to
-        // the GPU.
         // (Tests: not while a test of `unwaited` has the submissions to itself.)
         #[cfg(test)]
         let _shared = unwaited::shared();
-        let (mut submitted, mut beside) = if title.is_some() && unwaited::flights::on() {
-            self.submissions_beside(runs)
-        } else {
-            (self.submissions(by, if title.is_some() { runs } else { &[] }), None)
-        };
+        let mut submitted = self.submissions(by, if title.is_some() { runs } else { &[] });
         let _holding = Holding::enter();
         let mut split_owed = false;
         // mac (`relay`, `MACBOX_LANDER=2`): flights stay in the air while
@@ -2011,9 +1998,6 @@ impl Host {
         crate::copystat::add(crate::copystat::C::ExecuteLists, runs.len() as u64);
         // Host textures the title has not used for a while (or past the
         // card's budget) are given up first: the last submission has run.
-        if beside.is_some() && crate::resource::evict_due() {
-            self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Evict);
-        }
         // mac (`relay`): the eviction pass gives up what flights may use.
         if relay::on() && crate::resource::evict_due() {
             relay::settle(lander::Why::Evict);
@@ -2033,7 +2017,6 @@ impl Host {
         // The first shader writing through a heap may run in this
         // submission: unordered views left null are made again first.
         if crate::bindless::take_remake() {
-            self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Remake);
             relay::settle(lander::Why::Evict);
             crate::descriptor::remake_unordered();
         }
@@ -2042,11 +2025,6 @@ impl Host {
         // heaps' views are brought up to date below.
         #[cfg(feature = "diagnostics")]
         let syncing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SyncHeapsUs);
-        // mac: beside a submission still running only as the rounds ahead
-        // sync (`MACBOX_ASYNC_HEAP_SYNC=1`).
-        if !crate::descriptor::ahead::on() {
-            self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Heaps);
-        }
         crate::descriptor::sync_heaps();
         lap(&mut part, Part::HeapSync);
         #[cfg(feature = "diagnostics")]
@@ -2080,41 +2058,16 @@ impl Host {
                     .collect::<Vec<_>>()
             })
             .collect();
-        // mac: one upload list and one staging pool, reset per submission.
-        if (!heaps.is_empty() || !textures.is_empty()) && self.beside_uploads(&beside) {
-            self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Uploads);
-        }
         // mac (`relay`): the flights that ran the upload list land first.
         if relay::on() && (!heaps.is_empty() || !textures.is_empty()) {
             relay::uploads();
         }
         #[cfg(feature = "diagnostics")]
         let uploading = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UploadsUs);
-        // mac: with flights' `alias`, the one left is finished first where
-        // their memory could meet what it writes; with `alias,uploads`
-        // (E2b) those textures are kept for after its finish instead; with
-        // `alias,uploads2` (E2c) only changed ones are read now, and the
-        // others brought up after its finish where its landing told them.
         let uploads = (!heaps.is_empty() || !textures.is_empty())
-            .then(|| {
-                crate::bindless::uploads_after(&heaps, &textures, &mut |work| {
-                    self.beside_texture_reads(&mut submitted, &mut beside, work)
-                })
-            })
+            .then(|| crate::bindless::uploads(&heaps, &textures))
             .flatten();
         lap(&mut part, Part::Uploads);
-        // mac (E2b, E2c): once the one left is finished, for whatever
-        // reason, the textures kept (E2c: and those its landing told) are
-        // brought up at once (before any later step of this submission
-        // writes title memory, as the uploads came before them); nothing if
-        // none are kept.
-        let land = |beside: &Option<unwaited::flights::Beside>| {
-            if !beside.as_ref().is_some_and(unwaited::flights::Beside::running)
-                && let Some(uploads) = &uploads
-            {
-                uploads.land_late();
-            }
-        };
         #[cfg(feature = "diagnostics")]
         drop(uploading);
         // mac: the barriers of a joined piece, by run (an upload list first
@@ -2166,17 +2119,7 @@ impl Host {
         for (i, list) in runs.iter().enumerate() {
             // Its first title copy opens a list the copy-order split cut.
             batch.cut = list.after_copy();
-            self.poll_beside(&mut submitted, &mut beside);
-            land(&beside);
-            if beside.as_ref().is_some_and(unwaited::flights::Beside::running) {
-                let mut gate = |step: &Step| {
-                    self.beside_step(&mut submitted, &mut beside, step);
-                    land(&beside);
-                };
-                list.run_deferred(&mut batch, Some(&mut gate));
-            } else {
-                list.run_deferred(&mut batch, None);
-            }
+            list.run_deferred(&mut batch);
             firsts.push(lists.len());
             if barriers.get(i).copied().unwrap_or(false)
                 && !lists.is_empty()
@@ -2205,20 +2148,6 @@ impl Host {
         }
         // (What lies between the lists' steps and preludes is not timed.)
         part = crate::serial_clocks::now();
-        // mac: with flights, while the submission left still runs, the
-        // refreshes of copies it can neither write nor land in are made
-        // early; then it is finished, and the others are made.
-        if let Some(held) = self.beside_refreshes(&mut beside, &mut batch.refreshes) {
-            batch.early = true;
-            batch.flush();
-            batch.early = false;
-            // mac (E2c): asks set aside are looked at only after its finish.
-            if !held.is_empty() || !batch.stash.0.is_empty() {
-                self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Flush);
-                land(&beside);
-                batch.refreshes = held;
-            }
-        }
         batch.flush();
         lap(&mut part, Part::Flush);
         // mac (`relay`): what its shaders read through copies (before the
@@ -2228,17 +2157,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         batch.log_refreshes(*submitted + 1, runs.len());
         lap(&mut part, Part::ZeroCopy);
-        // mac: one submission on the host GPU at a time. (E5's counter,
-        // log only: what this one had on it, if it still runs.)
-        let two = unwaited::flights::two::before_give(&beside);
-        let waited = self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Give);
-        // (E2b: the upload list is closed here at the latest.)
-        land(&beside);
-        unwaited::flights::two::after_give(two, waited);
-        // Time finishing it is not this one's preparing.
-        let aside = beside.as_ref().map_or(Duration::ZERO, |b| b.finishing);
         let prepared = std::time::Instant::now();
-        crate::serial_clocks::commit(part, prepared, prepared - started, aside);
+        crate::serial_clocks::commit(part, prepared, prepared - started);
         holder.set(crate::serial_clocks::Holder::Giving);
         // mac (`lander`, R1): one submission in the air: not to the GPU
         // before the one before has landed.
@@ -2323,7 +2243,7 @@ impl Host {
             && native_boundaries.is_empty()
             && unwaited::may(groups.len(), traced)
         {
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(aside).as_micros() as u64, Ordering::Relaxed);
+            SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
             // mac (`relay`): the cap on lists in the air, the shared marks.
             let plan = relay_reads.and_then(|reads| {
                 let mut plan = Host::relay_plan(title.1, uploads.is_some(), reads);
@@ -2340,7 +2260,7 @@ impl Host {
             });
             let ran = Ran { gpu: Duration::ZERO, removed_in, batch, heaps, traced };
             crate::serial_clocks::before_giving(prepared);
-            self.leave(&mut submitted, groups[0], mark, title, ran, uploads.is_some(), plan);
+            self.leave(&mut submitted, groups[0], mark, title, ran, plan);
             return true;
         }
         // mac (`relay`): a submission waited for lands after the flights.
@@ -2480,7 +2400,7 @@ impl Host {
         }
         let _ = &firsts;
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(aside).as_micros() as u64, Ordering::Relaxed);
+        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         // (The holder's mark back before `finish` gives the lock up.)
         drop(holder);
@@ -2604,16 +2524,7 @@ impl Host {
             let missed = missed || withholding && !deferred.missed.is_empty();
             let spared = spared && !deferred.missed.is_empty();
             for step in &deferred.copies {
-                if let Step::GpuWrite(shadow, address, len, marked, memory) = step {
-                    // mac: `MACBOX_FLIGHTS_WITH=writes`: an aliased copy's
-                    // unmarked range is noted now, for its copy-back below
-                    // to tell the other trackers, not when the submission
-                    // was prepared (`Shadow::writing`): a submission prepared
-                    // beside the one before noted it there, and that one's
-                    // finish took it.
-                    if !*marked && shadow.is_aliased() && unwaited::flights::with_writes() {
-                        shadow.writing(*address, *len, false);
-                    }
+                if let Step::GpuWrite(shadow, address, len, _, memory) = step {
                     let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
                     // A range both kinds declare is withheld whole.
                     let goes_back = !(missed && *memory);
@@ -3411,24 +3322,6 @@ impl HostList {
         }
     }
 
-    /// mac (E2c of flights): whether the list moves host texture `copy`
-    /// already (its prelude, made or to be made, starts it in the state its
-    /// first move asked for).
-    pub(crate) fn moves(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
-        self.states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&(std::sync::Arc::as_ptr(copy) as usize))
-    }
-
-    /// mac (E2c of flights): the list holds host texture `copy` (one it
-    /// does not move, [`HostList::moves`]) until it has run, as starting
-    /// and leaving it in `state`, the state it is in: its prelude, if not
-    /// made yet, moves nothing for it, and a later move of it starts there.
-    pub(crate) fn holds_in(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, state: u32) {
-        let _ = self.track(copy, state);
-    }
-
     /// [`HostList::transition`] for a host texture of ours (a twin's
     /// plane), without twins: the barrier to record, if one is needed.
     pub(crate) fn move_texture(
@@ -4092,8 +3985,8 @@ impl HostList {
 
     /// mac: work for after the list (a texture read back into a buffer)
     /// writes title memory `[at, at + len)`: what a submission prepared
-    /// while the list still runs must not read before it is there
-    /// (`unwaited::flights`).
+    /// before the list has landed must not read before it is there
+    /// ([`lander`]).
     pub(crate) fn note_landing(&self, at: usize, len: usize) {
         if len > 0 {
             self.deferred().lands.push((at, len));
@@ -4487,24 +4380,19 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    /// `gate`: called before each step (mac: `unwaited::flights`, which
-    /// may finish the submission before first).
-    fn run_deferred(&self, batch: &mut Batch, mut gate: Option<&mut dyn FnMut(&Step)>) {
+    fn run_deferred(&self, batch: &mut Batch) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // mac: each step timed by kind from its start to the next one's
         // (`crate::serial_clocks`), log only.
         let mut clock = crate::serial_clocks::Steps::new();
         // mac: the slot steps, counted; with `MACBOX_SLOT_STEPS` looked up
-        // a chunk at a time (`crate::slot_steps`), the old way with a gate.
-        let mut slots = crate::slot_steps::Slots::new(gate.is_some());
+        // a chunk at a time (`crate::slot_steps`).
+        let mut slots = crate::slot_steps::Slots::new();
         let mut last: Option<(std::time::Instant, crate::serial_clocks::Step)> = None;
         let deferred = self.deferred();
         let steps = &deferred.copies;
         for (at, step) in steps.iter().enumerate() {
-            if let Some(gate) = gate.as_mut() {
-                gate(step);
-            }
             let kind = {
                 use crate::serial_clocks::Step as S;
                 match step {
@@ -4659,12 +4547,6 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len, marked, _) => {
-                    // mac: `MACBOX_FLIGHTS_WITH=writes`: nothing in an
-                    // aliased copy (no snapshot to fill; the range is noted
-                    // at this submission's finish, `Host::finish`).
-                    if shadow.is_aliased() && unwaited::flights::with_writes() {
-                        continue;
-                    }
                     // The shaders start from the title's data, which a
                     // snapshot must hold (marked ranges keep none).
                     if !marked {
@@ -4831,9 +4713,6 @@ type AddressMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherD
 struct Batch {
     /// The ranges still to bring up to date, by copy.
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
-    /// mac: the refreshes are made while the submission before still runs
-    /// (`unwaited::flights`; `Shadow::update_early`).
-    early: bool,
     /// Where each copy's refreshes are in `refreshes`, by copy.
     pending: AddressMap<usize>,
     /// The ranges of each copy brought up to date since the last write that
@@ -4873,23 +4752,6 @@ struct Batch {
     /// mac: a title copy's step is running: its refresh batches count
     /// inside it ([`REFRESH_CLOCK`]).
     in_title_copy: bool,
-    /// mac (E2c of flights, `MACBOX_FLIGHTS_WITH=alias,uploads2`): asks for
-    /// clean copies made while the submission left still runs and that its
-    /// landing may tell, set aside ([`Batch::replay`]).
-    stash: Stashed,
-}
-
-/// mac (E2c): [`Batch::stash`]; asks never looked at again are counted
-/// when it goes (0 if the rules hold).
-#[derive(Default)]
-struct Stashed(crate::flights::Stash<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>);
-
-impl Drop for Stashed {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            unwaited::flights::lost(self.0.len());
-        }
-    }
 }
 
 /// For the frame line, since the last one: title copies (not into memory
@@ -4951,7 +4813,7 @@ static EPOCH: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::At
 /// The frame line's part for `MACBOX_SYNC_EPOCH` (`frames` since the last
 /// one), empty with the switch off.
 fn epoch_line(frames: f64) -> String {
-    if !crate::mac_switches::sync_epoch(unwaited::flights::on) {
+    if !crate::mac_switches::sync_epoch() {
         return String::new();
     }
     let [asked, left, bytes] = EPOCH.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
@@ -4963,20 +4825,6 @@ fn epoch_line(frames: f64) -> String {
 /// what copying this much does at the 6-7 GB/s testers saw (a guess, not
 /// measured).
 const JOIN: usize = crate::watch::PAGE;
-
-/// [`crate::shadow::Shadow::update`], or with `early` its form for a
-/// submission prepared while the one before still runs (mac:
-/// `unwaited::flights`; a copy it refuses, which the flights' rules leave
-/// out, is counted and brought up to date the ordinary way).
-fn refresh(shadow: &crate::shadow::Shadow, address: usize, len: usize, early: bool) -> usize {
-    if !early {
-        return shadow.update(address, len);
-    }
-    shadow.update_early(address, len).unwrap_or_else(|| {
-        unwaited::flights::refused();
-        shadow.update(address, len)
-    })
-}
 
 /// mac (`MACBOX_PREP_FLUSH`, `crate::prep_cut`): a refresh flush's
 /// refreshes `work` in two phases, into `results` as `Batch::flush_made`'s
@@ -5084,31 +4932,6 @@ fn refresh_in_two_phases(
 }
 
 impl Batch {
-    /// mac (E2c, `uploads2`): once the submission left is finished, the asks
-    /// set aside go into the refreshes where their copies were told of a
-    /// change since (by its landing, or anything else); a refresh of a copy
-    /// still clean would copy nothing (`Shadow::update` of a clean copy), so
-    /// the others are dropped. Before any refresh is made after the finish:
-    /// at the next ask, title copy or flush.
-    fn replay(&mut self) {
-        if self.stash.0.is_empty() || !unwaited::flights::beside_done() {
-            return;
-        }
-        let started = std::time::Instant::now();
-        let told = self.stash.0.told(|(shadow, _, _)| shadow.clean());
-        // `pending` names every copy in `refreshes` (refreshes held for after
-        // the finish were put back without it).
-        self.pending.clear();
-        for (i, (shadow, _)) in self.refreshes.iter().enumerate() {
-            self.pending.insert(std::sync::Arc::as_ptr(shadow) as usize, i);
-        }
-        let made = told.len();
-        for (shadow, address, len) in told {
-            self.add(&shadow, address, len);
-        }
-        unwaited::flights::replayed(made, started.elapsed());
-    }
-
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         // mac (`lander`, `relay`): what a landing or a flight in the air
         // wrote of this copy is left alone, or the refresh waits for it:
@@ -5132,9 +4955,6 @@ impl Batch {
 
     /// [`Batch::add`], as it was before `lander`.
     fn add_now(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        if !self.stash.0.is_empty() {
-            self.replay();
-        }
         let (key, end) = (std::sync::Arc::as_ptr(shadow) as usize, address + len);
         // Title memory that is the copy's own: nothing to copy, ever.
         if shadow.is_aliased() && len > 0 {
@@ -5142,21 +4962,8 @@ impl Batch {
         }
         // Nothing to copy: a world submission asks for every copy its heaps'
         // views and page tables reach (~9,000), a few of them written.
-        // mac: but while the submission left still runs beside this one, a
-        // clean copy its landing may tell stays, for after its finish
-        // (`crate::flights::asked`, `unwaited::flights::landing`).
-        let clean = shadow.clean();
-        if !unwaited::flights::with_landing(|beside| crate::flights::asked(clean, beside, address, len)) {
+        if shadow.clean() {
             return;
-        }
-        if clean {
-            unwaited::flights::kept_clean();
-            // mac (E2c): set aside, looked at again after its finish.
-            if unwaited::flights::with_uploads2() {
-                unwaited::flights::stashed();
-                self.stash.0.keep((shadow.clone(), address, len));
-                return;
-            }
         }
         // Only what is not current: most lists ask for a copy whole, after
         // a title copy took a few bytes of it.
@@ -5181,11 +4988,11 @@ impl Batch {
         // flushes first (`title_copied`, `title_written`; with
         // `MACBOX_FLUSH_OVERLAPPING` a title copy only what it can change,
         // and the rest reads the same bytes later), the submission
-        // before has been finished and copied back (no flights), and its
-        // pages stay in the changed set until a take, so what the title's
-        // threads write meanwhile is for the next submission either way.
+        // before has been finished and copied back, and its pages stay in
+        // the changed set until a take, so what the title's threads write
+        // meanwhile is for the next submission either way.
         // Not entered in `current`: a later list asks again, as cheaply.
-        if crate::mac_switches::sync_epoch(unwaited::flights::on) {
+        if crate::mac_switches::sync_epoch() {
             EPOCH[0].fetch_add(1, Ordering::Relaxed);
             if shadow.synced(address, len) {
                 EPOCH[1].fetch_add(1, Ordering::Relaxed);
@@ -5218,8 +5025,6 @@ impl Batch {
     // it says so, the copy makes everything due again, as it may change
     // bytes any copy holds.
     fn title_copied(&mut self, at: usize, len: usize) {
-        // mac (E2c): what was set aside goes first, as it was asked first.
-        self.replay();
         if crate::watch::aliased(at, len) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::AliasedCopies, 1);
@@ -5280,8 +5085,6 @@ impl Batch {
 
     /// Does the refreshes; returns the bytes copied.
     fn flush(&mut self) -> usize {
-        // mac (E2c): with the asks set aside that were told.
-        self.replay();
         self.pending.clear();
         let work = std::mem::take(&mut self.refreshes);
         self.flush_work(work, false)
@@ -5325,7 +5128,7 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
         // mac (`MACBOX_PREP_FLUSH`): in two phases (`crate::prep_cut`).
-        let two_phase = crate::prep_cut::flush() && !self.early;
+        let two_phase = crate::prep_cut::flush();
         if two_phase
             || crate::shadow::parallel_copies_enabled()
                 && work.len() >= 2
@@ -5334,7 +5137,6 @@ impl Batch {
             type RefreshOut = Vec<(usize, usize, usize, u64)>;
             let results: Vec<Mutex<RefreshOut>> =
                 (0..work.len()).map(|_| Mutex::default()).collect();
-            let early = self.early;
             if two_phase {
                 refresh_in_two_phases(&work, &results, total_requested);
             } else {
@@ -5343,7 +5145,7 @@ impl Batch {
                     let mut out = Vec::new();
                     for (from, to) in ranges.iter() {
                         let started = std::time::Instant::now();
-                        let copied = refresh(shadow, from, to - from, early);
+                        let copied = shadow.update(from, to - from);
                         let us = started.elapsed().as_micros() as u64;
                         out.push((from, to, copied, us));
                     }
@@ -5394,7 +5196,7 @@ impl Batch {
             let (before, mut spent) = (total, 0);
             for (from, to) in ranges.iter() {
                 let started = std::time::Instant::now();
-                let copied = refresh(&shadow, from, to - from, self.early);
+                let copied = shadow.update(from, to - from);
                 let us = started.elapsed().as_micros() as u64;
                 spent += us;
                 #[cfg(feature = "diagnostics")]
@@ -7338,7 +7140,7 @@ mod batch {
         batch.add(&b, pb, 4 * PAGE);
         let list = super::host().unwrap().new_list().unwrap();
         list.defer_move((pa + PAGE) as *mut u8, pa as *const u8, 2 * PAGE);
-        list.run_deferred(&mut batch, None);
+        list.run_deferred(&mut batch);
         batch.add(&a, pa, 4 * PAGE);
         batch.add(&b, pb, 4 * PAGE);
         assert_eq!(
@@ -7370,7 +7172,7 @@ mod batch {
         batch.add(&b, pb, 4 * PAGE);
         let list = super::host().unwrap().new_list().unwrap();
         list.defer_move((pa + PAGE) as *mut u8, pa as *const u8, 2 * PAGE);
-        list.run_deferred(&mut batch, None);
+        list.run_deferred(&mut batch);
         batch.add(&a, pa, 4 * PAGE);
         batch.add(&b, pb, 4 * PAGE);
         assert_eq!(
