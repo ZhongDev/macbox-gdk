@@ -852,7 +852,11 @@ static void encode_failing(id scaler, SEL sel, id cb)
     mfx_encoded++;
     mfx_last = cb;
     if (mfx_error)
-        objc_setAssociatedObject(cb, &mfx_failed_key, [NSError errorWithDomain:MTLCommandBufferErrorDomain code:mfx_error userInfo:nil],
+        objc_setAssociatedObject(cb, &mfx_failed_key,
+                                 [NSError errorWithDomain:MTLCommandBufferErrorDomain code:mfx_error userInfo:@{
+                                     // Metal's words for a victim of another command buffer's fault.
+                                     NSLocalizedDescriptionKey: mfx_error == MTLCommandBufferErrorInternal
+                                         ? @"Innocent Victim (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)" : @"failed" }],
                                  OBJC_ASSOCIATION_RETAIN);
     mfx_encode(scaler, sel, cb);
 }
@@ -869,7 +873,8 @@ static void *replace(id object, SEL sel, void *with)
 
 // The temporal scaler gets no more work after its second GPU error, or the
 // first once macOS took the GPU away, or none if the title's own work was
-// refused so before: the spatial one takes over after `want` more.
+// refused so before: the spatial one takes over after `want` more. It goes on
+// (`want` 4, all of them) after errors that are another command buffer's.
 static void check_temporal(NSInteger code, int title_first, int want)
 {
     start(NULL);
@@ -890,7 +895,7 @@ static void check_temporal(NSInteger code, int title_first, int want)
         upscale_temporal(color, depth, motion, dst, 128, 128, 0);
         [mfx_last waitUntilCompleted]; // its handlers too
     }
-    CHECK(mfx_encoded == want && mfx_spatial, "the temporal scaler ran %d times, not %d, with errors", mfx_encoded, want);
+    CHECK(mfx_encoded == want && !mfx_spatial == (want == 4), "the temporal scaler ran %d times, not %d, with errors", mfx_encoded, want);
 }
 
 static NSUInteger tile_of_pass;
@@ -1083,6 +1088,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "temporal")) check_temporal(MTLCommandBufferErrorTimeout, 0, 2);
         else if (!strcmp(what, "revoked")) check_temporal(MTLCommandBufferErrorAccessRevoked, 0, 1);
         else if (!strcmp(what, "taken")) check_temporal(MTLCommandBufferErrorAccessRevoked, 1, 0);
+        else if (!strcmp(what, "victims")) check_temporal(MTLCommandBufferErrorInternal, 0, 4);
         else if (!strcmp(what, "tiles")) check_tiles();
         else if (!strcmp(what, "clamps")) check_clamps();
         else { fprintf(stderr, "no check %s\n", what); return 2; }
@@ -1103,7 +1109,7 @@ run() {
 # Outside the repository, where the bridge keeps no cache.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused errors temporal revoked taken tiles clamps}
+checks=${*:-wait cache pack clean drawable content idle gaps barrier timed counts refused errors temporal revoked taken victims tiles clamps}
 for check in $checks; do
     case $check in
     cache) run "$check" "$check" "$scratch/cache" ;;

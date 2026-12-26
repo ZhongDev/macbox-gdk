@@ -4478,10 +4478,15 @@ static id<MTLTexture> mfx_held_exp;
 // (lib/wine/x86_64-unix/wine), which setup.sh signs. csops has no public
 // header: CS_OPS_STATUS is 0 and CS_VALID is 0x1.
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
-// Set once its command buffers fail. After that, or once macOS took the GPU
+// Set once two of its command buffers fail by themselves. After that, or once macOS took the GPU
 // away, another could stall for seconds and then end the process, inside
 // Apple's code for the Neural Engine.
 static _Atomic int mfx_temporal_failed;
+// Metal stopped this command buffer for a fault in another one's work.
+static int fault_elsewhere(NSError *e)
+{
+    return e.code == MTLCommandBufferErrorInternal && [e.localizedDescription containsString:@"InnocentVictim"];
+}
 static int mfx_temporal_allowed(void)
 {
     if (atomic_load(&mfx_temporal_failed) || atomic_load(&gpu_revoked)) return 0;
@@ -7492,8 +7497,10 @@ static NTSTATUS submit(void *p)
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                         log_encoder_infos(done.error);
                                     }
-                                    // One error of another kind may pass.
-                                    if (!access_revoked(done.error) && before > 0 && !atomic_exchange(&mfx_temporal_failed, 1))
+                                    // One error of its own may pass, and any after a fault elsewhere.
+                                    static _Atomic u64 mfx_own_errors;
+                                    if (!access_revoked(done.error) && !fault_elsewhere(done.error)
+                                        && atomic_fetch_add(&mfx_own_errors, 1) > 0 && !atomic_exchange(&mfx_temporal_failed, 1))
                                         fprintf(stderr, "macbox_metal: MetalFX temporal upscaling is off for the rest of this run and spatial is used. "
                                                         "The title still jitters its frames for temporal, so the image shimmers until it is started again.\n");
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
