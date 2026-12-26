@@ -13,6 +13,10 @@ stub="$bridge/x86_64-windows/macbox_metal.dll"
     echo "Build the Metal bridge first (see docs/macos.md)." >&2
     exit 1
 }
+[ ! tools/macos/metal-bridge.sh -nt "$bridge/x86_64-unix/macbox_metal.so" ] || {
+    echo "The Metal bridge is older than tools/macos/metal-bridge.sh: build the bridge again (see docs/macos.md)." >&2
+    exit 1
+}
 if [ -z "${WINE:-}" ]; then
     for candidate in "$root/target/wine-cx/bin/wine" "$HOME/Library/Caches/macbox-gdk/target/wine-cx/bin/wine"; do
         [ -x "$candidate" ] && { WINE=$candidate; break; }
