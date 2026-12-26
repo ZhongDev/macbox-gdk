@@ -50,8 +50,8 @@ mod compute;
 pub mod console;
 #[cfg(any(windows, test))]
 pub mod cursor;
-// mac: `MACBOX_COPY_BACK_RACE_COUNT=1`, a count only; plain std, so its
-// tests run everywhere.
+// mac: `MACBOX_COPY_BACK_RACE_COUNT=1` (diagnostics), a count only; plain
+// std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod copy_back_race;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -74,9 +74,6 @@ mod unwrapped_views;
 // plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod int_clear;
-// mac: `MACBOX_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
-// everywhere.
-mod render_size;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
@@ -85,7 +82,8 @@ pub mod fence;
 mod heap_worker;
 #[cfg(any(windows, test))]
 mod flights;
-// mac: `MACBOX_FLICKER_WATCH`; plain std, so its tests run everywhere.
+// mac: `MACBOX_FLICKER_WATCH` (diagnostics); plain std, so its tests run
+// everywhere.
 #[cfg(any(windows, test))]
 mod flicker;
 // mac: `MACBOX_PLACED_AT_ONCE=read`; plain std, so its tests run everywhere.
@@ -205,7 +203,6 @@ mod sync_census;
 mod switch;
 #[cfg(windows)]
 mod tdr;
-mod wait_probe;
 mod whole_changed;
 mod hot_pages;
 // mac: which levels textures over one memory share, for copies into
@@ -464,7 +461,7 @@ pub use alias_physical::{
 };
 #[cfg(windows)]
 pub use physical_runs::gpu_mode as physical_gpu_mode;
-// mac: `MACBOX_MEMORY_KINDS`.
+// mac: `MACBOX_MEMORY_KINDS` (diagnostics).
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 #[cfg(windows)]
 pub use watch::{

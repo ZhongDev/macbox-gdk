@@ -105,9 +105,6 @@ pub(crate) struct State {
     /// mac: table entries prepared in this list (`MACBOX_TABLE_MEMO`, from
     /// macOS port; empty without it).
     memo: table_memo::Memo,
-    /// mac: draws by viewport and target size (`MACBOX_RENDER_SIZE_LOG=1`,
-    /// `crate::render_size`; empty without it).
-    render_size: crate::render_size::Tally,
 }
 
 /// mac: table entries a list prepared already (`MACBOX_TABLE_MEMO`).
@@ -785,42 +782,7 @@ impl State {
             unsafe { l.SetPipelineState(&p.pso) };
             (self.host_pipeline, self.host_roots[1]) = (p.pso.as_raw() as usize, 0);
         }
-        // mac: `MACBOX_RENDER_SIZE_LOG=1` (`crate::render_size`).
-        if crate::render_size::on() {
-            self.note_render_size();
-        }
         true
-    }
-
-    /// mac: counts the draw being prepared by its viewport and target size
-    /// (`MACBOX_RENDER_SIZE_LOG=1`, `crate::render_size`).
-    fn note_render_size(&mut self) {
-        let viewport = self
-            .fixed
-            .viewports
-            .as_ref()
-            .and_then(|v| v.first())
-            .map_or((0, 0), |v| (v.Width.round() as u32, v.Height.round() as u32));
-        let colour = self.targets.first().copied().unwrap_or(0);
-        let depth = self.depth;
-        let pipeline = self.pipeline;
-        let tally = &mut self.render_size;
-        let target = tally.target((colour, depth), || {
-            let t = if depth != 0 { depth } else { colour };
-            if t == 0 {
-                (0, 0)
-            } else {
-                let (_, width, height, _, _) = crate::resource::brief(t as This);
-                (width.min(u64::from(u32::MAX)) as u32, height)
-            }
-        });
-        let upscaler = tally.upscaler(pipeline, || {
-            crate::render_size::upscaler_of(crate::pipeline::shader_hashes(pipeline as This))
-        });
-        tally.note(
-            crate::queue::presented(),
-            crate::render_size::Key { viewport, target, colour: colour != 0, depth: depth != 0, upscaler },
-        );
     }
 
     /// A descriptor a shader reads through a table: its host slot made if

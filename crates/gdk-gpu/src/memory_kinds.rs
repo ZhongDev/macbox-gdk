@@ -1,4 +1,4 @@
-//! mac: `MACBOX_MEMORY_KINDS=1` (off by default): the kinds of memory
+//! mac: `MACBOX_MEMORY_KINDS=1` (diagnostics builds): the kinds of memory
 //! the title asked `XMemVirtualAlloc` for (its protection, with the
 //! console's write-combining, uncached and GPU bits that the host call
 //! drops, and its XMem flags), and per kind the work our copies of it
@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{OnceLock, RwLock};
 
 pub fn on() -> bool {
+    if !cfg!(feature = "diagnostics") {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = crate::switch::on("MACBOX_MEMORY_KINDS");
@@ -79,15 +82,17 @@ thread_local! {
 }
 
 /// While the result lives, the marks this thread makes count as `why`.
-pub(crate) struct Marking(Why);
+pub(crate) struct Marking(Option<Why>);
 
 pub(crate) fn marking(why: Why) -> Marking {
-    Marking(WHY.with(|w| w.replace(why)))
+    Marking(cfg!(feature = "diagnostics").then(|| WHY.with(|w| w.replace(why))))
 }
 
 impl Drop for Marking {
     fn drop(&mut self) {
-        WHY.with(|w| w.set(self.0));
+        if let Some(why) = self.0 {
+            WHY.with(|w| w.set(why));
+        }
     }
 }
 

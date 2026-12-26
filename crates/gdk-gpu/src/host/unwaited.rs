@@ -928,8 +928,6 @@ impl Host {
         let mut seconds = 1;
         let pause = crate::descriptor::ahead::pause().filter(|_| working);
         let mut round = pause.map(|_| started);
-        // mac: how the wait ends (`MACBOX_WAIT_PROBE`; one load without it).
-        let mut probe = crate::wait_probe::Wait::start();
         let ran = || {
             // SAFETY: a plain query of our fence.
             let ran = unsafe { self.fence.GetCompletedValue() } >= value;
@@ -941,16 +939,12 @@ impl Host {
         // SAFETY: our fence and event.
         while unsafe { self.fence.GetCompletedValue() } < value {
             if round.is_some_and(|at| Instant::now() >= at) {
-                let at = Instant::now();
                 crate::descriptor::sync_heaps_ahead(&ran);
-                probe.round(at.elapsed());
                 round = pause.map(|pause| Instant::now() + pause);
                 continue;
             }
-            let slept = Instant::now();
             // SAFETY: as above.
-            let woke = unsafe { WaitForSingleObject(self.event, 2) };
-            probe.slept(slept.elapsed(), woke == windows::Win32::Foundation::WAIT_OBJECT_0);
+            unsafe { WaitForSingleObject(self.event, 2) };
             if started.elapsed().as_secs() >= seconds {
                 seconds *= 2;
                 // SAFETY: as above.
@@ -963,9 +957,7 @@ impl Host {
                 );
             }
         }
-        let took = started.elapsed();
-        probe.done(took);
-        took
+        started.elapsed()
     }
 
     /// A round of the heap sync ahead by our thread, if nothing holds the

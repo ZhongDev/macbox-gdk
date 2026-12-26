@@ -4441,7 +4441,7 @@ fn install() {
             for p in page..open_end {
                 crate::hot_pages::faulted(p);
             }
-            // mac: by the kind of memory (`MACBOX_MEMORY_KINDS`; one load without it).
+            // mac: by the kind of memory (`MACBOX_MEMORY_KINDS`; diagnostics builds).
             crate::memory_kinds::faulted(at);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);

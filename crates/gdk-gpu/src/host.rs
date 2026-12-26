@@ -6281,8 +6281,7 @@ impl Meter {
             crate::serial_clocks::log(report_frames);
             // mac: `MACBOX_LANDER` (nothing without it).
             lander::log(report_frames);
-            // mac: `MACBOX_WAIT_PROBE` and `MACBOX_MEMORY_KINDS` (nothing without them).
-            crate::wait_probe::log(report_frames);
+            // mac: `MACBOX_MEMORY_KINDS` (diagnostics; nothing without it).
             crate::memory_kinds::log(report_frames);
             // mac: `MACBOX_WHOLE_CHANGED` (nothing without it).
             crate::whole_changed::log(report_frames);

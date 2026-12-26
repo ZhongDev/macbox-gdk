@@ -1,4 +1,4 @@
-//! mac: `MACBOX_FLICKER_WATCH=1` (off by default): log lines for objects
+//! mac: `MACBOX_FLICKER_WATCH=1` (diagnostics builds): log lines for objects
 //! that go black for one frame while their shape is right.
 //! Two ways a draw reads nothing for one submission are told:
 //!
@@ -29,8 +29,12 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// Whether the watch is on: `MACBOX_FLICKER_WATCH=1`, read once.
+/// Whether the watch is on: `MACBOX_FLICKER_WATCH=1` in a diagnostics build,
+/// read once.
 pub(crate) fn on() -> bool {
+    if !cfg!(feature = "diagnostics") {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = rule(std::env::var("MACBOX_FLICKER_WATCH").ok().as_deref());

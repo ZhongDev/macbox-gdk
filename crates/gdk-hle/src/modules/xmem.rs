@@ -589,7 +589,7 @@ fn virtual_alloc(
             "XMemVirtualAlloc"
         );
     }
-    // mac: `MACBOX_MEMORY_KINDS` (one load without it).
+    // mac: `MACBOX_MEMORY_KINDS` (diagnostics builds).
     if !at.is_null() && gdk_gpu::memory_kinds() {
         gdk_gpu::memory_kind_region(at as usize, size, asked, flags);
     }

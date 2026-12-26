@@ -104,10 +104,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             .entry(*full.as_bytes())
             .or_insert_with(|| {
                 created = true;
-                // mac: upscaler programs (`crate::render_size`; nothing
-                // while `MACBOX_RENDER_SIZE_LOG` is off).
-                #[cfg(windows)]
-                crate::render_size::note_program(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
@@ -1014,16 +1010,6 @@ pub(crate) fn held_back(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn of_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
-}
-
-/// mac: the title pipeline's shader hashes, as logged
-/// (`crate::render_size`).
-#[cfg(windows)]
-pub(crate) fn shader_hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
-    (!this.is_null())
-        .then(|| pipeline(this))
-        .into_iter()
-        .flat_map(|p: &'a Pipeline| p.shaders.iter().map(|s| s.hash.as_str()))
 }
 
 /// The acceleration-structure builder's file name.

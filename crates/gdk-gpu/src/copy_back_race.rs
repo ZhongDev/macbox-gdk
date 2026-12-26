@@ -1,5 +1,5 @@
 //! mac: title writes that land inside a copy-back's window
-//! (`MACBOX_COPY_BACK_RACE_COUNT=1`, a count only, off by default;
+//! (`MACBOX_COPY_BACK_RACE_COUNT=1`, a count only, diagnostics builds;
 //! `internal notes`). After a submission, `crate::shadow` reads a
 //! page of title memory, writes the copy's bytes over it, and makes it
 //! read-only again; the title's threads may write the page in between,
@@ -19,7 +19,7 @@
 //!   title's write), so the title's write is gone from both.
 //!
 //! Nothing written changes. Unset, the copy-back asks [`on`] once a call
-//! (a loaded flag) and does nothing more.
+//! (a loaded flag; a constant without diagnostics) and does nothing more.
 //!
 //! Plain std, so its tests run everywhere.
 
@@ -32,11 +32,14 @@ use std::sync::{Mutex, OnceLock};
 /// The unit tracked and copied back: 64 KiB, the console's page.
 const PAGE: usize = 64 << 10;
 
-/// Whether the count is on (`MACBOX_COPY_BACK_RACE_COUNT=1`).
+/// Whether the count is on (`MACBOX_COPY_BACK_RACE_COUNT=1`, diagnostics).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
     if let Some(on) = tests::FORCED.with(std::cell::Cell::get) {
         return on;
+    }
+    if !cfg!(feature = "diagnostics") {
+        return false;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
