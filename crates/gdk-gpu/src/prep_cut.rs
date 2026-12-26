@@ -249,6 +249,41 @@ pub(crate) fn take_turns(next: &std::sync::atomic::AtomicUsize, n: usize, run: &
     }
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    /// Pieces this thread ran in rounds of its own ([`share`]).
+    pub(crate) static OWN_PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `run(i)` for each `i` below `n`, each once, on this thread and rayon's
+/// workers, `threads` in all; the results in order. A parallel iterator would
+/// leave everything to the workers and put a thread outside rayon's pool, such
+/// as the title's submitting one, to sleep until they are done. A panic in a
+/// piece is a panic here, after the other threads are done.
+#[cfg(windows)]
+pub(crate) fn share<T: Send + Sync>(threads: usize, n: usize, run: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if !crate::mac_switches::submitter_helps() {
+        use rayon::prelude::*;
+        return (0..n).into_par_iter().map(&run).collect();
+    }
+    let done: Vec<OnceLock<T>> = (0..n).map(|_| OnceLock::new()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let piece = |i: usize| {
+        done[i].get_or_init(|| run(i));
+    };
+    rayon::in_place_scope(|s| {
+        for _ in 1..threads.min(n) {
+            s.spawn(|_| {
+                take_turns(&next, n, &piece);
+            });
+        }
+        let _own = take_turns(&next, n, &piece);
+        #[cfg(test)]
+        OWN_PIECES.set(OWN_PIECES.get() + _own);
+    });
+    done.into_iter().map(|d| d.into_inner().expect("every piece ran")).collect()
+}
+
 /// Upload list (`MACBOX_PREP_GATHER`): a generation that changes whenever
 /// what a walk of the heaps' textures finds can change other than through
 /// what is looked at each time: a heap gains or loses a texture, a host
@@ -297,6 +332,44 @@ pub(crate) mod tests {
         });
         assert_eq!(ran, 100);
         assert!(seen.iter().all(|n| n.load(Relaxed) == 1));
+    }
+
+    /// The thread that asks works too, instead of sleeping until the workers
+    /// are done, and gets every piece's result in its place.
+    #[cfg(windows)]
+    #[test]
+    fn a_shared_rounds_caller_works_too() {
+        let here = std::thread::current().id();
+        let ran: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
+        let out = share(4, ran.len(), |i| {
+            ran[i].fetch_add(1, Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            (i, std::thread::current().id())
+        });
+        assert!(ran.iter().all(|n| n.load(Relaxed) == 1));
+        assert!(out.iter().enumerate().all(|(at, &(i, _))| at == i), "results out of order");
+        assert!(out.iter().any(|&(_, by)| by == here), "the caller ran no piece");
+        let threads: std::collections::HashSet<_> = out.iter().map(|&(_, by)| by).collect();
+        assert!(threads.len() > 1 && threads.len() <= 4, "{} threads", threads.len());
+        assert!(share(4, 0, |i| i).is_empty());
+        // From a worker too, whose pieces may share again.
+        let sums = share(4, 8, |i| share(4, 4, |j| i * j).into_iter().sum::<usize>());
+        assert_eq!(sums, (0..8).map(|i| i * 6).collect::<Vec<_>>());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_panic_in_a_shared_round_is_the_callers_and_the_next_one_runs() {
+        for bad in [0usize, 13, 63] {
+            let out = std::panic::catch_unwind(|| {
+                share(4, 64, |i| {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    assert_ne!(i, bad);
+                })
+            });
+            assert!(out.is_err(), "the panic of piece {bad} came out");
+            assert_eq!(share(4, 64, |i| i), (0..64).collect::<Vec<_>>());
+        }
     }
 
     #[test]
