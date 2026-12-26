@@ -10,9 +10,11 @@
 #   MACBOX_GPU=d3d12 tools/macos/run.sh run --execute /path/to/your/title.exe
 #
 # POSIX paths (/...) in arguments (before `--`) and MACBOX_* path variables
-# are converted to Wine Z:\... paths automatically.
+# are converted to Wine Z:\... paths automatically. So is an argument after the
+# first that names a file in the folder run.sh is called from.
 # MACBOX_DIAGNOSTICS=1 builds with the diagnostics Cargo feature.
 set -e
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 TARGET=x86_64-pc-windows-gnullvm
@@ -169,7 +171,9 @@ d WINEMSYNC 1
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export ROSETTA_ADVERTISE_AVX=1
 
-# Convert leading POSIX path arguments (before `--`) to Wine Z:\... paths.
+# Convert leading POSIX path arguments (before `--`) to Wine Z:\... paths,
+# relative ones from the caller's folder: this script has left it. The first
+# argument is the command, whatever files lie there.
 pass_raw=0
 count=$#
 i=0
@@ -181,6 +185,10 @@ while [ "$i" -lt "$count" ]; do
         pass_raw=1
         set -- "$@" "$arg"
     elif [ "$pass_raw" -eq 0 ]; then
+        case "$arg" in
+            /* | -*) ;;
+            *) [ "$i" -eq 1 ] || [ ! -f "$CALLER/$arg" ] || arg="$CALLER/$arg" ;;
+        esac
         set -- "$@" "$(winpath "$arg")"
     else
         set -- "$@" "$arg"
