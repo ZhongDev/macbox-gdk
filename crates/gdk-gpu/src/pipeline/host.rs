@@ -24,7 +24,7 @@ pub(crate) struct GraphicsState {
     pub(crate) sample_mask: u32,
     pub(crate) rasterizer: D3D12_RASTERIZER_DESC,
     pub(crate) depth: D3D12_DEPTH_STENCIL_DESC,
-    depth_bounds: bool,
+    pub(super) depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
     pub(crate) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     names: Vec<CString>,
