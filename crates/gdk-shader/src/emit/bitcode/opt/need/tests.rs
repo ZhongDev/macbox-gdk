@@ -5,6 +5,7 @@
 
 use super::super::check::{self, SEEDS};
 use super::super::{ALL, Attr, Cast, Ty};
+use super::cached::barriers;
 use super::*;
 
 /// A small random number generator (splitmix64).
@@ -869,4 +870,31 @@ fn a_part_of_a_condition_of_no_consequence_still_reads_what_it_did() {
     let caught = std::panic::catch_unwind(|| settled(make));
     BROKEN.set(Broken::No);
     assert!(caught.is_err());
+}
+
+/// [`barriers`]: a value handed over that is loaded, in a later block too,
+/// one that is not, and a barrier right after another.
+#[test]
+fn barriers_nothing_needs_are_counted() {
+    let mut k = Kit::new();
+    let (x, zero) = (k.input(0), k.m.i32(0));
+    let array = k.m.array(2, k.i32t);
+    let [read, unread, own] = ["exchange0", "exchange1", "lds"].map(|name| match name {
+        "lds" => k.shared,
+        _ => k.m.global(name, array, 3),
+    });
+    for slots in [read, unread, own] {
+        let at = k.m.element(k.b, slots, zero);
+        k.m.store(k.b, at, x);
+        k.op(k.barrier, 80, &[]);
+    }
+    k.op(k.barrier, 80, &[]);
+    let c = k.bit_of(x, 0);
+    k.when(c, |k| {
+        let at = k.m.element(k.b, read, zero);
+        let x = k.m.load(k.b, at);
+        k.store(1, x);
+        k.op(k.barrier, 80, &[]);
+    });
+    assert_eq!(barriers(&k.end()), [5, 1, 1]);
 }
