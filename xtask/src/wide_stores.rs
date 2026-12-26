@@ -4,7 +4,7 @@
 //! Rosetta 2 stops ("unexpectedly need to EmulateForward on a synchronous
 //! exception") when a 32-byte store begins in writable memory and faults in
 //! the next page, which fault tracking makes happen (docs/macos.md, "Plain
-//! 256-bit stores into protected pages stop Rosetta too"). The loader
+//! 256-bit stores and fault tracking"). The loader
 //! rewrites each listed store as a jump to a trampoline that stores the two
 //! 128-bit halves. This finds the stores with `llvm-objdump` and prints the
 //! list; nothing of the title is in it but offsets and lengths.
