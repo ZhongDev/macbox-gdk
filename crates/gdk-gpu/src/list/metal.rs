@@ -5864,6 +5864,40 @@ mod tests {
         }
     }
 
+    /// `MACBOX_TEXTURE_BACK` `linear`: a clear of a linear target is in its
+    /// title memory once the list has run; without the word it stays out.
+    #[test]
+    fn a_linear_target_lands_in_title_memory_in_linear_mode() {
+        let name = "a_linear_target_lands_in_title_memory_in_linear_mode";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        let forced = crate::texback::ForcedMapped::new(false);
+        for linear in [false, true] {
+            forced.set_linear(linear);
+            let target = crate::resource::test_target(64, 64, 28, 1);
+            let (_, at, size) = crate::resource::title_texture(target).expect("its memory");
+            // SAFETY: the target's title memory.
+            unsafe { std::ptr::write_bytes(at as *mut u8, 0xcd, size) };
+            let slot = [0u64; 16];
+            crate::descriptor::create_rtv(null, target, null.cast(), slot.as_ptr() as u64);
+            clear_rtv(list.list, slot.as_ptr() as u64, &[1.0, 0.0, 0.0, 1.0], 0, null.cast());
+            // SAFETY: the list made above.
+            let recorded = unsafe { &*list.list.cast::<List>() }.metal.lock().unwrap().take();
+            let mut r = recorded.expect("something recorded");
+            r.close();
+            for segment in &r.done {
+                let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                crate::texback::land_all_metal(&segment.texbacks);
+            }
+            // SAFETY: as above; its rows of 64 texels follow each other.
+            let texels = unsafe { std::slice::from_raw_parts(at as *const u32, 64 * 64) };
+            let want = if linear { 0xff00_00ff } else { 0xcdcd_cdcd };
+            assert_eq!(texels.iter().position(|&t| t != want), None, "linear: {linear}");
+        }
+        assert_eq!(m.errors(), 0);
+    }
+
     /// A pass has its targets' sample count, or none if they differ.
     #[test]
     fn a_pass_takes_the_sample_count_its_targets_share() {

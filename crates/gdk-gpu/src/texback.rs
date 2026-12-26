@@ -81,6 +81,15 @@
 //! each texture's first such `Map` is told once per shape, format and
 //! layout with whether it would land ([`mapped_to_read`]).
 //!
+//! `linear` in the list (`MACBOX_TEXTURE_BACK=1,linear`; off by default)
+//! adds, whatever their kind, the 2D textures of one sample the title laid
+//! out linearly and lets the GPU write (`crate::resource::linear_target`):
+//! linear costs the GPU, so such a texture is usually meant for the CPU. A
+//! landing writes all of it, also over what the CPU wrote where the GPU
+//! drew nothing. While the switch is on without the word, the first such
+//! texture of each kind the GPU writes, or gets an unordered view of, is
+//! told: that is what the word would add.
+//!
 //! With the frame line ([`log`]): textures landed per frame, their
 //! megabytes and milliseconds (part of the frame line's "copying back"
 //! time), the copies recorded and the landings skipped; with
@@ -107,15 +116,19 @@ pub(crate) type Kind = (u64, u32, u32);
 const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
 
 /// What `MACBOX_TEXTURE_BACK` names: the kinds copied back, and whether
-/// textures the title maps to read are too (`mapped`).
+/// textures the title maps to read (`mapped`) and linear ones the GPU
+/// writes (`linear`) are too.
 #[derive(Debug, Default, PartialEq)]
 struct Switch {
     kinds: Vec<Kind>,
     mapped: bool,
+    linear: bool,
 }
 
 /// The word that adds textures the title maps to read.
 const MAPPED: &str = "mapped";
+/// The word that adds linear textures the GPU writes.
+const LINEAR: &str = "linear";
 
 /// A `<width>x<height>f<DXGI format>` entry.
 fn kind(entry: &str) -> Option<Kind> {
@@ -128,7 +141,8 @@ fn kind(entry: &str) -> Option<Kind> {
 
 /// What value `value` of `MACBOX_TEXTURE_BACK` names (none: off), or the
 /// first entry not understood. In a list, `1` (or `on`) stands for the
-/// water's kinds and `mapped` adds textures the title maps to read.
+/// water's kinds, `mapped` adds textures the title maps to read and
+/// `linear` linear ones the GPU writes.
 fn parse(value: Option<&str>) -> Result<Switch, String> {
     let value = value.map(str::trim).unwrap_or_default();
     let mut switch = Switch::default();
@@ -138,6 +152,10 @@ fn parse(value: Option<&str>) -> Result<Switch, String> {
     for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         if entry.eq_ignore_ascii_case(MAPPED) {
             switch.mapped = true;
+            continue;
+        }
+        if entry.eq_ignore_ascii_case(LINEAR) {
+            switch.linear = true;
             continue;
         }
         let named: Vec<Kind> = if entry == "1" || entry.eq_ignore_ascii_case("on") {
@@ -168,12 +186,17 @@ fn describe(&(w, h, f): &Kind) -> String {
 /// The line said at start when the switch is on.
 fn start_line(switch: &Switch) -> String {
     let kinds: Vec<String> = switch.kinds.iter().map(describe).collect();
-    let mapped = "textures the title maps to read (MACBOX_TEXTURE_BACK mapped)";
-    let which = match (kinds.is_empty(), switch.mapped) {
-        (true, _) => mapped.to_owned(),
-        (false, true) => format!("{mapped} and these kinds: {}", kinds.join(", ")),
-        (false, false) => format!("these kinds: {}", kinds.join(", ")),
-    };
+    let mut which = Vec::new();
+    if switch.mapped {
+        which.push("textures the title maps to read (MACBOX_TEXTURE_BACK mapped)".to_owned());
+    }
+    if switch.linear {
+        which.push("linear textures (MACBOX_TEXTURE_BACK linear)".to_owned());
+    }
+    if !kinds.is_empty() {
+        which.push(format!("these kinds: {}", kinds.join(", ")));
+    }
+    let which = which.join(" and ");
     format!(
         "MACBOX_TEXTURE_BACK: shaders' writes to {which} are copied back into title memory once their list has run"
     )
@@ -199,8 +222,8 @@ fn switch() -> &'static Switch {
                 value = value.as_deref().unwrap_or_default(),
                 entry,
                 "MACBOX_TEXTURE_BACK takes kinds as <width>x<height>f<format> separated by commas \
-                 (the water's: {WATER}), 1 for those, and `mapped` for textures the title maps to \
-                 read: nothing is copied back"
+                 (the water's: {WATER}), 1 for those, `mapped` for textures the title maps to \
+                 read and `linear` for linear ones the GPU writes: nothing is copied back"
             );
             Switch::default()
         })
@@ -221,7 +244,11 @@ fn kinds() -> &'static [Kind] {
 #[cfg(test)]
 static FORCED_MAPPED: AtomicBool = AtomicBool::new(false);
 
-/// A test's hold on mapped mode: the tests that set it run one at a time,
+/// Tests: linear mode on, whatever the environment ([`ForcedMapped`]).
+#[cfg(test)]
+static FORCED_LINEAR: AtomicBool = AtomicBool::new(false);
+
+/// A test's hold on mapped and linear mode: the tests that set it run one at a time,
 /// and it is back to the environment's when the hold goes.
 #[cfg(test)]
 pub(crate) struct ForcedMapped(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
@@ -240,12 +267,18 @@ impl ForcedMapped {
     pub(crate) fn set(&self, on: bool) {
         FORCED_MAPPED.store(on, Ordering::Relaxed);
     }
+
+    /// Turns linear mode on or off.
+    pub(crate) fn set_linear(&self, on: bool) {
+        FORCED_LINEAR.store(on, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
 impl Drop for ForcedMapped {
     fn drop(&mut self) {
         self.set(false);
+        self.set_linear(false);
     }
 }
 
@@ -259,9 +292,19 @@ pub(crate) fn mapped() -> bool {
     switch().mapped
 }
 
+/// Whether GPU writes to linear textures are copied back
+/// (`MACBOX_TEXTURE_BACK=1,linear`; off by default).
+fn linear() -> bool {
+    #[cfg(test)]
+    if FORCED_LINEAR.load(Ordering::Relaxed) {
+        return true;
+    }
+    switch().linear
+}
+
 /// Whether some texture is copied back.
 pub(crate) fn on() -> bool {
-    !kinds().is_empty() || mapped()
+    !kinds().is_empty() || mapped() || linear()
 }
 
 /// Says what is copied back, once, when the host device is ready.
@@ -656,7 +699,7 @@ fn tile_all(
 }
 
 /// Whether this is the first time `kind` is told about as `what` (0: seen,
-/// 1: refused).
+/// 1: refused, 2: linear and left out).
 #[cfg(windows)]
 fn first_time(kind: Kind, what: u8) -> bool {
     static TOLD: Mutex<Vec<(Kind, u8)>> = Mutex::new(Vec::new());
@@ -669,13 +712,30 @@ fn first_time(kind: Kind, what: u8) -> bool {
 }
 
 /// Whether title texture `resource` is of a kind copied back, or (mapped
-/// mode) the title mapped it to read (while the switch is off: one stored
-/// value looked at).
+/// mode) the title mapped it to read, or (linear mode) it is a linear one
+/// the GPU writes (while the switch is off: stored values looked at).
 #[cfg(windows)]
 pub(crate) fn wanted(resource: This) -> bool {
     on() && crate::resource::texture_kind(resource).is_some_and(|kind| {
-        copied_back(kind) || (mapped() && crate::resource::read_mapped(resource))
+        copied_back(kind) || (mapped() && crate::resource::read_mapped(resource)) || linear_wanted(resource, kind)
     })
+}
+
+/// Whether `resource` is copied back as a linear texture; one left out as
+/// the switch has no `linear` is told once per kind.
+#[cfg(windows)]
+fn linear_wanted(resource: This, kind: Kind) -> bool {
+    if !crate::resource::linear_target(resource) {
+        return false;
+    }
+    if !linear() && first_time(kind, 2) {
+        tracing::info!(
+            kind = describe(&kind),
+            ?resource,
+            "a linear texture the GPU writes is not copied back (MACBOX_TEXTURE_BACK has no `linear`)"
+        );
+    }
+    linear()
 }
 
 /// Whether a heap slot viewing title texture `resource` for unordered
@@ -717,8 +777,8 @@ pub(crate) fn mapped_to_read(resource: This) {
         "not copied back: not a 2D texture of one sample"
     } else if !layout.is_some_and(|l| l.addressable()) {
         "not copied back: its layout cannot be tiled"
-    } else if mapped() {
-        "GPU writes to it are copied back (MACBOX_TEXTURE_BACK mapped)"
+    } else if wanted(resource) {
+        "GPU writes to it are copied back (MACBOX_TEXTURE_BACK mapped or linear)"
     } else {
         "GPU writes to it are not copied back (MACBOX_TEXTURE_BACK has no `mapped`)"
     };
@@ -1287,6 +1347,7 @@ mod tests {
             Ok(Switch {
                 kinds,
                 mapped: false,
+                linear: false
             })
         };
         for off in [None, Some(""), Some(" 0 "), Some("OFF")] {
@@ -1316,21 +1377,24 @@ mod tests {
             parse(Some("1,mapped")),
             Ok(Switch {
                 kinds: water.clone(),
-                mapped: true
+                mapped: true,
+                linear: false
             })
         );
         assert_eq!(
             parse(Some(" MAPPED , on ")),
             Ok(Switch {
                 kinds: water.clone(),
-                mapped: true
+                mapped: true,
+                linear: false
             })
         );
         assert_eq!(
             parse(Some("mapped")),
             Ok(Switch {
                 kinds: Vec::new(),
-                mapped: true
+                mapped: true,
+                linear: false
             })
         );
         assert_eq!(
@@ -1341,15 +1405,47 @@ mod tests {
                     water.into_iter().filter(|k| *k != (64, 64, 16)).collect()
                 ]
                 .concat(),
-                mapped: true
+                mapped: true,
+                linear: false
             })
         );
+        let linear = parse(Some("Linear,64x64f16")).unwrap();
+        assert!(linear.linear && !linear.mapped && linear.kinds == [(64, 64, 16)]);
         assert_eq!(parse(Some("1,maped")), Err("maped".into()));
         assert_eq!(
             parse(Some("mapped,0")),
             Err("0".into()),
             "0 turns it off only alone"
         );
+    }
+
+    /// `linear`: a linear texture the GPU may write is wanted back whatever
+    /// its kind; a tiled one, and a linear one it may not write, are not.
+    /// Without the word none is, and the first of a kind is told.
+    #[cfg(windows)]
+    #[test]
+    fn a_linear_target_is_wanted_back_in_linear_mode() {
+        const RGBA8_UNORM: u32 = 28;
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        let forced = ForcedMapped::new(true);
+        let made = |layout, flags| crate::resource::test_texture_flagged(48, 24, RGBA8_UNORM, layout, 1, 1, flags);
+        let linear = [made(1, TARGET), made(0x100, UNORDERED)];
+        let others = [made(3, TARGET), made(0x109, UNORDERED), made(1, 0)];
+        for on in [false, true] {
+            forced.set_linear(on);
+            assert_eq!(others.map(wanted), [false; 3], "linear: {on}");
+            assert_eq!(linear.map(wanted), [on; 2], "linear: {on}");
+        }
+        assert!(!first_time((48, 24, RGBA8_UNORM), 2), "told while the word was missing");
+        // The word alone is enough.
+        forced.set(false);
+        assert!(on() && linear.map(slot_watched) == [true; 2]);
+        forced.set_linear(false);
+        assert_eq!(linear.map(wanted), [false; 2]);
+        for r in linear.into_iter().chain(others) {
+            crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+        }
     }
 
     #[test]
@@ -1366,6 +1462,8 @@ mod tests {
         assert!(line.contains("textures the title maps to read (MACBOX_TEXTURE_BACK mapped) and these kinds: 128x128 f36"), "{line}");
         let line = start_line(&parse(Some("mapped")).unwrap());
         assert!(line.contains("writes to textures the title maps to read (MACBOX_TEXTURE_BACK mapped) are copied back"), "{line}");
+        let line = start_line(&parse(Some("linear")).unwrap());
+        assert!(line.contains("writes to linear textures (MACBOX_TEXTURE_BACK linear) are copied back"), "{line}");
     }
 
     /// A `Map` reads unless its read range is empty: null reads all of it;
