@@ -2,6 +2,8 @@
 
 mod gdk_slots;
 mod policy;
+#[cfg(test)]
+mod switches;
 mod wide_stores;
 
 use std::path::{Path, PathBuf};
