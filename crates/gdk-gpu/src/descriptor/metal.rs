@@ -807,22 +807,23 @@ impl MetalHeap {
         }
     }
 
-    /// Scans `ranges` and balances the resulting changed slots across Rayon
-    /// workers along 256-slot stripe boundaries so dense dirty pages never
-    /// stack onto a single worker while sibling workers scan clean pages.
+    /// Scans `ranges` and balances the resulting changed slots across this
+    /// thread and Rayon's workers along 256-slot stripe boundaries so dense
+    /// dirty pages never stack onto a single worker while sibling workers scan
+    /// clean pages.
     pub(crate) fn sync_ranges_parallel(&self, ranges: &[(u32, u32)], slots_n: u64, start: u64, step: u64) {
         if ranges.is_empty() {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 32_768 && ranges.len() >= 8 {
-            use rayon::prelude::*;
+        // One thread looks through 131,072 slots in the time it takes to bring
+        // the others in (`span_bench`).
+        let alone = if crate::mac_switches::submitter_helps() { 131_072 } else { 32_767 };
+        let (changed, scanned) = if slots_n > alone && ranges.len() >= 8 {
             let workers = rayon::current_num_threads().clamp(1, 6);
-            let chunk = ranges.len().div_ceil(workers);
-            let parts: Vec<(Vec<(u32, u64)>, u64)> = ranges
-                .par_chunks(chunk)
-                .map(|slice| self.scan_changed_ranges(slice, start, step))
-                .collect();
+            let chunks: Vec<&[(u32, u32)]> = ranges.chunks(ranges.len().div_ceil(workers)).collect();
+            let parts =
+                crate::prep_cut::share(workers, chunks.len(), |i| self.scan_changed_ranges(chunks[i], start, step));
             let total_changed: usize = parts.iter().map(|(c, _)| c.len()).sum();
             let mut merged = Vec::with_capacity(total_changed);
             let mut total_scanned = 0u64;
@@ -842,7 +843,6 @@ impl MetalHeap {
         }
         let t0 = timed.then(std::time::Instant::now);
         if changed.len() >= 256 {
-            use rayon::prelude::*;
             let workers = rayon::current_num_threads().clamp(1, 6);
             let target = changed.len().div_ceil(workers).max(64);
             let mut slices: Vec<&[(u32, u64)]> = Vec::with_capacity(workers);
@@ -861,7 +861,7 @@ impl MetalHeap {
                 pos = end;
             }
             if slices.len() >= 2 {
-                slices.par_iter().for_each(|slice| self.sync_changed(slice));
+                crate::prep_cut::share(workers, slices.len(), |i| self.sync_changed(slices[i]));
             } else {
                 self.sync_changed(&changed);
             }
@@ -4365,6 +4365,63 @@ mod tests {
         let _ = go.send(());
         crate::metal::memory::wait_for_serial(queue::pending_token());
         assert_eq!(clear_two(), 0, "it is done");
+    }
+
+    /// The thread that syncs a heap looks for changed slots and makes some of
+    /// them itself, instead of sleeping until rayon's workers did, and the
+    /// entries are those one thread alone makes.
+    #[test]
+    fn a_heap_synced_by_several_threads_is_the_one_a_single_thread_makes() {
+        const SLOTS: u32 = 40_960;
+        let name = "a_heap_synced_by_several_threads_is_the_one_a_single_thread_makes";
+        let (Some(shared), Some(alone)) = (MetalHeap::new(false, SLOTS), MetalHeap::new(false, SLOTS)) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let fresh = |bytes: usize| {
+            // SAFETY: a fresh allocation of ours.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            at as u64
+        };
+        let (at, slots) = (fresh(1 << 20), fresh(SLOTS as usize * 32));
+        crate::metal::memory::wrap(at as usize, 1 << 20);
+        let ranges: Vec<(u32, u32)> = (0..SLOTS / 512).map(|r| (r * 512, (r + 1) * 512)).collect();
+        let own = || crate::prep_cut::OWN_PIECES.get();
+        let mut made = [0; 2];
+        for round in 0..20u32 {
+            // Two of three slots change, some of them to no view.
+            for i in (0..SLOTS).filter(|i| (i + round) % 3 != 0) {
+                let view = super::super::View::Constant(at + u64::from((i * 7 + round) % 4000) * 256, 256);
+                let [index, generation] = super::super::inline::words(&view, false).expect("a view its record holds");
+                let tag = if (i + round) % 11 == 0 { 0 } else { VIEW_TAG };
+                // SAFETY: inside the slots.
+                unsafe { ((slots + u64::from(i) * 32) as *mut [u32; 3]).write([tag, index, generation]) };
+            }
+            // Too few slots to look for the changed ones on several threads.
+            let before = own();
+            shared.sync_ranges_parallel(&ranges, u64::from(SLOTS), slots, 32);
+            made[0] += own() - before;
+            alone.sync_ranges(&ranges, slots, 32);
+            for i in 0..SLOTS as usize {
+                // SAFETY: inside the entries.
+                let [a, b] = [&shared, &alone].map(|h| unsafe { h.entries.add(i).read() });
+                assert_eq!((a.gpu, a.metadata), (b.gpu, b.metadata), "slot {i}, round {round}");
+            }
+            // Nothing left to make: only the looking.
+            let before = own();
+            shared.sync_ranges_parallel(&ranges, u64::from(SLOTS), slots, 32);
+            assert_eq!(own(), before, "{SLOTS} slots are looked through by one thread");
+            shared.sync_ranges_parallel(&ranges, u64::MAX, slots, 32);
+            made[1] += own() - before;
+        }
+        crate::metal::memory::unwrap(at as usize, 0);
+        drop((shared, alone));
+        for at in [at, slots] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+        assert!(made[0] > 0, "the syncing thread made no slots");
+        assert!(made[1] > 0, "the syncing thread looked for no changed slots");
     }
 
     /// A slot made from a wrap, cleared, asked about (`has_live_uses`, as

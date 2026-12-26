@@ -261,6 +261,10 @@ mod atomics64_bench;
 // (ignored by default).
 #[cfg(all(windows, test))]
 mod heap_bench;
+// mac: times the detiling of a submission's changed textures on the Metal
+// backend (ignored by default).
+#[cfg(all(windows, test))]
+mod upload_bench;
 // mac: times drawing into and reading render targets by their texture usage
 // (ignored by default).
 #[cfg(all(windows, test, macbox_dxc_metal))]

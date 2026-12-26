@@ -126,6 +126,32 @@ pub(crate) fn order_arguments() -> bool {
     })
 }
 
+/// Whether the thread that submits does a part of the work it shares with
+/// rayon's workers itself (`crate::prep_cut::share`): by default.
+/// `MACBOX_SUBMITTER_HELPS=0`: it sleeps until they are done, as before. Not a
+/// translation switch.
+#[cfg(windows)]
+pub(crate) fn submitter_helps() -> bool {
+    #[cfg(test)]
+    if SUBMITTER_SLEEPS.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_SUBMITTER_HELPS").ok().as_deref().map(str::trim), true);
+        if !on {
+            tracing::info!("MACBOX_SUBMITTER_HELPS=0: the thread that submits sleeps while rayon's workers mirror descriptors and detile textures");
+        }
+        on
+    })
+}
+
+/// `MACBOX_SUBMITTER_HELPS=0` for all threads, the benchmarks'
+/// (`crate::descriptor::span_bench`, `crate::upload_bench`) and that of every
+/// other upload pass of `crate::metal::texture`'s tests.
+#[cfg(all(test, windows))]
+pub(crate) static SUBMITTER_SLEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(all(test, windows))]
 thread_local! {
     /// [`empty_dispatches`] is on for lists this thread records.
