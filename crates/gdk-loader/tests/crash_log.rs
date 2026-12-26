@@ -15,6 +15,7 @@ const TEST_THROW_LOG: &str = "MACBOX_TEST_THROW_LOG";
 const TEST_TRACE_LOG: &str = "MACBOX_TEST_TRACE_LOG";
 const TEST_TRACE_CODE: &str = "MACBOX_TEST_TRACE_CODE";
 const TEST_GONE_LOG: &str = "MACBOX_TEST_GONE_STDERR_LOG";
+const TEST_HEAP_LOG: &str = "MACBOX_TEST_HEAP_LOCKED_LOG";
 const TEST_PRINT_LOG: &str = "MACBOX_TEST_FAULT_IN_PRINT_LOG";
 
 #[test]
@@ -175,6 +176,59 @@ fn an_unhandled_fault_is_logged_when_stderr_is_gone() {
     );
     assert!(report.contains("(write 0x8: "), "{report}");
     assert!(!report.contains("panic on thread"), "{report}");
+}
+
+/// A fault while another thread holds the process heap's lock: the report,
+/// which allocates, never ends, but its first line is out before that.
+#[test]
+fn a_fault_with_the_heap_locked_leaves_a_line() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock};
+
+    if let Some(log) = std::env::var_os(TEST_HEAP_LOG) {
+        static LOCKED: AtomicBool = AtomicBool::new(false);
+        gdk_loader::log_crashes_to(PathBuf::from(log));
+        gdk_loader::report_crashes();
+        std::thread::spawn(|| {
+            // SAFETY: the process's own heap; the parent ends this process.
+            assert_ne!(unsafe { HeapLock(GetProcessHeap()) }, 0);
+            LOCKED.store(true, Ordering::Release);
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        while !LOCKED.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        // SAFETY: faults on purpose, writing address 8.
+        unsafe { std::ptr::write_volatile(std::ptr::without_provenance_mut::<u64>(8), 1) };
+        unreachable!("the write faults");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_fault_with_the_heap_locked_leaves_a_line", "--nocapture"])
+        .env(TEST_HEAP_LOG, dir.path().join("heap.log"))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    let (tell, told) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            if line.contains("exception 0xc0000005 on thread ") {
+                let _ = tell.send(line);
+            }
+        }
+    });
+    let line = told.recv_timeout(Duration::from_secs(20));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    let line = line.expect("no line of the fault on stderr");
+    assert!(line.contains(" at 0x"), "{line}");
 }
 
 /// A thread that faults inside a print of its own has std's stderr borrowed,

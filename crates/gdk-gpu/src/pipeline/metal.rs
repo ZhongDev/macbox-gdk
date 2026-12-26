@@ -291,6 +291,9 @@ fn write_mask(m: u8) -> u64 {
     u64::from(m & 1) << 3 | u64::from(m & 2) << 1 | u64::from(m & 4) >> 1 | u64::from(m & 8) >> 3
 }
 
+/// A pipeline asked for the depth bounds test, which is not built here.
+static DEPTH_BOUNDS_TOLD: std::sync::Once = std::sync::Once::new();
+
 /// The targets, blending, depth state and raster state of `g`.
 fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster), &'static str> {
     let mut t = RenderTargets { samples: u64::from(g.samples.Count.max(1)), ..Default::default() };
@@ -324,6 +327,11 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         QUADS | RECTANGLES => 3,
         _ => return Err("a topology Metal has not"),
     };
+    if g.depth_bounds {
+        DEPTH_BOUNDS_TOLD.call_once(|| {
+            tracing::warn!("metal: a pipeline asks for the depth bounds test, which this backend does not do: its draws are not limited by depth (logged once)");
+        });
+    }
     let d = &g.depth;
     let depth_on = d.DepthEnable.as_bool() && t.depth != 0;
     let stencil_on = d.StencilEnable.as_bool() && stencil_target;
@@ -727,6 +735,21 @@ mod tests {
         assert_eq!((r.cull, r.winding, r.clip), (0, 1, 0));
         // D3D12's default blend: one, zero, add, every channel.
         assert_eq!(t.blend[0], blend_word(false, [1, 0, 0], [1, 0, 0], 15));
+    }
+
+    #[test]
+    fn a_pipeline_asking_for_depth_bounds_is_told() {
+        #[repr(C, align(8))]
+        struct Depth1(u32, D3D12_DEPTH_STENCIL_DESC1);
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        for asked in [false, true] {
+            let depth = Depth1(21, D3D12_DEPTH_STENCIL_DESC1 { DepthBoundsTestEnable: asked.into(), ..Default::default() });
+            // SAFETY: a whole subobject of kind 21.
+            unsafe { g.read(21, std::ptr::from_ref(&depth).cast()) };
+            assert!(graphics(&g).is_ok());
+            assert_eq!(DEPTH_BOUNDS_TOLD.is_completed(), asked);
+        }
     }
 
     #[test]

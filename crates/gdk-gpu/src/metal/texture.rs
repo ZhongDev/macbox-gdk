@@ -972,7 +972,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 pending.push(PendingTracked { tex: t, memory, len, tried, mip_needed });
             } else {
                 let sum = sampled_sum(memory, len);
-                if tried && !mip_needed && t.sum.load(Ordering::Relaxed) == sum {
+                if tried && t.holds(sum, mip_needed) {
                     continue;
                 }
                 if t.uploading.swap(true, Ordering::Acquire) {
@@ -2293,8 +2293,9 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
 /// A checksum of `len` bytes at `at`: a word every 256 bytes of a kernel
 /// copy of them (the title may unmap the memory meanwhile; the copy fails
 /// instead of faulting; reading word by word through the kernel cost tens
-/// of ms per texture); 1 for memory not all there. Only for memory the
-/// write watch does not track.
+/// of ms per texture). Odd, but even while some of its pages cannot be read:
+/// then of those that can, and of which cannot, so that it changes as they
+/// arrive. 1 if none can. Only for memory the write watch does not track.
 fn sampled_sum(at: usize, len: usize) -> u64 {
     TILED.with(|buf| {
         let mut bytes = buf.borrow_mut();
@@ -2302,15 +2303,31 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
             bytes.resize(len, 0);
         }
         let slice = &mut bytes[..len];
-        if !crate::host::read_into(at as *const u8, slice) {
-            return 1;
+        const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mix = |sum: u64, word: u64| (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+        let sample = |sum: u64, bytes: &[u8]| {
+            (0..bytes.len().saturating_sub(8))
+                .step_by(256)
+                .fold(sum, |sum, at| mix(sum, u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())))
+        };
+        if crate::host::read_into(at as *const u8, slice) {
+            return sample(SEED, slice) | 1;
         }
-        let mut sum = 0x9e37_79b9_7f4a_7c15u64;
-        for offset in (0..len.saturating_sub(8)).step_by(256) {
-            let word = u64::from_le_bytes(slice[offset..offset + 8].try_into().unwrap());
-            sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+        // By region: a failed read of each missing page costs 25 us and more.
+        let (mut sum, mut some, mut from) = (SEED, false, at);
+        while from < at + len {
+            let (end, readable) = crate::host::source_region(from);
+            let end = end.min(at + len);
+            let piece = &mut slice[..end - from];
+            if readable && crate::host::read_into(from as *const u8, piece) {
+                sum = sample(sum, piece);
+                some = true;
+            } else {
+                sum = mix(mix(sum, from as u64), end as u64);
+            }
+            from = end;
         }
-        sum | 1
+        if some { sum & !1 } else { 1 }
     })
 }
 
@@ -2637,6 +2654,22 @@ impl MetalTexture {
         batch.finish()
     }
 
+    /// Whether nothing is to be uploaded for checksum `sum` of its untracked
+    /// memory: it is the last upload's, and no level is asked for, or that
+    /// upload was of all its pages and some are gone since, whose texels stay.
+    fn holds(&self, sum: u64, mip_needed: bool) -> bool {
+        let whole = |sum: u64| sum & 1 == 1 && sum != 1;
+        let last = self.sum.load(Ordering::Relaxed);
+        if whole(last) && !whole(sum) {
+            // Asked for still: the pages may come back as they were.
+            if mip_needed {
+                self.needs_mip_upload.store(true, Ordering::Release);
+            }
+            return true;
+        }
+        last == sum && !mip_needed
+    }
+
     fn take_dirty(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
@@ -2676,7 +2709,7 @@ impl MetalTexture {
             (copy, zero, 0)
         } else {
             let sum = sampled_sum(memory, len);
-            if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
+            if tried && self.holds(sum, mip_needed) {
                 return None;
             }
             (Vec::new(), Vec::new(), sum)
@@ -3889,10 +3922,16 @@ mod tests {
 
         /// The next frame's check of the texture: whether it uploads.
         fn refresh(&self) -> bool {
+            let uploads = self.check();
+            assert_eq!(self.tex.tracked_state.load(Ordering::Relaxed), 1, "write-watched memory is tracked");
+            uploads
+        }
+
+        /// [`Self::refresh`], whether or not the memory is tracked.
+        fn check(&self) -> bool {
             let mut stream = Stream::default();
             self.frame.set(self.frame.get() + 1);
             let staging = self.tex.refresh(self.frame.get(), &mut stream);
-            assert_eq!(self.tex.tracked_state.load(Ordering::Relaxed), 1, "write-watched memory is tracked");
             if staging.is_some() {
                 let serial = self.m.submit(&mut stream).expect("submit");
                 assert!(self.m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
@@ -4009,6 +4048,64 @@ mod tests {
                 assert_eq!(p.texels(0), [0x41, 0x32, 0x13, 0x14]);
             }
         }
+        assert_eq!(m.errors(), 0);
+    }
+
+    /// Without fault tracking (below macOS 27, or memory the watch refuses),
+    /// a texture shows the pages it has while others are missing, and each
+    /// other one once it arrives. Once it was whole, a page that goes away
+    /// leaves its texels.
+    #[test]
+    fn an_untracked_texture_shows_the_pages_that_are_mapped() {
+        let name = "an_untracked_texture_shows_the_pages_that_are_mapped";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let p = Paged::new(m, false, false);
+        // As `ensure_tracked` leaves it where nothing is tracked.
+        p.tex.tracked_state.store(2, Ordering::Relaxed);
+        p.view(0);
+        assert!(!p.check(), "no page is mapped");
+        p.map(1, 0x11);
+        p.map(2, 0x12);
+        assert!(p.check(), "half of the level is there");
+        assert_eq!(p.texels(0), [0x11, 0x12, 0, 0]);
+        assert!(!p.check(), "nothing changed");
+        p.map(3, 0x13);
+        assert!(p.check());
+        assert_eq!(p.texels(0), [0x11, 0x12, 0x13, 0]);
+        p.map(4, 0x14);
+        p.map(0, 0x10);
+        assert!(p.check());
+        assert_eq!((p.texels(0), p.texels(1)), ([0x11, 0x12, 0x13, 0x14], [0x10; 4]));
+
+        p.unmap(2);
+        assert!(!p.check(), "a page gone from a whole texture uploads nothing");
+        p.map(2, 0x22);
+        assert!(p.check());
+        assert_eq!(p.texels(0), [0x11, 0x22, 0x13, 0x14]);
+
+        // All of them gone, and back one by one.
+        (0..5).for_each(|i| p.unmap(i));
+        assert!(!p.check(), "no page is left");
+        (0..4).for_each(|i| p.map(i, 0x30 + i as u8));
+        assert!(!p.check(), "one is missing still");
+        assert_eq!(p.texels(0), [0x11, 0x22, 0x13, 0x14]);
+        p.map(4, 0x34);
+        assert!(p.check());
+        assert_eq!((p.texels(0), p.texels(1)), ([0x31, 0x32, 0x33, 0x34], [0x30; 4]));
+
+        // Level 0 found no staging memory, and a page is gone when it is
+        // tried again: it is uploaded once that is back, though unchanged.
+        (0..5).for_each(|i| p.write(i, 0x40 + i as u8));
+        TEST_NO_STAGING.set(true);
+        assert!(p.check(), "level 1 is uploaded");
+        p.unmap(2);
+        assert!(!p.check());
+        p.map(2, 0x42);
+        assert!(p.check(), "level 0 is tried again");
+        assert_eq!((p.texels(0), p.texels(1)), ([0x41, 0x42, 0x43, 0x44], [0x40; 4]));
         assert_eq!(m.errors(), 0);
     }
 

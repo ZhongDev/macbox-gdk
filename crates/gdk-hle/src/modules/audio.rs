@@ -20,7 +20,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -652,6 +652,7 @@ impl Context {
         unsafe { self.0.add(word).read_volatile() }
     }
 
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
         // SAFETY: as above.
         unsafe { self.0.add(word).write_volatile(value) }
@@ -663,7 +664,12 @@ impl Context {
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // In one step: the title sets its own fields of the same word meanwhile.
+        // SAFETY: as above; the words are aligned.
+        let word = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        let _ = word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            Some((old & !mask) | ((value << shift) & mask))
+        });
     }
 
     fn channels(self) -> usize {
@@ -1506,6 +1512,39 @@ mod tests {
         resume: false,
         first_frame: false,
     };
+
+    /// The title makes an input valid while the decoder moves its write
+    /// block, in the same word.
+    #[test]
+    fn a_fields_write_keeps_what_the_title_set_in_the_word() {
+        let mut words = [0u32; 16];
+        let at = words.as_mut_ptr() as usize;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|s| {
+            s.spawn(|| {
+                let context = Context(at as *mut u32);
+                let mut n = 0u32;
+                while !done.load(Ordering::Relaxed) {
+                    context.set_field(0, 27, 5, n);
+                    n = n.wrapping_add(1);
+                }
+            });
+            // SAFETY: `words` outlives the scope and is only used atomically.
+            let word = unsafe { AtomicU32::from_ptr(at as *mut u32) };
+            let lost = (0..1_000_000)
+                .filter(|_| {
+                    word.fetch_or(1 << 20, Ordering::AcqRel);
+                    for _ in 0..8 {
+                        std::hint::spin_loop();
+                    }
+                    word.fetch_and(!(1 << 20), Ordering::AcqRel) & (1 << 20) == 0
+                })
+                .count();
+            done.store(true, Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "valid bits lost");
+    }
 
     #[test]
     fn heap_state_has_the_libraries_shape() {

@@ -164,6 +164,23 @@ fn say_in_fault(text: &str) {
     let _ = (&*stderr).write_all(text.as_bytes());
 }
 
+/// The exception in one line on stderr, from the stack alone: the rest of a
+/// report allocates, and waits for ever if the heap's lock is held or lost.
+fn say_first(what: &str, code: i32, at: usize) {
+    use std::io::Write;
+    let mut line = [0u8; 160];
+    let mut rest = &mut line[..];
+    // SAFETY: a plain query (it reads the thread's own block).
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let _ = writeln!(
+        rest,
+        "MacBox: {what} {:#010x} on thread {thread} at {at:#x}, the report follows",
+        code as u32
+    );
+    let len = 160 - rest.len();
+    say_in_fault(std::str::from_utf8(&line[..len]).unwrap_or_default());
+}
+
 /// `text` as [`log_crash`] records it: then the host and the title's last
 /// debug output.
 pub(crate) fn with_report_end(text: &str) -> String {
@@ -1299,14 +1316,15 @@ fn read_cstr(at: usize, max: usize) -> Option<String> {
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, memory: bool) {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    let code = record.ExceptionCode;
+    let at = record.ExceptionAddress as usize;
+    say_first(what, code, at);
     // Stopped first, so that nothing the report does goes into it.
     let trace = if memory {
         gdk_core::memory_trace::finish()
     } else {
         None
     };
-    let code = record.ExceptionCode;
-    let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
         let kind = match p[0] {

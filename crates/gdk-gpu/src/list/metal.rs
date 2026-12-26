@@ -4808,8 +4808,11 @@ extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u
     // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,
     // timestamps the clock, statistics zero.
     let (what, bytes) = super::query_value(kind);
+    // A sum past 64 bits would come out below the buffer.
+    let first = (at as u64).checked_add(offset);
+    let Some(first) = first.filter(|f| f.checked_add(u64::from(count) * bytes).is_some()) else { return };
     for i in 0..u64::from(count) {
-        let address = at as u64 + offset + i * bytes;
+        let address = first + i * bytes;
         // Written 8 bytes at a time, as the D3D12 path does.
         for piece in 0..bytes / 8 {
             if address + (piece + 1) * 8 <= at as u64 + len {
@@ -5862,6 +5865,59 @@ mod tests {
                 assert_eq!(wrong, None, "{what} of {side} beside {colour_side} and {depth_side}: the first texel not cleared");
             }
         }
+    }
+
+    /// Queries resolved at an offset near `u64::MAX` write nothing (the sum
+    /// came out just below the buffer); those that fit are written.
+    #[test]
+    fn queries_resolved_past_64_bits_write_nothing() {
+        let name = "queries_resolved_past_64_bits_write_nothing";
+        let Some((_, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        let buffer = test_buffer(64);
+        let (at, _) = buffer_bytes(buffer).expect("its memory");
+        // Three occlusion results each: the first sums pass 2^64 at once, the second at the last result.
+        for offset in [u64::MAX - 8, u64::MAX - at as u64 - 20, 48] {
+            resolve_queries(list.list, null, 0, 0, 3, buffer, offset);
+        }
+        with_state(list.list, |r| {
+            let written: Vec<u64> = r.current.after.iter().map(|w| w.0).collect();
+            assert_eq!(written, [48, 56].map(|o| at as u64 + o), "only the two that fit");
+        });
+    }
+
+    /// `MACBOX_TEXTURE_BACK` `linear`: a clear of a linear target is in its
+    /// title memory once the list has run; without the word it stays out.
+    #[test]
+    fn a_linear_target_lands_in_title_memory_in_linear_mode() {
+        let name = "a_linear_target_lands_in_title_memory_in_linear_mode";
+        let Some((m, list)) = TestList::new(name) else { return };
+        let null = std::ptr::null();
+        let forced = crate::texback::ForcedMapped::new(false);
+        for linear in [false, true] {
+            forced.set_linear(linear);
+            let target = crate::resource::test_target(64, 64, 28, 1);
+            let (_, at, size) = crate::resource::title_texture(target).expect("its memory");
+            // SAFETY: the target's title memory.
+            unsafe { std::ptr::write_bytes(at as *mut u8, 0xcd, size) };
+            let slot = [0u64; 16];
+            crate::descriptor::create_rtv(null, target, null.cast(), slot.as_ptr() as u64);
+            clear_rtv(list.list, slot.as_ptr() as u64, &[1.0, 0.0, 0.0, 1.0], 0, null.cast());
+            // SAFETY: the list made above.
+            let recorded = unsafe { &*list.list.cast::<List>() }.metal.lock().unwrap().take();
+            let mut r = recorded.expect("something recorded");
+            r.close();
+            for segment in &r.done {
+                let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                crate::texback::land_all_metal(&segment.texbacks);
+            }
+            // SAFETY: as above; its rows of 64 texels follow each other.
+            let texels = unsafe { std::slice::from_raw_parts(at as *const u32, 64 * 64) };
+            let want = if linear { 0xff00_00ff } else { 0xcdcd_cdcd };
+            assert_eq!(texels.iter().position(|&t| t != want), None, "linear: {linear}");
+        }
+        assert_eq!(m.errors(), 0);
     }
 
     /// A pass has its targets' sample count, or none if they differ.

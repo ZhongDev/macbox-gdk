@@ -1728,6 +1728,18 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1).then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
+/// Whether title texture `this` is one the GPU may draw or store into and
+/// the title laid out linearly, as it does for its CPU code to read.
+#[cfg(windows)]
+pub(crate) fn linear_target(this: This) -> bool {
+    const RENDER_TARGET: u32 = 1;
+    if this.is_null() {
+        return false;
+    }
+    let desc = &resource(this).desc;
+    matches!(desc.layout, 1 | 0x100) && desc.flags & (RENDER_TARGET | UNORDERED) != 0
+}
+
 /// Whether the title mapped texture `this` to read while textures are
 /// copied back ([`map`], `crate::texback::mapped`).
 #[cfg(windows)]
