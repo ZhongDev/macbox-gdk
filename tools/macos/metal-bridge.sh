@@ -1630,6 +1630,9 @@ static void apply_layer_mode(void)
         layer.colorspace = pq;
         layer.wantsExtendedDynamicRangeContent = YES;
         // Normalized PQ content: the scale is taken as 10,000 (CAEDRMetadata.h).
+        // With this metadata macOS maps the picture to the display itself. A
+        // scale of 100/203 in the shaders, which PQ without metadata needs to
+        // show paper white as SDR white, would darken it a second time.
         layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:(float)hdr_min_nits
                                                              maxLuminance:(float)hdr_max_nits
                                                        opticalOutputScale:10000.0f];
